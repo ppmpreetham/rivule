@@ -1,0 +1,27 @@
+[package]
+name = "rivule-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+chrono.workspace = true
+pg_walstream.workspace = true
+regex.workspace = true
+rivule-core.workspace = true
+serde.workspace = true
+serde-java-properties.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+allocation-counter = "0.8"

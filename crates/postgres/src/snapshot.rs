@@ -1,0 +1,134 @@
+use std::io::Write;
+use std::pin::pin;
+
+use chrono::Utc;
+use futures_util::{StreamExt, TryStreamExt, future};
+use pg_walstream::{Lsn, ReplicationSlotOptions, SlotType};
+use rivule_core::SnapshotRecord;
+use tokio_postgres::SimpleQueryMessage;
+
+use super::catalog::{captured_tables, confirmed_lsn, current_xid, has_rows, qualified, quoted};
+use super::config::SnapshotMode;
+use super::connector::{Connected, Connector, Positioned};
+use super::error::Error;
+use super::event::{Change, Emitter, Source};
+use super::offset::Offset;
+use super::pgoutput::Tuple;
+use super::table::{Row, Table};
+
+const DEFERRABLE: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE";
+
+struct Place {
+    first: bool,
+    last: bool,
+}
+
+const fn marker(table: &Place, row: &Place) -> SnapshotRecord {
+    match row {
+        Place { last: true, .. } if table.last => SnapshotRecord::Last,
+        Place { first: true, .. } if table.first => SnapshotRecord::First,
+        Place { last: true, .. } => SnapshotRecord::LastInDataCollection,
+        Place { first: true, .. } => SnapshotRecord::FirstInDataCollection,
+        Place { .. } => SnapshotRecord::True,
+    }
+}
+
+struct Slot {
+    start: Lsn,
+    exported: Option<String>,
+}
+
+impl<'c, W: Write> Connector<'c, W, Connected> {
+    pub async fn position(mut self) -> Result<Connector<'c, W, Positioned>, Error> {
+        let confirmed = confirmed_lsn(&self.client, &self.config.slot).await?;
+        let offset = match (Offset::load(&self.config.offsets)?, confirmed) {
+            (Some(offset), Some(slot)) if slot > offset.processed => {
+                return Err(Error::SlotAhead { slot, offset: offset.processed });
+            }
+            (Some(offset), _) => offset,
+            (None, Some(start)) => self.first_offset(Slot { start, exported: None }).await?,
+            (None, None) => {
+                let slot = self.create_slot().await?;
+                self.first_offset(slot).await?
+            }
+        };
+        let Self { config, filters, client, replication, out, .. } = self;
+        Ok(Connector { config, filters, client, replication, out, state: Positioned { offset } })
+    }
+
+    async fn first_offset(&mut self, slot: Slot) -> Result<Offset, Error> {
+        let xid = current_xid(&self.client).await?;
+        let offset = Offset::starting(slot.start, xid, Utc::now().timestamp_micros());
+        if self.config.snapshot == SnapshotMode::Initial {
+            self.snapshot(slot.exported.as_deref(), &offset).await?;
+        }
+        offset.save(&self.config.offsets)?;
+        Ok(offset)
+    }
+
+    async fn create_slot(&mut self) -> Result<Slot, Error> {
+        let options =
+            ReplicationSlotOptions { snapshot: Some("export".into()), ..Default::default() };
+        let created = self
+            .replication
+            .create_replication_slot_with_options_async(
+                &self.config.slot,
+                SlotType::Logical,
+                Some("pgoutput"),
+                &options,
+            )
+            .await?;
+        let start = created.get_value(0, 1).ok_or(Error::Malformed)?.parse()?;
+        Ok(Slot { start, exported: created.get_value(0, 2) })
+    }
+
+    async fn snapshot(&mut self, exported: Option<&str>, offset: &Offset) -> Result<(), Error> {
+        let begin = exported.map_or_else(
+            || DEFERRABLE.into(),
+            |id| format!("BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '{id}'"),
+        );
+        self.client.batch_execute(&begin).await?;
+        let tables = captured_tables(&self.client, &self.filters).await?;
+        let mut filled = Vec::with_capacity(tables.len());
+        for (index, row) in tables.iter().enumerate() {
+            if has_rows(&self.client, row.get(1), row.get(2)).await? {
+                filled.push((index == 0, row));
+            }
+        }
+        for (index, (first, row)) in filled.iter().enumerate() {
+            let table = self.catalog().table(row.get(0), row.get(1), row.get(2)).await?;
+            let place = Place { first: *first, last: index + 1 == filled.len() };
+            self.read(&table, &place, offset).await?;
+        }
+        self.out.flush()?;
+        Ok(self.client.batch_execute("COMMIT").await?)
+    }
+
+    async fn read(&mut self, table: &Table, place: &Place, offset: &Offset) -> Result<(), Error> {
+        let Self { config, client, out, .. } = self;
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| quoted(&column.name))
+            .reduce(|list, column| list + ", " + &column)
+            .unwrap_or_default();
+        let query = format!("SELECT {columns} FROM {}", qualified(&table.schema, &table.name));
+        let rows = client.simple_query_raw(&query).await?;
+        let mut rows = pin!(
+            rows.try_filter(|message| future::ready(matches!(message, SimpleQueryMessage::Row(_))))
+                .peekable()
+        );
+        let source = Source::new(config, table, offset);
+        let mut first = true;
+        while let Some(message) = rows.try_next().await? {
+            let last = rows.as_mut().peek().await.is_none();
+            if let SimpleQueryMessage::Row(row) = &message {
+                let source = source.with_snapshot(marker(place, &Place { first, last }));
+                let row = Row { table, config, tuple: Tuple::Row(row), old: None };
+                Emitter { out, table, source, tombstones: false }.emit(Change::Read(row))?;
+            }
+            first = false;
+        }
+        Ok(())
+    }
+}
