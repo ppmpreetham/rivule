@@ -1,0 +1,28 @@
+﻿Rivule
+Copyright (c) Rivule contributors
+
+Rivule is licensed under the Elastic License 2.0 (see LICENSE).
+
+This product includes software derived from Debezium (https://debezium.io),
+Copyright Debezium Authors (see COPYRIGHT.txt in the upstream repository),
+licensed under the Apache License, Version 2.0. A copy of that license is in
+LICENSE-APACHE-2.0.
+
+Portions of Rivule are ports (translations from Java to Rust) of Debezium
+source code and are therefore derivative works of it. Those portions were
+modified from the original: they were translated to a different programming
+language and adapted. Debezium's original copyright and attribution notices
+are retained, and the Apache License 2.0 attribution terms continue to apply
+to those portions. Relicensing of the combined work under the Elastic License
+2.0 does not remove those obligations.
+
+The upstream Debezium repository does not ship a NOTICE file. If one is added
+upstream, its contents must be reproduced here and in distributed binaries.
+
+Header for each ported .rs file (place at the top, below any original
+copyright header carried over from the Java file):
+
+    // Ported from Debezium (https://github.com/debezium/debezium), originally
+    // written in Java and licensed under the Apache License 2.0
+    // (see LICENSE-APACHE-2.0). Modified: translated to Rust.
+    // Original: <path/to/OriginalFile.java>
