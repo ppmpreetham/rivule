@@ -1,7 +1,84 @@
-[package]
-name = "rivule"
+[workspace]
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
 license-file = "LICENSE"
 
+[workspace.dependencies]
+rivule-core = { path = "crates/core" }
+rivule-postgres = { path = "crates/postgres" }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = { version = "0.3", default-features = false }
+hex = "0.4"
+num-bigint = "0.4"
+pg_walstream = "0.11"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde-java-properties = "0.2"
+serde_json = { version = "1", features = ["raw_value"] }
+smallvec = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7"
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+perf = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+inline_always = "allow"
+unseparated_literal_suffix = "allow"
+similar_names = "allow"
+missing_panics_doc = "allow"
+missing_errors_doc = "allow"
+absolute_paths = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+unused_self = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+unreadable_literal = "allow"
+implicit_hasher = "allow"
+many_single_char_names = "allow"
+needless_for_each = "allow"
+significant_drop_tightening = "warn"
+redundant_clone = "warn"
+use_self = "warn"
+redundant_else = "warn"
+or_fun_call = "warn"
+missing_const_for_fn = "warn"
+derive_partial_eq_without_eq = "warn"
+cast_possible_wrap = "allow"
+
+[package]
+name = "rivule"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+
 [dependencies]
+ctrlc = { version = "3", features = ["termination"] }
+miette = { version = "7", features = ["fancy"] }
+pg_walstream.workspace = true
+rivule-postgres.workspace = true
+tokio.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
