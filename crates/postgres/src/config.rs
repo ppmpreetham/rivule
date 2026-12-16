@@ -1,5 +1,5 @@
 use regex::RegexSet;
-use rivule_config::Properties;
+use rivule_config::{Properties, any_case};
 use rivule_core::Operation;
 use rivule_engine::Engine;
 use serde::Deserialize;
@@ -14,8 +14,8 @@ pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c
 pub struct Config {
     #[serde(rename = "connector.class")]
     _class: Option<Class>,
-    #[serde(rename = "plugin.name")]
-    _plugin: Option<Plugin>,
+    #[serde(rename = "plugin.name", default, deserialize_with = "any_case")]
+    _plugin: Plugin,
     #[serde(rename = "topic.prefix")]
     pub topic_prefix: String,
     #[serde(rename = "database.hostname")]
@@ -28,25 +28,33 @@ pub struct Config {
     pub password: String,
     #[serde(rename = "database.dbname")]
     pub database: String,
+    #[serde(rename = "database.sslmode", default, deserialize_with = "any_case")]
+    pub tls: TlsMode,
+    #[serde(rename = "database.sslrootcert")]
+    pub root_certificate: Option<String>,
+    #[serde(rename = "database.sslcert")]
+    pub certificate: Option<String>,
+    #[serde(rename = "database.sslkey")]
+    pub private_key: Option<String>,
     #[serde(rename = "slot.name", default = "default::slot")]
     pub slot: String,
     #[serde(rename = "publication.name", default = "default::publication")]
     pub publication: String,
-    #[serde(rename = "publication.autocreate.mode", default)]
+    #[serde(rename = "publication.autocreate.mode", default, deserialize_with = "any_case")]
     pub autocreate: Autocreate,
-    #[serde(rename = "snapshot.mode", default)]
+    #[serde(rename = "snapshot.mode", default, deserialize_with = "any_case")]
     pub snapshot: SnapshotMode,
     #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
     pub status_interval: u64,
     #[serde(rename = "skipped.operations", default)]
     pub skipped: Skipped,
-    #[serde(rename = "decimal.handling.mode", default)]
+    #[serde(rename = "decimal.handling.mode", default, deserialize_with = "any_case")]
     pub decimal: DecimalMode,
-    #[serde(rename = "binary.handling.mode", default)]
+    #[serde(rename = "binary.handling.mode", default, deserialize_with = "any_case")]
     pub binary: BinaryMode,
-    #[serde(rename = "interval.handling.mode", default)]
+    #[serde(rename = "interval.handling.mode", default, deserialize_with = "any_case")]
     pub interval: IntervalMode,
-    #[serde(rename = "hstore.handling.mode", default)]
+    #[serde(rename = "hstore.handling.mode", default, deserialize_with = "any_case")]
     pub hstore: HstoreMode,
     #[serde(rename = "money.fraction.digits", default = "default::money_fraction_digits")]
     pub money_fraction_digits: usize,
@@ -98,9 +106,10 @@ enum Class {
     Postgres,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Plugin {
+    #[default]
     Pgoutput,
 }
 
@@ -182,6 +191,35 @@ pub enum HstoreMode {
     #[default]
     Json,
     Map,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    Disable,
+    Allow,
+    #[default]
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl TlsMode {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Allow => "allow",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+
+    pub const fn verifies(self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyFull)
+    }
 }
 
 impl Config {

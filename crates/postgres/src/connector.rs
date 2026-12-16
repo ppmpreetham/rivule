@@ -48,14 +48,22 @@ impl<S> Connector<'_, S> {
 }
 
 fn conninfo(config: &Config) -> String {
-    let quote = |value: &str| value.replace('\\', "\\\\").replace('\'', "\\'");
-    format!(
-        "host='{}' port={} user='{}' password='{}' dbname='{}' replication=database \
-         options='{SESSION_OPTIONS}'",
+    let quote = |value: &str| value.replace('\'', "''");
+    let files = [
+        ("sslrootcert", &config.root_certificate),
+        ("sslcert", &config.certificate),
+        ("sslkey", &config.private_key),
+    ];
+    let files = files.into_iter().filter_map(|(name, path)| Some((name, path.as_deref()?)));
+    let start = format!(
+        "host='{}' port={} user='{}' password='{}' dbname='{}' sslmode={} \
+         replication=database options='{SESSION_OPTIONS}'",
         quote(&config.host),
         config.port,
         quote(&config.user),
         quote(&config.password),
         quote(&config.database),
-    )
+        config.tls.name(),
+    );
+    files.fold(start, |text, (name, path)| format!("{text} {name}='{}'", quote(path)))
 }

@@ -2,7 +2,7 @@ use pg_walstream::Lsn;
 use rivule_core::{Description, Schema, Type as Connect};
 use rivule_engine::Engine;
 use tokio_postgres::types::{Kind as TypeKind, Type};
-use tokio_postgres::{Client, Config as ClientConfig, NoTls, Row};
+use tokio_postgres::{Client, Config as ClientConfig, Row};
 
 use super::config::{Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
@@ -10,6 +10,7 @@ use super::kind::Kind;
 use super::pgoutput::{Relation, RelationColumn};
 use super::source::Source;
 use super::table::{Column, Field, Table};
+use super::tls;
 
 const BASE: i8 = b'b'.cast_signed();
 const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
@@ -44,7 +45,8 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         .password(&config.password)
         .dbname(&config.database)
         .options(SESSION_OPTIONS)
-        .connect(NoTls)
+        .ssl_mode(tls::mode(config.tls))
+        .connect(tls::connector(config)?)
         .await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {

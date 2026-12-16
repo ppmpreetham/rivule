@@ -27,8 +27,10 @@ envy = "0.4"
 futures-util = { version = "0.3", default-features = false }
 hex = { version = "0.4", features = ["serde"] }
 java-properties = "2"
+native-tls = "0.2"
 num-bigint = "0.4"
 pg_walstream = "0.11"
+postgres-native-tls = "0.5"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
 regex = "1"

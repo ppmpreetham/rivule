@@ -6,6 +6,16 @@ pub enum Error {
     Engine(#[from] rivule_engine::Error),
     #[error("cannot describe a default value")]
     Json(#[from] serde_json::Error),
+    #[error("cannot read a TLS certificate or key")]
+    Certificate(#[from] std::io::Error),
+    #[error("the TLS settings cannot be used")]
+    Tls(#[from] native_tls::Error),
+    #[error("{0} is not a PEM file")]
+    NotPem(Box<str>),
+    #[error("database.sslcert and database.sslkey must be set together")]
+    Identity,
+    #[error("database.sslmode={0} needs database.sslrootcert")]
+    NoRoot(&'static str),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]

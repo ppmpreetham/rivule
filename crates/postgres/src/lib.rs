@@ -10,6 +10,7 @@ mod snapshot;
 mod source;
 mod stream;
 mod table;
+mod tls;
 mod value;
 
 pub use config::Config;
