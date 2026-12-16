@@ -1,0 +1,52 @@
+mod batch;
+mod error;
+mod http;
+mod kafka;
+mod nats;
+mod redis;
+mod stdout;
+
+use rivule_config::Properties;
+
+pub use batch::{Batch, Draft, Message};
+pub use error::Error;
+use http::Http;
+use kafka::Kafka;
+use nats::Nats;
+use redis::Redis;
+use stdout::Stdout;
+
+pub enum Sink {
+    Stdout(Stdout),
+    Http(Http),
+    Kafka(Kafka),
+    Nats(Nats),
+    Redis(Box<Redis>),
+}
+
+impl Sink {
+    pub async fn connect(properties: &Properties, text: bool) -> Result<Self, Error> {
+        Ok(match properties.get("debezium.sink.type").unwrap_or("stdout") {
+            "stdout" => Self::Stdout(Stdout::new(text)),
+            "http" => Self::Http(Http::new(properties.section("debezium.sink.http.")?, text)?),
+            "kafka" => Self::Kafka(Kafka::new(properties)?),
+            "nats-jetstream" => {
+                let settings = properties.section("debezium.sink.nats-jetstream.")?;
+                Self::Nats(Nats::connect(settings).await?)
+            }
+            "redis" => Self::Redis(Box::new(Redis::connect(properties).await?)),
+            other => return Err(Error::Unknown(other.into())),
+        })
+    }
+
+    pub async fn write(&mut self, batch: &mut Batch) -> Result<(), Error> {
+        batch.seal();
+        match self {
+            Self::Stdout(sink) => sink.write(batch).await,
+            Self::Http(sink) => sink.write(batch).await,
+            Self::Kafka(sink) => sink.write(batch).await,
+            Self::Nats(sink) => sink.write(batch).await,
+            Self::Redis(sink) => sink.write(batch).await,
+        }
+    }
+}

@@ -1,0 +1,168 @@
+use std::mem::take;
+use std::ops::Range;
+
+use bytes::Bytes;
+
+type Span = Range<usize>;
+
+#[derive(Debug, Default)]
+pub struct Batch {
+    draft: Vec<u8>,
+    bytes: Bytes,
+    records: Vec<Record>,
+    headers: Vec<(Span, Span)>,
+}
+
+#[derive(Debug)]
+struct Record {
+    topic: Span,
+    key: Option<Span>,
+    value: Option<Span>,
+    headers: Span,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Message<'b> {
+    pub topic: &'b str,
+    pub key: Option<&'b [u8]>,
+    pub value: Option<&'b [u8]>,
+    headers: &'b [(Span, Span)],
+    bytes: &'b Bytes,
+}
+
+pub struct Draft<'b> {
+    batch: &'b mut Batch,
+    record: Record,
+}
+
+impl Batch {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.draft = take(&mut self.bytes).into();
+        self.draft.clear();
+        self.records.clear();
+        self.headers.clear();
+    }
+
+    pub fn seal(&mut self) {
+        self.bytes = take(&mut self.draft).into();
+    }
+
+    pub fn messages(&self) -> impl ExactSizeIterator<Item = Message<'_>> + Clone {
+        self.records.iter().map(|record| Message {
+            topic: text(&self.bytes, &record.topic),
+            key: record.key.as_ref().map(|key| &self.bytes[key.start..key.end]),
+            value: record.value.as_ref().map(|value| &self.bytes[value.start..value.end]),
+            headers: &self.headers[record.headers.start..record.headers.end],
+            bytes: &self.bytes,
+        })
+    }
+
+    pub fn draft(&mut self, topic: &str) -> Draft<'_> {
+        let topic = self.append(topic.as_bytes());
+        let headers = self.headers.len()..self.headers.len();
+        Draft { batch: self, record: Record { topic, key: None, value: None, headers } }
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> Span {
+        let start = self.draft.len();
+        self.draft.extend_from_slice(bytes);
+        start..self.draft.len()
+    }
+
+    fn write<E>(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<Span, E> {
+        let start = self.draft.len();
+        write(&mut self.draft)?;
+        Ok(start..self.draft.len())
+    }
+}
+
+impl Draft<'_> {
+    pub fn key<E>(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+        self.record.key = Some(self.batch.write(write)?);
+        Ok(())
+    }
+
+    pub fn value<E>(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
+        self.record.value = Some(self.batch.write(write)?);
+        Ok(())
+    }
+
+    pub fn header<E>(
+        &mut self,
+        name: &str,
+        write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let name = self.batch.append(name.as_bytes());
+        let value = self.batch.write(write)?;
+        self.batch.headers.push((name, value));
+        Ok(())
+    }
+
+    pub fn finish(mut self) {
+        self.record.headers.end = self.batch.headers.len();
+        self.batch.records.push(self.record);
+    }
+}
+
+impl<'b> Message<'b> {
+    #[must_use]
+    pub fn share(&self, part: &[u8]) -> Bytes {
+        self.bytes.slice_ref(part)
+    }
+
+    pub fn headers(&self) -> impl ExactSizeIterator<Item = (&'b str, &'b [u8])> {
+        let bytes = &**self.bytes;
+        self.headers.iter().map(|(name, value)| (text(bytes, name), &bytes[value.start..value.end]))
+    }
+}
+
+fn text<'b>(bytes: &'b [u8], span: &Span) -> &'b str {
+    str::from_utf8(&bytes[span.start..span.end]).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+
+    use super::Batch;
+
+    fn put(text: &'static str) -> impl FnOnce(&mut Vec<u8>) -> Result<(), Infallible> {
+        |out| {
+            out.extend_from_slice(text.as_bytes());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn messages_borrow_from_one_buffer() -> Result<(), Infallible> {
+        let mut batch = Batch::default();
+        let mut draft = batch.draft("a");
+        draft.key(put("k"))?;
+        draft.header("h", put("1"))?;
+        draft.finish();
+        batch.draft("b").finish();
+        batch.seal();
+        let messages = batch.messages().collect::<Vec<_>>();
+        assert_eq!(
+            (messages[0].topic, messages[0].key, messages[0].value),
+            ("a", Some(&b"k"[..]), None)
+        );
+        assert!(messages[0].headers().eq([("h", &b"1"[..])]));
+        assert_eq!((messages[1].topic, messages[1].headers().len()), ("b", 0));
+        drop(messages);
+        let capacity = batch.bytes.len();
+        batch.clear();
+        assert!(batch.is_empty() && batch.draft.capacity() >= capacity);
+        Ok(())
+    }
+}
