@@ -30,8 +30,8 @@ pub fn write_moved(
     Ok(draft.header(name, |out| codec.encode(|form| Plain(key, form), out))?)
 }
 
-pub fn write_context(context: &[Constant], draft: &mut Draft<'_>) -> Result<(), Error> {
-    context.iter().try_for_each(|(name, value)| {
+pub fn write_constants(constants: &[Constant], draft: &mut Draft<'_>) -> Result<(), Error> {
+    constants.iter().try_for_each(|(name, value)| {
         draft.header(name, |out| {
             out.extend_from_slice(value);
             Ok(())

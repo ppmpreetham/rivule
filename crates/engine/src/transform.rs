@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 
-use regex::Regex;
-use rivule_config::Properties;
+use rivule_config::{Properties, any_case};
 use rivule_core::Operation;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use super::Error;
 use super::outbox::Settings as OutboxSettings;
+use super::predicate::Condition;
+use super::route::{Destination, Pattern, RegexSettings, Route};
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const TRANSACTION: [&str; 3] = ["id", "total_order", "data_collection_order"];
@@ -14,59 +16,43 @@ const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
 const SOURCE_IDENTIFIER: &str = "__dbz__sourceIdentifier";
 
 #[derive(Debug, Default)]
-pub struct Transforms {
-    routes: Vec<Route>,
-    pub unwrap: Option<Unwrap>,
-    pub changed: Option<Changed>,
-    pub outbox: Option<OutboxSettings>,
+pub struct Transforms(Box<[Step]>);
+
+#[derive(Debug)]
+struct Step {
+    when: Option<Condition>,
+    action: Action,
 }
 
 #[derive(Debug)]
-struct Route {
-    topic: Pattern,
-    identity: Option<Identity>,
-    renames: bool,
-    logical: bool,
+enum Action {
+    Route(Route),
+    Unwrap(Unwrap),
+    Changed(Changed),
+    Outbox(Box<OutboxSettings>, Pattern),
 }
 
-#[derive(Debug)]
-struct Identity {
-    name: Box<str>,
-    pattern: Option<Pattern>,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan<'a> {
+    pub place: Destination<'a>,
+    pub unwrap: Option<usize>,
+    pub changed: Vec<usize>,
+    pub outbox: Option<usize>,
+    pub echoes: Vec<usize>,
 }
 
-#[derive(Debug)]
-struct Pattern {
-    regex: Regex,
-    replacement: Box<str>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Change,
+    Delete,
+    Tombstone,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RouteSettings {
-    #[serde(rename = "type")]
-    _type: String,
-    #[serde(rename = "topic.regex")]
-    regex: String,
-    #[serde(rename = "topic.replacement")]
-    replacement: String,
-    #[serde(rename = "key.enforce.uniqueness", default = "enabled")]
-    unique: bool,
-    #[serde(rename = "key.field.name")]
-    field: Option<String>,
-    #[serde(rename = "key.field.regex")]
-    field_regex: Option<String>,
-    #[serde(rename = "key.field.replacement", default)]
-    field_replacement: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegexSettings {
-    #[serde(rename = "type")]
-    _type: String,
-    regex: String,
-    replacement: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Value {
+    Envelope,
+    Flat,
+    Null,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -85,7 +71,7 @@ pub enum Deletes {
 struct UnwrapSettings {
     #[serde(rename = "type")]
     _type: String,
-    #[serde(rename = "delete.tombstone.handling.mode", default)]
+    #[serde(rename = "delete.tombstone.handling.mode", default, deserialize_with = "any_case")]
     deletes: Deletes,
     #[serde(rename = "add.fields.prefix", default = "prefix")]
     field_prefix: String,
@@ -129,38 +115,8 @@ pub enum Place {
     Transaction,
 }
 
-#[derive(Debug)]
-pub struct Destination<'a> {
-    pub topic: Cow<'a, str>,
-    pub key_name: String,
-    pub value_name: String,
-    pub envelope_name: String,
-    pub identity: Option<(Box<str>, Box<str>)>,
-}
-
-const fn enabled() -> bool {
-    true
-}
-
 fn prefix() -> String {
     "__".into()
-}
-
-impl Pattern {
-    fn new(regex: &str, replacement: &str) -> Result<Self, Error> {
-        let groups = Regex::new(r"\$(\d+)")?;
-        Ok(Self {
-            regex: Regex::new(&format!("^(?:{})$", regex.trim()))?,
-            replacement: groups.replace_all(replacement.trim(), "$${$1}").into(),
-        })
-    }
-
-    fn apply(&self, text: &str) -> Option<String> {
-        self.regex
-            .is_match(text)
-            .then(|| self.regex.replace(text, &*self.replacement).into_owned())
-            .filter(|renamed| !renamed.is_empty())
-    }
 }
 
 impl Reference {
@@ -197,131 +153,169 @@ impl Unwrap {
         matches!(self.deletes, Deletes::Rewrite | Deletes::RewriteWithTombstone)
     }
 
+    const fn nulls(&self) -> bool {
+        matches!(self.deletes, Deletes::Tombstone | Deletes::DeleteToTombstone)
+    }
+
+    const fn keeps_tombstones(&self) -> bool {
+        matches!(self.deletes, Deletes::RewriteWithTombstone)
+    }
+
     pub fn drops(&self, op: Operation) -> bool {
         op == Operation::Truncate || op == Operation::Delete && self.deletes == Deletes::Drop
     }
 }
 
-impl Transforms {
-    pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let names = properties.get("debezium.transforms").unwrap_or_default();
-        let transforms = names
-            .split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .try_fold(Self::default(), |transforms, name| {
-                transforms.add(properties, &format!("debezium.transforms.{name}."))
-            })?;
-        let logical = transforms.routes.iter().any(|route| route.logical);
-        if transforms.outbox.is_some()
-            && (logical || transforms.unwrap.is_some() || transforms.changed.is_some())
-        {
-            return Err(Error::OutboxCombined);
-        }
-        Ok(transforms)
-    }
-
-    fn add(mut self, properties: &Properties, section: &str) -> Result<Self, Error> {
+impl Step {
+    fn new(properties: &Properties, name: &str) -> Result<Self, Error> {
+        let section = &format!("debezium.transforms.{name}.");
         let class = properties
             .get(&format!("{section}type"))
-            .ok_or_else(|| Error::NoTransformType(section.into()))?;
-        match class {
-            "io.debezium.transforms.outbox.EventRouter" => {
-                let settings = properties.section::<OutboxSettings>(section)?;
-                let topic = Pattern::new(&settings.regex, &settings.replacement)?;
-                self.routes.retain(|route| route.logical);
-                self.routes.push(Route { topic, identity: None, renames: false, logical: false });
-                self.outbox = Some(settings);
-            }
-            "io.debezium.transforms.ByLogicalTableRouter" => {
-                self.routes.push(Route::new(
-                    &properties.section(section)?,
-                    PHYSICAL_TABLE,
-                    self.unwrap.is_none(),
-                )?);
-            }
-            "io.debezium.transforms.ToLogicalTopicRouter" => {
-                self.routes.push(Route::new(
-                    &properties.section(section)?,
-                    SOURCE_IDENTIFIER,
-                    self.unwrap.is_none(),
-                )?);
-            }
-            "org.apache.kafka.connect.transforms.RegexRouter" => {
-                let settings = properties.section::<RegexSettings>(section)?;
-                let topic = Pattern::new(&settings.regex, &settings.replacement)?;
-                self.routes.push(Route { topic, identity: None, renames: false, logical: false });
-            }
-            "io.debezium.transforms.ExtractNewRecordState" => {
-                let settings = properties.section::<UnwrapSettings>(section)?;
-                self.unwrap = Some(Unwrap {
-                    deletes: settings.deletes,
-                    fields: Reference::list(&settings.field_prefix, &settings.fields),
-                    headers: Reference::list(&settings.header_prefix, &settings.headers),
-                });
-            }
-            "io.debezium.transforms.ExtractChangedRecordState" if self.unwrap.is_none() => {
-                self.changed = Some(properties.section(section)?);
-            }
-            other => return Err(Error::UnknownTransform(other.into())),
-        }
-        Ok(self)
-    }
-
-    pub fn destination<'a>(&self, topic: &'a str) -> Destination<'a> {
-        let start = Destination {
-            topic: topic.into(),
-            key_name: format!("{topic}.Key"),
-            value_name: format!("{topic}.Value"),
-            envelope_name: format!("{topic}.Envelope"),
-            identity: None,
-        };
-        self.routes.iter().fold(start, |place, route| route.apply(place))
-    }
-}
-
-impl Route {
-    fn new(settings: &RouteSettings, default_field: &str, renames: bool) -> Result<Self, Error> {
-        let identity = |pattern| Identity {
-            name: settings.field.as_deref().unwrap_or(default_field).into(),
-            pattern,
-        };
-        let pattern = settings
-            .field_regex
-            .as_deref()
-            .map(|regex| Pattern::new(regex, &settings.field_replacement))
-            .transpose()?;
+            .ok_or_else(|| Error::NoType(section.as_str().into()))?;
         Ok(Self {
-            topic: Pattern::new(&settings.regex, &settings.replacement)?,
-            identity: settings.unique.then(|| identity(pattern)),
-            renames,
-            logical: true,
+            when: Condition::new(properties, section)?,
+            action: Action::new(properties, section, class)?,
         })
     }
 
-    fn apply<'a>(&self, from: Destination<'a>) -> Destination<'a> {
-        let Some(topic) = self.topic.apply(&from.topic) else { return from };
-        let identity = self.identity.as_ref().map(|Identity { name, pattern }| {
-            let value = pattern.as_ref().and_then(|pattern| pattern.apply(&from.topic));
-            (name.as_ref().into(), value.as_deref().unwrap_or(&from.topic).into())
-        });
-        Destination {
-            key_name: if self.logical { format!("{topic}.Key") } else { from.key_name },
-            value_name: if self.renames { format!("{topic}.Value") } else { from.value_name },
-            envelope_name: if self.renames {
-                format!("{topic}.Envelope")
-            } else {
-                from.envelope_name
-            },
-            identity: identity.or(from.identity),
-            topic: topic.into(),
+    fn applies(&self, topic: &str, tombstone: bool) -> bool {
+        self.when.as_ref().is_none_or(|when| when.holds(topic, tombstone))
+    }
+}
+
+impl Action {
+    fn new(properties: &Properties, section: &str, class: &str) -> Result<Self, Error> {
+        fn read<T: DeserializeOwned>(of: &Properties, section: &str) -> Result<T, Error> {
+            Ok(of.section_without(section, &Condition::KEYS)?)
+        }
+        Ok(match class {
+            "io.debezium.transforms.outbox.EventRouter" => {
+                let settings = read::<OutboxSettings>(properties, section)?;
+                let topic = Pattern::new(&settings.regex, &settings.replacement)?;
+                Self::Outbox(Box::new(settings), topic)
+            }
+            "io.debezium.transforms.ByLogicalTableRouter" => {
+                Self::Route(Route::new(&read(properties, section)?, PHYSICAL_TABLE)?)
+            }
+            "io.debezium.transforms.ToLogicalTopicRouter" => {
+                Self::Route(Route::new(&read(properties, section)?, SOURCE_IDENTIFIER)?)
+            }
+            "org.apache.kafka.connect.transforms.RegexRouter" => {
+                Self::Route(read::<RegexSettings>(properties, section)?.try_into()?)
+            }
+            "io.debezium.transforms.ExtractNewRecordState" => {
+                let settings = read::<UnwrapSettings>(properties, section)?;
+                Self::Unwrap(Unwrap {
+                    deletes: settings.deletes,
+                    fields: Reference::list(&settings.field_prefix, &settings.fields),
+                    headers: Reference::list(&settings.header_prefix, &settings.headers),
+                })
+            }
+            "io.debezium.transforms.ExtractChangedRecordState" => {
+                Self::Changed(read(properties, section)?)
+            }
+            other => return Err(Error::UnknownTransform(other.into())),
+        })
+    }
+}
+
+impl Transforms {
+    pub fn new(properties: &Properties) -> Result<Self, Error> {
+        let names = properties.get("debezium.transforms").unwrap_or_default().split(',');
+        let names = names.map(str::trim).filter(|name| !name.is_empty());
+        names.map(|name| Step::new(properties, name)).collect::<Result<_, _>>().map(Self)
+    }
+
+    pub fn plan<'a>(&self, topic: &'a str, input: Input) -> Result<Option<Plan<'a>>, Error> {
+        let value = if input == Input::Tombstone { Value::Null } else { Value::Envelope };
+        self.follow(0, topic.into(), value, input == Input::Delete)
+    }
+
+    pub fn outlet<'a>(
+        &self,
+        outbox: usize,
+        route: &'a str,
+        dead: bool,
+    ) -> Result<Option<Plan<'a>>, Error> {
+        let topic = match self.0.get(outbox).map(|step| &step.action) {
+            Some(Action::Outbox(_, pattern)) => pattern.apply(route),
+            _ => None,
+        };
+        let value = if dead { Value::Null } else { Value::Flat };
+        self.follow(outbox + 1, topic.map_or_else(|| route.into(), Into::into), value, false)
+    }
+
+    fn follow<'a>(
+        &self,
+        from: usize,
+        topic: Cow<'a, str>,
+        mut value: Value,
+        delete: bool,
+    ) -> Result<Option<Plan<'a>>, Error> {
+        let mut plan = Plan {
+            place: Destination::new(topic),
+            unwrap: None,
+            changed: Vec::new(),
+            outbox: None,
+            echoes: Vec::new(),
+        };
+        for (at, step) in self.0.iter().enumerate().skip(from) {
+            if !step.applies(&plan.place.topic, value == Value::Null) {
+                continue;
+            }
+            match (&step.action, value) {
+                (Action::Route(route), _) if from > 0 && route.logical => {
+                    return Err(Error::OutboxCombined);
+                }
+                (Action::Route(route), _) => {
+                    plan.place = route.apply(plan.place, value == Value::Envelope);
+                }
+                (Action::Unwrap(unwrap), Value::Envelope) => {
+                    plan.unwrap = Some(at);
+                    value = if delete && unwrap.nulls() { Value::Null } else { Value::Flat };
+                }
+                (Action::Unwrap(unwrap), Value::Null) if unwrap.keeps_tombstones() => {
+                    plan.echoes.push(at);
+                }
+                (Action::Unwrap(_) | Action::Outbox(..), Value::Null) => return Ok(None),
+                (Action::Outbox(..), Value::Envelope) if delete => return Ok(None),
+                (Action::Outbox(..), Value::Envelope) if plan.changed.is_empty() => {
+                    plan.outbox = Some(at);
+                    break;
+                }
+                (Action::Outbox(..), Value::Envelope) => return Err(Error::OutboxCombined),
+                (Action::Changed(_), Value::Envelope) => plan.changed.push(at),
+                (Action::Changed(_), _) | (_, Value::Flat) => {}
+            }
+        }
+        Ok(Some(plan))
+    }
+
+    pub fn unwrap(&self, at: Option<usize>) -> Option<&Unwrap> {
+        match &self.0.get(at?)?.action {
+            Action::Unwrap(unwrap) => Some(unwrap),
+            _ => None,
+        }
+    }
+
+    pub fn changed(&self, at: usize) -> Option<&Changed> {
+        match &self.0.get(at)?.action {
+            Action::Changed(changed) => Some(changed),
+            _ => None,
+        }
+    }
+
+    pub fn outbox(&self, at: Option<usize>) -> Option<&OutboxSettings> {
+        match &self.0.get(at?)?.action {
+            Action::Outbox(settings, _) => Some(settings),
+            _ => None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Place, Properties, Reference, Transforms};
+    use super::{Input, Place, Properties, Reference, Transforms};
 
     #[test]
     fn references_follow_debezium_names() {
@@ -343,9 +337,54 @@ mod tests {
             debezium.transforms.r.topic.replacement=$1all_shards\n";
         let properties = Properties::parse(text).expect("properties");
         let transforms = Transforms::new(&properties).expect("transforms");
-        let place = transforms.destination("s.a.shard_1");
+        let place =
+            transforms.plan("s.a.shard_1", Input::Change).expect("plan").expect("kept").place;
         assert_eq!((&*place.topic, &*place.key_name), ("s.a.all_shards", "s.a.all_shards.Key"));
         assert_eq!(place.identity.as_ref().map(|(_, value)| &**value), Some("s.a.shard_1"));
-        assert_eq!(&*transforms.destination("s.a.other").topic, "s.a.other");
+        let other = transforms.plan("s.a.other", Input::Change).expect("plan").expect("kept").place;
+        assert_eq!(other.topic, "s.a.other");
+    }
+
+    #[test]
+    fn predicates_pick_the_transforms_of_each_topic() {
+        let text = "debezium.transforms=outbox,unwrap,route\n\
+            debezium.transforms.outbox.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.outbox.predicate=events\n\
+            debezium.transforms.unwrap.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.route.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.route.regex=(.*)\n\
+            debezium.transforms.route.replacement=x.$1\n\
+            debezium.transforms.route.predicate=dead\n\
+            debezium.transforms.route.negate=true\n\
+            debezium.predicates=events, dead\n\
+            debezium.predicates.events.type=\
+            org.apache.kafka.connect.transforms.predicates.TopicNameMatches\n\
+            debezium.predicates.events.pattern=s\\\\.outbox\n\
+            debezium.predicates.dead.type=\
+            org.apache.kafka.connect.transforms.predicates.RecordIsTombstone\n";
+        let properties = Properties::parse(text).expect("properties");
+        let transforms = Transforms::new(&properties).expect("transforms");
+        let plan = |topic, input| transforms.plan(topic, input).expect("plan");
+        let outbox = plan("s.outbox", Input::Change).expect("kept");
+        assert_eq!((outbox.outbox, outbox.unwrap), (Some(0), None));
+        assert!(plan("s.outbox", Input::Delete).is_none());
+        let table = plan("s.outbox2", Input::Change).expect("kept");
+        assert_eq!((table.outbox, table.unwrap), (None, Some(1)));
+        assert_eq!(table.place.topic, "x.s.outbox2");
+        let delete = plan("s.outbox2", Input::Delete).expect("kept");
+        assert_eq!((&*delete.place.topic, delete.unwrap), ("s.outbox2", Some(1)));
+        assert!(plan("s.outbox2", Input::Tombstone).is_none());
+        let outlet = |dead| transforms.outlet(0, "Order", dead).expect("outlet");
+        assert_eq!(outlet(false).expect("kept").place.topic, "x.outbox.event.Order");
+        assert!(outlet(true).is_none());
+    }
+
+    #[test]
+    fn a_predicate_must_be_declared() {
+        let text = "debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.predicate=p\n";
+        let properties = Properties::parse(text).expect("properties");
+        assert!(Transforms::new(&properties).is_err());
     }
 }

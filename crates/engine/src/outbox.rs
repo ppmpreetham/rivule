@@ -1,5 +1,6 @@
 use bumpalo::Bump;
-use rivule_core::{Change, Description, Field as Column, Form, Node, Row, Scalar, Schema, Type};
+use rivule_config::{any_case, flag};
+use rivule_core::{Field as Column, Form, Node, Row, Scalar, Schema, Type};
 use rivule_format::{Codec, Format, Role};
 use rivule_sink::Draft;
 use serde::ser::SerializeMap;
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use super::Error;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
-use super::header::{Constant, OLD_KEY, write_context, write_moved};
+use super::header::{Constant, write_constants};
 
 const PAYLOAD: &str = "payload";
 const TIMES: [&str; 3] = [
@@ -35,15 +36,15 @@ pub struct Settings {
     version: Option<String>,
     #[serde(rename = "table.fields.additional.placement")]
     additional: String,
-    #[serde(rename = "table.field.additional.missing")]
+    #[serde(rename = "table.field.additional.missing", deserialize_with = "any_case")]
     missing: Missing,
-    #[serde(rename = "table.op.invalid.behavior")]
+    #[serde(rename = "table.op.invalid.behavior", deserialize_with = "any_case")]
     invalid: Invalid,
-    #[serde(rename = "table.expand.json.payload")]
+    #[serde(rename = "table.expand.json.payload", deserialize_with = "flag")]
     expand: bool,
-    #[serde(rename = "table.json.payload.null.behavior")]
+    #[serde(rename = "table.json.payload.null.behavior", deserialize_with = "any_case")]
     nulls: Nulls,
-    #[serde(rename = "table.json.payload.empty.array.behavior")]
+    #[serde(rename = "table.json.payload.empty.array.behavior", deserialize_with = "any_case")]
     empty_arrays: EmptyArrays,
     #[serde(rename = "route.by.field")]
     route: String,
@@ -51,7 +52,7 @@ pub struct Settings {
     pub regex: String,
     #[serde(rename = "route.topic.replacement")]
     pub replacement: String,
-    #[serde(rename = "route.tombstone.on.empty.payload")]
+    #[serde(rename = "route.tombstone.on.empty.payload", deserialize_with = "flag")]
     tombstones: bool,
 }
 
@@ -102,7 +103,8 @@ struct Field {
 }
 
 pub struct Outbox {
-    topic: Box<str>,
+    name: Box<str>,
+    pub step: usize,
     row: Schema<'static>,
     route: usize,
     key: usize,
@@ -111,16 +113,14 @@ pub struct Outbox {
     partition: Option<usize>,
     fields: Option<Box<[Field]>>,
     headers: Box<[(Field, Codec)]>,
-    key_header: Option<Codec>,
     expansion: Option<Expansion>,
     invalid: Invalid,
     tombstones: bool,
 }
 
-type Accepted<R> = Option<(R, Option<<R as Row>::Key>)>;
-
 pub struct Outlet {
     pub topic: Box<str>,
+    pub headers: Box<[Constant]>,
     key: Codec,
     value: Codec,
 }
@@ -132,6 +132,7 @@ pub struct Event<'a, R> {
     partition: Option<i32>,
     pub document: Option<Document<'a>>,
     tombstone: bool,
+    pub dead: bool,
 }
 
 struct Value<'a, R> {
@@ -157,10 +158,11 @@ fn column<'s>(row: &'s Schema<'static>, at: usize) -> &'s Column<'static> {
 impl Outbox {
     pub async fn new(
         settings: &Settings,
-        table: Description<'_>,
+        step: usize,
+        name: &str,
+        row: Schema<'static>,
         header: &Format,
     ) -> Result<Self, Error> {
-        let row = table.row;
         let schema = |at| column(&row, at).schema.as_ref();
         if let Some(name) = &settings.timestamp {
             let at = position(&row, name, Some(Type::Int64))?;
@@ -198,7 +200,8 @@ impl Outbox {
         }
         let version = settings.version.as_deref().filter(|_| fields.is_some());
         Ok(Self {
-            topic: table.topic.into(),
+            name: name.trim_end_matches(".Value").into(),
+            step,
             route: position(&row, &settings.route, Some(Type::String))?,
             key: position(&row, &settings.key, None)?,
             payload: position(&row, &settings.payload, None)?,
@@ -206,10 +209,6 @@ impl Outbox {
             partition,
             fields: fields.map(Into::into),
             headers: encoded.into(),
-            key_header: match &table.key {
-                Some(key) => Some(header.codec("", Role::Value, key).await?),
-                None => None,
-            },
             expansion: settings.expand.then_some(Expansion {
                 nulls: settings.nulls,
                 empty_arrays: settings.empty_arrays,
@@ -220,20 +219,13 @@ impl Outbox {
         })
     }
 
-    pub fn accept<R: Row>(&self, change: Change<R>) -> Result<Accepted<R>, Error> {
-        match change {
-            Change::Read(row) | Change::Create(row) => return Ok(Some((row, None))),
-            Change::Update(Some(old), new) if old.key() != new.key() => {
-                return Ok(Some((new, old.key())));
-            }
-            Change::Delete(_) | Change::Truncate => {}
-            Change::Update(..) => match self.invalid {
-                Invalid::Warn => tracing::warn!("an update of an outbox row was ignored"),
-                Invalid::Error => tracing::error!("an update of an outbox row was ignored"),
-                Invalid::Fatal => return Err(Error::OutboxUpdate),
-            },
+    pub fn refuse(&self) -> Result<(), Error> {
+        match self.invalid {
+            Invalid::Warn => tracing::warn!("an update of an outbox row was ignored"),
+            Invalid::Error => tracing::error!("an update of an outbox row was ignored"),
+            Invalid::Fatal => return Err(Error::OutboxUpdate),
         }
-        Ok(None)
+        Ok(())
     }
 
     pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
@@ -266,11 +258,12 @@ impl Outbox {
             partition: number(self.partition),
             document,
             tombstone: blank && self.tombstones,
+            dead: blank && self.tombstones || self.fields.is_none() && payload == Scalar::Null,
         })
     }
 
-    pub const fn topic(&self) -> &str {
-        &self.topic
+    pub const fn name(&self) -> &str {
+        &self.name
     }
 
     fn schema(&self, at: usize) -> &Schema<'_> {
@@ -280,6 +273,7 @@ impl Outbox {
     pub async fn outlet<R>(
         &self,
         topic: &str,
+        headers: Box<[Constant]>,
         event: &Event<'_, R>,
         key: &Format,
         value: &Format,
@@ -290,7 +284,7 @@ impl Outbox {
         );
         let schema = if let Some(fields) = &self.fields {
             let envelope = Schema {
-                name: Some(format!("{}.{}.Value", self.topic, event.route).into()),
+                name: Some(format!("{}.{}.Value", self.name, event.route).into()),
                 version: event.version,
                 ..Type::Struct.into()
             };
@@ -305,6 +299,7 @@ impl Outbox {
         };
         Ok(Outlet {
             topic: topic.into(),
+            headers,
             key: key.codec(topic, Role::Key, self.schema(self.key)).await?,
             value: value.codec(topic, Role::Value, schema.as_ref()).await?,
         })
@@ -313,28 +308,23 @@ impl Outbox {
     pub fn write<R: Row>(
         &self,
         event: &Event<'_, R>,
-        old_key: Option<R::Key>,
         outlet: &Outlet,
-        context: &[Constant],
         mut draft: Draft<'_>,
     ) -> Result<(), Error> {
         let value = |at| move |form| event.row.value(at, form);
         draft.partition(event.partition);
         let is_null = |at| event.row.scalar(at) == Scalar::Null;
-        if outlet.key.is_text() || !is_null(self.key) {
+        if outlet.key.writes_null() || !is_null(self.key) {
             draft.key(|out| outlet.key.encode(value(self.key), out))?;
         }
-        let moved = old_key.map(|key| (OLD_KEY, key));
-        write_moved(&mut draft, moved, self.key_header.as_ref())?;
-        write_context(context, &mut draft)?;
         for (Field { name, at }, codec) in &self.headers {
             draft.header(name, |out| codec.encode(value(*at), out))?;
         }
-        let bare = self.fields.is_none() && is_null(self.payload);
-        if !event.tombstone && (outlet.value.is_text() || !bare) {
+        if !event.dead || !event.tombstone && outlet.value.writes_null() {
             let value = |form| Value { outbox: self, event, form };
             draft.value(|out| outlet.value.encode(value, out))?;
         }
+        write_constants(&outlet.headers, &mut draft)?;
         draft.finish();
         Ok(())
     }

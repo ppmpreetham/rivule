@@ -1,13 +1,17 @@
+mod channel;
 mod context;
 mod document;
 mod engine;
 mod header;
 mod outbox;
+mod predicate;
+mod route;
 mod transform;
 mod view;
 
+pub use channel::Channel;
 pub use context::Stamp;
-pub use engine::{Channel, Engine};
+pub use engine::Engine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,13 +30,19 @@ pub enum Error {
     #[error("the option debezium.{0} is not supported")]
     UnknownOption(Box<str>),
     #[error("debezium.format.header must be json")]
-    BinaryHeader,
+    Header,
     #[error("the transform {0} is not supported")]
     UnknownTransform(Box<str>),
-    #[error("the transform {0} has no type")]
-    NoTransformType(Box<str>),
-    #[error("the EventRouter transform can only be combined with RegexRouter")]
+    #[error("{0} has no type")]
+    NoType(Box<str>),
+    #[error("the predicate {0} is not in debezium.predicates")]
+    UnknownPredicate(Box<str>),
+    #[error(
+        "the EventRouter transform cannot follow ExtractChangedRecordState or come before a table router"
+    )]
     OutboxCombined,
+    #[error("negate must be true or false, not {0}")]
+    Negate(Box<str>),
     #[error("the outbox table has no column {0} of the right type")]
     OutboxColumn(Box<str>),
     #[error("{0} is not a valid placement of an outbox column")]
