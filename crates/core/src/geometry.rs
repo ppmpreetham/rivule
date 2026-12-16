@@ -1,6 +1,6 @@
 use serde::Serialize;
 
-use super::Blob;
+use super::{Blob, Form, Schema, Type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -11,7 +11,7 @@ pub enum Shape {
 }
 
 impl Shape {
-    fn wkb(self, points: &[(f64, f64)]) -> Blob {
+    fn wkb(self, points: &[(f64, f64)], form: Form) -> Blob {
         let count = u32::try_from(points.len()).unwrap_or(u32::MAX);
         let (rings, count) = match self {
             Self::Point => (None, None),
@@ -20,12 +20,12 @@ impl Shape {
         };
         let header = [self as u32].into_iter().chain(rings).chain(count);
         let points = points.iter().flat_map(|&(x, y)| [x, y]);
-        Blob(
-            [1].into_iter()
-                .chain(header.flat_map(u32::to_le_bytes))
-                .chain(points.flat_map(f64::to_le_bytes))
-                .collect(),
-        )
+        let bytes = [1]
+            .into_iter()
+            .chain(header.flat_map(u32::to_le_bytes))
+            .chain(points.flat_map(f64::to_le_bytes))
+            .collect();
+        Blob { bytes, form }
     }
 }
 
@@ -37,9 +37,20 @@ pub struct Point {
     srid: Option<i32>,
 }
 
-impl From<(f64, f64)> for Point {
-    fn from((x, y): (f64, f64)) -> Self {
-        Self { x, y, wkb: Shape::Point.wkb(&[(x, y)]), srid: None }
+impl Point {
+    #[must_use]
+    pub fn new(x: f64, y: f64, form: Form) -> Self {
+        Self { x, y, wkb: Shape::Point.wkb(&[(x, y)], form), srid: None }
+    }
+
+    #[must_use]
+    pub fn schema() -> Schema<'static> {
+        Schema::logical(Type::Struct, "io.debezium.data.geometry.Point")
+            .doc("Geometry (POINT)")
+            .field("x", Schema::from(Type::Double))
+            .field("y", Schema::from(Type::Double))
+            .field("wkb", Schema::from(Type::Bytes).optional())
+            .field("srid", Schema::from(Type::Int32).optional())
     }
 }
 
@@ -49,11 +60,34 @@ pub struct Circle {
     pub radius: f64,
 }
 
+impl Circle {
+    #[must_use]
+    pub fn schema() -> Schema<'static> {
+        Schema::logical(Type::Struct, "io.debezium.data.geometry.Circle")
+            .doc("Geometry (CIRCLE)")
+            .optional()
+            .field("center", Point::schema())
+            .field("radius", Schema::from(Type::Double))
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Line {
     pub a: f64,
     pub b: f64,
     pub c: f64,
+}
+
+impl Line {
+    #[must_use]
+    pub fn schema() -> Schema<'static> {
+        Schema::logical(Type::Struct, "io.debezium.data.geometry.Line")
+            .doc("Geometry (LINE)")
+            .optional()
+            .field("a", Schema::from(Type::Double))
+            .field("b", Schema::from(Type::Double))
+            .field("c", Schema::from(Type::Double))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -72,14 +106,26 @@ struct Extensions {
 
 impl Geometry {
     #[must_use]
+    pub fn schema() -> Schema<'static> {
+        let schema = Schema::logical(Type::Struct, "io.debezium.data.geometry.Geometry")
+            .doc("Geometry")
+            .optional()
+            .field("wkb", Schema::from(Type::Bytes))
+            .field("srid", Schema::from(Type::Int32).optional())
+            .field("extensions", Schema::string_map().optional());
+        Schema { version: Some(2), ..schema }
+    }
+
+    #[must_use]
     pub fn new(
         kind: &'static str,
         closed: Option<bool>,
         shape: Shape,
         points: &[(f64, f64)],
+        form: Form,
     ) -> Self {
         Self {
-            wkb: shape.wkb(points),
+            wkb: shape.wkb(points, form),
             srid: None,
             extensions: Extensions {
                 r#type: kind,
@@ -91,11 +137,11 @@ impl Geometry {
 
 #[cfg(test)]
 mod tests {
-    use super::Point;
+    use super::{Form, Point};
 
     #[test]
     fn point_carries_its_wkb() {
-        let json = serde_json::to_string(&Point::from((1.0, 1.0))).expect("json");
+        let json = serde_json::to_string(&Point::new(1.0, 1.0, Form::Text)).expect("json");
         assert_eq!(json, r#"{"x":1.0,"y":1.0,"wkb":"AQEAAAAAAAAAAADwPwAAAAAAAPA/","srid":null}"#);
     }
 }

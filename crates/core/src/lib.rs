@@ -1,9 +1,14 @@
 mod blob;
 mod event;
 mod geometry;
+mod macros;
 mod moment;
+mod schema;
+mod text;
 
-pub use blob::{Blob, HexText, bits, unscaled};
-pub use event::{Envelope, Operation, Record, SnapshotRecord};
+pub use blob::{Blob, Bytes, Form, HexText, bits, unscaled};
+pub use event::{Change, Description, Fields, Operation, Row, SnapshotRecord, Source};
 pub use geometry::{Circle, Geometry, Line, Point, Shape};
 pub use moment::{Iso, Span, parse_date, parse_time, parse_timestamp};
+pub use schema::{Field, Node, Schema, Type};
+pub use text::serialize_text;

@@ -1,0 +1,152 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Type {
+    Int16,
+    Int32,
+    Int64,
+    Float,
+    Double,
+    Boolean,
+    String,
+    Bytes,
+    Array,
+    Map,
+    Struct,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Schema<'a> {
+    pub r#type: Type,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<Field<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Box<Self>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Box<Self>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<Self>>,
+    pub optional: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub doc: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub parameters: BTreeMap<&'a str, Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<Box<RawValue>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Field<'a> {
+    #[serde(flatten)]
+    pub schema: Node<'a>,
+    #[serde(rename = "field")]
+    pub name: Cow<'a, str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Node<'a> {
+    Owned(Schema<'a>),
+    Shared(&'a Schema<'a>),
+}
+
+impl<'a> AsRef<Schema<'a>> for Node<'a> {
+    fn as_ref(&self) -> &Schema<'a> {
+        match self {
+            Self::Owned(schema) => schema,
+            Self::Shared(schema) => schema,
+        }
+    }
+}
+
+impl<'a> From<Schema<'a>> for Node<'a> {
+    fn from(schema: Schema<'a>) -> Self {
+        Self::Owned(schema)
+    }
+}
+
+impl<'a> From<&'a Schema<'a>> for Node<'a> {
+    fn from(schema: &'a Schema<'a>) -> Self {
+        Self::Shared(schema)
+    }
+}
+
+impl From<Type> for Schema<'_> {
+    fn from(r#type: Type) -> Self {
+        Self {
+            r#type,
+            fields: Vec::new(),
+            keys: None,
+            values: None,
+            items: None,
+            optional: false,
+            name: None,
+            version: None,
+            doc: None,
+            parameters: BTreeMap::new(),
+            default: None,
+        }
+    }
+}
+
+impl<'a> Schema<'a> {
+    #[must_use]
+    pub fn logical(r#type: Type, name: impl Into<Cow<'a, str>>) -> Self {
+        Self { name: Some(name.into()), version: Some(1), ..r#type.into() }
+    }
+
+    #[must_use]
+    pub fn array(items: Self) -> Self {
+        Self { items: Some(Box::new(items)), ..Type::Array.into() }
+    }
+
+    #[must_use]
+    pub fn string_map() -> Self {
+        Self {
+            keys: Some(Box::new(Type::String.into())),
+            values: Some(Box::new(Type::String.into())),
+            ..Type::Map.into()
+        }
+    }
+
+    #[must_use]
+    pub fn optional(self) -> Self {
+        Self { optional: true, ..self }
+    }
+
+    #[must_use]
+    pub fn doc(self, doc: &'a str) -> Self {
+        Self { doc: Some(doc), ..self }
+    }
+
+    #[must_use]
+    pub fn parameter(mut self, name: &'a str, value: impl Into<Cow<'a, str>>) -> Self {
+        self.parameters.insert(name, value.into());
+        self
+    }
+
+    #[must_use]
+    pub fn field(mut self, name: impl Into<Cow<'a, str>>, schema: impl Into<Node<'a>>) -> Self {
+        self.fields.push(Field { name: name.into(), schema: schema.into() });
+        self
+    }
+
+    #[must_use]
+    pub fn take(self, name: &str) -> Option<Self> {
+        self.fields.into_iter().find(|field| field.name == name).and_then(|field| {
+            match field.schema {
+                Node::Owned(schema) => Some(schema),
+                Node::Shared(_) => None,
+            }
+        })
+    }
+}

@@ -1,0 +1,42 @@
+#[macro_export]
+macro_rules! source {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident<$life:lifetime>($schema:literal) {
+            $($field:ident $(as $label:literal)?: $type:ty => $node:expr,)+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(serde::Serialize)]
+        pub struct $name<$life> {
+            $($(#[serde(rename = $label)])? pub $field: $type,)+
+        }
+
+        impl $crate::Source for $name<'_> {
+            fn schema() -> $crate::Schema<'static> {
+                $crate::Schema::logical($crate::Type::Struct, $schema)
+                    $(.field($crate::source!(@label $field $($label)?), $node))+
+            }
+
+            fn write_field<M: serde::ser::SerializeMap>(
+                &self,
+                field: &str,
+                name: &str,
+                map: &mut M,
+            ) -> Result<(), M::Error> {
+                match field {
+                    $(
+                        $crate::source!(@pattern $field $($label)?) => {
+                            map.serialize_entry(name, &self.$field)
+                        }
+                    )+
+                    _ => Ok(()),
+                }
+            }
+        }
+    };
+    (@label $field:ident $label:literal) => { $label };
+    (@label $field:ident) => { stringify!($field) };
+    (@pattern $field:ident $label:literal) => { $label };
+    (@pattern $field:ident) => { stringify!($field) };
+}

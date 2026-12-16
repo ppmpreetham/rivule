@@ -3,6 +3,8 @@ use std::fmt::{Display, Formatter, Result};
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Serialize, Serializer};
 
+use super::serialize_text;
+
 const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
 
 fn civil(date: &str, before_christ: bool) -> Option<NaiveDate> {
@@ -72,7 +74,7 @@ impl Display for Iso {
 
 impl Serialize for Iso {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        serialize_text(self, serializer)
     }
 }
 
@@ -147,7 +149,7 @@ impl Display for Span {
 
 impl Serialize for Span {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
+        serialize_text(self, serializer)
     }
 }
 

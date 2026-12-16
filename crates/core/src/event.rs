@@ -1,4 +1,7 @@
 use serde::Serialize;
+use serde::ser::SerializeMap;
+
+use super::{Form, Schema, Type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Operation {
@@ -26,21 +29,53 @@ pub enum SnapshotRecord {
     Last,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Envelope<R, S> {
-    pub before: Option<R>,
-    pub after: Option<R>,
-    pub source: S,
-    pub transaction: Option<()>,
-    pub op: Operation,
-    pub ts_ms: i64,
-    pub ts_us: i64,
-    pub ts_ns: Option<i64>,
+impl SnapshotRecord {
+    #[must_use]
+    pub fn schema() -> Schema<'static> {
+        let allowed =
+            "true,first,first_in_data_collection,last_in_data_collection,last,false,incremental";
+        let schema = Schema::logical(Type::String, "io.debezium.data.Enum")
+            .parameter("allowed", allowed)
+            .optional();
+        Schema { default: serde_json::value::to_raw_value(&Self::False).ok(), ..schema }
+    }
 }
 
-#[derive(Debug, Serialize)]
-pub struct Record<'a, K, V> {
+#[derive(Debug, Clone, Copy)]
+pub enum Change<R> {
+    Read(R),
+    Create(R),
+    Update(Option<R>, R),
+    Delete(R),
+    Truncate,
+}
+
+pub trait Fields {
+    fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error>;
+}
+
+pub trait Row: Fields + Copy {
+    type Key: Fields + Copy + PartialEq;
+
+    fn key(self) -> Option<Self::Key>;
+
+    fn changes(self, old: Self) -> impl Iterator<Item = (impl Serialize, bool)>;
+}
+
+pub trait Source: Serialize + Copy {
+    fn schema() -> Schema<'static>;
+
+    fn write_field<M: SerializeMap>(
+        &self,
+        field: &str,
+        name: &str,
+        map: &mut M,
+    ) -> Result<(), M::Error>;
+}
+
+#[derive(Debug)]
+pub struct Description<'a> {
     pub topic: &'a str,
-    pub key: Option<K>,
-    pub value: Option<V>,
+    pub key: Option<Schema<'a>>,
+    pub row: Schema<'a>,
 }
