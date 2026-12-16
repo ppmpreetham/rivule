@@ -4,8 +4,10 @@ mod connector;
 mod error;
 mod kind;
 mod literal;
+mod message;
 mod offset;
 mod pgoutput;
+mod session;
 mod snapshot;
 mod source;
 mod stream;
@@ -14,5 +16,7 @@ mod tls;
 mod value;
 
 pub use config::Config;
-pub use connector::{Connected, Connector, Positioned};
 pub use error::Error;
+pub use session::run;
+
+pub const NAME: &str = source::Source::CONNECTOR;

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
@@ -13,6 +14,7 @@ native-tls.workspace = true
 pg_walstream.workspace = true
 postgres-native-tls.workspace = true
 regex.workspace = true
+rivule-client.workspace = true
 rivule-core.workspace = true
 rivule-engine.workspace = true
 serde.workspace = true

@@ -1,5 +1,7 @@
+use std::num::NonZeroU64;
+
 use regex::RegexSet;
-use rivule_config::{Properties, any_case};
+use rivule_config::{Properties, any_case, flag};
 use rivule_core::Operation;
 use rivule_engine::Engine;
 use serde::Deserialize;
@@ -43,7 +45,41 @@ pub struct Config {
     #[serde(rename = "publication.autocreate.mode", default, deserialize_with = "any_case")]
     pub autocreate: Autocreate,
     #[serde(rename = "snapshot.mode", default, deserialize_with = "any_case")]
-    pub snapshot: SnapshotMode,
+    snapshot: SnapshotMode,
+    #[serde(
+        rename = "snapshot.mode.configuration.based.snapshot.data",
+        default,
+        deserialize_with = "flag"
+    )]
+    snapshot_data: bool,
+    #[serde(
+        rename = "snapshot.mode.configuration.based.start.stream",
+        default,
+        deserialize_with = "flag"
+    )]
+    snapshot_stream: bool,
+    #[serde(
+        rename = "snapshot.mode.configuration.based.snapshot.on.data.error",
+        default,
+        deserialize_with = "flag"
+    )]
+    snapshot_on_error: bool,
+    #[serde(rename = "snapshot.mode.configuration.based.snapshot.schema", default)]
+    _snapshot_schema: String,
+    #[serde(rename = "snapshot.mode.configuration.based.snapshot.on.schema.error", default)]
+    _snapshot_on_schema_error: String,
+    #[serde(rename = "errors.max.retries", default = "default::retries")]
+    pub max_retries: i64,
+    #[serde(rename = "retriable.restart.connector.wait.ms", default = "default::restart_wait")]
+    pub restart_wait: NonZeroU64,
+    #[serde(rename = "database.query.timeout.ms", default = "default::query_timeout")]
+    pub query_timeout: u32,
+    #[serde(rename = "heartbeat.action.query")]
+    pub heartbeat_query: Option<String>,
+    #[serde(rename = "message.prefix.include.list")]
+    message_include: Option<String>,
+    #[serde(rename = "message.prefix.exclude.list")]
+    message_exclude: Option<String>,
     #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
     pub status_interval: u64,
     #[serde(rename = "skipped.operations", default)]
@@ -75,6 +111,20 @@ pub struct Config {
 }
 
 mod default {
+    use std::num::NonZeroU64;
+
+    pub const fn retries() -> i64 {
+        -1
+    }
+
+    pub const fn restart_wait() -> NonZeroU64 {
+        const { NonZeroU64::new(10_000).expect("not zero") }
+    }
+
+    pub const fn query_timeout() -> u32 {
+        600_000
+    }
+
     pub const fn status_interval() -> u64 {
         10_000
     }
@@ -154,9 +204,27 @@ pub enum Autocreate {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotMode {
+    Always,
     #[default]
     Initial,
+    InitialOnly,
     NoData,
+    WhenNeeded,
+    ConfigurationBased,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reads {
+    Never,
+    Once,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Policy {
+    pub reads: Reads,
+    pub streams: bool,
+    pub recovers: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -227,11 +295,45 @@ impl Config {
         Ok(properties.section_without("debezium.source.", &Engine::SHARED)?)
     }
 
+    #[must_use]
+    pub const fn policy(&self) -> Policy {
+        let (reads, streams, recovers) = match self.snapshot {
+            SnapshotMode::Always => (Reads::Always, true, false),
+            SnapshotMode::Initial => (Reads::Once, true, false),
+            SnapshotMode::InitialOnly => (Reads::Once, false, false),
+            SnapshotMode::NoData => (Reads::Never, true, false),
+            SnapshotMode::WhenNeeded => (Reads::Once, true, true),
+            SnapshotMode::ConfigurationBased => (
+                if self.snapshot_data { Reads::Always } else { Reads::Never },
+                self.snapshot_stream,
+                self.snapshot_on_error,
+            ),
+        };
+        Policy { reads, streams, recovers }
+    }
+
     pub fn filters(&self) -> Result<Filters, Error> {
         Ok(Filters {
-            schemas: Filter::new(self.schema_include.as_deref(), self.schema_exclude.as_deref())?,
-            tables: Filter::new(self.table_include.as_deref(), self.table_exclude.as_deref())?,
-            columns: Filter::new(self.column_include.as_deref(), self.column_exclude.as_deref())?,
+            schemas: Filter::new(
+                "schema",
+                self.schema_include.as_deref(),
+                self.schema_exclude.as_deref(),
+            )?,
+            tables: Filter::new(
+                "table",
+                self.table_include.as_deref(),
+                self.table_exclude.as_deref(),
+            )?,
+            columns: Filter::new(
+                "column",
+                self.column_include.as_deref(),
+                self.column_exclude.as_deref(),
+            )?,
+            messages: Filter::new(
+                "message.prefix",
+                self.message_include.as_deref(),
+                self.message_exclude.as_deref(),
+            )?,
         })
     }
 
@@ -246,6 +348,7 @@ pub struct Filters {
     schemas: Filter,
     tables: Filter,
     columns: Filter,
+    messages: Filter,
 }
 
 #[derive(Debug)]
@@ -255,7 +358,16 @@ struct Filter {
 }
 
 impl Filter {
-    fn new(include: Option<&str>, exclude: Option<&str>) -> Result<Self, Error> {
+    fn new(
+        name: &'static str,
+        include: Option<&str>,
+        exclude: Option<&str>,
+    ) -> Result<Self, Error> {
+        let [include, exclude] =
+            [include, exclude].map(|list| list.filter(|list| !list.trim().is_empty()));
+        if include.is_some() && exclude.is_some() {
+            return Err(Error::BothLists(name));
+        }
         let compile = |list: Option<&str>| {
             list.map(|list| {
                 let list = list.replace("\\,", "\0");
@@ -276,6 +388,10 @@ impl Filter {
 }
 
 impl Filters {
+    pub fn message(&self, prefix: &str) -> bool {
+        self.messages.accepts(prefix)
+    }
+
     pub fn table(&self, schema: &str, table: &str) -> bool {
         self.schemas.accepts(schema) && self.tables.accepts(&format!("{schema}.{table}"))
     }
@@ -324,6 +440,6 @@ mod tests {
 
     #[test]
     fn options_that_are_not_ported_are_errors() {
-        assert!(parse(&format!("{REQUIRED}heartbeat.interval.ms=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}xmin.fetch.interval.ms=5")).is_err());
     }
 }

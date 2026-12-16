@@ -74,6 +74,16 @@ pub async fn confirmed_lsn(client: &Client, slot: &str) -> Result<Option<Lsn>, E
     Ok(Some(row.get::<_, &str>(0).parse()?))
 }
 
+pub async fn has_messages(client: &Client) -> Result<bool, Error> {
+    let query = "SELECT current_setting('server_version_num')::int4 >= 140000";
+    Ok(client.query_one(query, &[]).await?.get(0))
+}
+
+pub async fn current_lsn(client: &Client) -> Result<Lsn, Error> {
+    let row = client.query_one("SELECT pg_current_wal_lsn()::text", &[]).await?;
+    Ok(row.get::<_, &str>(0).parse()?)
+}
+
 pub async fn current_xid(client: &Client) -> Result<u32, Error> {
     let row = client.query_one("SELECT (txid_current() % (2^32)::int8)::oid", &[]).await?;
     Ok(row.get(0))

@@ -2,6 +2,7 @@ use pg_walstream::Lsn;
 use tokio_postgres::SimpleQueryRow;
 
 use super::error::Error;
+use super::message::Logical;
 
 const XLOG_DATA: u8 = b'w';
 const EPOCH_MICROS: i64 = 946_684_800_000_000;
@@ -49,6 +50,7 @@ pub enum Message<'a> {
     Update { relation: u32, old: Option<Tuple<'a>>, new: Tuple<'a> },
     Delete { relation: u32, old: Tuple<'a> },
     Truncate(Relations<'a>),
+    Logical(Logical<'a>),
     Other,
 }
 
@@ -192,6 +194,12 @@ impl<'a> Reader<'a> {
                 self.u8()?;
                 Message::Truncate(Relations(self.bytes(count * 4)?))
             }
+            b'M' => {
+                let transactional = self.u8()? == 1;
+                self.u64()?;
+                let (prefix, length) = (self.text()?, self.u32()? as usize);
+                Message::Logical(Logical { transactional, prefix, content: self.bytes(length)? })
+            }
             _ => Message::Other,
         })
     }
@@ -237,6 +245,20 @@ mod tests {
         };
         assert!(old.data().eq([Datum::Text("1"), Datum::Null]));
         assert!(new.data().eq([Datum::Text("2"), Datum::Unchanged, Datum::Text("hi")]));
+    }
+
+    #[test]
+    fn logical_messages_borrow_their_content() {
+        let bytes = wal(b"M\x01\0\0\0\0\0\0\0\x09tag\0\0\0\0\x02\0\xff");
+        let Ok(Frame::Wal { message: Message::Logical(message), .. }) =
+            Frame::try_from(bytes.as_slice())
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            (message.transactional, message.prefix, message.content),
+            (true, "tag", &[0, 255][..])
+        );
     }
 
     #[test]

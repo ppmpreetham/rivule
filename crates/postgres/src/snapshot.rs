@@ -2,12 +2,14 @@ use std::pin::pin;
 
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
-use pg_walstream::{Lsn, ReplicationSlotOptions, SlotType};
+use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions, SlotType};
 use rivule_core::{Change, SnapshotRecord};
 use tokio_postgres::SimpleQueryMessage;
 
-use super::catalog::{captured_tables, confirmed_lsn, current_xid, has_rows, qualified, quoted};
-use super::config::SnapshotMode;
+use super::catalog::{
+    captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows, qualified, quoted,
+};
+use super::config::{Policy, Reads};
 use super::connector::{Connected, Connector, Positioned};
 use super::error::Error;
 use super::offset::Offset;
@@ -38,45 +40,67 @@ struct Slot {
 }
 
 impl<'c> Connector<'c, Connected> {
-    pub async fn position(mut self) -> Result<Connector<'c, Positioned>, Error> {
-        let confirmed = confirmed_lsn(&self.client, &self.config.slot).await?;
-        let offset = match (self.engine.load::<Offset>().await?, confirmed) {
-            (Some(offset), Some(slot)) if slot > offset.processed => {
-                return Err(Error::SlotAhead { slot, offset: offset.processed });
+    pub async fn position(
+        mut self,
+        last: &mut Option<Offset>,
+    ) -> Result<Option<Connector<'c, Positioned>>, Error> {
+        let Policy { reads, streams, recovers } = self.config.policy();
+        let resumes = last.is_some() || reads != Reads::Always;
+        let saved = match *last {
+            None => self.engine.load::<Offset>().await?,
+            last => last,
+        };
+        if !streams {
+            if reads != Reads::Never && !(resumes && saved.is_some()) {
+                let start = current_lsn(&self.client).await?;
+                self.first_offset(Slot { start, exported: None }).await?;
             }
+            return Ok(None);
+        }
+        let mut replication = self.replicate().await?;
+        let confirmed = confirmed_lsn(&self.client, &self.config.slot).await?;
+        let lost = saved.and_then(|offset| match confirmed {
+            Some(slot) if slot <= offset.processed => None,
+            Some(slot) => Some(Error::SlotAhead { slot, offset: offset.processed }),
+            None => Some(Error::NoSlot(self.config.slot.as_str().into())),
+        });
+        let saved = match lost {
+            None => saved.filter(|_| resumes),
+            Some(error) if recovers => {
+                tracing::warn!(%error, "changes are lost, the tables are read again if configured");
+                *last = None;
+                self.engine.commit(&None::<Offset>).await?;
+                None
+            }
+            Some(error) => return Err(error),
+        };
+        let offset = match (saved, confirmed) {
             (Some(offset), _) => offset,
             (None, Some(start)) => self.first_offset(Slot { start, exported: None }).await?,
             (None, None) => {
-                let slot = self.create_slot().await?;
+                let slot = self.create_slot(&mut replication).await.map_err(Error::setup)?;
                 self.first_offset(slot).await?
             }
         };
-        let Self { config, filters, client, replication, engine, .. } = self;
-        Ok(Connector {
-            config,
-            filters,
-            client,
-            replication,
-            engine,
-            state: Positioned { offset, saved: offset },
-        })
+        let Self { config, filters, client, engine, .. } = self;
+        let state = Positioned { offset, saved: offset, replication };
+        Ok(Some(Connector { config, filters, client, engine, state }))
     }
 
     async fn first_offset(&mut self, slot: Slot) -> Result<Offset, Error> {
         let xid = current_xid(&self.client).await?;
         let offset = Offset::starting(slot.start, xid, Utc::now().timestamp_micros());
-        if self.config.snapshot == SnapshotMode::Initial {
+        if self.config.policy().reads != Reads::Never {
             self.snapshot(slot.exported.as_deref(), &offset).await?;
         }
         self.engine.commit(&offset).await?;
         Ok(offset)
     }
 
-    async fn create_slot(&mut self) -> Result<Slot, Error> {
+    async fn create_slot(&self, replication: &mut PgReplicationConnection) -> Result<Slot, Error> {
         let options =
             ReplicationSlotOptions { snapshot: Some("export".into()), ..Default::default() };
-        let created = self
-            .replication
+        let created = replication
             .create_replication_slot_with_options_async(
                 &self.config.slot,
                 SlotType::Logical,
@@ -124,7 +148,7 @@ impl<'c> Connector<'c, Connected> {
             rows.try_filter(|message| future::ready(matches!(message, SimpleQueryMessage::Row(_))))
                 .peekable()
         );
-        let source = Source::new(config, table, offset);
+        let source = Source::new(config, table.names(), offset);
         let mut first = true;
         while let Some(message) = rows.try_next().await? {
             let last = rows.as_mut().peek().await.is_none();

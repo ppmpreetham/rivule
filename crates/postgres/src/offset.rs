@@ -50,6 +50,11 @@ impl Offset {
         (self.lsn, self.processed, self.commit, self.events) = (lsn, lsn, Some(lsn), 0);
     }
 
+    pub const fn pass(&mut self, lsn: Lsn) {
+        self.commit(lsn);
+        self.processed = Lsn(lsn.0 + 1);
+    }
+
     pub fn advance(&mut self, lsn: Lsn) {
         self.events = if self.lsn == lsn { self.events + 1 } else { 1 };
         self.lsn = lsn;
@@ -107,6 +112,13 @@ mod tests {
             (offset.processed, offset.lsn, offset.commit),
             (Lsn(90), Lsn(50), Some(Lsn(40)))
         );
+    }
+
+    #[test]
+    fn a_passed_message_is_not_read_again() {
+        let mut offset = OFFSET;
+        offset.pass(Lsn(80));
+        assert_eq!((offset.processed, offset.commit, offset.events), (Lsn(81), Some(Lsn(80)), 0));
     }
 
     #[test]

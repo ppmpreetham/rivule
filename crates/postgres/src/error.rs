@@ -1,4 +1,8 @@
 use pg_walstream::{Lsn, ReplicationError};
+use rivule_client::is_temporary_state;
+use tokio_postgres::error::SqlState;
+
+const AUTHORIZATION: &str = "28";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -28,6 +32,14 @@ pub enum Error {
         "the slot is at {slot}, after the saved offset {offset}: changes between them are lost"
     )]
     SlotAhead { slot: Lsn, offset: Lsn },
+    #[error(
+        "the slot {0} does not exist, but an offset was saved: use snapshot.mode=when_needed to read the tables again"
+    )]
+    NoSlot(Box<str>),
+    #[error("{0}.include.list and {0}.exclude.list cannot be used together")]
+    BothLists(&'static str),
+    #[error("the publication or the replication slot cannot be prepared")]
+    Setup(#[source] Box<Self>),
     #[error("the connector was stopped during a write")]
     Stopped,
     #[error("the catalog connection is closed")]
@@ -38,4 +50,38 @@ pub enum Error {
     NoPublication(Box<str>),
     #[error("no table matches the filters for publication {0}")]
     NoTables(Box<str>),
+}
+
+impl Error {
+    fn code(&self) -> Option<SqlState> {
+        match self {
+            Self::Query(error) => error.code().map(|code| SqlState::from_code(code.code())),
+            Self::Replication(error) => {
+                error.sqlstate().map(|code| SqlState::from_code(code.as_str()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn setup(self) -> Self {
+        match self.code() {
+            Some(code) if !is_temporary_state(code.code()) => Self::Setup(Box::new(self)),
+            _ => self,
+        }
+    }
+
+    #[must_use]
+    pub fn is_retriable(&self) -> bool {
+        let database = match self {
+            Self::Replication(error) => !matches!(error, ReplicationError::Config(_)),
+            Self::Query(_) | Self::Disconnected => true,
+            Self::Engine(error) => error.is_temporary(),
+            _ => false,
+        };
+        database
+            && self.code().is_none_or(|code| {
+                !code.code().starts_with(AUTHORIZATION)
+                    && code != SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE
+            })
+    }
 }

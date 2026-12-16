@@ -18,6 +18,12 @@ pub struct Table {
     pub channel: Channel,
 }
 
+impl Table {
+    pub const fn names(&self) -> (&str, &str) {
+        (&self.schema, &self.name)
+    }
+}
+
 #[derive(Debug)]
 pub struct Column {
     pub name: Box<str>,

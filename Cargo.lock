@@ -2119,6 +2119,7 @@ dependencies = [
 name = "rivule-postgres"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "futures-util",
@@ -2126,6 +2127,7 @@ dependencies = [
  "pg_walstream",
  "postgres-native-tls",
  "regex",
+ "rivule-client",
  "rivule-config",
  "rivule-core",
  "rivule-engine",

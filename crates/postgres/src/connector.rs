@@ -6,43 +6,44 @@ use super::catalog::{self, Catalog};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::offset::Offset;
-use super::source::Source;
 
 pub struct Connector<'c, S> {
     pub(super) config: &'c Config,
     pub(super) filters: Filters,
     pub(super) client: Client,
-    pub(super) replication: PgReplicationConnection,
-    pub(super) engine: Engine,
+    pub(super) engine: &'c mut Engine,
     pub(super) state: S,
 }
 
-pub struct Connected(());
+pub struct Connected(pub(super) ());
 
 pub struct Positioned {
     pub(super) offset: Offset,
     pub(super) saved: Offset,
+    pub(super) replication: PgReplicationConnection,
 }
 
 impl<'c> Connector<'c, Connected> {
-    pub async fn connect(config: &'c Config, engine: Engine) -> Result<Self, Error> {
+    pub async fn connect(config: &'c Config, engine: &'c mut Engine) -> Result<Self, Error> {
         let filters = config.filters()?;
         let client = catalog::connect(config).await?;
-        catalog::ensure_publication(&client, config, &filters).await?;
-        let replication = PgReplicationConnection::connect_async(&conninfo(config)).await?;
-        Ok(Self { config, filters, client, replication, engine, state: Connected(()) })
+        Ok(Self { config, filters, client, engine, state: Connected(()) })
+    }
+
+    pub(super) async fn replicate(&self) -> Result<PgReplicationConnection, Error> {
+        let prepared = catalog::ensure_publication(&self.client, self.config, &self.filters);
+        prepared.await.map_err(Error::setup)?;
+        Ok(PgReplicationConnection::connect_async(&conninfo(self.config)).await?)
     }
 }
 
 impl<S> Connector<'_, S> {
-    pub const NAME: &'static str = Source::CONNECTOR;
-
     pub(super) const fn catalog(&mut self) -> Catalog<'_> {
         Catalog {
             client: &self.client,
             config: self.config,
             filters: &self.filters,
-            engine: &mut self.engine,
+            engine: self.engine,
         }
     }
 }

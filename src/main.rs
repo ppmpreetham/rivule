@@ -6,7 +6,7 @@ use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use pg_walstream::CancellationToken;
 use rivule_config::Properties;
 use rivule_engine::Engine;
-use rivule_postgres::{Config, Connector, Positioned};
+use rivule_postgres::{Config, NAME, run};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(worker_threads = 1)]
@@ -22,18 +22,9 @@ async fn main() -> Result<()> {
     let stop = CancellationToken::new();
     let signal = stop.child_token();
     ctrlc::set_handler(move || stop.cancel()).into_diagnostic()?;
-    let connector = tokio::select! {
-        connector = position(&properties, &config) => connector?,
+    let engine = tokio::select! {
+        engine = Engine::open(&properties, NAME) => engine.into_diagnostic()?,
         () = signal.cancelled() => return Ok(()),
     };
-    Box::pin(connector.stream(&signal)).await.into_diagnostic()
-}
-
-async fn position<'c>(
-    properties: &Properties,
-    config: &'c Config,
-) -> Result<Connector<'c, Positioned>> {
-    let engine = Engine::open(properties, Connector::<Positioned>::NAME).await.into_diagnostic()?;
-    let connector = Connector::connect(config, engine).await.into_diagnostic()?;
-    connector.position().await.into_diagnostic()
+    run(&config, engine, &signal).await.into_diagnostic()
 }

@@ -4,7 +4,6 @@ use serde::{Serialize, Serializer};
 
 use super::config::Config;
 use super::offset::Offset;
-use super::table::Table;
 
 source! {
     #[derive(Debug, Clone, Copy)]
@@ -20,7 +19,7 @@ source! {
         ts_ns: i64 => Schema::from(Type::Int64).optional(),
         schema: &'a str => Schema::from(Type::String),
         table: &'a str => Schema::from(Type::String),
-        xid as "txId": u32 => Schema::from(Type::Int64).optional(),
+        xid as "txId": Option<u32> => Schema::from(Type::Int64).optional(),
         lsn: Lsn => Schema::from(Type::Int64).optional(),
         xmin: Option<()> => Schema::from(Type::Int64).optional(),
         origin: Option<&'a str> => Schema::from(Type::String).optional(),
@@ -49,7 +48,7 @@ impl Serialize for Sequence {
 impl<'a> Source<'a> {
     pub const CONNECTOR: &'static str = "postgresql";
 
-    pub fn new(config: &'a Config, table: &'a Table, offset: &Offset) -> Self {
+    pub fn new(config: &'a Config, (schema, table): (&'a str, &'a str), offset: &Offset) -> Self {
         Self {
             version: env!("CARGO_PKG_VERSION"),
             connector: Self::CONNECTOR,
@@ -60,9 +59,9 @@ impl<'a> Source<'a> {
             sequence: Sequence { commit: offset.commit, lsn: offset.lsn },
             ts_us: offset.micros,
             ts_ns: offset.micros * 1000,
-            schema: &table.schema,
-            table: &table.name,
-            xid: offset.xid,
+            schema,
+            table,
+            xid: Some(offset.xid),
             lsn: offset.lsn,
             xmin: None,
             origin: None,
