@@ -9,6 +9,7 @@ use jdbc::Jdbc;
 use kafka::Kafka;
 use nats::Nats;
 use redis::Redis;
+use rivule_client::is_temporary_state;
 use rivule_config::Properties;
 
 const FILE: &str = "org.apache.kafka.connect.storage.FileOffsetBackingStore";
@@ -36,10 +37,18 @@ pub enum Error {
     Unknown(Box<str>),
 }
 
+impl Error {
+    #[must_use]
+    pub fn is_temporary(&self) -> bool {
+        let Self::Jdbc(error) = self else { return false };
+        error.code().is_none_or(|code| is_temporary_state(code.code()))
+    }
+}
+
 pub enum OffsetStore {
     Memory,
     File(File),
-    Jdbc(Jdbc),
+    Jdbc(Box<Jdbc>),
     Kafka(Kafka),
     Nats(Box<Nats>),
     Redis(Redis),
@@ -56,9 +65,10 @@ impl OffsetStore {
                     Kafka::open(servers.unwrap_or_default(), properties.section(PREFIX)?).await?,
                 )
             }
-            "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" => Self::Jdbc(
-                Jdbc::open(properties.section("debezium.source.offset.storage.jdbc.")?).await?,
-            ),
+            "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" => {
+                let settings = properties.section("debezium.source.offset.storage.jdbc.")?;
+                Self::Jdbc(Box::new(Jdbc::open(settings)?))
+            }
             "io.debezium.storage.nats.offset.NatsOffsetBackingStore" => {
                 let settings = properties.section("debezium.source.offset.storage.nats.")?;
                 Self::Nats(Box::new(Nats::open(settings).await?))

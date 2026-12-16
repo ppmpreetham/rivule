@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Client, Config, Error as Failure, NoTls};
 
 use super::Error;
 
@@ -23,12 +23,30 @@ fn default_table() -> String {
 }
 
 pub struct Jdbc {
-    client: Client,
+    config: Config,
     table: Box<str>,
+    client: Option<Client>,
+}
+
+async fn connect(config: &Config, table: &str) -> Result<Client, Failure> {
+    let (client, connection) = config.connect(NoTls).await?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::error!(%error, "the offset store connection stopped");
+        }
+    });
+    let create = format!(
+        "CREATE TABLE IF NOT EXISTS {table} (id VARCHAR(36) NOT NULL, \
+         offset_key VARCHAR(1255), offset_val VARCHAR(1255), \
+         record_insert_ts TIMESTAMP NOT NULL, record_insert_seq INTEGER NOT NULL, \
+         PRIMARY KEY (id))"
+    );
+    client.batch_execute(&create).await?;
+    Ok(client)
 }
 
 impl Jdbc {
-    pub async fn open(settings: Settings) -> Result<Self, Error> {
+    pub fn open(settings: Settings) -> Result<Self, Error> {
         let Settings { url, user, password, table } = settings;
         let address = url.strip_prefix(POSTGRES).ok_or_else(|| {
             Error::Url(url.splitn(3, ':').take(2).collect::<Vec<_>>().join(":").into())
@@ -36,40 +54,34 @@ impl Jdbc {
         let mut config = format!("postgresql:{address}").parse::<Config>()?;
         user.map(|user| config.user(user));
         password.map(|password| config.password(password));
-        let (client, connection) = config.connect(NoTls).await?;
-        tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                tracing::error!(%error, "the offset store connection stopped");
-            }
-        });
-        client
-            .batch_execute(&format!(
-                "CREATE TABLE IF NOT EXISTS {table} (id VARCHAR(36) NOT NULL, \
-                 offset_key VARCHAR(1255), offset_val VARCHAR(1255), \
-                 record_insert_ts TIMESTAMP NOT NULL, record_insert_seq INTEGER NOT NULL, \
-                 PRIMARY KEY (id))"
-            ))
-            .await?;
-        Ok(Self { client, table: table.into() })
+        Ok(Self { config, table: table.into(), client: None })
     }
 
-    pub async fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+    async fn client(&mut self) -> Result<&Client, Failure> {
+        let client = match self.client.take().filter(|client| !client.is_closed()) {
+            Some(client) => client,
+            None => connect(&self.config, &self.table).await?,
+        };
+        Ok(self.client.insert(client))
+    }
+
+    pub async fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         let query = format!(
             "SELECT offset_val FROM {} WHERE offset_key = $1 \
              ORDER BY record_insert_ts DESC, record_insert_seq DESC LIMIT 1",
             self.table
         );
-        let row = self.client.query_opt(&query, &[&key]).await?;
+        let row = self.client().await?.query_opt(&query, &[&key]).await?;
         Ok(row.map(|row| row.get::<_, &str>(0).into()))
     }
 
-    pub async fn save(&self, key: &str, value: &str) -> Result<(), Error> {
+    pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
         let statement = format!(
             "WITH old AS (DELETE FROM {0} WHERE offset_key = $1) \
              INSERT INTO {0} VALUES (gen_random_uuid()::text, $1, $2, localtimestamp, 1)",
             self.table
         );
-        self.client.execute(&statement, &[&key, &value]).await?;
+        self.client().await?.execute(&statement, &[&key, &value]).await?;
         Ok(())
     }
 }
