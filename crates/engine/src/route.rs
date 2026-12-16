@@ -60,6 +60,7 @@ pub struct Destination<'a> {
     pub value_name: String,
     pub envelope_name: String,
     pub identity: Option<(Box<str>, Box<str>)>,
+    pub renamed: bool,
 }
 
 const fn enabled() -> bool {
@@ -73,6 +74,7 @@ impl<'a> Destination<'a> {
             value_name: format!("{topic}.Value"),
             envelope_name: format!("{topic}.Envelope"),
             identity: None,
+            renamed: false,
             topic,
         }
     }
@@ -134,6 +136,7 @@ impl Route {
             value_name: if renames { format!("{topic}.Value") } else { from.value_name },
             envelope_name: if renames { format!("{topic}.Envelope") } else { from.envelope_name },
             identity: identity.or(from.identity),
+            renamed: from.renamed || self.logical,
             topic: topic.into(),
         }
     }

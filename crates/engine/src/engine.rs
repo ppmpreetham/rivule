@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use rivule_config::{Properties, flag};
-use rivule_core::{Change, Description, Operation, Row, Source};
-use rivule_format::{Codec, Format, Plain};
+use rivule_core::{Change, Description, Fields, Operation, Row, Schema, Source};
+use rivule_format::{Codec, Format, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Sink};
 use rivule_storage::OffsetStore;
 use serde::de::DeserializeOwned;
@@ -14,9 +14,10 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::Error;
-use super::channel::{Channel, Delete, Layout, List, Path, Table, Tombstone};
+use super::channel::{Channel, Delete, Layout, List, Notice, Path, Table, Tombstone};
 use super::context::Stamp;
-use super::header::{Constant, NEW_KEY, OLD_KEY, write_constants, write_moved};
+use super::header::{Constant, NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
+use super::heartbeat::Heartbeat;
 use super::outbox::{Outbox, Outlet};
 use super::view::{Enveloped, Flat, Single};
 
@@ -75,6 +76,7 @@ pub struct Engine {
     arena: Bump,
     lookup: Vec<u8>,
     outlets: HashMap<Box<[u8]>, Option<Outlet>>,
+    heartbeat: Option<Heartbeat>,
 }
 
 struct Event<R: Row> {
@@ -99,22 +101,40 @@ impl<R: Row> Serialize for Changes<R> {
     }
 }
 
+fn write_notice(
+    batch: &mut Batch,
+    notice: &Notice,
+    partition: Option<i32>,
+    key: &impl Fields,
+    value: &impl Fields,
+) -> Result<(), Error> {
+    let mut draft = batch.draft(&notice.address.topic);
+    draft.partition(partition);
+    notice.address.write(&mut draft, key)?;
+    draft.value(|out| notice.value.encode(|form| Plain(value, form), out))?;
+    draft.finish();
+    Ok(())
+}
+
 const fn body(format: &Format) -> Body {
     match format {
-        Format::Plain(Plain::Json { .. }) => Body::Json,
-        Format::Plain(Plain::Text) => Body::Text,
+        Format::Plain(PlainFormat::Json { .. }) => Body::Json,
+        Format::Plain(PlainFormat::Text) => Body::Text,
         Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) => Body::Bytes,
     }
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 6] = [
+    pub const SHARED: [&'static str; 9] = [
         "offset.",
         "tombstones.on.delete",
         "max.batch.size",
         "name",
         "extended.headers.enabled",
         "bootstrap.servers",
+        "heartbeat.interval.ms",
+        "topic.heartbeat.prefix",
+        "topic.heartbeat.name",
     ];
 
     pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
@@ -143,6 +163,7 @@ impl Engine {
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
+            heartbeat: Heartbeat::open(properties, &layout).await?,
             layout,
             arena: Bump::new(),
             lookup: Vec::new(),
@@ -152,7 +173,8 @@ impl Engine {
 
     pub async fn load<T: DeserializeOwned>(&mut self) -> Result<Option<T>, Error> {
         let saved = self.store.load(&self.offset_key).await?;
-        Ok(saved.map(|bytes| serde_json::from_slice(&bytes)).transpose()?)
+        let saved = saved.map(|bytes| serde_json::from_slice::<Option<T>>(&bytes)).transpose()?;
+        Ok(saved.flatten())
     }
 
     pub async fn commit(&mut self, offset: &impl Serialize) -> Result<(), Error> {
@@ -165,6 +187,54 @@ impl Engine {
     #[must_use]
     pub fn until_due(&self) -> Duration {
         self.interval.saturating_sub(self.saved.elapsed())
+    }
+
+    #[must_use]
+    pub fn until_beat(&self) -> Option<Duration> {
+        self.heartbeat.as_ref().map(Heartbeat::until_due)
+    }
+
+    pub async fn beat(&mut self) -> Result<(), Error> {
+        let Some(heartbeat) = &mut self.heartbeat else { return Ok(()) };
+        let (notice, server, beat) = heartbeat.beat();
+        write_notice(&mut self.batch, notice, Some(0), &server, &beat)?;
+        self.flush().await
+    }
+
+    pub async fn notice(
+        &self,
+        topic: &str,
+        key: &Schema<'_>,
+        value: &Schema<'_>,
+    ) -> Result<Notice, Error> {
+        self.layout.notice(topic, key, value).await
+    }
+
+    pub async fn notify(
+        &mut self,
+        notice: &Notice,
+        key: &impl Fields,
+        value: &impl Fields,
+    ) -> Result<bool, Error> {
+        write_notice(&mut self.batch, notice, None, key, value)?;
+        self.flush_full().await
+    }
+
+    async fn flush_full(&mut self) -> Result<bool, Error> {
+        let full = self.batch.len() >= self.limit;
+        if full {
+            self.flush().await?;
+        }
+        Ok(full)
+    }
+
+    pub fn restart(&mut self) {
+        self.batch.clear();
+        self.rest();
+    }
+
+    pub fn rest(&mut self) {
+        self.heartbeat.iter_mut().for_each(Heartbeat::rest);
     }
 
     pub async fn flush(&mut self) -> Result<(), Error> {
@@ -220,11 +290,7 @@ impl Engine {
                 self.record::<R, S>(channel, &event, source).await?;
             }
         }
-        let full = self.batch.len() >= self.limit;
-        if full {
-            self.flush().await?;
-        }
-        Ok(full)
+        self.flush_full().await
     }
 
     async fn record<R: Row, S: Source>(
@@ -350,11 +416,11 @@ mod tests {
 
     use allocation_counter::measure;
     use rivule_core::{
-        Blob, Fields, Form, Iso, Row, Scalar, Schema, Type, parse_timestamp, source, unscaled,
+        Blob, Fields, Form, Iso, Row, Scalar, Type, parse_timestamp, source, unscaled,
     };
     use serde::ser::SerializeMap;
 
-    use super::{Change, Description, Engine, Event, Operation, Path, Properties};
+    use super::{Change, Description, Engine, Event, Operation, Path, Properties, Schema};
 
     source! {
         #[derive(Clone, Copy)]

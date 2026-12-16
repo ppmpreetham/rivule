@@ -55,6 +55,11 @@ pub struct List {
     pub codec: Codec,
 }
 
+pub struct Notice {
+    pub address: Address,
+    pub value: Codec,
+}
+
 pub struct Address {
     pub topic: Box<str>,
     key: Option<Codec>,
@@ -112,7 +117,7 @@ impl Layout {
         let key = table.key.map(|key| Schema { name: Some(name.into()), ..key });
         let key = key.as_ref();
         let plan = |input| self.transforms.plan(table.topic, input);
-        let change = plan(Input::Change)?.ok_or(Error::OutboxCombined)?;
+        let change = plan(Input::Change)?.ok_or(Error::Dropped)?;
         let delete = match plan(Input::Delete)? {
             None => Delete::Dropped,
             Some(delete) if delete == change => Delete::Same,
@@ -138,6 +143,23 @@ impl Layout {
             None => Path::Table(Box::new(self.table::<S>(change, key, &table.row).await?)),
         };
         Ok(Channel { path, delete, tombstone, key_header })
+    }
+
+    pub async fn notice(
+        &self,
+        topic: &str,
+        key: &Schema<'_>,
+        value: &Schema<'_>,
+    ) -> Result<Notice, Error> {
+        let plan = self.transforms.plan(topic, Input::Notice)?.ok_or(Error::Dropped)?;
+        let mut place = plan.place;
+        if !place.renamed {
+            place.key_name = key.name.as_deref().unwrap_or_default().into();
+        }
+        Ok(Notice {
+            address: self.address(&place, Some(key)).await?,
+            value: self.value.codec(&place.topic, Role::Value, value).await?,
+        })
     }
 
     async fn echoes<S: Source>(&self, unwraps: &[usize]) -> Result<Box<[Constant]>, Error> {
@@ -232,8 +254,12 @@ impl Layout {
 }
 
 fn renamed<'a>(schema: &'a Schema<'_>, name: &'a str) -> Schema<'a> {
-    let named =
-        Schema { name: Some(name.into()), optional: schema.optional, ..Type::Struct.into() };
+    let named = Schema {
+        name: Some(name.into()),
+        optional: schema.optional,
+        version: schema.version,
+        ..Type::Struct.into()
+    };
     let fields = schema.fields.iter().flatten();
     fields.fold(named, |named, field| named.field(&*field.name, field.schema.as_ref()))
 }

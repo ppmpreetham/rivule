@@ -15,6 +15,8 @@ pub enum Operation {
     Delete,
     #[serde(rename = "t")]
     Truncate,
+    #[serde(rename = "m")]
+    Message,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -60,6 +62,12 @@ pub enum Scalar<'a> {
     Int(i64),
     Text(&'a str),
     Other,
+}
+
+impl<T: Fields> Fields for &T {
+    fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        (*self).write(form, map)
+    }
 }
 
 pub trait Row: Fields + Copy {

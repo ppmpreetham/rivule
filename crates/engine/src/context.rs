@@ -37,6 +37,7 @@ impl<S: Source> Stamp<S> {
     }
 }
 
+#[must_use]
 pub fn transaction_schema() -> Schema<'static> {
     Schema::logical(Type::Struct, "event.block")
         .optional()

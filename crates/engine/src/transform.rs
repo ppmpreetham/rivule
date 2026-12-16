@@ -46,6 +46,7 @@ pub enum Input {
     Change,
     Delete,
     Tombstone,
+    Notice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,7 +228,11 @@ impl Transforms {
     }
 
     pub fn plan<'a>(&self, topic: &'a str, input: Input) -> Result<Option<Plan<'a>>, Error> {
-        let value = if input == Input::Tombstone { Value::Null } else { Value::Envelope };
+        let value = match input {
+            Input::Change | Input::Delete => Value::Envelope,
+            Input::Tombstone => Value::Null,
+            Input::Notice => Value::Flat,
+        };
         self.follow(0, topic.into(), value, input == Input::Delete)
     }
 

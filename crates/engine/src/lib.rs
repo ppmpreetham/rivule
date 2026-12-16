@@ -3,14 +3,15 @@ mod context;
 mod document;
 mod engine;
 mod header;
+mod heartbeat;
 mod outbox;
 mod predicate;
 mod route;
 mod transform;
 mod view;
 
-pub use channel::Channel;
-pub use context::Stamp;
+pub use channel::{Channel, Notice};
+pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +42,10 @@ pub enum Error {
         "the EventRouter transform cannot follow ExtractChangedRecordState or come before a table router"
     )]
     OutboxCombined,
+    #[error("{0} is not a valid topic name")]
+    Topic(Box<str>),
+    #[error("the transforms drop every record of a topic")]
+    Dropped,
     #[error("negate must be true or false, not {0}")]
     Negate(Box<str>),
     #[error("the outbox table has no column {0} of the right type")]
@@ -51,4 +56,11 @@ pub enum Error {
     OutboxRoute,
     #[error("an outbox row was updated")]
     OutboxUpdate,
+}
+
+impl Error {
+    #[must_use]
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Self::Storage(error) if error.is_temporary())
+    }
 }

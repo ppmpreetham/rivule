@@ -24,12 +24,21 @@ pub struct Blob {
     pub form: Form,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RawBytes<'a>(pub &'a [u8], pub Form);
+
+impl Serialize for RawBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.1 {
+            Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
+            Form::Binary => serializer.serialize_bytes(self.0),
+        }
+    }
+}
+
 impl Serialize for Blob {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        match self.form {
-            Form::Text => serializer.collect_str(&Base64Display::new(&self.bytes, &STANDARD)),
-            Form::Binary => serializer.serialize_bytes(&self.bytes),
-        }
+        RawBytes(&self.bytes, self.form).serialize(serializer)
     }
 }
 
