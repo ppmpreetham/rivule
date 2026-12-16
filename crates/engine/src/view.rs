@@ -3,17 +3,8 @@ use serde::ser::{Error, SerializeMap};
 use serde::{Serialize, Serializer};
 
 use super::context::Stamp;
+use super::header::Plain;
 use super::transform::Reference;
-
-pub struct Plain<T>(pub T, pub Form);
-
-impl<T: Fields> Serialize for Plain<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        self.0.write(self.1, &mut map)?;
-        map.end()
-    }
-}
 
 pub struct Keyed<'a, K> {
     pub key: K,

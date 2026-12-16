@@ -4,7 +4,7 @@ use std::slice::Iter;
 use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple};
 use serde::{Serialize, Serializer};
 
-use super::proto::{Kind, Message, Slot};
+use super::proto::{Kind, Message, Root, Slot};
 
 const VARINT: u32 = 0;
 const FIXED64: u32 = 1;
@@ -27,8 +27,13 @@ impl ser::Error for Error {
     }
 }
 
-pub fn encode(message: &Message, value: &impl Serialize, out: &mut Vec<u8>) -> Result<(), Error> {
-    value.serialize(Encoder { out, target: Target::Root(message) })
+pub fn encode(root: &Root, value: &impl Serialize, out: &mut Vec<u8>) -> Result<(), Error> {
+    out.extend_from_slice(root.index());
+    let target = match root {
+        Root::Record(message) => Target::Root(message),
+        Root::Wrapper(slot) => Target::Field(slot),
+    };
+    value.serialize(Encoder { out, target })
 }
 
 #[derive(Clone, Copy)]

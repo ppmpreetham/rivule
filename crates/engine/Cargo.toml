@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+bumpalo.workspace = true
 chrono.workspace = true
 regex.workspace = true
 rivule-config.workspace = true
@@ -16,6 +17,7 @@ rivule-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

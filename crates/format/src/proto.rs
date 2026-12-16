@@ -1,9 +1,12 @@
-use std::fmt::{Display, Formatter, Result};
+use std::fmt::{Display, Formatter, Result as Formatted};
 
 use rivule_core::{Field, Schema, Type};
 
+use super::Error;
+
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const ENTRY: &str = "ConnectDefault1Entry";
+const WRAPPERS: &str = include_str!("wrappers.proto");
 
 #[derive(Debug)]
 pub struct Message {
@@ -35,32 +38,84 @@ pub enum Kind {
     Message(Message),
 }
 
-impl From<&Schema<'_>> for Message {
-    fn from(schema: &Schema<'_>) -> Self {
-        let full = schema.name.as_deref().unwrap_or_default();
-        let (package, name) = full.rsplit_once('.').unwrap_or(("", full));
-        Self {
-            name: name.into(),
-            package: package.into(),
-            fields: (1..).zip(&schema.fields).map(|(tag, field)| Slot::new(tag, field)).collect(),
+#[derive(Debug)]
+pub enum Root {
+    Record(Message),
+    Wrapper(Slot),
+}
+
+impl TryFrom<&Schema<'_>> for Root {
+    type Error = Error;
+
+    fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
+        Ok(match schema.r#type {
+            Type::Struct => Self::Record(schema.try_into()?),
+            Type::Map => return Err(Error::ProtobufSchema("a bare map")),
+            _ => Self::Wrapper(Slot {
+                name: "value".into(),
+                tag: 1,
+                repeated: false,
+                kind: schema.try_into()?,
+            }),
+        })
+    }
+}
+
+impl Root {
+    pub const fn index(&self) -> &'static [u8] {
+        match self {
+            Self::Record(_) => &[0],
+            Self::Wrapper(slot) => match slot.kind {
+                Kind::Double => &[0],
+                Kind::Float => &[2, 2],
+                Kind::Int64 => &[2, 4],
+                Kind::Int16 | Kind::Int32 => &[2, 8],
+                Kind::Bool => &[2, 12],
+                Kind::String => &[2, 14],
+                Kind::Bytes | Kind::Decimal { .. } | Kind::Entry | Kind::Message(_) => &[2, 16],
+            },
         }
     }
 }
 
-impl Slot {
-    fn new(tag: u32, field: &Field<'_>) -> Self {
-        let schema = field.schema.as_ref();
-        let kind = Kind::from(schema.items.as_deref().unwrap_or(schema));
-        let repeated = matches!(schema.r#type, Type::Array | Type::Map);
-        Self { name: field.name.as_ref().into(), tag, repeated, kind }
+impl TryFrom<&Schema<'_>> for Message {
+    type Error = Error;
+
+    fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
+        let full = schema.name.as_deref().unwrap_or_default();
+        let (package, name) = full.rsplit_once('.').unwrap_or(("", full));
+        Ok(Self {
+            name: name.into(),
+            package: package.into(),
+            fields: (1..)
+                .zip(schema.fields.iter().flatten())
+                .map(|(tag, field)| Slot::new(tag, field))
+                .collect::<Result<_, _>>()?,
+        })
     }
 }
 
-impl From<&Schema<'_>> for Kind {
-    fn from(schema: &Schema<'_>) -> Self {
+impl Slot {
+    fn new(tag: u32, field: &Field<'_>) -> Result<Self, Error> {
+        let schema = field.schema.as_ref();
+        let mut kind = Kind::try_from(schema.items.as_deref().unwrap_or(schema))?;
+        if let Kind::Message(message) = &mut kind
+            && *message.name == *field.name
+        {
+            message.name = format!("{}Message", message.name).into();
+        }
+        let repeated = matches!(schema.r#type, Type::Array | Type::Map);
+        Ok(Self { name: field.name.as_ref().into(), tag, repeated, kind })
+    }
+}
+
+impl TryFrom<&Schema<'_>> for Kind {
+    type Error = Error;
+
+    fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
         let number =
             |key| schema.parameters.get(key).and_then(|text| text.parse().ok()).unwrap_or(0);
-        match schema.r#type {
+        Ok(match schema.r#type {
             Type::Boolean => Self::Bool,
             Type::Int16 => Self::Int16,
             Type::Int32 => Self::Int32,
@@ -72,10 +127,11 @@ impl From<&Schema<'_>> for Kind {
                 precision: number("connect.decimal.precision"),
                 scale: number("scale"),
             },
-            Type::Bytes | Type::Array => Self::Bytes,
+            Type::Bytes => Self::Bytes,
+            Type::Array => return Err(Error::ProtobufSchema("an array in an array")),
             Type::Map => Self::Entry,
-            Type::Struct => Self::Message(schema.into()),
-        }
+            Type::Struct => Self::Message(schema.try_into()?),
+        })
     }
 }
 
@@ -109,8 +165,11 @@ impl Message {
         self.fields.iter().any(|field| field.kind.has_decimal())
     }
 
-    fn write(&self, f: &mut Formatter<'_>, depth: usize) -> Result {
+    fn write(&self, f: &mut Formatter<'_>, depth: usize) -> Formatted {
         let pad = depth * 2;
+        if self.fields.is_empty() {
+            return writeln!(f, "{:pad$}message {} {{}}", "", self.name);
+        }
         writeln!(f, "{:pad$}message {} {{", "", self.name)?;
         self.fields.iter().try_for_each(|field| field.write(f, pad + 2))?;
         for (index, field) in self.fields.iter().enumerate() {
@@ -132,7 +191,7 @@ impl Message {
 }
 
 impl Slot {
-    fn write(&self, f: &mut Formatter<'_>, pad: usize) -> Result {
+    fn write(&self, f: &mut Formatter<'_>, pad: usize) -> Formatted {
         let repeated = if self.repeated { "repeated " } else { "" };
         write!(f, "{:pad$}{repeated}{} {} = {}", "", self.kind.name(), self.name, self.tag)?;
         match self.kind {
@@ -147,7 +206,7 @@ impl Slot {
     }
 }
 
-fn write_params(f: &mut Formatter<'_>, params: &[(&str, &dyn Display)]) -> Result {
+fn write_params(f: &mut Formatter<'_>, params: &[(&str, &dyn Display)]) -> Formatted {
     f.write_str(" [(confluent.field_meta) = { params: [")?;
     for (index, (key, value)) in params.iter().enumerate() {
         let comma = if index > 0 { ", " } else { "" };
@@ -156,14 +215,13 @@ fn write_params(f: &mut Formatter<'_>, params: &[(&str, &dyn Display)]) -> Resul
     f.write_str("] }]")
 }
 
-pub struct Document<'a>(pub &'a Message);
-
-impl Display for Document<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        writeln!(f, "syntax = \"proto3\";\npackage {};\n", self.0.package)?;
-        if self.0.has_decimal() {
+impl Display for Root {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        let Self::Record(message) = self else { return f.write_str(WRAPPERS) };
+        writeln!(f, "syntax = \"proto3\";\npackage {};\n", message.package)?;
+        if message.has_decimal() {
             writeln!(f, "import \"confluent/type/decimal.proto\";\n")?;
         }
-        self.0.write(f, 0)
+        message.write(f, 0)
     }
 }

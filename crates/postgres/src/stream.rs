@@ -197,7 +197,7 @@ impl Connector<'_, Positioned> {
     }
 
     async fn define(
-        &self,
+        &mut self,
         progress: &mut Progress<'_>,
         relation: &Relation<'_>,
     ) -> Result<(), Error> {

@@ -1,5 +1,8 @@
 mod context;
+mod document;
 mod engine;
+mod header;
+mod outbox;
 mod transform;
 mod view;
 
@@ -28,4 +31,14 @@ pub enum Error {
     UnknownTransform(Box<str>),
     #[error("the transform {0} has no type")]
     NoTransformType(Box<str>),
+    #[error("the EventRouter transform can only be combined with RegexRouter")]
+    OutboxCombined,
+    #[error("the outbox table has no column {0} of the right type")]
+    OutboxColumn(Box<str>),
+    #[error("{0} is not a valid placement of an outbox column")]
+    Placement(Box<str>),
+    #[error("an outbox row has no value to route by")]
+    OutboxRoute,
+    #[error("an outbox row was updated")]
+    OutboxUpdate,
 }

@@ -45,7 +45,7 @@ fn record<'b>(message: &Message<'b>) -> BaseRecord<'b, [u8], [u8]> {
         headers.insert(Header { key, value: Some(value) })
     });
     let record = BaseRecord::to(message.topic).headers(headers);
-    BaseRecord { key: message.key, payload: message.value, ..record }
+    BaseRecord { partition: message.partition, key: message.key, payload: message.value, ..record }
 }
 
 #[cfg(test)]
@@ -72,7 +72,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn values_headers_and_tombstones_are_delivered() -> Result<(), Box<dyn StdError>> {
         let cluster = MockCluster::new(1)?;
-        cluster.create_topic("t", 1, 1)?;
+        cluster.create_topic("t", 3, 1)?;
         let servers = cluster.bootstrap_servers();
         let text = format!(
             "debezium.sink.kafka.producer.bootstrap.servers={servers}\n\
@@ -87,6 +87,7 @@ mod tests {
         draft.finish();
         let mut draft = batch.draft("t");
         draft.key(put("k"))?;
+        draft.partition(Some(2));
         draft.finish();
         batch.seal();
         sink.write(&batch).await?;
@@ -98,12 +99,15 @@ mod tests {
             .create::<BaseConsumer>()?;
         consumer.subscribe(&["t"])?;
         let mut received = repeat_with(|| consumer.poll(Duration::from_secs(1))).take(30).flatten();
-        let first = received.next().ok_or("no message")??;
+        let messages = [received.next(), received.next()].into_iter().flatten();
+        let mut messages = messages.collect::<Result<Vec<_>, _>>()?;
+        messages.sort_by_key(|message| message.payload().is_none());
+        let [first, second] = &messages[..] else { return Err("not two messages".into()) };
         assert_eq!((first.key(), first.payload()), (Some(&b"k"[..]), Some(&b"v"[..])));
         let header = first.headers().ok_or("no headers")?.get(0);
         assert_eq!((header.key, header.value), ("h", Some(&b"1"[..])));
-        let second = received.next().ok_or("no tombstone")??;
         assert_eq!((second.key(), second.payload()), (Some(&b"k"[..]), None));
+        assert_eq!(second.partition(), 2);
         Ok(())
     }
 }

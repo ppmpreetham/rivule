@@ -16,6 +16,7 @@ pub struct Batch {
 #[derive(Debug)]
 struct Record {
     topic: Span,
+    partition: Option<i32>,
     key: Option<Span>,
     value: Option<Span>,
     headers: Span,
@@ -24,6 +25,7 @@ struct Record {
 #[derive(Debug, Clone, Copy)]
 pub struct Message<'b> {
     pub topic: &'b str,
+    pub partition: Option<i32>,
     pub key: Option<&'b [u8]>,
     pub value: Option<&'b [u8]>,
     headers: &'b [(Span, Span)],
@@ -60,6 +62,7 @@ impl Batch {
     pub fn messages(&self) -> impl ExactSizeIterator<Item = Message<'_>> + Clone {
         self.records.iter().map(|record| Message {
             topic: text(&self.bytes, &record.topic),
+            partition: record.partition,
             key: record.key.as_ref().map(|key| &self.bytes[key.start..key.end]),
             value: record.value.as_ref().map(|value| &self.bytes[value.start..value.end]),
             headers: &self.headers[record.headers.start..record.headers.end],
@@ -70,7 +73,8 @@ impl Batch {
     pub fn draft(&mut self, topic: &str) -> Draft<'_> {
         let topic = self.append(topic.as_bytes());
         let headers = self.headers.len()..self.headers.len();
-        Draft { batch: self, record: Record { topic, key: None, value: None, headers } }
+        let record = Record { topic, partition: None, key: None, value: None, headers };
+        Draft { batch: self, record }
     }
 
     fn append(&mut self, bytes: &[u8]) -> Span {
@@ -87,6 +91,10 @@ impl Batch {
 }
 
 impl Draft<'_> {
+    pub const fn partition(&mut self, partition: Option<i32>) {
+        self.record.partition = partition;
+    }
+
     pub fn key<E>(&mut self, write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<(), E> {
         self.record.key = Some(self.batch.write(write)?);
         Ok(())

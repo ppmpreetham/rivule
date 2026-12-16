@@ -6,6 +6,7 @@ use rivule_core::Operation;
 use serde::Deserialize;
 
 use super::Error;
+use super::outbox::Settings as OutboxSettings;
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const TRANSACTION: [&str; 3] = ["id", "total_order", "data_collection_order"];
@@ -17,6 +18,7 @@ pub struct Transforms {
     routes: Vec<Route>,
     pub unwrap: Option<Unwrap>,
     pub changed: Option<Changed>,
+    pub outbox: Option<OutboxSettings>,
 }
 
 #[derive(Debug)]
@@ -203,13 +205,20 @@ impl Unwrap {
 impl Transforms {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let names = properties.get("debezium.transforms").unwrap_or_default();
-        names
+        let transforms = names
             .split(',')
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .try_fold(Self::default(), |transforms, name| {
                 transforms.add(properties, &format!("debezium.transforms.{name}."))
-            })
+            })?;
+        let logical = transforms.routes.iter().any(|route| route.logical);
+        if transforms.outbox.is_some()
+            && (logical || transforms.unwrap.is_some() || transforms.changed.is_some())
+        {
+            return Err(Error::OutboxCombined);
+        }
+        Ok(transforms)
     }
 
     fn add(mut self, properties: &Properties, section: &str) -> Result<Self, Error> {
@@ -217,6 +226,13 @@ impl Transforms {
             .get(&format!("{section}type"))
             .ok_or_else(|| Error::NoTransformType(section.into()))?;
         match class {
+            "io.debezium.transforms.outbox.EventRouter" => {
+                let settings = properties.section::<OutboxSettings>(section)?;
+                let topic = Pattern::new(&settings.regex, &settings.replacement)?;
+                self.routes.retain(|route| route.logical);
+                self.routes.push(Route { topic, identity: None, renames: false, logical: false });
+                self.outbox = Some(settings);
+            }
             "io.debezium.transforms.ByLogicalTableRouter" => {
                 self.routes.push(Route::new(
                     &properties.section(section)?,

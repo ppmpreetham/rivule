@@ -122,16 +122,16 @@ pub struct Catalog<'c> {
     pub client: &'c Client,
     pub config: &'c Config,
     pub filters: &'c Filters,
-    pub engine: &'c Engine,
+    pub engine: &'c mut Engine,
 }
 
 impl Catalog<'_> {
-    pub async fn table(&self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
+    pub async fn table(&mut self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
         let rows = self.client.query(COLUMNS, &[&id]).await?;
         self.assemble(schema, name, &rows.iter().map(Definition::from).collect::<Vec<_>>()).await
     }
 
-    pub async fn relation(&self, relation: &Relation<'_>) -> Result<Table, Error> {
+    pub async fn relation(&mut self, relation: &Relation<'_>) -> Result<Table, Error> {
         let Relation { id, schema, name, .. } = *relation;
         let rows = self.client.query(COLUMNS, &[&id]).await?;
         let columns = relation.columns().map(|column| {
@@ -148,7 +148,7 @@ impl Catalog<'_> {
     }
 
     async fn assemble(
-        &self,
+        &mut self,
         schema: &str,
         name: &str,
         of: &[Definition<'_>],
@@ -167,7 +167,7 @@ impl Catalog<'_> {
         let key = keys.iter().copied().try_fold(Connect::Struct.into(), describe)?;
         let description = Description {
             topic: &topic(&self.config.topic_prefix, schema, name),
-            key: Some(key).filter(|key| !key.fields.is_empty()),
+            key: (!keys.is_empty()).then_some(key),
             row,
         };
         let channel = self.engine.define::<Source>(description).await?;

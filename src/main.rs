@@ -26,7 +26,7 @@ async fn main() -> Result<()> {
         connector = position(&properties, &config) => connector?,
         () = signal.cancelled() => return Ok(()),
     };
-    connector.stream(&signal).await.into_diagnostic()
+    Box::pin(connector.stream(&signal)).await.into_diagnostic()
 }
 
 async fn position<'c>(

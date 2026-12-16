@@ -17,6 +17,8 @@ pub enum Error {
     AvroSchema(#[from] serde_avro_fast::schema::SchemaError),
     #[error("cannot write Protobuf: {0}")]
     Protobuf(#[from] protobuf::Error),
+    #[error("Protobuf has no type for {0}")]
+    ProtobufSchema(&'static str),
     #[error("the schema registry request failed")]
     Registry(#[from] reqwest::Error),
     #[error("{0} needs the property schema.registry.url")]

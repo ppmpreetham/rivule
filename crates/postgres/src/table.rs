@@ -1,4 +1,4 @@
-use rivule_core::{Fields, Form, Row as Record, Schema};
+use rivule_core::{Fields, Form, Row as Record, Scalar, Schema};
 use rivule_engine::Channel;
 use serde::ser::SerializeMap;
 use serde_json::value::to_raw_value;
@@ -105,14 +105,24 @@ impl<'a> Row<'a> {
         let columns = self.table.columns.iter().zip(self.data());
         columns.filter_map(|(column, datum)| Some((column, column.field.as_ref()?, datum)))
     }
+
+    fn shown(self) -> impl Iterator<Item = (&'a Column, &'a Field, Datum<'a>)> {
+        self.columns().filter(|(column, ..)| column.visible)
+    }
+
+    fn at(self, at: usize, form: Form) -> Value<'a> {
+        let setup = Setup { config: self.config, form };
+        let shown = self.shown().nth(at);
+        shown.map_or(Value::Null, |(_, field, datum)| field.value(datum, setup))
+    }
 }
 
 impl Fields for Row<'_> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         let setup = Setup { config: self.config, form };
-        self.columns().filter(|(column, ..)| column.visible).try_for_each(
-            |(column, field, datum)| map.serialize_entry(&column.name, &field.value(datum, setup)),
-        )
+        self.shown().try_for_each(|(column, field, datum)| {
+            map.serialize_entry(&column.name, &field.value(datum, setup))
+        })
     }
 }
 
@@ -128,6 +138,19 @@ impl<'a> Record for Row<'a> {
             .zip(old.columns())
             .filter(|((column, ..), _)| column.visible)
             .map(|((column, _, new), (_, _, old))| (&column.name, new != old))
+    }
+
+    fn value(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
+        Some(self.at(at, form)).filter(|value| !matches!(value, Value::Null))
+    }
+
+    fn scalar(&self, at: usize) -> Scalar<'_> {
+        match self.at(at, Form::Text) {
+            Value::Null => Scalar::Null,
+            Value::Int(value) => Scalar::Int(value),
+            Value::Text(text) => Scalar::Text(text),
+            _ => Scalar::Other,
+        }
     }
 }
 

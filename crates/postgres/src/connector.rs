@@ -37,12 +37,12 @@ impl<'c> Connector<'c, Connected> {
 impl<S> Connector<'_, S> {
     pub const NAME: &'static str = Source::CONNECTOR;
 
-    pub(super) const fn catalog(&self) -> Catalog<'_> {
+    pub(super) const fn catalog(&mut self) -> Catalog<'_> {
         Catalog {
             client: &self.client,
             config: self.config,
             filters: &self.filters,
-            engine: &self.engine,
+            engine: &mut self.engine,
         }
     }
 }

@@ -23,8 +23,8 @@ pub enum Type {
 #[derive(Debug, Serialize)]
 pub struct Schema<'a> {
     pub r#type: Type,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub fields: Vec<Field<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<Field<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keys: Option<Box<Self>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,7 +35,7 @@ pub struct Schema<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<u8>,
+    pub version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<&'a str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,7 +84,7 @@ impl From<Type> for Schema<'_> {
     fn from(r#type: Type) -> Self {
         Self {
             r#type,
-            fields: Vec::new(),
+            fields: (r#type == Type::Struct).then(Vec::new),
             keys: None,
             values: None,
             items: None,
@@ -136,13 +136,15 @@ impl<'a> Schema<'a> {
 
     #[must_use]
     pub fn field(mut self, name: impl Into<Cow<'a, str>>, schema: impl Into<Node<'a>>) -> Self {
-        self.fields.push(Field { name: name.into(), schema: schema.into() });
+        self.fields
+            .get_or_insert_default()
+            .push(Field { name: name.into(), schema: schema.into() });
         self
     }
 
     #[must_use]
     pub fn take(self, name: &str) -> Option<Self> {
-        self.fields.into_iter().find(|field| field.name == name).and_then(|field| {
+        self.fields.into_iter().flatten().find(|field| field.name == name).and_then(|field| {
             match field.schema {
                 Node::Owned(schema) => Some(schema),
                 Node::Shared(_) => None,

@@ -54,12 +54,24 @@ pub trait Fields {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar<'a> {
+    Null,
+    Int(i64),
+    Text(&'a str),
+    Other,
+}
+
 pub trait Row: Fields + Copy {
     type Key: Fields + Copy + PartialEq;
 
     fn key(self) -> Option<Self::Key>;
 
     fn changes(self, old: Self) -> impl Iterator<Item = (impl Serialize, bool)>;
+
+    fn value(&self, at: usize, form: Form) -> Option<impl Serialize>;
+
+    fn scalar(&self, at: usize) -> Scalar<'_>;
 }
 
 pub trait Source: Serialize + Copy {
@@ -76,6 +88,6 @@ pub trait Source: Serialize + Copy {
 #[derive(Debug)]
 pub struct Description<'a> {
     pub topic: &'a str,
-    pub key: Option<Schema<'a>>,
-    pub row: Schema<'a>,
+    pub key: Option<Schema<'static>>,
+    pub row: Schema<'static>,
 }

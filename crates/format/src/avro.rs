@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rivule_core::{Field, Schema, Type};
@@ -5,10 +7,13 @@ use serde_json::{Map, Value, json};
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const DEFAULT_PRECISION: &str = "64";
-const ANONYMOUS: &str = "ConnectDefault";
+const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
 
 #[derive(Default)]
-pub struct Names<'s>(Vec<&'s str>);
+pub struct Names<'s> {
+    seen: Vec<&'s str>,
+    anonymous: Vec<Value>,
+}
 
 impl<'s> Names<'s> {
     pub fn convert(&mut self, schema: &'s Schema<'_>) -> Value {
@@ -42,13 +47,29 @@ impl<'s> Names<'s> {
     }
 
     fn record(&mut self, schema: &'s Schema<'_>) -> Value {
-        let full = schema.name.as_deref().unwrap_or(ANONYMOUS);
-        if self.0.contains(&full) {
-            return full.into();
-        }
-        self.0.push(full);
-        let (namespace, name) = full.rsplit_once('.').unwrap_or(("", full));
-        let fields = schema.fields.iter().map(|field| self.field(field)).collect::<Value>();
+        let full = match schema.name.as_deref() {
+            Some(name) if self.seen.contains(&name) => return name.into(),
+            Some(name) => {
+                self.seen.push(name);
+                Cow::Borrowed(name)
+            }
+            None => {
+                let shape = json!(schema);
+                let known = self.anonymous.iter().position(|known| *known == shape);
+                let name: Cow<'_, str> = match known.unwrap_or(self.anonymous.len()) {
+                    0 => ANONYMOUS.into(),
+                    at => format!("{ANONYMOUS}{}", at + 1).into(),
+                };
+                if known.is_some() {
+                    return name.into();
+                }
+                self.anonymous.push(shape);
+                name
+            }
+        };
+        let (namespace, name) = full.rsplit_once('.').unwrap_or(("", &full));
+        let fields =
+            schema.fields.iter().flatten().map(|field| self.field(field)).collect::<Value>();
         with(
             annotated("record", schema),
             [

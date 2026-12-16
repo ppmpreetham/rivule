@@ -6,13 +6,12 @@ use serde_avro_fast::ser::SerializerConfig;
 
 use super::Error;
 use super::avro::Names;
-use super::proto::{Document, Message};
+use super::proto::Root;
 use super::protobuf;
 use super::registry::{Registry, Role};
 
 const DECIMAL_TAG: &str = r#""logicalType":"decimal","#;
 const MAGIC: u8 = 0;
-const FIRST_MESSAGE: u8 = 0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,7 +45,7 @@ pub enum Codec {
     Json,
     JsonSchema(Box<str>),
     Avro { id: u32, schema: Box<serde_avro_fast::Schema> },
-    Protobuf { id: u32, message: Message },
+    Protobuf { id: u32, root: Root },
 }
 
 impl TryFrom<Settings> for Format {
@@ -71,6 +70,11 @@ impl Format {
         matches!(self, Self::Json { .. })
     }
 
+    #[must_use]
+    pub const fn has_schemas(&self) -> bool {
+        !matches!(self, Self::Json { schemas: false })
+    }
+
     pub async fn codec(
         &self,
         topic: &str,
@@ -90,25 +94,27 @@ impl Format {
                 Ok(Codec::Avro { id, schema: Box::new(physical.parse()?) })
             }
             Self::Protobuf(registry) => {
-                let message = Message::from(schema);
-                let text = Document(&message).to_string();
+                let root = Root::try_from(schema)?;
+                let text = root.to_string();
                 let id = registry.register(topic, role, "PROTOBUF", &text).await?;
-                Ok(Codec::Protobuf { id, message })
+                Ok(Codec::Protobuf { id, root })
             }
         }
     }
 }
 
 impl Codec {
+    #[must_use]
+    pub const fn is_text(&self) -> bool {
+        matches!(self, Self::Json | Self::JsonSchema(_))
+    }
+
     pub fn encode<T: Serialize>(
         &self,
         view: impl FnOnce(Form) -> T,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let value = &view(match self {
-            Self::Json | Self::JsonSchema(_) => Form::Text,
-            Self::Avro { .. } | Self::Protobuf { .. } => Form::Binary,
-        });
+        let value = &view(if self.is_text() { Form::Text } else { Form::Binary });
         match self {
             Self::Json => serde_json::to_writer(out, value)?,
             Self::JsonSchema(prefix) => {
@@ -125,10 +131,9 @@ impl Codec {
                     config.allow_slow_sequence_to_bytes(),
                 )?;
             }
-            Self::Protobuf { id, message } => {
+            Self::Protobuf { id, root } => {
                 frame(out, *id);
-                out.push(FIRST_MESSAGE);
-                protobuf::encode(message, value, out)?;
+                protobuf::encode(root, value, out)?;
             }
         }
         Ok(())
@@ -148,7 +153,7 @@ mod tests {
     use rivule_core::{Schema, Type};
     use serde::Serialize;
 
-    use super::{Codec, Message, Names};
+    use super::{Codec, Names, Root};
 
     #[derive(Serialize)]
     struct Event {
@@ -186,7 +191,18 @@ mod tests {
 
     #[test]
     fn protobuf_follows_the_specification_without_heap() -> Result<(), Box<dyn StdError>> {
-        let codec = Codec::Protobuf { id: 5, message: Message::from(&schema()) };
+        let codec = Codec::Protobuf { id: 5, root: Root::try_from(&schema())? };
         check(&codec, b"\0\0\0\0\x05\0\x08\xac\x02\x12\x03abc\x1a\x01x\x1a\x01y\x22\x02\x01\x02")
+    }
+
+    #[test]
+    fn protobuf_wraps_bare_values() -> Result<(), Box<dyn StdError>> {
+        let codec = Codec::Protobuf { id: 5, root: Root::try_from(&Schema::from(Type::String))? };
+        let mut out = Vec::new();
+        codec.encode(|_| "k1", &mut out)?;
+        assert_eq!(out, b"\0\0\0\0\x05\x02\x0e\x0a\x02k1");
+        let nested = Schema::array(Schema::array(Type::Int32.into()));
+        assert!(Root::try_from(&Schema::from(Type::Struct).field("a", nested)).is_err());
+        Ok(())
     }
 }
