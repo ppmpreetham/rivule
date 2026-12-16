@@ -1,0 +1,416 @@
+use std::fmt::Display;
+use std::slice::Iter;
+
+use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple};
+use serde::{Serialize, Serializer};
+
+use super::proto::{Kind, Message, Slot};
+
+const VARINT: u32 = 0;
+const FIXED64: u32 = 1;
+const DELIMITED: u32 = 2;
+const FIXED32: u32 = 5;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("a null cannot be an array element")]
+    NullElement,
+    #[error("the value does not match its schema: {0}")]
+    Mismatch(&'static str),
+    #[error("{0}")]
+    Custom(Box<str>),
+}
+
+impl ser::Error for Error {
+    fn custom<T: Display>(message: T) -> Self {
+        Self::Custom(message.to_string().into())
+    }
+}
+
+pub fn encode(message: &Message, value: &impl Serialize, out: &mut Vec<u8>) -> Result<(), Error> {
+    value.serialize(Encoder { out, target: Target::Root(message) })
+}
+
+#[derive(Clone, Copy)]
+enum Target<'m> {
+    Root(&'m Message),
+    Field(&'m Slot),
+    Element(&'m Slot),
+    Packed(&'m Slot),
+    Text(u32),
+    Byte,
+}
+
+struct Encoder<'m, 'o> {
+    out: &'o mut Vec<u8>,
+    target: Target<'m>,
+}
+
+struct Compound<'m, 'o> {
+    out: &'o mut Vec<u8>,
+    shape: Shape<'m>,
+    start: Option<usize>,
+}
+
+enum Shape<'m> {
+    Message(Iter<'m, Slot>),
+    Entries(u32),
+    Elements(Target<'m>),
+}
+
+fn varint(out: &mut Vec<u8>, mut value: u64) {
+    while value > 0x7f {
+        out.push(value.to_le_bytes()[0] | 0x80);
+        value >>= 7;
+    }
+    out.push(value.to_le_bytes()[0]);
+}
+
+fn key(out: &mut Vec<u8>, tag: u32, wire: u32) {
+    varint(out, u64::from(tag << 3 | wire));
+}
+
+fn close(out: &mut Vec<u8>, start: usize) {
+    let body = out.len() - start;
+    varint(out, body as u64);
+    let prefix = out.len() - start - body;
+    out[start..].rotate_right(prefix);
+}
+
+fn delimited(out: &mut Vec<u8>, tag: u32, bytes: &[u8]) {
+    key(out, tag, DELIMITED);
+    varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+impl<'m, 'o> Encoder<'m, 'o> {
+    fn scalar<const N: usize>(self, wire: u32, bytes: [u8; N], varied: Option<u64>) {
+        let empty = varied.map_or(bytes == [0; N], |value| value == 0);
+        match self.target {
+            Target::Field(_) if empty => return,
+            Target::Field(slot) | Target::Element(slot) => key(self.out, slot.tag, wire),
+            Target::Packed(_) | Target::Root(_) | Target::Text(_) | Target::Byte => {}
+        }
+        match varied {
+            Some(value) => varint(self.out, value),
+            None => self.out.extend_from_slice(&bytes),
+        }
+    }
+
+    fn integer(self, value: i64) {
+        if matches!(self.target, Target::Byte) {
+            return self.out.push(value.to_le_bytes()[0]);
+        }
+        self.scalar(VARINT, [], Some(value.cast_unsigned()));
+    }
+
+    const fn slot(&self) -> Result<&'m Slot, Error> {
+        match self.target {
+            Target::Field(slot) | Target::Element(slot) | Target::Packed(slot) => Ok(slot),
+            Target::Root(_) | Target::Text(_) | Target::Byte => {
+                Err(Error::Mismatch("a record is expected"))
+            }
+        }
+    }
+
+    fn blob(self, bytes: &[u8]) -> Result<(), Error> {
+        if let Target::Text(tag) = self.target {
+            delimited(self.out, tag, bytes);
+            return Ok(());
+        }
+        let slot = self.slot()?;
+        if let Kind::Decimal { precision, scale } = slot.kind {
+            key(self.out, slot.tag, DELIMITED);
+            let start = self.out.len();
+            delimited(self.out, 1, bytes);
+            for (tag, number) in [(2, precision), (3, scale)].into_iter().filter(|(_, n)| *n > 0) {
+                key(self.out, tag, VARINT);
+                varint(self.out, number.into());
+            }
+            close(self.out, start);
+        } else if !bytes.is_empty() || matches!(self.target, Target::Element(_)) {
+            delimited(self.out, slot.tag, bytes);
+        }
+        Ok(())
+    }
+
+    fn compound(self) -> Result<Compound<'m, 'o>, Error> {
+        if let Target::Root(message) = self.target {
+            let shape = Shape::Message(message.fields.iter());
+            return Ok(Compound { out: self.out, shape, start: None });
+        }
+        let slot = self.slot()?;
+        match &slot.kind {
+            Kind::Entry => {
+                Ok(Compound { out: self.out, shape: Shape::Entries(slot.tag), start: None })
+            }
+            Kind::Message(message) => {
+                key(self.out, slot.tag, DELIMITED);
+                let start = Some(self.out.len());
+                Ok(Compound { out: self.out, shape: Shape::Message(message.fields.iter()), start })
+            }
+            _ => Err(Error::Mismatch("a scalar is expected")),
+        }
+    }
+}
+
+macro_rules! integers {
+    ($($method:ident: $type:ty),+) => {
+        $(fn $method(self, value: $type) -> Result<(), Error> {
+            self.integer(i64::try_from(value).map_err(|_| Error::Mismatch("an integer is too big"))?);
+            Ok(())
+        })+
+    };
+}
+
+impl<'m, 'o> Serializer for Encoder<'m, 'o> {
+    type Ok = ();
+    type Error = Error;
+    type SerializeSeq = Compound<'m, 'o>;
+    type SerializeTuple = Compound<'m, 'o>;
+    type SerializeTupleStruct = Impossible<(), Error>;
+    type SerializeTupleVariant = Impossible<(), Error>;
+    type SerializeMap = Compound<'m, 'o>;
+    type SerializeStruct = Compound<'m, 'o>;
+    type SerializeStructVariant = Impossible<(), Error>;
+
+    integers!(
+        serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_i64: i64,
+        serialize_u8: u8, serialize_u16: u16, serialize_u32: u32, serialize_u64: u64
+    );
+
+    fn serialize_bool(self, value: bool) -> Result<(), Error> {
+        self.integer(value.into());
+        Ok(())
+    }
+
+    fn serialize_f32(self, value: f32) -> Result<(), Error> {
+        self.scalar(FIXED32, value.to_le_bytes(), None);
+        Ok(())
+    }
+
+    fn serialize_f64(self, value: f64) -> Result<(), Error> {
+        self.scalar(FIXED64, value.to_le_bytes(), None);
+        Ok(())
+    }
+
+    fn serialize_char(self, value: char) -> Result<(), Error> {
+        self.blob(value.encode_utf8(&mut [0; 4]).as_bytes())
+    }
+
+    fn serialize_str(self, value: &str) -> Result<(), Error> {
+        self.blob(value.as_bytes())
+    }
+
+    fn serialize_bytes(self, value: &[u8]) -> Result<(), Error> {
+        self.blob(value)
+    }
+
+    fn serialize_none(self) -> Result<(), Error> {
+        self.serialize_unit()
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<(), Error> {
+        match self.target {
+            Target::Element(_) | Target::Packed(_) => Err(Error::NullElement),
+            Target::Text(_) => self.blob(&[]),
+            Target::Root(_) | Target::Field(_) | Target::Byte => Ok(()),
+        }
+    }
+
+    fn serialize_unit_struct(self, _: &'static str) -> Result<(), Error> {
+        self.serialize_unit()
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        name: &'static str,
+    ) -> Result<(), Error> {
+        self.serialize_str(name)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_seq(self, length: Option<usize>) -> Result<Compound<'m, 'o>, Error> {
+        let slot = self.slot()?;
+        let repeated = slot.repeated && matches!(self.target, Target::Field(_));
+        let (shape, start) = match slot.kind {
+            _ if !repeated => {
+                key(self.out, slot.tag, DELIMITED);
+                let length = length.ok_or(Error::Mismatch("the length of bytes is unknown"))?;
+                varint(self.out, length as u64);
+                (Shape::Elements(Target::Byte), None)
+            }
+            Kind::String | Kind::Bytes | Kind::Decimal { .. } | Kind::Entry | Kind::Message(_) => {
+                (Shape::Elements(Target::Element(slot)), None)
+            }
+            _ if length == Some(0) => (Shape::Elements(Target::Packed(slot)), None),
+            _ => {
+                key(self.out, slot.tag, DELIMITED);
+                (Shape::Elements(Target::Packed(slot)), Some(self.out.len()))
+            }
+        };
+        Ok(Compound { out: self.out, shape, start })
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<Compound<'m, 'o>, Error> {
+        self.compound()
+    }
+
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Compound<'m, 'o>, Error> {
+        self.compound()
+    }
+
+    fn serialize_tuple(self, length: usize) -> Result<Compound<'m, 'o>, Error> {
+        self.serialize_seq(Some(length))
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleStruct, Error> {
+        Err(Error::Mismatch("a tuple has no schema"))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeTupleVariant, Error> {
+        Err(Error::Mismatch("a tuple has no schema"))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _: &'static str,
+        _: u32,
+        _: &'static str,
+        _: usize,
+    ) -> Result<Self::SerializeStructVariant, Error> {
+        Err(Error::Mismatch("a struct variant has no schema"))
+    }
+}
+
+impl Compound<'_, '_> {
+    fn field<T: Serialize + ?Sized>(&mut self, name: Option<&str>, value: &T) -> Result<(), Error> {
+        let target = match &mut self.shape {
+            Shape::Message(fields) => fields
+                .find(|slot| name.is_none_or(|name| *slot.name == *name))
+                .map(Target::Field)
+                .ok_or(Error::Mismatch("a field is not in the schema"))?,
+            Shape::Entries(_) => Target::Text(2),
+            Shape::Elements(target) => *target,
+        };
+        value.serialize(Encoder { out: self.out, target })
+    }
+
+    fn open(&mut self, tag: u32) -> usize {
+        key(self.out, tag, DELIMITED);
+        self.out.len()
+    }
+
+    fn finish(self) {
+        if let Some(start) = self.start {
+            close(self.out, start);
+        }
+    }
+}
+
+impl SerializeSeq for Compound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.field(None, value)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        self.finish();
+        Ok(())
+    }
+}
+
+impl SerializeTuple for Compound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.field(None, value)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        SerializeSeq::end(self)
+    }
+}
+
+impl SerializeMap for Compound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, name: &T) -> Result<(), Error> {
+        let Shape::Entries(tag) = self.shape else { return Ok(()) };
+        self.start = Some(self.open(tag));
+        name.serialize(Encoder { out: self.out, target: Target::Text(1) })
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.field(None, value)?;
+        if let Some(start) = self.start.take_if(|_| matches!(self.shape, Shape::Entries(_))) {
+            close(self.out, start);
+        }
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), Error> {
+        self.finish();
+        Ok(())
+    }
+}
+
+impl SerializeStruct for Compound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        name: &'static str,
+        value: &T,
+    ) -> Result<(), Error> {
+        let Shape::Entries(tag) = self.shape else { return self.field(Some(name), value) };
+        let start = self.open(tag);
+        delimited(self.out, 1, name.as_bytes());
+        self.field(None, value)?;
+        close(self.out, start);
+        Ok(())
+    }
+
+    fn end(self) -> Result<(), Error> {
+        self.finish();
+        Ok(())
+    }
+}
