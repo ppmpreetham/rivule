@@ -8,23 +8,39 @@ rust-version = "1.96"
 license-file = "LICENSE"
 
 [workspace.dependencies]
+rivule-client = { path = "crates/client" }
+rivule-config = { path = "crates/config" }
 rivule-core = { path = "crates/core" }
+rivule-engine = { path = "crates/engine" }
+rivule-format = { path = "crates/format" }
 rivule-postgres = { path = "crates/postgres" }
+rivule-sink = { path = "crates/sink" }
+rivule-storage = { path = "crates/storage" }
+arrayvec = "0.7"
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "nkeys", "ring"] }
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+encoding_rs = "0.8"
+envy = "0.4"
 futures-util = { version = "0.3", default-features = false }
-hex = "0.4"
+hex = { version = "0.4", features = ["serde"] }
+java-properties = "2"
 num-bigint = "0.4"
 pg_walstream = "0.11"
+rdkafka = { version = "0.40", features = ["cmake-build"] }
+redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
 regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
-serde-java-properties = "0.2"
+serde_avro_fast = "2"
 serde_json = { version = "1", features = ["raw_value"] }
 smallvec = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
+uuid = { version = "1", features = ["v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -70,6 +86,8 @@ license-file.workspace = true
 ctrlc = { version = "3", features = ["termination"] }
 miette = { version = "7", features = ["fancy"] }
 pg_walstream.workspace = true
+rivule-config.workspace = true
+rivule-engine.workspace = true
 rivule-postgres.workspace = true
 tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
