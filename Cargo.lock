@@ -2002,6 +2002,7 @@ name = "rivule-engine"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "bumpalo",
  "chrono",
  "regex",
  "rivule-config",
@@ -2013,6 +2014,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -2076,12 +2078,16 @@ dependencies = [
 name = "rivule-storage"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
+ "base64 0.22.1",
+ "hex",
  "rdkafka",
  "redis",
  "rivule-client",
  "rivule-config",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tokio-postgres",

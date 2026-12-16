@@ -17,8 +17,9 @@ rivule-postgres = { path = "crates/postgres" }
 rivule-sink = { path = "crates/sink" }
 rivule-storage = { path = "crates/storage" }
 arrayvec = "0.7"
-async-nats = { version = "0.53", default-features = false, features = ["jetstream", "nkeys", "ring"] }
+async-nats = { version = "0.53", default-features = false, features = ["jetstream", "nkeys", "object-store", "ring"] }
 base64 = "0.22"
+bumpalo = { version = "3", features = ["collections"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8"
@@ -34,7 +35,8 @@ regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+sha2 = "0.11"
 smallvec = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }

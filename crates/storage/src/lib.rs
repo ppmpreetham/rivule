@@ -1,11 +1,13 @@
 mod file;
 mod jdbc;
 mod kafka;
+mod nats;
 mod redis;
 
 use file::File;
 use jdbc::Jdbc;
 use kafka::Kafka;
+use nats::Nats;
 use redis::Redis;
 use rivule_config::Properties;
 
@@ -28,6 +30,8 @@ pub enum Error {
     Kafka(#[from] rdkafka::error::KafkaError),
     #[error("the Redis offset store cannot be used")]
     Redis(#[from] ::redis::RedisError),
+    #[error("the NATS offset store cannot be used")]
+    Nats(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("the offset store {0} is not supported")]
     Unknown(Box<str>),
 }
@@ -37,6 +41,7 @@ pub enum OffsetStore {
     File(File),
     Jdbc(Jdbc),
     Kafka(Kafka),
+    Nats(Box<Nats>),
     Redis(Redis),
 }
 
@@ -54,6 +59,10 @@ impl OffsetStore {
             "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" => Self::Jdbc(
                 Jdbc::open(properties.section("debezium.source.offset.storage.jdbc.")?).await?,
             ),
+            "io.debezium.storage.nats.offset.NatsOffsetBackingStore" => {
+                let settings = properties.section("debezium.source.offset.storage.nats.")?;
+                Self::Nats(Box::new(Nats::open(settings).await?))
+            }
             "io.debezium.storage.redis.offset.RedisOffsetBackingStore" => {
                 Self::Redis(Redis::open(properties).await?)
             }
@@ -67,6 +76,7 @@ impl OffsetStore {
             Self::File(store) => store.load(key),
             Self::Jdbc(store) => store.load(key).await,
             Self::Kafka(store) => store.load(key),
+            Self::Nats(store) => store.load(key).await,
             Self::Redis(store) => store.load(key).await,
         }
     }
@@ -77,6 +87,7 @@ impl OffsetStore {
             Self::File(store) => store.save(key, value),
             Self::Jdbc(store) => store.save(key, value).await,
             Self::Kafka(store) => store.save(key, value).await,
+            Self::Nats(store) => store.save(key, value).await,
             Self::Redis(store) => store.save(key, value).await,
         }
     }
