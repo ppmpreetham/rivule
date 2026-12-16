@@ -2,9 +2,8 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 
 use rivule_core::{Field, Schema, Type};
 
-use super::Error;
+use super::{DECIMAL, Error};
 
-const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const ENTRY: &str = "ConnectDefault1Entry";
 const WRAPPERS: &str = include_str!("wrappers.proto");
 

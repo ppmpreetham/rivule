@@ -1,0 +1,225 @@
+use std::io::{Result, Write};
+
+use rivule_core::{Schema, Type};
+use serde::Serialize;
+use serde_json::Serializer;
+use serde_json::ser::{CharEscape, Formatter};
+use smallvec::SmallVec;
+
+use super::Error;
+
+const PLAIN_DOUBLES: std::ops::Range<f64> = 1e-3..1e7;
+
+#[derive(Default)]
+struct JavaText {
+    name: SmallVec<[u8; 64]>,
+    naming: bool,
+    begun: u128,
+}
+
+pub fn check(schema: &Schema<'_>) -> std::result::Result<(), Error> {
+    if matches!(schema.r#type, Type::Bytes | Type::Map) {
+        return Err(Error::TextType);
+    }
+    let fields = schema.fields.iter().flatten().map(|field| field.schema.as_ref());
+    schema.items.as_deref().into_iter().chain(fields).try_for_each(check)
+}
+
+pub fn encode(value: &impl Serialize, out: &mut Vec<u8>) -> std::result::Result<(), Error> {
+    Ok(value.serialize(&mut Serializer::with_formatter(out, JavaText::default()))?)
+}
+
+impl JavaText {
+    fn start<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        if self.name.is_empty() {
+            return Ok(());
+        }
+        if self.begun & 1 == 1 {
+            writer.write_all(b",")?;
+        }
+        self.begun |= 1;
+        writer.write_all(&self.name)?;
+        self.name.clear();
+        writer.write_all(b"=")
+    }
+
+    fn real<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        plain: bool,
+        value: impl std::fmt::Debug + std::fmt::UpperExp,
+    ) -> Result<()> {
+        self.start(writer)?;
+        if plain {
+            return write!(writer, "{value:?}");
+        }
+        let mut buffer = [0; 32];
+        let mut rest = &mut buffer[..];
+        write!(rest, "{value:E}")?;
+        let used = 32 - rest.len();
+        let at = buffer.iter().position(|byte| *byte == b'E').unwrap_or(used);
+        let (digits, power) = buffer[..used].split_at(at);
+        writer.write_all(digits)?;
+        if !digits.contains(&b'.') {
+            writer.write_all(b".0")?;
+        }
+        writer.write_all(power)
+    }
+}
+
+macro_rules! integers {
+    ($($method:ident: $type:ty),+) => {
+        $(fn $method<W: Write + ?Sized>(&mut self, writer: &mut W, value: $type) -> Result<()> {
+            self.start(writer)?;
+            write!(writer, "{value}")
+        })+
+    };
+}
+
+impl Formatter for JavaText {
+    integers!(
+        write_bool: bool, write_i8: i8, write_i16: i16, write_i32: i32, write_i64: i64,
+        write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64
+    );
+
+    fn write_null<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        if self.name.is_empty() {
+            return writer.write_all(b"null");
+        }
+        self.name.clear();
+        Ok(())
+    }
+
+    fn write_f32<W: Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> Result<()> {
+        let plain = value == 0.0 || PLAIN_DOUBLES.contains(&value.abs().into());
+        self.real(writer, plain, value)
+    }
+
+    fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> Result<()> {
+        let plain = value == 0.0 || PLAIN_DOUBLES.contains(&value.abs());
+        self.real(writer, plain, value)
+    }
+
+    fn begin_string<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        if self.naming { Ok(()) } else { self.start(writer) }
+    }
+
+    fn end_string<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        Ok(())
+    }
+
+    fn write_string_fragment<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        text: &str,
+    ) -> Result<()> {
+        if self.naming {
+            self.name.extend_from_slice(text.as_bytes());
+            return Ok(());
+        }
+        writer.write_all(text.as_bytes())
+    }
+
+    fn write_char_escape<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        escape: CharEscape,
+    ) -> Result<()> {
+        let byte = match escape {
+            CharEscape::Quote => b'"',
+            CharEscape::ReverseSolidus => b'\\',
+            CharEscape::Solidus => b'/',
+            CharEscape::Backspace => 8,
+            CharEscape::FormFeed => 12,
+            CharEscape::LineFeed => b'\n',
+            CharEscape::CarriageReturn => b'\r',
+            CharEscape::Tab => b'\t',
+            CharEscape::AsciiControl(byte) => byte,
+        };
+        if self.naming {
+            self.name.push(byte);
+            return Ok(());
+        }
+        writer.write_all(&[byte])
+    }
+
+    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.start(writer)?;
+        writer.write_all(b"[")
+    }
+
+    fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> Result<()> {
+        if first { Ok(()) } else { writer.write_all(b", ") }
+    }
+
+    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.start(writer)?;
+        self.begun <<= 1;
+        writer.write_all(b"Struct{")
+    }
+
+    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.begun >>= 1;
+        writer.write_all(b"}")
+    }
+
+    fn begin_object_key<W: Write + ?Sized>(&mut self, _: &mut W, _: bool) -> Result<()> {
+        self.naming = true;
+        Ok(())
+    }
+
+    fn end_object_key<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        self.naming = false;
+        Ok(())
+    }
+
+    fn begin_object_value<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use allocation_counter::measure;
+    use serde::Serialize;
+
+    use super::encode;
+
+    #[derive(Serialize)]
+    struct Event<'a> {
+        none: Option<i32>,
+        id: i64,
+        text: &'a str,
+        list: [Option<f64>; 4],
+        inner: Inner,
+        last: f32,
+    }
+
+    #[derive(Serialize)]
+    struct Inner {
+        none: Option<bool>,
+        ok: bool,
+    }
+
+    #[test]
+    fn structs_print_like_java_without_heap() -> Result<(), Box<dyn StdError>> {
+        let event = Event {
+            none: None,
+            id: 7,
+            text: "a\"\n\u{1}b",
+            list: [Some(1.0), None, Some(1e19), Some(1.5e-5)],
+            inner: Inner { none: None, ok: true },
+            last: 0.1,
+        };
+        let expected = "Struct{id=7,text=a\"\n\u{1}b,list=[1.0, null, 1.0E19, 1.5E-5],\
+            inner=Struct{ok=true},last=0.1}";
+        let mut out = Vec::with_capacity(256);
+        let mut result = Ok(());
+        let heap = measure(|| result = encode(&event, &mut out));
+        result?;
+        assert_eq!((str::from_utf8(&out)?, heap.count_total), (expected, 0));
+        Ok(())
+    }
+}

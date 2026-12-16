@@ -16,6 +16,13 @@ use nats::Nats;
 use redis::Redis;
 use stdout::Stdout;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Body {
+    Json,
+    Text,
+    Bytes,
+}
+
 pub enum Sink {
     Stdout(Stdout),
     Http(Http),
@@ -25,10 +32,10 @@ pub enum Sink {
 }
 
 impl Sink {
-    pub async fn connect(properties: &Properties, text: bool) -> Result<Self, Error> {
+    pub async fn connect(properties: &Properties, key: Body, value: Body) -> Result<Self, Error> {
         Ok(match properties.get("debezium.sink.type").unwrap_or("stdout") {
-            "stdout" => Self::Stdout(Stdout::new(text)),
-            "http" => Self::Http(Http::new(properties.section("debezium.sink.http.")?, text)?),
+            "stdout" => Self::Stdout(Stdout::new(key, value)),
+            "http" => Self::Http(Http::new(properties.section("debezium.sink.http.")?, value)?),
             "kafka" => Self::Kafka(Kafka::new(properties)?),
             "nats-jetstream" => {
                 let settings = properties.section("debezium.sink.nats-jetstream.")?;

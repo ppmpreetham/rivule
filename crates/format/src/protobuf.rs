@@ -36,6 +36,10 @@ pub fn encode(root: &Root, value: &impl Serialize, out: &mut Vec<u8>) -> Result<
     value.serialize(Encoder { out, target })
 }
 
+pub fn raw(value: &impl Serialize, out: &mut Vec<u8>) -> Result<(), Error> {
+    value.serialize(Encoder { out, target: Target::Raw })
+}
+
 #[derive(Clone, Copy)]
 enum Target<'m> {
     Root(&'m Message),
@@ -44,6 +48,7 @@ enum Target<'m> {
     Packed(&'m Slot),
     Text(u32),
     Byte,
+    Raw,
 }
 
 struct Encoder<'m, 'o> {
@@ -94,7 +99,7 @@ impl<'m, 'o> Encoder<'m, 'o> {
         match self.target {
             Target::Field(_) if empty => return,
             Target::Field(slot) | Target::Element(slot) => key(self.out, slot.tag, wire),
-            Target::Packed(_) | Target::Root(_) | Target::Text(_) | Target::Byte => {}
+            Target::Packed(_) | Target::Root(_) | Target::Text(_) | Target::Byte | Target::Raw => {}
         }
         match varied {
             Some(value) => varint(self.out, value),
@@ -112,13 +117,17 @@ impl<'m, 'o> Encoder<'m, 'o> {
     const fn slot(&self) -> Result<&'m Slot, Error> {
         match self.target {
             Target::Field(slot) | Target::Element(slot) | Target::Packed(slot) => Ok(slot),
-            Target::Root(_) | Target::Text(_) | Target::Byte => {
+            Target::Root(_) | Target::Text(_) | Target::Byte | Target::Raw => {
                 Err(Error::Mismatch("a record is expected"))
             }
         }
     }
 
     fn blob(self, bytes: &[u8]) -> Result<(), Error> {
+        if matches!(self.target, Target::Raw) {
+            self.out.extend_from_slice(bytes);
+            return Ok(());
+        }
         if let Target::Text(tag) = self.target {
             delimited(self.out, tag, bytes);
             return Ok(());
@@ -223,7 +232,7 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
         match self.target {
             Target::Element(_) | Target::Packed(_) => Err(Error::NullElement),
             Target::Text(_) => self.blob(&[]),
-            Target::Root(_) | Target::Field(_) | Target::Byte => Ok(()),
+            Target::Root(_) | Target::Field(_) | Target::Byte | Target::Raw => Ok(()),
         }
     }
 
@@ -259,6 +268,10 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
     }
 
     fn serialize_seq(self, length: Option<usize>) -> Result<Compound<'m, 'o>, Error> {
+        if matches!(self.target, Target::Raw) {
+            let shape = Shape::Elements(Target::Byte);
+            return Ok(Compound { out: self.out, shape, start: None });
+        }
         let slot = self.slot()?;
         let repeated = slot.repeated && matches!(self.target, Target::Field(_));
         let (shape, start) = match slot.kind {

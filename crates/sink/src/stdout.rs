@@ -3,6 +3,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncWriteExt, Stdout as Out, stdout};
 
+use super::Body;
 use super::batch::{Batch, Message};
 use super::error::Error;
 
@@ -10,27 +11,29 @@ use super::error::Error;
 pub struct Stdout {
     out: Out,
     lines: Vec<u8>,
-    text: bool,
+    key: Body,
+    value: Body,
 }
 
 struct Line<'b> {
     message: Message<'b>,
-    text: bool,
+    key: Body,
+    value: Body,
 }
 
-struct Body<'b> {
-    bytes: &'b [u8],
-    text: bool,
-}
+struct Part<'b>(Body, &'b [u8]);
 
-impl Serialize for Body<'_> {
+impl Serialize for Part<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.text {
-            let json = str::from_utf8(self.bytes).map_err(S::Error::custom)?;
-            serde_json::from_str::<&RawValue>(json).map_err(S::Error::custom)?.serialize(serializer)
-        } else {
-            hex::serialize(self.bytes, serializer)
+        let Self(body, bytes) = *self;
+        if body == Body::Bytes {
+            return hex::serialize(bytes, serializer);
         }
+        let text = str::from_utf8(bytes).map_err(S::Error::custom)?;
+        if body == Body::Text {
+            return serializer.serialize_str(text);
+        }
+        serde_json::from_str::<&RawValue>(text).map_err(S::Error::custom)?.serialize(serializer)
     }
 }
 
@@ -39,32 +42,32 @@ struct Headers<'b>(Message<'b>);
 impl Serialize for Headers<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer
-            .collect_map(self.0.headers().map(|(name, bytes)| (name, Body { bytes, text: true })))
+            .collect_map(self.0.headers().map(|(name, bytes)| (name, Part(Body::Json, bytes))))
     }
 }
 
 impl Serialize for Line<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self { message, text } = *self;
-        let body = |bytes| Body { bytes, text };
+        let Self { message, key, value } = *self;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("topic", message.topic)?;
-        map.serialize_entry("key", &message.key.map(body))?;
-        map.serialize_entry("value", &message.value.map(body))?;
+        map.serialize_entry("key", &message.key.map(|bytes| Part(key, bytes)))?;
+        map.serialize_entry("value", &message.value.map(|bytes| Part(value, bytes)))?;
         map.serialize_entry("headers", &Headers(message))?;
         map.end()
     }
 }
 
 impl Stdout {
-    pub fn new(text: bool) -> Self {
-        Self { out: stdout(), lines: Vec::new(), text }
+    pub fn new(key: Body, value: Body) -> Self {
+        Self { out: stdout(), lines: Vec::new(), key, value }
     }
 
     pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
         self.lines.clear();
+        let Self { key, value, .. } = *self;
         for message in batch.messages() {
-            serde_json::to_writer(&mut self.lines, &Line { message, text: self.text })?;
+            serde_json::to_writer(&mut self.lines, &Line { message, key, value })?;
             self.lines.push(b'\n');
         }
         self.out.write_all(&self.lines).await?;

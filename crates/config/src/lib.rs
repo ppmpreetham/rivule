@@ -1,6 +1,8 @@
 use encoding_rs::UTF_8;
 use java_properties::PropertiesIter;
-use serde::de::DeserializeOwned;
+use serde::de::value::StringDeserializer;
+use serde::de::{DeserializeOwned, IntoDeserializer};
+use serde::{Deserialize, Deserializer};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -43,34 +45,55 @@ impl Properties {
     ) -> Result<T, Error> {
         let pairs = self
             .pairs(prefix)
-            .filter(|(key, _)| !excluded.iter().any(|excluded| key.starts_with(excluded)))
+            .filter(|(key, _)| !excluded.iter().any(|name| is_under(key, name)))
             .map(|(key, value)| (key.to_owned(), value.trim().to_owned()));
         envy::from_iter(pairs).map_err(|error| Error::Section(prefix.into(), error))
     }
+}
+
+fn is_under(key: &str, name: &str) -> bool {
+    key.strip_prefix(name)
+        .is_some_and(|rest| rest.is_empty() || name.ends_with('.') || rest.starts_with('.'))
+}
+
+pub fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let text = String::deserialize(deserializer)?.to_ascii_lowercase();
+    text.parse().map_err(serde::de::Error::custom)
+}
+
+pub fn any_case<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let text = String::deserialize(deserializer)?.to_ascii_lowercase();
+    let text: StringDeserializer<D::Error> = text.into_deserializer();
+    T::deserialize(text)
 }
 
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
-    use super::Properties;
+    use super::{Properties, flag};
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Section {
         #[serde(rename = "port")]
         port: u16,
-        #[serde(rename = "a.b", default)]
+        #[serde(rename = "a.b", default, deserialize_with = "flag")]
         flag: bool,
     }
 
-    const TEXT: &str = "x.port=5\nx.a.b=true\nx.more.c=1\n";
+    const TEXT: &str = "x.port=5\nx.a.b=TRUE\nx.more.c=1\n";
 
     #[test]
     fn a_section_reads_its_own_keys() {
         let properties = Properties::parse(TEXT).expect("properties");
         let section = properties.section_without::<Section>("x.", &["more."]).expect("section");
         assert_eq!(section, Section { port: 5, flag: true });
+        assert!(properties.section_without::<Section>("x.", &["mor"]).is_err());
     }
 
     #[test]

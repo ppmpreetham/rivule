@@ -8,10 +8,12 @@ license-file.workspace = true
 [dependencies]
 base64.workspace = true
 reqwest.workspace = true
+rivule-config.workspace = true
 rivule-core.workspace = true
 serde.workspace = true
 serde_avro_fast.workspace = true
 serde_json.workspace = true
+smallvec.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

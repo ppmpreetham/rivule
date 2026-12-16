@@ -11,6 +11,7 @@ use reqwest::{Client, RequestBuilder};
 use serde::Deserialize;
 use tokio::time::sleep;
 
+use super::Body;
 use super::batch::{Batch, Message};
 use super::error::Error;
 
@@ -73,15 +74,15 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(settings: Settings, text: bool) -> Result<Self, Error> {
-        if settings.batch && !text {
+    pub fn new(settings: Settings, body: Body) -> Result<Self, Error> {
+        if settings.batch && body != Body::Json {
             return Err(Error::BinaryArray);
         }
         let client = Client::builder()
             .timeout(Duration::from_millis(settings.timeout))
             .redirect(Policy::none())
             .build()?;
-        let content_type = if text { "application/json" } else { "avro/bytes" };
+        let content_type = if body == Body::Bytes { "avro/bytes" } else { "application/json" };
         Ok(Self { client, settings, content_type, body: Vec::new() })
     }
 
@@ -160,7 +161,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Batch, Http};
+    use super::{Batch, Body, Http};
 
     async fn serve(listener: TcpListener, statuses: &[&str]) -> std::io::Result<Vec<String>> {
         let mut requests = Vec::new();
@@ -200,7 +201,7 @@ mod tests {
 
     fn sink(address: &str, options: &str) -> Result<Http, Box<dyn StdError>> {
         let text = format!("url=http://{address}/\nretry.interval.ms=1\n{options}");
-        Ok(Http::new(Properties::parse(&text)?.section("")?, true)?)
+        Ok(Http::new(Properties::parse(&text)?.section("")?, Body::Json)?)
     }
 
     #[tokio::test]

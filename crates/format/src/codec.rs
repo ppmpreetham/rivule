@@ -1,14 +1,16 @@
 use std::io::Write;
 
-use rivule_core::{Form, Schema};
+use rivule_config::flag;
+use rivule_core::{Form, Schema, Type};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
 
-use super::Error;
 use super::avro::Names;
 use super::proto::Root;
 use super::protobuf;
 use super::registry::{Registry, Role};
+use super::text;
+use super::{DECIMAL, Error};
 
 const DECIMAL_TAG: &str = r#""logicalType":"decimal","#;
 const MAGIC: u8 = 0;
@@ -17,7 +19,10 @@ const MAGIC: u8 = 0;
 #[serde(rename_all = "lowercase")]
 pub enum Encoding {
     #[default]
+    #[serde(alias = "jsonbytearray")]
     Json,
+    SimpleString,
+    Binary,
     Avro,
     Protobuf,
 }
@@ -27,15 +32,30 @@ pub enum Encoding {
 pub struct Settings {
     #[serde(default, rename = "")]
     encoding: Encoding,
-    #[serde(rename = ".schemas.enable")]
-    schemas: Option<bool>,
+    #[serde(rename = ".schemas.enable", default = "enabled", deserialize_with = "flag")]
+    schemas: bool,
     #[serde(rename = ".schema.registry.url")]
     registry: Option<String>,
+    #[serde(rename = ".delegate.converter.type")]
+    delegate: Option<String>,
+    #[serde(
+        rename = ".delegate.converter.type.schemas.enable",
+        default = "enabled",
+        deserialize_with = "flag"
+    )]
+    delegate_schemas: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plain {
+    Json { schemas: bool },
+    Text,
 }
 
 #[derive(Debug)]
 pub enum Format {
-    Json { schemas: bool },
+    Plain(Plain),
+    Binary(Option<Plain>),
     Avro(Registry),
     Protobuf(Registry),
 }
@@ -44,8 +64,27 @@ pub enum Format {
 pub enum Codec {
     Json,
     JsonSchema(Box<str>),
+    Text,
+    Raw,
     Avro { id: u32, schema: Box<serde_avro_fast::Schema> },
     Protobuf { id: u32, root: Root },
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+impl Settings {
+    fn delegate(&self) -> Result<Option<Plain>, Error> {
+        Ok(match self.delegate.as_deref() {
+            None => None,
+            Some("org.apache.kafka.connect.json.JsonConverter") => {
+                Some(Plain::Json { schemas: self.delegate_schemas })
+            }
+            Some("org.apache.kafka.connect.storage.StringConverter") => Some(Plain::Text),
+            Some(other) => return Err(Error::Delegate(other.into())),
+        })
+    }
 }
 
 impl TryFrom<Settings> for Format {
@@ -57,22 +96,40 @@ impl TryFrom<Settings> for Format {
             Ok::<_, Error>(Registry::new(url))
         };
         Ok(match settings.encoding {
-            Encoding::Json => Self::Json { schemas: settings.schemas.unwrap_or(true) },
+            Encoding::Json => Self::Plain(Plain::Json { schemas: settings.schemas }),
+            Encoding::SimpleString => Self::Plain(Plain::Text),
+            Encoding::Binary => Self::Binary(settings.delegate()?),
             Encoding::Avro => Self::Avro(registry("avro")?),
             Encoding::Protobuf => Self::Protobuf(registry("protobuf")?),
         })
     }
 }
 
+impl Plain {
+    fn codec(self, schema: &Schema<'_>) -> Result<Codec, Error> {
+        Ok(match self {
+            Self::Text => {
+                text::check(schema)?;
+                Codec::Text
+            }
+            Self::Json { schemas: false } => Codec::Json,
+            Self::Json { schemas: true } => {
+                let schema = serde_json::to_string(schema)?;
+                Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into())
+            }
+        })
+    }
+}
+
 impl Format {
     #[must_use]
-    pub const fn is_text(&self) -> bool {
-        matches!(self, Self::Json { .. })
+    pub const fn depends_on_schema(&self) -> bool {
+        !matches!(self, Self::Plain(Plain::Json { schemas: false }))
     }
 
     #[must_use]
-    pub const fn has_schemas(&self) -> bool {
-        !matches!(self, Self::Json { schemas: false })
+    pub const fn writes_null(&self) -> bool {
+        matches!(self, Self::Plain(Plain::Json { .. }) | Self::Binary(Some(Plain::Json { .. })))
     }
 
     pub async fn codec(
@@ -82,11 +139,13 @@ impl Format {
         schema: &Schema<'_>,
     ) -> Result<Codec, Error> {
         match self {
-            Self::Json { schemas: false } => Ok(Codec::Json),
-            Self::Json { schemas: true } => {
-                let schema = serde_json::to_string(schema)?;
-                Ok(Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into()))
+            Self::Plain(plain) => plain.codec(schema),
+            Self::Binary(_)
+                if schema.r#type == Type::Bytes && schema.name.as_deref() != Some(DECIMAL) =>
+            {
+                Ok(Codec::Raw)
             }
+            Self::Binary(delegate) => delegate.ok_or(Error::NoDelegate)?.codec(schema),
             Self::Avro(registry) => {
                 let text = Names::default().convert(schema).to_string();
                 let id = registry.register(topic, role, "AVRO", &text).await?;
@@ -105,7 +164,7 @@ impl Format {
 
 impl Codec {
     #[must_use]
-    pub const fn is_text(&self) -> bool {
+    pub const fn writes_null(&self) -> bool {
         matches!(self, Self::Json | Self::JsonSchema(_))
     }
 
@@ -114,7 +173,10 @@ impl Codec {
         view: impl FnOnce(Form) -> T,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
-        let value = &view(if self.is_text() { Form::Text } else { Form::Binary });
+        let value = &view(match self {
+            Self::Json | Self::JsonSchema(_) | Self::Text => Form::Text,
+            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } => Form::Binary,
+        });
         match self {
             Self::Json => serde_json::to_writer(out, value)?,
             Self::JsonSchema(prefix) => {
@@ -122,6 +184,8 @@ impl Codec {
                 serde_json::to_writer(&mut *out, value)?;
                 out.push(b'}');
             }
+            Self::Text => text::encode(value, out)?,
+            Self::Raw => protobuf::raw(value, out)?,
             Self::Avro { id, schema } => {
                 frame(out, *id);
                 let mut config = SerializerConfig::new(schema);

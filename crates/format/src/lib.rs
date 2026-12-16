@@ -3,9 +3,12 @@ mod codec;
 mod proto;
 mod protobuf;
 mod registry;
+mod text;
 
-pub use codec::{Codec, Format, Settings};
+pub use codec::{Codec, Format, Plain, Settings};
 pub use registry::Role;
+
+const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -19,6 +22,12 @@ pub enum Error {
     Protobuf(#[from] protobuf::Error),
     #[error("Protobuf has no type for {0}")]
     ProtobufSchema(&'static str),
+    #[error("simplestring cannot hold bytes, decimals or maps, use other handling modes")]
+    TextType,
+    #[error("the delegate converter {0} is not supported")]
+    Delegate(Box<str>),
+    #[error("the binary format needs a delegate.converter.type for values that are not bytes")]
+    NoDelegate,
     #[error("the schema registry request failed")]
     Registry(#[from] reqwest::Error),
     #[error("{0} needs the property schema.registry.url")]

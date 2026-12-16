@@ -5,7 +5,8 @@ use base64::engine::general_purpose::STANDARD;
 use rivule_core::{Field, Schema, Type};
 use serde_json::{Map, Value, json};
 
-const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
+use super::DECIMAL;
+
 const DEFAULT_PRECISION: &str = "64";
 const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
 
