@@ -1,0 +1,83 @@
+mod file;
+mod jdbc;
+mod kafka;
+mod redis;
+
+use file::File;
+use jdbc::Jdbc;
+use kafka::Kafka;
+use redis::Redis;
+use rivule_config::Properties;
+
+const FILE: &str = "org.apache.kafka.connect.storage.FileOffsetBackingStore";
+const PREFIX: &str = "debezium.source.offset.storage.";
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("cannot read or write the offset file")]
+    Io(#[from] std::io::Error),
+    #[error("the saved offset is not valid JSON")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Config(#[from] rivule_config::Error),
+    #[error("the offset table cannot be used")]
+    Jdbc(#[from] tokio_postgres::Error),
+    #[error("only jdbc:postgresql URLs are supported, not {0}")]
+    Url(Box<str>),
+    #[error("the offset topic cannot be used")]
+    Kafka(#[from] rdkafka::error::KafkaError),
+    #[error("the Redis offset store cannot be used")]
+    Redis(#[from] ::redis::RedisError),
+    #[error("the offset store {0} is not supported")]
+    Unknown(Box<str>),
+}
+
+pub enum OffsetStore {
+    Memory,
+    File(File),
+    Jdbc(Jdbc),
+    Kafka(Kafka),
+    Redis(Redis),
+}
+
+impl OffsetStore {
+    pub async fn open(properties: &Properties) -> Result<Self, Error> {
+        Ok(match properties.get("debezium.source.offset.storage").unwrap_or(FILE) {
+            FILE => Self::File(File::new(properties.section(PREFIX)?)),
+            "org.apache.kafka.connect.storage.MemoryOffsetBackingStore" => Self::Memory,
+            "org.apache.kafka.connect.storage.KafkaOffsetBackingStore" => {
+                let servers = properties.get("debezium.source.bootstrap.servers");
+                Self::Kafka(
+                    Kafka::open(servers.unwrap_or_default(), properties.section(PREFIX)?).await?,
+                )
+            }
+            "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" => Self::Jdbc(
+                Jdbc::open(properties.section("debezium.source.offset.storage.jdbc.")?).await?,
+            ),
+            "io.debezium.storage.redis.offset.RedisOffsetBackingStore" => {
+                Self::Redis(Redis::open(properties).await?)
+            }
+            other => return Err(Error::Unknown(other.into())),
+        })
+    }
+
+    pub async fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Memory => Ok(None),
+            Self::File(store) => store.load(key),
+            Self::Jdbc(store) => store.load(key).await,
+            Self::Kafka(store) => store.load(key),
+            Self::Redis(store) => store.load(key).await,
+        }
+    }
+
+    pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
+        match self {
+            Self::Memory => Ok(()),
+            Self::File(store) => store.save(key, value),
+            Self::Jdbc(store) => store.save(key, value).await,
+            Self::Kafka(store) => store.save(key, value).await,
+            Self::Redis(store) => store.save(key, value).await,
+        }
+    }
+}
