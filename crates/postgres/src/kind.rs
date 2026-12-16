@@ -1,4 +1,7 @@
+use rivule_core::{Circle, Geometry, Line, Point, Schema, Type as Connect};
 use tokio_postgres::types::Type;
+
+use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
 
 const ENUM: i8 = b'e'.cast_signed();
 const DEFAULT_PRECISION: usize = 6;
@@ -6,16 +9,16 @@ const DEFAULT_PRECISION: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Bool,
-    Int,
+    Int(Width),
     Real,
     Double,
-    Numeric { scale: Option<usize> },
+    Numeric { precision: usize, scale: Option<usize> },
     Money,
-    Text,
+    Text(Text),
     Unstreamed,
     Bytes,
     Bit,
-    Bits,
+    Bits { length: i32 },
     Date,
     Time { millis: bool },
     TimeTz,
@@ -32,28 +35,55 @@ pub enum Kind {
     Hstore,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Width {
+    Short,
+    Int,
+    Long,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    Plain,
+    Enum,
+    Json,
+    Ltree,
+    TsVector,
+    Uuid,
+    Xml,
+}
+
 impl Kind {
     pub fn resolve(oid: u32, name: &str, class: i8, modifier: i32) -> Option<Self> {
         let precision = usize::try_from(modifier).unwrap_or(DEFAULT_PRECISION);
         let Some(builtin) = Type::from_oid(oid) else {
             return match name {
                 "hstore" => Some(Self::Hstore),
-                "citext" | "ltree" | "isbn" => Some(Self::Text),
-                _ => (class == ENUM).then_some(Self::Text),
+                "ltree" => Some(Self::Text(Text::Ltree)),
+                "citext" | "isbn" => Some(Self::Text(Text::Plain)),
+                _ => (class == ENUM).then_some(Self::Text(Text::Enum)),
             };
         };
         Some(match builtin {
             Type::BOOL => Self::Bool,
-            Type::INT2 | Type::INT4 | Type::INT8 | Type::OID => Self::Int,
+            Type::INT2 => Self::Int(Width::Short),
+            Type::INT4 => Self::Int(Width::Int),
+            Type::INT8 | Type::OID => Self::Int(Width::Long),
             Type::FLOAT4 => Self::Real,
             Type::FLOAT8 => Self::Double,
-            Type::NUMERIC => Self::Numeric {
-                scale: usize::try_from(modifier).ok().map(|modifier| (modifier - 4) & 0xffff),
-            },
+            Type::NUMERIC => {
+                let modifier = usize::try_from(modifier).ok().map(|modifier| modifier - 4);
+                Self::Numeric {
+                    precision: modifier.map_or(0, |modifier| modifier >> 16),
+                    scale: modifier.map(|modifier| modifier & 0xffff),
+                }
+            }
             Type::MONEY => Self::Money,
             Type::BYTEA => Self::Bytes,
             Type::BIT if modifier == 1 => Self::Bit,
-            Type::BIT | Type::VARBIT => Self::Bits,
+            Type::BIT | Type::VARBIT => {
+                Self::Bits { length: if modifier == -1 { i32::MAX } else { modifier } }
+            }
             Type::DATE => Self::Date,
             Type::TIME => Self::Time { millis: precision <= 3 },
             Type::TIMETZ => Self::TimeTz,
@@ -74,10 +104,6 @@ impl Kind {
             | Type::TEXT
             | Type::VARCHAR
             | Type::BPCHAR
-            | Type::JSON
-            | Type::JSONB
-            | Type::XML
-            | Type::UUID
             | Type::INET
             | Type::CIDR
             | Type::MACADDR
@@ -87,8 +113,11 @@ impl Kind {
             | Type::NUM_RANGE
             | Type::TS_RANGE
             | Type::TSTZ_RANGE
-            | Type::DATE_RANGE
-            | Type::TS_VECTOR => Self::Text,
+            | Type::DATE_RANGE => Self::Text(Text::Plain),
+            Type::JSON | Type::JSONB => Self::Text(Text::Json),
+            Type::XML => Self::Text(Text::Xml),
+            Type::UUID => Self::Text(Text::Uuid),
+            Type::TS_VECTOR => Self::Text(Text::TsVector),
             _ => return None,
         })
     }
@@ -112,14 +141,14 @@ impl Kind {
     pub const fn zero(self) -> (Self, &'static str) {
         let text = match self {
             Self::Bool => "f",
-            Self::Int
+            Self::Int(_)
             | Self::Real
             | Self::Double
             | Self::Numeric { .. }
             | Self::Money
             | Self::Bit
-            | Self::Bits => "0",
-            Self::Text | Self::Unstreamed | Self::Hstore | Self::Interval => "",
+            | Self::Bits { .. } => "0",
+            Self::Text(_) | Self::Unstreamed | Self::Hstore | Self::Interval => "",
             Self::Bytes => "\\x",
             Self::Date | Self::Timestamp { .. } => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
@@ -133,4 +162,81 @@ impl Kind {
         };
         (self, text)
     }
+
+    pub fn schema(self, allowed: Option<&str>, config: &Config) -> Schema<'static> {
+        let time = |r#type, name: &'static str| Schema::logical(r#type, name);
+        match self {
+            Self::Bool | Self::Bit => Connect::Boolean.into(),
+            Self::Int(Width::Short) => Connect::Int16.into(),
+            Self::Int(Width::Int) => Connect::Int32.into(),
+            Self::Int(Width::Long) => Connect::Int64.into(),
+            Self::Real => Connect::Float.into(),
+            Self::Double => Connect::Double.into(),
+            Self::Numeric { precision, scale } => match (config.decimal, scale) {
+                (DecimalMode::Double, _) => Connect::Double.into(),
+                (DecimalMode::String, _) => Connect::String.into(),
+                (DecimalMode::Precise, Some(scale)) => {
+                    decimal(scale).parameter("connect.decimal.precision", precision.to_string())
+                }
+                (DecimalMode::Precise, None) => {
+                    Schema::logical(Connect::Struct, "io.debezium.data.VariableScaleDecimal")
+                        .doc("Variable scaled decimal")
+                        .field("scale", Schema::from(Connect::Int32))
+                        .field("value", Schema::from(Connect::Bytes))
+                }
+            },
+            Self::Money => match config.decimal {
+                DecimalMode::Double => Connect::Double.into(),
+                DecimalMode::String => Connect::String.into(),
+                DecimalMode::Precise => decimal(config.money_fraction_digits),
+            },
+            Self::Text(text) => text.schema(allowed),
+            Self::Bytes if config.binary == BinaryMode::Bytes => Connect::Bytes.into(),
+            Self::Bytes | Self::Unstreamed => Connect::String.into(),
+            Self::Bits { length } => Schema::logical(Connect::Bytes, "io.debezium.data.Bits")
+                .parameter("length", length.to_string()),
+            Self::Date => time(Connect::Int32, "io.debezium.time.Date"),
+            Self::Time { millis: true } => time(Connect::Int32, "io.debezium.time.Time"),
+            Self::Time { millis: false } => time(Connect::Int64, "io.debezium.time.MicroTime"),
+            Self::TimeTz => time(Connect::String, "io.debezium.time.ZonedTime"),
+            Self::Timestamp { millis: true } => time(Connect::Int64, "io.debezium.time.Timestamp"),
+            Self::Timestamp { millis: false } => {
+                time(Connect::Int64, "io.debezium.time.MicroTimestamp")
+            }
+            Self::TimestampTz { .. } => time(Connect::String, "io.debezium.time.ZonedTimestamp"),
+            Self::Interval => match config.interval {
+                IntervalMode::Numeric => time(Connect::Int64, "io.debezium.time.MicroDuration"),
+                IntervalMode::String => time(Connect::String, "io.debezium.time.Interval"),
+            },
+            Self::Point => Point::schema(),
+            Self::Circle => Circle::schema(),
+            Self::Line => Line::schema(),
+            Self::Box | Self::Segment | Self::Path | Self::Polygon => Geometry::schema(),
+            Self::Hstore => match config.hstore {
+                HstoreMode::Json => Text::Json.schema(None),
+                HstoreMode::Map => Schema::string_map(),
+            },
+        }
+    }
+}
+
+impl Text {
+    fn schema(self, allowed: Option<&str>) -> Schema<'static> {
+        let logical = |name: &'static str| Schema::logical(Connect::String, name);
+        match self {
+            Self::Plain => Connect::String.into(),
+            Self::Enum => logical("io.debezium.data.Enum")
+                .parameter("allowed", allowed.unwrap_or_default().to_owned()),
+            Self::Json => logical("io.debezium.data.Json"),
+            Self::Ltree => logical("io.debezium.data.Ltree"),
+            Self::TsVector => logical("io.debezium.data.Tsvector"),
+            Self::Uuid => logical("io.debezium.data.Uuid"),
+            Self::Xml => logical("io.debezium.data.Xml"),
+        }
+    }
+}
+
+fn decimal(scale: usize) -> Schema<'static> {
+    Schema::logical(Connect::Bytes, "org.apache.kafka.connect.data.Decimal")
+        .parameter("scale", scale.to_string())
 }

@@ -6,13 +6,15 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+bytes.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
 pg_walstream.workspace = true
 regex.workspace = true
 rivule-core.workspace = true
+rivule-engine.workspace = true
 serde.workspace = true
-serde-java-properties.workspace = true
+rivule-config.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
@@ -23,5 +25,3 @@ tracing.workspace = true
 [lints]
 workspace = true
 
-[dev-dependencies]
-allocation-counter = "0.8"

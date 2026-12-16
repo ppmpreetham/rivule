@@ -1,7 +1,7 @@
-use std::path::PathBuf;
-
 use regex::RegexSet;
+use rivule_config::Properties;
 use rivule_core::Operation;
+use rivule_engine::Engine;
 use serde::Deserialize;
 
 use super::error::Error;
@@ -12,8 +12,6 @@ pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    #[serde(rename = "name")]
-    _name: Option<String>,
     #[serde(rename = "connector.class")]
     _class: Option<Class>,
     #[serde(rename = "plugin.name")]
@@ -38,12 +36,8 @@ pub struct Config {
     pub autocreate: Autocreate,
     #[serde(rename = "snapshot.mode", default)]
     pub snapshot: SnapshotMode,
-    #[serde(rename = "offset.storage.file.filename", default = "default::offsets")]
-    pub offsets: PathBuf,
-    #[serde(rename = "offset.flush.interval.ms", default = "default::flush_interval")]
-    pub flush_interval_ms: u64,
-    #[serde(rename = "tombstones.on.delete", default = "default::enabled")]
-    pub tombstones: bool,
+    #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
+    pub status_interval: u64,
     #[serde(rename = "skipped.operations", default)]
     pub skipped: Skipped,
     #[serde(rename = "decimal.handling.mode", default)]
@@ -73,7 +67,9 @@ pub struct Config {
 }
 
 mod default {
-    use std::path::PathBuf;
+    pub const fn status_interval() -> u64 {
+        10_000
+    }
 
     pub const fn port() -> u16 {
         5432
@@ -87,18 +83,6 @@ mod default {
         "dbz_publication".into()
     }
 
-    pub fn offsets() -> PathBuf {
-        "offsets.json".into()
-    }
-
-    pub const fn flush_interval() -> u64 {
-        60_000
-    }
-
-    pub const fn enabled() -> bool {
-        true
-    }
-
     pub const fn money_fraction_digits() -> usize {
         2
     }
@@ -109,15 +93,15 @@ mod default {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Plugin {
-    Pgoutput,
-}
-
-#[derive(Debug, Deserialize)]
 enum Class {
     #[serde(rename = "io.debezium.connector.postgresql.PostgresConnector")]
     Postgres,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Plugin {
+    Pgoutput,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,8 +185,8 @@ pub enum HstoreMode {
 }
 
 impl Config {
-    pub fn parse(properties: &str) -> Result<Self, Error> {
-        Ok(serde_java_properties::from_str(properties)?)
+    pub fn new(properties: &Properties) -> Result<Self, Error> {
+        Ok(properties.section_without("debezium.source.", &Engine::SHARED)?)
     }
 
     pub fn filters(&self) -> Result<Filters, Error> {
@@ -265,7 +249,12 @@ impl Filters {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, DecimalMode};
+    use super::{Config, DecimalMode, Error, Properties};
+
+    fn parse(text: &str) -> Result<Config, Error> {
+        let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
+        Config::new(&Properties::parse(&text)?)
+    }
 
     const REQUIRED: &str =
         "topic.prefix=t\ndatabase.hostname=h\ndatabase.user=u\ndatabase.dbname=d\n";
@@ -275,7 +264,7 @@ mod tests {
         let text = format!(
             "{REQUIRED}decimal.handling.mode=string\ntable.include.list=public\\\\.a, public.b"
         );
-        let config = Config::parse(&text).expect("config");
+        let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
         assert_eq!((config.decimal, config.port), (DecimalMode::String, 5432));
         assert!(filters.table("public", "A") && filters.table("public", "b"));
@@ -285,18 +274,18 @@ mod tests {
     #[test]
     fn escaped_commas_stay_in_a_pattern() {
         let text = format!("{REQUIRED}table.include.list=public.t\\\\d{{1\\\\,3}}");
-        let filters = Config::parse(&text).and_then(|config| config.filters()).expect("filters");
+        let filters = parse(&text).and_then(|config| config.filters()).expect("filters");
         assert!(filters.table("public", "t123") && !filters.table("public", "t1234"));
     }
 
     #[test]
     fn unknown_operation_codes_are_errors() {
-        assert!(Config::parse(&format!("{REQUIRED}skipped.operations=C, t")).is_ok());
-        assert!(Config::parse(&format!("{REQUIRED}skipped.operations=x")).is_err());
+        assert!(parse(&format!("{REQUIRED}skipped.operations=C, t")).is_ok());
+        assert!(parse(&format!("{REQUIRED}skipped.operations=x")).is_err());
     }
 
     #[test]
     fn options_that_are_not_ported_are_errors() {
-        assert!(Config::parse(&format!("{REQUIRED}heartbeat.interval.ms=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}heartbeat.interval.ms=5")).is_err());
     }
 }

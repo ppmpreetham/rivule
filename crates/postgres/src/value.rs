@@ -1,12 +1,10 @@
 use std::io::Write;
 
 use rivule_core::{
-    Blob, Circle, Geometry, HexText, Iso, Line, Point, Shape, Span, bits, parse_date, parse_time,
-    parse_timestamp, unscaled,
+    Blob, Circle, Form, Geometry, HexText, Iso, Line, Point, Shape, Span, bits, parse_date,
+    parse_time, parse_timestamp, serialize_text, unscaled,
 };
 use serde::{Serialize, Serializer};
-use serde_json::value::RawValue;
-use serde_json::{Value as Json, json};
 use smallvec::SmallVec;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
@@ -16,6 +14,12 @@ use super::literal::{Hstore, HstoreText, Money, Unescaped, elements};
 const DAY_MICROS: i64 = 86_400_000_000;
 const END_OF_DAY: &str = "24:00:00";
 
+#[derive(Debug, Clone, Copy)]
+pub struct Setup<'a> {
+    pub config: &'a Config,
+    pub form: Form,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Value<'a> {
@@ -24,9 +28,9 @@ pub enum Value<'a> {
     Int(i64),
     Real(f32),
     Double(f64),
+    NotFinite(NotFinite<'a>),
     Text(&'a str),
     Unescaped(Unescaped<'a>),
-    Raw(&'a RawValue),
     Blob(Blob),
     Hex(HexText<'a>),
     Decimal { scale: usize, value: Blob },
@@ -40,37 +44,84 @@ pub enum Value<'a> {
     Hstore(Hstore<'a>),
     HstoreText(HstoreText<'a>),
     Money(Money<'a>),
+    Marker([Marker<'a>; 1]),
+    Single(Marker<'a>),
+    Codes(&'a [u8]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NotFinite<'a> {
+    text: &'a str,
+    single: bool,
+    form: Form,
+}
+
+impl Serialize for NotFinite<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.text.parse::<f64>() {
+            Ok(value) if self.form == Form::Binary && self.single => {
+                serializer.serialize_f32(value as f32)
+            }
+            Ok(value) if self.form == Form::Binary => serializer.serialize_f64(value),
+            _ => serializer.serialize_str(self.text),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Marker<'a> {
+    Text(&'a str),
+    Bytes(&'a str, Form),
+    Json(&'a str),
+    Map(&'a str),
+}
+
+impl Serialize for Marker<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Text(text) => serializer.serialize_str(text),
+            Self::Bytes(text, form) => {
+                Blob { bytes: SmallVec::from_slice(text.as_bytes()), form }.serialize(serializer)
+            }
+            Self::Json(text) => {
+                serialize_text(&format_args!(r#"{{"{text}":"{text}"}}"#), serializer)
+            }
+            Self::Map(text) => serializer.collect_map([(text, text)]),
+        }
+    }
 }
 
 impl<'a> Value<'a> {
-    pub fn new(kind: Kind, array: bool, text: &'a str, config: &'a Config) -> Option<Self> {
+    pub fn new(kind: Kind, array: bool, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         if array {
-            Array::new(kind, text, config).map(Self::Array)
+            Array::new(kind, text, setup).map(Self::Array)
         } else {
-            Self::scalar(kind, text, config)
+            Self::scalar(kind, text, setup)
         }
     }
 
-    pub fn scalar(kind: Kind, text: &'a str, config: &'a Config) -> Option<Self> {
+    pub fn scalar(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         Some(match kind {
             Kind::Bool => Self::Bool(text.starts_with('t')),
-            Kind::Int => Self::Int(text.parse().ok()?),
+            Kind::Int(_) => Self::Int(text.parse().ok()?),
             Kind::Real => match text.parse::<f32>().ok()? {
                 value if value.is_finite() => Self::Real(value),
-                _ => Self::Text(text),
+                _ => Self::NotFinite(NotFinite { text, single: true, form: setup.form }),
             },
-            Kind::Double => Self::double(text)?,
-            Kind::Numeric { scale } => Self::numeric(text, scale, config.decimal)?,
-            Kind::Money => Self::money(text, config)?,
-            Kind::Text | Kind::Unstreamed => Self::Text(text),
-            Kind::Bytes => match config.binary {
+            Kind::Double => Self::double(text, setup.form)?,
+            Kind::Numeric { scale, .. } => {
+                Self::numeric(text, scale, setup.config.decimal, setup.form)?
+            }
+            Kind::Money => Self::money(text, setup)?,
+            Kind::Text(_) | Kind::Unstreamed => Self::Text(text),
+            Kind::Bytes => match setup.config.binary {
                 BinaryMode::Hex => Self::Text(text.strip_prefix("\\x")?),
                 BinaryMode::Bytes | BinaryMode::Base64 => {
-                    Self::Hex(HexText(text.strip_prefix("\\x")?))
+                    Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: setup.form })
                 }
             },
             Kind::Bit => Self::Bool(text == "1"),
-            Kind::Bits => Self::Blob(bits(text)),
+            Kind::Bits { .. } => Self::Blob(Blob { bytes: bits(text), form: setup.form }),
             Kind::Date => Self::Int(days(text)?),
             Kind::Time { millis } => Self::Int(time_of_day(text)? / if millis { 1000 } else { 1 }),
             Kind::TimeTz if text.starts_with(END_OF_DAY) => {
@@ -88,61 +139,85 @@ impl<'a> Value<'a> {
             }
             Kind::Interval => {
                 let span = Span::parse(text)?;
-                match config.interval {
+                match setup.config.interval {
                     IntervalMode::Numeric => Self::Int(span.total_micros()),
                     IntervalMode::String => Self::Span(span),
                 }
             }
-            Kind::Hstore => match config.hstore {
+            Kind::Hstore => match setup.config.hstore {
                 HstoreMode::Json => Self::HstoreText(HstoreText(Hstore(text))),
                 HstoreMode::Map => Self::Hstore(Hstore(text)),
             },
-            _ => Self::geometric(kind, text)?,
+            _ => Self::geometric(kind, text, setup.form)?,
         })
     }
 
-    fn double(text: &'a str) -> Option<Self> {
-        text.parse::<f64>()
-            .ok()
-            .map(|value| if value.is_finite() { Self::Double(value) } else { Self::Text(text) })
+    pub fn unchanged(kind: Kind, array: bool, setup: Setup<'a>) -> Self {
+        let text = setup.config.placeholder.as_str();
+        match (kind, array) {
+            (Kind::Text(_), true) => Self::Marker([Marker::Text(text)]),
+            (Kind::Bytes, false) if setup.config.binary == BinaryMode::Bytes => {
+                Self::Single(Marker::Bytes(text, setup.form))
+            }
+            (Kind::Text(_) | Kind::Bytes, false) => Self::Text(text),
+            (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
+            (Kind::Int(_) | Kind::Date, true) => Self::Codes(text.as_bytes()),
+            (Kind::Hstore, false) => match setup.config.hstore {
+                HstoreMode::Json => Self::Single(Marker::Json(text)),
+                HstoreMode::Map => Self::Single(Marker::Map(text)),
+            },
+            _ => Self::Null,
+        }
     }
 
-    fn numeric(text: &'a str, scale: Option<usize>, mode: DecimalMode) -> Option<Self> {
+    fn double(text: &'a str, form: Form) -> Option<Self> {
+        Some(match text.parse::<f64>().ok()? {
+            value if value.is_finite() => Self::Double(value),
+            _ => Self::NotFinite(NotFinite { text, single: false, form }),
+        })
+    }
+
+    fn numeric(text: &'a str, scale: Option<usize>, mode: DecimalMode, form: Form) -> Option<Self> {
         match (mode, scale) {
-            (DecimalMode::Double, _) => Self::double(text),
+            (DecimalMode::Double, _) => Self::double(text, form),
             (DecimalMode::String, _) => Some(Self::Text(match text {
                 "NaN" => "NAN",
                 "Infinity" => "POSITIVE_INFINITY",
                 "-Infinity" => "NEGATIVE_INFINITY",
                 _ => text,
             })),
-            (DecimalMode::Precise, Some(scale)) => unscaled(text, scale).map(Self::Blob),
+            (DecimalMode::Precise, Some(scale)) => {
+                Some(Self::Blob(Blob { bytes: unscaled(text, scale)?, form }))
+            }
             (DecimalMode::Precise, None) => {
                 let text = match text.split_once('.') {
                     Some(_) => text.trim_end_matches('0').trim_end_matches('.'),
                     None => text,
                 };
                 let scale = text.split_once('.').map_or(0, |(_, fraction)| fraction.len());
-                Some(Self::Decimal { scale, value: unscaled(text, scale)? })
+                Some(Self::Decimal { scale, value: Blob { bytes: unscaled(text, scale)?, form } })
             }
         }
     }
 
-    fn money(text: &'a str, config: &Config) -> Option<Self> {
+    fn money(text: &'a str, setup: Setup<'_>) -> Option<Self> {
         let money = Money(text);
         let mut buffer = [0; 32];
         let mut rest = &mut buffer[..];
         write!(rest, "{money}").ok()?;
         let unused = rest.len();
         let amount = str::from_utf8(&buffer[..buffer.len() - unused]).ok()?;
-        match config.decimal {
-            DecimalMode::Precise => unscaled(amount, config.money_fraction_digits).map(Self::Blob),
+        match setup.config.decimal {
+            DecimalMode::Precise => {
+                let bytes = unscaled(amount, setup.config.money_fraction_digits)?;
+                Some(Self::Blob(Blob { bytes, form: setup.form }))
+            }
             DecimalMode::Double => amount.parse().ok().map(Self::Double),
             DecimalMode::String => Some(Self::Money(money)),
         }
     }
 
-    fn geometric(kind: Kind, text: &str) -> Option<Self> {
+    fn geometric(kind: Kind, text: &str, form: Form) -> Option<Self> {
         let numbers = text
             .split(|c: char| "()[]{}<>,".contains(c))
             .filter(|part| !part.is_empty())
@@ -155,25 +230,25 @@ impl<'a> Value<'a> {
             .map(|&[x, y]| (x, y))
             .collect::<SmallVec<[(f64, f64); 17]>>();
         Some(match (kind, numbers.as_slice()) {
-            (Kind::Point, &[x, y]) => Self::Point(Point::from((x, y))),
+            (Kind::Point, &[x, y]) => Self::Point(Point::new(x, y, form)),
             (Kind::Circle, &[x, y, radius]) => {
-                Self::Circle(Circle { center: Point::from((x, y)), radius })
+                Self::Circle(Circle { center: Point::new(x, y, form), radius })
             }
             (Kind::Line, &[a, b, c]) => Self::Line(Line { a, b, c }),
             (Kind::Box, &[x1, y1, x2, y2]) => {
                 let ring = [(x1, y1), (x1, y2), (x2, y2), (x2, y1), (x1, y1)];
-                Self::Geometry(Geometry::new("box", None, Shape::Polygon, &ring))
+                Self::Geometry(Geometry::new("box", None, Shape::Polygon, &ring, form))
             }
             (Kind::Segment, _) => {
-                Self::Geometry(Geometry::new("lseg", None, Shape::LineString, &points))
+                Self::Geometry(Geometry::new("lseg", None, Shape::LineString, &points, form))
             }
             (Kind::Path, _) => {
                 let closed = Some(text.starts_with('('));
-                Self::Geometry(Geometry::new("path", closed, Shape::LineString, &points))
+                Self::Geometry(Geometry::new("path", closed, Shape::LineString, &points, form))
             }
             (Kind::Polygon, _) => {
                 points.extend(points.first().copied().filter(|first| points.last() != Some(first)));
-                Self::Geometry(Geometry::new("polygon", None, Shape::Polygon, &points))
+                Self::Geometry(Geometry::new("polygon", None, Shape::Polygon, &points, form))
             }
             _ => return None,
         })
@@ -184,25 +259,25 @@ impl<'a> Value<'a> {
 pub struct Array<'a> {
     kind: Kind,
     body: &'a str,
-    config: &'a Config,
+    setup: Setup<'a>,
 }
 
 impl<'a> Array<'a> {
-    pub fn new(kind: Kind, text: &'a str, config: &'a Config) -> Option<Self> {
+    pub fn new(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         let text = if text.starts_with('[') { text.split_once('=')?.1 } else { text };
         let body = text.strip_prefix('{')?.strip_suffix('}')?;
-        (!body.starts_with('{')).then_some(Self { kind, body, config })
+        (!body.starts_with('{')).then_some(Self { kind, body, setup })
     }
 
     fn element(&self, text: &'a str, quoted: bool) -> Value<'a> {
         match self.kind {
             _ if !quoted && text == "NULL" => Value::Null,
-            Kind::Text if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
+            Kind::Text(_) if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
             Kind::Bytes => {
-                Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), self.config)
+                Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), self.setup)
                     .unwrap_or(Value::Null)
             }
-            kind => Value::scalar(kind, text, self.config).unwrap_or(Value::Null),
+            kind => Value::scalar(kind, text, self.setup).unwrap_or(Value::Null),
         }
     }
 }
@@ -242,22 +317,5 @@ fn timestamp(text: &str, millis: bool) -> Option<i64> {
             let moment = parse_timestamp(text)?.and_utc();
             Some(if millis { moment.timestamp_millis() } else { moment.timestamp_micros() })
         }
-    }
-}
-
-pub fn placeholder(kind: Kind, array: bool, config: &Config) -> Json {
-    let text = config.placeholder.as_str();
-    let bytes = || Blob(SmallVec::from_slice(text.as_bytes()));
-    match (kind, array) {
-        (Kind::Text, true) => json!([text]),
-        (Kind::Bytes, false) if config.binary == BinaryMode::Bytes => json!(bytes()),
-        (Kind::Text | Kind::Bytes, false) => json!(text),
-        (Kind::Bytes, true) => json!([bytes()]),
-        (Kind::Int | Kind::Date, true) => json!(text.as_bytes()),
-        (Kind::Hstore, false) => match config.hstore {
-            HstoreMode::Json => json!(json!({ text: text }).to_string()),
-            HstoreMode::Map => json!({ text: text }),
-        },
-        _ => Json::Null,
     }
 }

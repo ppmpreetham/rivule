@@ -1,20 +1,21 @@
-use serde::{Serialize, Serializer};
-use serde_json::value::{RawValue, to_raw_value};
+use rivule_core::{Fields, Form, Row as Record, Schema};
+use rivule_engine::Channel;
+use serde::ser::SerializeMap;
+use serde_json::value::to_raw_value;
 
 use super::config::Config;
 use super::error::Error;
 use super::kind::Kind;
 use super::literal::default_text;
 use super::pgoutput::{Datum, Tuple};
-use super::value::{Value, placeholder};
+use super::value::{Setup, Value};
 
-#[derive(Debug)]
 pub struct Table {
     pub schema: Box<str>,
     pub name: Box<str>,
-    pub topic: Box<str>,
     pub columns: Box<[Column]>,
     pub keys: Box<[usize]>,
+    pub channel: Channel,
 }
 
 #[derive(Debug)]
@@ -28,8 +29,8 @@ pub struct Column {
 pub struct Field {
     kind: Kind,
     array: bool,
-    absent: Box<RawValue>,
-    unchanged: Box<RawValue>,
+    optional: bool,
+    default: Option<Box<str>>,
 }
 
 impl Field {
@@ -38,39 +39,52 @@ impl Field {
         optional: bool,
         default: Option<&str>,
         config: &Config,
-    ) -> Result<Self, Error> {
-        let default = default.and_then(|expression| default_text(kind, array, expression));
-        let value = default.as_deref().and_then(|text| Value::new(kind, array, text, config));
-        let (zero, text) = if array { (kind, "{}") } else { kind.zero() };
-        let absent = match value {
-            Some(value) => to_raw_value(&value)?,
-            None if optional => to_raw_value(&())?,
-            None => to_raw_value(&Value::new(zero, array, text, config))?,
-        };
-        Ok(Self {
-            kind,
-            array,
-            absent,
-            unchanged: to_raw_value(&placeholder(kind, array, config))?,
-        })
+    ) -> Self {
+        let setup = Setup { config, form: Form::Text };
+        let default = default
+            .and_then(|expression| default_text(kind, array, expression))
+            .filter(|text| Value::new(kind, array, text, setup).is_some())
+            .map(Into::into);
+        Self { kind, array, optional, default }
     }
 
-    fn value<'a>(&'a self, datum: Datum<'a>, config: &'a Config) -> Value<'a> {
+    pub fn schema(&self, allowed: Option<&str>, config: &Config) -> Result<Schema<'static>, Error> {
+        let schema = self.kind.schema(allowed, config);
+        let schema = if self.array { Schema::array(schema.optional()) } else { schema };
+        let default = self
+            .default
+            .as_ref()
+            .map(|_| to_raw_value(&self.absent(Setup { config, form: Form::Text })));
+        let optional = schema.optional || self.optional;
+        Ok(Schema { optional, default: default.transpose()?, ..schema })
+    }
+
+    fn absent<'a>(&'a self, setup: Setup<'a>) -> Value<'a> {
+        let (kind, text) = match &self.default {
+            Some(text) => (self.kind, &**text),
+            None if self.optional => return Value::Null,
+            None if self.array => (self.kind, "{}"),
+            None => self.kind.zero(),
+        };
+        Value::new(kind, self.array, text, setup).unwrap_or(Value::Null)
+    }
+
+    fn value<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {
         match datum {
-            Datum::Null => Value::Raw(&self.absent),
-            Datum::Text(_) if self.kind == Kind::Unstreamed => Value::Raw(&self.absent),
-            Datum::Unchanged => Value::Raw(&self.unchanged),
+            Datum::Null => self.absent(setup),
+            Datum::Text(_) if self.kind == Kind::Unstreamed => self.absent(setup),
+            Datum::Unchanged => Value::unchanged(self.kind, self.array, setup),
             Datum::Text(text) => {
-                Value::new(self.kind, self.array, text, config).unwrap_or_else(|| {
-                    tracing::warn!(kind = ?self.kind, "cannot convert a value, null is used");
-                    Value::Null
+                Value::new(self.kind, self.array, text, setup).unwrap_or_else(|| {
+                    tracing::warn!(kind = ?self.kind, "cannot convert a value");
+                    if self.optional { Value::Null } else { self.absent(setup) }
                 })
             }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Row<'a> {
     pub table: &'a Table,
     pub config: &'a Config,
@@ -79,10 +93,6 @@ pub struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
-    pub fn key(self) -> Option<Key<'a>> {
-        (!self.table.keys.is_empty()).then_some(Key(self))
-    }
-
     fn data(self) -> impl Iterator<Item = Datum<'a>> {
         let mut old = self.old.map(Tuple::data);
         self.tuple.data().map(move |datum| match (datum, old.as_mut().and_then(Iterator::next)) {
@@ -90,36 +100,55 @@ impl<'a> Row<'a> {
             _ => datum,
         })
     }
-}
 
-impl Serialize for Row<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let columns =
-            self.table.columns.iter().zip(self.data()).filter(|(column, _)| column.visible);
-        serializer.collect_map(columns.filter_map(|(column, datum)| {
-            Some((&column.name, column.field.as_ref()?.value(datum, self.config)))
-        }))
+    fn columns(self) -> impl Iterator<Item = (&'a Column, &'a Field, Datum<'a>)> {
+        let columns = self.table.columns.iter().zip(self.data());
+        columns.filter_map(|(column, datum)| Some((column, column.field.as_ref()?, datum)))
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+impl Fields for Row<'_> {
+    fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        let setup = Setup { config: self.config, form };
+        self.columns().filter(|(column, ..)| column.visible).try_for_each(
+            |(column, field, datum)| map.serialize_entry(&column.name, &field.value(datum, setup)),
+        )
+    }
+}
+
+impl<'a> Record for Row<'a> {
+    type Key = Key<'a>;
+
+    fn key(self) -> Option<Key<'a>> {
+        (!self.table.keys.is_empty()).then_some(Key(self))
+    }
+
+    fn changes(self, old: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+        self.columns()
+            .zip(old.columns())
+            .filter(|((column, ..), _)| column.visible)
+            .map(|((column, _, new), (_, _, old))| (&column.name, new != old))
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct Key<'a>(Row<'a>);
 
 impl<'a> Key<'a> {
     fn data(self) -> impl Iterator<Item = (&'a Column, Datum<'a>)> {
         let row = self.0;
-        row.table
-            .keys
-            .iter()
-            .filter_map(move |&at| Some((row.table.columns.get(at)?, row.data().nth(at)?)))
+        let keys = row.table.keys.iter();
+        keys.filter_map(move |&at| Some((row.table.columns.get(at)?, row.data().nth(at)?)))
     }
 }
 
-impl Serialize for Key<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.data().filter_map(|(column, datum)| {
-            Some((&column.name, column.field.as_ref()?.value(datum, self.0.config)))
-        }))
+impl Fields for Key<'_> {
+    fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        let setup = Setup { config: self.0.config, form };
+        self.data().try_for_each(|(column, datum)| {
+            let Some(field) = &column.field else { return Ok(()) };
+            map.serialize_entry(&column.name, &field.value(datum, setup))
+        })
     }
 }
 

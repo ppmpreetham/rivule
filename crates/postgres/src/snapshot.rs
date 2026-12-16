@@ -1,19 +1,18 @@
-use std::io::Write;
 use std::pin::pin;
 
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
 use pg_walstream::{Lsn, ReplicationSlotOptions, SlotType};
-use rivule_core::SnapshotRecord;
+use rivule_core::{Change, SnapshotRecord};
 use tokio_postgres::SimpleQueryMessage;
 
 use super::catalog::{captured_tables, confirmed_lsn, current_xid, has_rows, qualified, quoted};
 use super::config::SnapshotMode;
 use super::connector::{Connected, Connector, Positioned};
 use super::error::Error;
-use super::event::{Change, Emitter, Source};
 use super::offset::Offset;
 use super::pgoutput::Tuple;
+use super::source::Source;
 use super::table::{Row, Table};
 
 const DEFERRABLE: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE";
@@ -38,10 +37,10 @@ struct Slot {
     exported: Option<String>,
 }
 
-impl<'c, W: Write> Connector<'c, W, Connected> {
-    pub async fn position(mut self) -> Result<Connector<'c, W, Positioned>, Error> {
+impl<'c> Connector<'c, Connected> {
+    pub async fn position(mut self) -> Result<Connector<'c, Positioned>, Error> {
         let confirmed = confirmed_lsn(&self.client, &self.config.slot).await?;
-        let offset = match (Offset::load(&self.config.offsets)?, confirmed) {
+        let offset = match (self.engine.load::<Offset>().await?, confirmed) {
             (Some(offset), Some(slot)) if slot > offset.processed => {
                 return Err(Error::SlotAhead { slot, offset: offset.processed });
             }
@@ -52,8 +51,15 @@ impl<'c, W: Write> Connector<'c, W, Connected> {
                 self.first_offset(slot).await?
             }
         };
-        let Self { config, filters, client, replication, out, .. } = self;
-        Ok(Connector { config, filters, client, replication, out, state: Positioned { offset } })
+        let Self { config, filters, client, replication, engine, .. } = self;
+        Ok(Connector {
+            config,
+            filters,
+            client,
+            replication,
+            engine,
+            state: Positioned { offset, saved: offset },
+        })
     }
 
     async fn first_offset(&mut self, slot: Slot) -> Result<Offset, Error> {
@@ -62,7 +68,7 @@ impl<'c, W: Write> Connector<'c, W, Connected> {
         if self.config.snapshot == SnapshotMode::Initial {
             self.snapshot(slot.exported.as_deref(), &offset).await?;
         }
-        offset.save(&self.config.offsets)?;
+        self.engine.commit(&offset).await?;
         Ok(offset)
     }
 
@@ -100,12 +106,12 @@ impl<'c, W: Write> Connector<'c, W, Connected> {
             let place = Place { first: *first, last: index + 1 == filled.len() };
             self.read(&table, &place, offset).await?;
         }
-        self.out.flush()?;
+        self.engine.flush().await?;
         Ok(self.client.batch_execute("COMMIT").await?)
     }
 
     async fn read(&mut self, table: &Table, place: &Place, offset: &Offset) -> Result<(), Error> {
-        let Self { config, client, out, .. } = self;
+        let Self { config, client, engine, .. } = self;
         let columns = table
             .columns
             .iter()
@@ -123,9 +129,9 @@ impl<'c, W: Write> Connector<'c, W, Connected> {
         while let Some(message) = rows.try_next().await? {
             let last = rows.as_mut().peek().await.is_none();
             if let SimpleQueryMessage::Row(row) = &message {
-                let source = source.with_snapshot(marker(place, &Place { first, last }));
+                let source = Source { snapshot: marker(place, &Place { first, last }), ..source };
                 let row = Row { table, config, tuple: Tuple::Row(row), old: None };
-                Emitter { out, table, source, tombstones: false }.emit(Change::Read(row))?;
+                engine.emit(&table.channel, Change::Read(row), source).await?;
             }
             first = false;
         }

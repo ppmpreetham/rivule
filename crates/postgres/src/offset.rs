@@ -1,11 +1,5 @@
-use std::fs::{File, read, rename};
-use std::io::ErrorKind;
-use std::path::Path;
-
 use pg_walstream::Lsn;
 use serde::{Deserialize, Serialize};
-
-use super::error::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offset {
@@ -14,7 +8,7 @@ pub struct Offset {
     pub processed: Lsn,
     #[serde(rename = "lsn_commit")]
     pub commit: Option<Lsn>,
-    #[serde(rename = "lsn_events_processed")]
+    #[serde(rename = "lsn_events_processed", default)]
     pub events: u64,
     #[serde(rename = "txId")]
     pub xid: u32,
@@ -30,22 +24,6 @@ pub enum Resume {
 }
 
 impl Offset {
-    pub fn load(path: &Path) -> Result<Option<Self>, Error> {
-        match read(path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub fn save(&self, path: &Path) -> Result<(), Error> {
-        let draft = path.with_extension("tmp");
-        let mut file = File::create(&draft)?;
-        serde_json::to_writer(&mut file, self)?;
-        file.sync_all()?;
-        Ok(rename(draft, path)?)
-    }
-
     pub const fn starting(lsn: Lsn, xid: u32, micros: i64) -> Self {
         Self { lsn, processed: lsn, commit: None, events: 0, xid, micros }
     }

@@ -1,19 +1,19 @@
-use std::io::Write;
-
 use pg_walstream::PgReplicationConnection;
+use rivule_engine::Engine;
 use tokio_postgres::Client;
 
 use super::catalog::{self, Catalog};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::offset::Offset;
+use super::source::Source;
 
-pub struct Connector<'c, W, S> {
+pub struct Connector<'c, S> {
     pub(super) config: &'c Config,
     pub(super) filters: Filters,
     pub(super) client: Client,
     pub(super) replication: PgReplicationConnection,
-    pub(super) out: W,
+    pub(super) engine: Engine,
     pub(super) state: S,
 }
 
@@ -21,21 +21,29 @@ pub struct Connected(());
 
 pub struct Positioned {
     pub(super) offset: Offset,
+    pub(super) saved: Offset,
 }
 
-impl<'c, W: Write> Connector<'c, W, Connected> {
-    pub async fn connect(config: &'c Config, out: W) -> Result<Self, Error> {
+impl<'c> Connector<'c, Connected> {
+    pub async fn connect(config: &'c Config, engine: Engine) -> Result<Self, Error> {
         let filters = config.filters()?;
         let client = catalog::connect(config).await?;
         catalog::ensure_publication(&client, config, &filters).await?;
         let replication = PgReplicationConnection::connect_async(&conninfo(config)).await?;
-        Ok(Self { config, filters, client, replication, out, state: Connected(()) })
+        Ok(Self { config, filters, client, replication, engine, state: Connected(()) })
     }
 }
 
-impl<W: Write, S> Connector<'_, W, S> {
+impl<S> Connector<'_, S> {
+    pub const NAME: &'static str = Source::CONNECTOR;
+
     pub(super) const fn catalog(&self) -> Catalog<'_> {
-        Catalog { client: &self.client, config: self.config, filters: &self.filters }
+        Catalog {
+            client: &self.client,
+            config: self.config,
+            filters: &self.filters,
+            engine: &self.engine,
+        }
     }
 }
 

@@ -4,6 +4,7 @@ use std::iter::from_fn;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use rivule_core::serialize_text;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -35,7 +36,7 @@ impl Display for Unescaped<'_> {
 
 impl Serialize for Unescaped<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
-        serializer.collect_str(self)
+        serialize_text(self, serializer)
     }
 }
 
@@ -56,7 +57,7 @@ impl Display for Money<'_> {
 
 impl Serialize for Money<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
-        serializer.collect_str(self)
+        serialize_text(self, serializer)
     }
 }
 
@@ -146,18 +147,18 @@ impl Display for HstoreText<'_> {
 
 impl Serialize for HstoreText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
-        serializer.collect_str(self)
+        serialize_text(self, serializer)
     }
 }
 
 pub fn default_text(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
-    let supported = if array { kind == Kind::Text } else { supports_default(kind) };
+    let supported = if array { matches!(kind, Kind::Text(_)) } else { supports_default(kind) };
     if !supported || expression.starts_with("NULL::") {
         return None;
     }
     if GENERATED.is_match(expression) {
         return (!array).then(|| match kind {
-            Kind::Bit | Kind::Bits => "00".into(),
+            Kind::Bit | Kind::Bits { .. } => "00".into(),
             _ => kind.zero().1.into(),
         });
     }
@@ -189,16 +190,20 @@ const fn supports_default(kind: Kind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Hstore, HstoreText, Kind, default_text};
+    use crate::kind::{Text, Width};
+
+    const INT: Kind = Kind::Int(Width::Int);
+    const TEXT: Kind = Kind::Text(Text::Plain);
 
     #[test]
     fn defaults_come_from_literals_only() {
         for (kind, expression, expected) in [
-            (Kind::Int, "42", Some("42")),
-            (Kind::Int, "'-1'::integer", Some("-1")),
-            (Kind::Int, "nextval('t_id_seq'::regclass)", Some("0")),
-            (Kind::Text, "'it''s'::text", Some("it's")),
-            (Kind::Text, "''::text", Some("")),
-            (Kind::Text, "NULL::character varying", None),
+            (INT, "42", Some("42")),
+            (INT, "'-1'::integer", Some("-1")),
+            (INT, "nextval('t_id_seq'::regclass)", Some("0")),
+            (TEXT, "'it''s'::text", Some("it's")),
+            (TEXT, "''::text", Some("")),
+            (TEXT, "NULL::character varying", None),
             (Kind::Date, "CURRENT_DATE", Some("1970-01-01")),
             (Kind::Point, "'(1,2)'::point", None),
         ] {

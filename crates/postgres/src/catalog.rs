@@ -1,4 +1,6 @@
 use pg_walstream::Lsn;
+use rivule_core::{Description, Schema, Type as Connect};
+use rivule_engine::Engine;
 use tokio_postgres::types::{Kind as TypeKind, Type};
 use tokio_postgres::{Client, Config as ClientConfig, NoTls, Row};
 
@@ -6,6 +8,7 @@ use super::config::{Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::kind::Kind;
 use super::pgoutput::{Relation, RelationColumn};
+use super::source::Source;
 use super::table::{Column, Field, Table};
 
 const BASE: i8 = b'b'.cast_signed();
@@ -23,7 +26,9 @@ const COLUMNS: &str = "WITH RECURSIVE base AS ( \
     FROM base b JOIN pg_type t ON t.oid = b.oid WHERE t.typtype = 'd') \
     SELECT b.attname, b.declared, b.oid, b.modifier, b.required, t.typname, t.typtype, \
         e.oid, e.typname, e.typtype, pg_get_expr(d.adbin, d.adrelid), \
-        array_position((k.indkey::int2[])[0:k.indnkeyatts - 1], b.attnum) \
+        array_position((k.indkey::int2[])[0:k.indnkeyatts - 1], b.attnum), \
+        (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum \
+            WHERE enumtypid = COALESCE(e.oid, t.oid)) \
     FROM base b JOIN pg_type t ON t.oid = b.oid AND t.typtype <> 'd' \
     LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A' \
     LEFT JOIN pg_attrdef d ON d.adrelid = $1 AND d.adnum = b.attnum \
@@ -108,22 +113,22 @@ pub fn qualified(schema: &str, table: &str) -> String {
     format!("{}.{}", quoted(schema), quoted(table))
 }
 
-fn topic(prefix: &str, schema: &str, table: &str) -> Box<str> {
+fn topic(prefix: &str, schema: &str, table: &str) -> String {
     format!("{prefix}.{schema}.{table}")
         .replace(|char: char| !char.is_ascii_alphanumeric() && !"._-".contains(char), "_")
-        .into()
 }
 
 pub struct Catalog<'c> {
     pub client: &'c Client,
     pub config: &'c Config,
     pub filters: &'c Filters,
+    pub engine: &'c Engine,
 }
 
 impl Catalog<'_> {
     pub async fn table(&self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
         let rows = self.client.query(COLUMNS, &[&id]).await?;
-        self.assemble(schema, name, &rows.iter().map(Definition::from).collect::<Vec<_>>())
+        self.assemble(schema, name, &rows.iter().map(Definition::from).collect::<Vec<_>>()).await
     }
 
     pub async fn relation(&self, relation: &Relation<'_>) -> Result<Table, Error> {
@@ -139,21 +144,34 @@ impl Catalog<'_> {
                 None => Definition::from(column),
             })
         });
-        self.assemble(schema, name, &columns.collect::<Result<Vec<_>, Error>>()?)
+        self.assemble(schema, name, &columns.collect::<Result<Vec<_>, Error>>()?).await
     }
 
-    fn assemble(&self, schema: &str, name: &str, of: &[Definition<'_>]) -> Result<Table, Error> {
+    async fn assemble(
+        &self,
+        schema: &str,
+        name: &str,
+        of: &[Definition<'_>],
+    ) -> Result<Table, Error> {
         let visible = |column: &str| self.filters.column(schema, name, column);
-        Ok(Table {
-            schema: schema.into(),
-            name: name.into(),
-            topic: topic(&self.config.topic_prefix, schema, name),
-            columns: of
-                .iter()
-                .map(|of| of.column(self.config, visible))
-                .collect::<Result<_, _>>()?,
-            keys: Definition::keys(of),
-        })
+        let columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
+        let keys = Definition::keys(of);
+        let describe = |shape: Schema<'static>, at: usize| match &columns[at].field {
+            Some(field) => {
+                Ok(shape.field(of[at].name.to_owned(), field.schema(of[at].allowed, self.config)?))
+            }
+            None => Ok::<_, Error>(shape),
+        };
+        let mut shown = (0..of.len()).filter(|&at| columns[at].visible);
+        let row = shown.try_fold(Schema::from(Connect::Struct).optional(), describe)?;
+        let key = keys.iter().copied().try_fold(Connect::Struct.into(), describe)?;
+        let description = Description {
+            topic: &topic(&self.config.topic_prefix, schema, name),
+            key: Some(key).filter(|key| !key.fields.is_empty()),
+            row,
+        };
+        let channel = self.engine.define::<Source>(description).await?;
+        Ok(Table { schema: schema.into(), name: name.into(), columns, keys, channel })
     }
 }
 
@@ -172,6 +190,7 @@ struct Definition<'a> {
     default: Option<&'a str>,
     key: Option<i32>,
     streamed: bool,
+    allowed: Option<&'a str>,
 }
 
 impl Definition<'_> {
@@ -182,15 +201,12 @@ impl Definition<'_> {
         keys
     }
 
-    fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Result<Column, Error> {
-        let field = self
-            .kind()
-            .map(|kind| Field::new(kind, !self.required, self.default, config))
-            .transpose()?;
+    fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
+        let field = self.kind().map(|kind| Field::new(kind, !self.required, self.default, config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
-        Ok(Column { name: self.name.into(), visible: visible(self.name), field })
+        Column { name: self.name.into(), visible: visible(self.name), field }
     }
 
     const fn streamed(self, modifier: i32) -> Self {
@@ -223,6 +239,7 @@ impl<'a> From<&'a Row> for Definition<'a> {
             default: row.get(10),
             key: row.get(11),
             streamed: false,
+            allowed: row.get(12),
         }
     }
 }
@@ -242,6 +259,7 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
             default: None,
             key: None,
             streamed: true,
+            allowed: None,
         }
     }
 }

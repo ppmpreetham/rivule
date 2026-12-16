@@ -1,25 +1,25 @@
-use std::io;
-
 use pg_walstream::{Lsn, ReplicationError};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("cannot write events or offsets")]
-    Io(#[from] io::Error),
-    #[error("cannot encode an event")]
+    #[error(transparent)]
+    Engine(#[from] rivule_engine::Error),
+    #[error("cannot describe a default value")]
     Json(#[from] serde_json::Error),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]
     Replication(#[from] ReplicationError),
-    #[error("the configuration is not valid")]
-    Config(#[from] serde_java_properties::de::Error),
+    #[error(transparent)]
+    Config(#[from] rivule_config::Error),
     #[error("a filter is not a valid pattern")]
     Filter(#[from] regex::Error),
     #[error(
         "the slot is at {slot}, after the saved offset {offset}: changes between them are lost"
     )]
     SlotAhead { slot: Lsn, offset: Lsn },
+    #[error("the connector was stopped during a write")]
+    Stopped,
     #[error("the catalog connection is closed")]
     Disconnected,
     #[error("a replication message is malformed")]
