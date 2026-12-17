@@ -20,6 +20,8 @@ pub enum Error {
     Secret,
     #[error("the HTTP login was answered with {0}")]
     Login(reqwest::StatusCode),
+    #[error("the HTTP login failed")]
+    LoginAnswer(#[source] reqwest::Error),
     #[error("the OAuth2 answer has no access token")]
     NoToken,
     #[error("a header cannot be sent over HTTP")]
@@ -30,4 +32,10 @@ pub enum Error {
     Redis(#[from] redis::RedisError),
     #[error("NATS did not accept the messages")]
     Nats(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl Error {
+    pub fn nats(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Nats(error.into())
+    }
 }

@@ -12,6 +12,7 @@ pem.workspace = true
 rdkafka.workspace = true
 redis.workspace = true
 rivule-config.workspace = true
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

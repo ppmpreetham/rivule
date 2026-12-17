@@ -5,6 +5,8 @@ mod http;
 mod kafka;
 mod nats;
 mod redis;
+mod retry;
+mod stan;
 mod stdout;
 
 use rivule_config::Properties;
@@ -15,6 +17,7 @@ use http::Http;
 use kafka::Kafka;
 use nats::Nats;
 use redis::Redis;
+use stan::Stan;
 use stdout::Stdout;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub enum Sink {
     Kafka(Kafka),
     Nats(Nats),
     Redis(Box<Redis>),
+    Stan(Stan),
 }
 
 impl Sink {
@@ -41,6 +45,10 @@ impl Sink {
             "nats-jetstream" => {
                 let settings = properties.section("debezium.sink.nats-jetstream.")?;
                 Self::Nats(Nats::connect(settings).await?)
+            }
+            "nats-streaming" => {
+                let settings = properties.section("debezium.sink.nats-streaming.")?;
+                Self::Stan(Stan::connect(settings).await?)
             }
             "redis" => Self::Redis(Box::new(Redis::connect(properties).await?)),
             other => return Err(Error::Unknown(other.into())),
@@ -55,6 +63,7 @@ impl Sink {
             Self::Kafka(sink) => sink.write(batch).await,
             Self::Nats(sink) => sink.write(batch).await,
             Self::Redis(sink) => sink.write(batch).await,
+            Self::Stan(sink) => sink.write(batch).await,
         }
     }
 }

@@ -1,17 +1,34 @@
 use std::time::Duration;
 
-use async_nats::jetstream::context::{Context, ContextBuilder, PublishAckFuture};
+use async_nats::jetstream::context::{Context, ContextBuilder, PublishAckFuture, PublishError};
 use async_nats::jetstream::stream::{Config, StorageType};
-use async_nats::{ConnectOptions, HeaderMap, Subject};
+use async_nats::jetstream::{Error as ApiError, ErrorCode};
+use async_nats::{ConnectOptions, HeaderMap};
 use futures_util::future::ready;
 use futures_util::stream::iter;
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
+use rivule_client::Keystore;
 use serde::Deserialize;
 
 use super::batch::{Batch, Message};
 use super::error::Error;
+use super::retry::Retry;
 
 const IN_FLIGHT: usize = 1024;
+const DESCRIPTION: &str = "The debezium stream, contains messages which are coming from debezium";
+const FATAL: [ErrorCode; 4] = [
+    ErrorCode::STREAM_NOT_FOUND,
+    ErrorCode::BAD_REQUEST,
+    ErrorCode::JETSTREAM_NOT_ENABLED_FOR_ACCOUNT,
+    ErrorCode::JETSTREAM_NOT_ENABLED,
+];
+const TEMPORARY: [ErrorCode; 5] = [
+    ErrorCode::CLUSTER_NOT_AVAILABLE,
+    ErrorCode::INSUFFICIENT_RESOURCES,
+    ErrorCode::STREAM_STORE_FAILED,
+    ErrorCode::STREAM_TOO_MANY_REQUESTS,
+    ErrorCode::STREAM_MAX_STREAM_BYTES_EXCEEDED,
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +54,20 @@ pub struct Settings {
     concurrent: bool,
     #[serde(rename = "async.timeout.ms", default = "default::timeout")]
     timeout: u64,
+    #[serde(rename = "sync.retries", default = "default::retries")]
+    retries: u32,
+    #[serde(rename = "sync.retry.interval.ms", default = "default::interval")]
+    interval: u64,
+    #[serde(rename = "sync.retry.max.interval.ms", default = "default::max_interval")]
+    max_interval: u64,
+    #[serde(rename = "sync.retry.backoff.multiplier", default = "default::multiplier")]
+    multiplier: f64,
+    #[serde(rename = "auth.tls.keystore")]
+    keystore: Option<String>,
+    #[serde(rename = "auth.tls.keystore.password", default)]
+    keystore_password: String,
+    #[serde(rename = "auth.tls.password", default)]
+    key_password: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -63,15 +94,35 @@ mod default {
     pub const fn timeout() -> u64 {
         5000
     }
+
+    pub const fn retries() -> u32 {
+        5
+    }
+
+    pub const fn interval() -> u64 {
+        1000
+    }
+
+    pub const fn max_interval() -> u64 {
+        60_000
+    }
+
+    pub const fn multiplier() -> f64 {
+        2.0
+    }
 }
 
 pub struct Nats {
     context: Context,
-    in_flight: usize,
+    sync: Option<Retry>,
 }
 
-fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
-    Error::Nats(error.into())
+fn is_temporary(error: &PublishError) -> bool {
+    let api = std::error::Error::source(error).and_then(|of| of.downcast_ref::<ApiError>());
+    api.is_none_or(|error| {
+        let code = error.error_code();
+        TEMPORARY.contains(&code) || error.code() > 500 && !FATAL.contains(&code)
+    })
 }
 
 impl Nats {
@@ -84,17 +135,25 @@ impl Nats {
                     "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\
                      -----BEGIN USER NKEY SEED-----\n{seed}\n------END USER NKEY SEED------\n"
                 );
-                options.credentials(&credentials).map_err(failed)?
+                options.credentials(&credentials).map_err(Error::nats)?
             }
             (None, None, None, None) => options,
             _ => {
-                return Err(failed(
+                return Err(Error::nats(
                     "set either auth.user and auth.password, or auth.jwt and auth.seed",
                 ));
             }
         };
+        let options = match &settings.keystore {
+            Some(path) => {
+                let (password, key) = (&settings.keystore_password, &settings.key_password);
+                let store = Keystore::read(path, password, key).map_err(Error::nats)?;
+                options.tls_client_config(store.tls().map_err(Error::nats)?).require_tls(true)
+            }
+            None => options,
+        };
         let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
-        let client = options.connect(servers).await.map_err(failed)?;
+        let client = options.connect(servers).await.map_err(Error::nats)?;
         let timeout = Duration::from_millis(settings.timeout);
         let context = ContextBuilder::new().timeout(timeout).ack_timeout(timeout).build(client);
         if settings.create {
@@ -103,29 +162,44 @@ impl Nats {
                 Storage::File => StorageType::File,
             };
             let (name, subjects) = (settings.stream, settings.subjects);
-            let config = Config { name, subjects, storage, ..Config::default() };
-            context.get_or_create_stream(config).await.map_err(failed)?;
+            let description = Some(DESCRIPTION.into());
+            let config = Config { name, subjects, storage, description, ..Config::default() };
+            context.create_stream(config).await.map_err(Error::nats)?;
         }
-        Ok(Self { context, in_flight: if settings.concurrent { IN_FLIGHT } else { 1 } })
+        Ok(Self {
+            context,
+            sync: (!settings.concurrent).then_some(Retry {
+                attempts: settings.retries,
+                delay: Duration::from_millis(settings.interval),
+                longest: Duration::from_millis(settings.max_interval),
+                factor: settings.multiplier,
+            }),
+        })
     }
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
-        iter(batch.messages())
-            .then(|message| self.publish(message))
-            .map_ok(|acknowledged| acknowledged.into_future().map_err(failed))
-            .try_buffered(self.in_flight)
-            .try_for_each(|_| ready(Ok(())))
-            .await
+        let messages = batch.messages().filter(|message| message.value.is_some());
+        let Some(retry) = &self.sync else {
+            return iter(messages)
+                .then(|message| self.publish(message).map_err(Error::nats))
+                .map_ok(|acknowledged| acknowledged.into_future().map_err(Error::nats))
+                .try_buffered(IN_FLIGHT)
+                .try_for_each(|_| ready(Ok(())))
+                .await;
+        };
+        for message in messages {
+            let publish = async || self.publish(message).await?.await;
+            retry.run(publish, is_temporary).await.map_err(Error::nats)?;
+        }
+        Ok(())
     }
 
-    async fn publish(&self, message: Message<'_>) -> Result<PublishAckFuture, Error> {
+    async fn publish(&self, message: Message<'_>) -> Result<PublishAckFuture, PublishError> {
         let mut headers = HeaderMap::new();
         for (name, value) in message.headers() {
-            headers.insert(name, str::from_utf8(value).map_err(failed)?);
+            headers.insert(name, &*String::from_utf8_lossy(value));
         }
         let payload = message.value.map(|value| message.share(value)).unwrap_or_default();
-        let subject =
-            Subject::from_utf8(message.share(message.topic.as_bytes())).map_err(failed)?;
-        self.context.publish_with_headers(subject, headers, payload).await.map_err(failed)
+        self.context.publish_with_headers(message.topic.to_owned(), headers, payload).await
     }
 }

@@ -1,0 +1,36 @@
+use std::fmt::Display;
+use std::time::Duration;
+
+use tokio::time::sleep;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Retry {
+    pub attempts: u32,
+    pub delay: Duration,
+    pub longest: Duration,
+    pub factor: f64,
+}
+
+impl Retry {
+    pub const fn constant(attempts: u32, delay: Duration) -> Self {
+        Self { attempts, delay, longest: delay, factor: 1.0 }
+    }
+
+    pub async fn run<T, E: Display>(
+        &self,
+        mut action: impl AsyncFnMut() -> Result<T, E>,
+        is_temporary: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        let (mut attempt, mut delay) = (1, self.delay);
+        loop {
+            let error = match action().await {
+                Err(error) if attempt < self.attempts && is_temporary(&error) => error,
+                result => return result,
+            };
+            tracing::warn!(%error, attempt, "the sink failed, it is tried again");
+            sleep(delay).await;
+            attempt += 1;
+            delay = delay.mul_f64(self.factor).min(self.longest);
+        }
+    }
+}

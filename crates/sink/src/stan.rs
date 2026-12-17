@@ -1,0 +1,132 @@
+use std::time::Duration;
+
+use async_nats::{Client, ConnectOptions, Subject};
+use futures_util::stream::iter;
+use futures_util::{StreamExt, TryStreamExt};
+use prost::Message as _;
+use prost::encoding::encode_varint;
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::batch::{Batch, Message};
+use super::error::Error;
+
+const IN_FLIGHT: usize = 1024;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const PROTOCOL: i32 = 1;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    url: String,
+    #[serde(rename = "cluster.id")]
+    cluster: String,
+    #[serde(rename = "client.id")]
+    client: String,
+}
+
+#[derive(prost::Message)]
+struct Connect {
+    #[prost(string, tag = "1")]
+    client: String,
+    #[prost(string, tag = "2")]
+    heartbeats: String,
+    #[prost(int32, tag = "3")]
+    protocol: i32,
+    #[prost(string, tag = "4")]
+    connection: String,
+}
+
+#[derive(prost::Message)]
+struct Connected {
+    #[prost(string, tag = "1")]
+    prefix: String,
+    #[prost(string, tag = "5")]
+    error: String,
+}
+
+#[derive(prost::Message)]
+struct Acknowledged {
+    #[prost(string, tag = "2")]
+    error: String,
+}
+
+pub struct Stan {
+    client: Client,
+    name: Box<str>,
+    connection: Box<str>,
+    prefix: Box<str>,
+}
+
+fn check(error: String) -> Result<(), Error> {
+    if error.is_empty() { Ok(()) } else { Err(Error::nats(error)) }
+}
+
+async fn answer_heartbeats(client: Client, inbox: String) -> Result<(), Error> {
+    let mut heartbeats = client.subscribe(inbox).await.map_err(Error::nats)?;
+    client.flush().await.map_err(Error::nats)?;
+    tokio::spawn(async move {
+        while let Some(heartbeat) = heartbeats.next().await {
+            if let Some(reply) = heartbeat.reply
+                && let Err(error) = client.publish(reply, "".into()).await
+            {
+                tracing::warn!(%error, "cannot answer a NATS Streaming heartbeat");
+            }
+        }
+    });
+    Ok(())
+}
+
+impl Stan {
+    pub async fn connect(settings: Settings) -> Result<Self, Error> {
+        let Settings { url, cluster, client: name } = settings;
+        let connect = async || {
+            let options = ConnectOptions::new().request_timeout(Some(TIMEOUT));
+            options.connect(url.as_str()).await.map_err(Error::nats)
+        };
+        let client = connect().await?;
+        let (inbox, connection) = (client.new_inbox(), Uuid::now_v7().simple().to_string());
+        let request = Connect {
+            client: name.as_str().into(),
+            heartbeats: inbox.as_str().into(),
+            protocol: PROTOCOL,
+            connection: connection.as_str().into(),
+        };
+        answer_heartbeats(connect().await?, inbox).await?;
+        let subject = format!("_STAN.discover.{cluster}");
+        let answer = client.request(subject, request.encode_to_vec().into()).await;
+        let answer = Connected::decode(answer.map_err(Error::nats)?.payload);
+        let Connected { prefix, error } = answer.map_err(Error::nats)?;
+        check(error)?;
+        Ok(Self { client, name: name.into(), connection: connection.into(), prefix: prefix.into() })
+    }
+
+    pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
+        iter(batch.messages().filter_map(|message| Some((message, message.value?))))
+            .map(|(message, value)| self.publish(message, value))
+            .buffered(IN_FLIGHT)
+            .try_collect()
+            .await
+    }
+
+    async fn publish(&self, message: Message<'_>, value: &[u8]) -> Result<(), Error> {
+        let mut id = Uuid::encode_buffer();
+        let id = Uuid::now_v7().simple().encode_lower(&mut id).as_bytes();
+        let mut payload = Vec::with_capacity(value.len() + message.topic.len() + 128);
+        let name = self.name.as_bytes();
+        for (tag, field) in [
+            (1, name),
+            (2, id),
+            (3, message.topic.as_bytes()),
+            (5, value),
+            (6, self.connection.as_bytes()),
+        ] {
+            encode_varint(tag << 3 | 2, &mut payload);
+            encode_varint(field.len() as u64, &mut payload);
+            payload.extend_from_slice(field);
+        }
+        let subject = Subject::from(format!("{}.{}", self.prefix, message.topic));
+        let answer = self.client.request(subject, payload.into()).await.map_err(Error::nats)?;
+        check(Acknowledged::decode(answer.payload).map_err(Error::nats)?.error)
+    }
+}

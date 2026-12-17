@@ -11,13 +11,13 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use rivule_config::Properties;
 use serde::Deserialize;
-use tokio::time::sleep;
 use uuid::Uuid;
 
 use super::Body;
 use super::auth::Auth;
 use super::batch::{Batch, Message};
 use super::error::Error;
+use super::retry::Retry;
 
 const PREFIX: &str = "debezium.sink.http.";
 const AUTH: &str = "authentication.";
@@ -142,29 +142,23 @@ impl Http {
 
     async fn send(&mut self, message: &Message<'_>, body: Bytes) -> Result<(), Error> {
         let id = Uuid::new_v4();
-        let mut attempts = 1;
-        loop {
-            let request = self
-                .client
-                .post(&self.settings.url)
-                .header(CONTENT_TYPE, self.content_type)
-                .headers(self.headers(message)?)
+        let headers = self.headers(message)?;
+        let Self { client, settings, content_type, auth, .. } = self;
+        let retry = Retry::constant(settings.retries, Duration::from_millis(settings.interval));
+        let post = async || {
+            let request = client
+                .post(&settings.url)
+                .header(CONTENT_TYPE, *content_type)
+                .headers(headers.iter().map(|(name, value)| (name.into(), value.into())).collect())
                 .body(body.slice(..));
-            let request = match &mut self.auth {
-                Some(auth) => auth.sign(&self.client, id, &body, request).await?,
+            let request = match auth {
+                Some(auth) => auth.sign(client, id, &body, request).await?,
                 None => request,
             };
-            let failure = match request.send().await {
-                Ok(response) if response.status().is_success() => return Ok(()),
-                Ok(response) => Error::Status(response.status()),
-                Err(error) => error.into(),
-            };
-            if attempts >= self.settings.retries {
-                return Err(failure);
-            }
-            attempts += 1;
-            sleep(Duration::from_millis(self.settings.interval)).await;
-        }
+            let status = request.send().await?.status();
+            if status.is_success() { Ok(()) } else { Err(Error::Status(status)) }
+        };
+        retry.run(post, |error| matches!(error, Error::Http(_) | Error::Status(_))).await
     }
 }
 

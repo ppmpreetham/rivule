@@ -42,10 +42,12 @@ pem = "3"
 pg_walstream = "0.11"
 postgres-native-tls = "0.5"
 postgres-protocol = "0.6"
+prost = "0.14"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -106,7 +108,7 @@ pg_walstream.workspace = true
 rivule-config.workspace = true
 rivule-engine.workspace = true
 rivule-postgres.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+rustls.workspace = true
 tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

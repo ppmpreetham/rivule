@@ -130,7 +130,7 @@ impl Token {
 }
 
 async fn answer(request: RequestBuilder) -> Result<Response, Error> {
-    let response = request.send().await?;
+    let response = request.send().await.map_err(Error::LoginAnswer)?;
     if !response.status().is_success() {
         return Err(Error::Login(response.status()));
     }
@@ -158,7 +158,8 @@ impl Jwt {
             refresh_token_expiry_in_minutes: self.refresh_token_expiration,
         };
         let request = client.post(format!("{}auth/{path}", self.url)).json(&login);
-        let found = answer(request.timeout(JWT_TIMEOUT)).await?.json::<JwtAnswer>().await?;
+        let found = answer(request.timeout(JWT_TIMEOUT)).await?.json::<JwtAnswer>().await;
+        let found = found.map_err(Error::LoginAnswer)?;
         let lifetime = Duration::from_millis(found.expires_in);
         Ok(Token::new(format!("Bearer: {}", found.jwt), found.jwt_refresh_token, lifetime))
     }
@@ -182,7 +183,8 @@ impl OAuth {
             }
         };
         let request = if in_body { request } else { request.basic_auth(id, Some(secret)) };
-        let found = answer(request.timeout(OAUTH_TIMEOUT)).await?.json::<OAuthAnswer>().await?;
+        let found = answer(request.timeout(OAUTH_TIMEOUT)).await?.json::<OAuthAnswer>().await;
+        let found = found.map_err(Error::LoginAnswer)?;
         if found.access_token.is_empty() {
             return Err(Error::NoToken);
         }

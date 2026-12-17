@@ -3,6 +3,10 @@ use std::fs::read;
 use jks::KeyStore;
 use p12_keystore::{KeyStore as Pkcs12, KeyStoreEntry, Pkcs12ImportPolicy};
 use pem::{Pem, encode, encode_many};
+use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::pki_types::pem::{Error as PemError, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::{ClientConfig, RootCertStore};
 
 const JKS: [u8; 4] = [0xFE, 0xED, 0xFE, 0xED];
 
@@ -14,6 +18,10 @@ pub enum KeystoreError {
     Jks(#[from] jks::KeyStoreError),
     #[error("the PKCS#12 keystore or its password is not valid")]
     Pkcs12(#[from] p12_keystore::error::Error),
+    #[error("a certificate or key of the keystore is not valid")]
+    Pem(#[from] PemError),
+    #[error("the keystore cannot be used for TLS")]
+    Tls(#[from] rustls::Error),
 }
 
 #[derive(Debug, Default)]
@@ -76,5 +84,21 @@ impl Keystore {
             }
         }
         Ok(Self { trusted: encode_many(&found.trusted), ..found.store })
+    }
+
+    pub fn tls(&self) -> Result<ClientConfig, KeystoreError> {
+        let certificates = |text: &str| {
+            CertificateDer::pem_slice_iter(text.as_bytes()).collect::<Result<Vec<_>, _>>()
+        };
+        let mut roots = RootCertStore::empty();
+        certificates(&self.trusted)?.into_iter().try_for_each(|root| roots.add(root))?;
+        let builder = ClientConfig::builder_with_provider(default_provider().into())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots);
+        if self.key.is_empty() {
+            return Ok(builder.with_no_client_auth());
+        }
+        let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes())?;
+        Ok(builder.with_client_auth_cert(certificates(&self.chain)?, key)?)
     }
 }
