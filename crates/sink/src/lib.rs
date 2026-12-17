@@ -2,12 +2,15 @@ mod auth;
 mod batch;
 mod cloud;
 mod error;
+mod eventhubs;
 mod http;
+mod infinispan;
 mod kafka;
 mod nats;
 mod rabbit;
 mod redis;
 mod retry;
+mod rocket;
 mod stan;
 mod stdout;
 
@@ -16,11 +19,14 @@ use rivule_config::Properties;
 pub use batch::{Batch, Draft, Message};
 use cloud::{Kinesis, PubSub, Sns, Sqs};
 pub use error::Error;
+use eventhubs::EventHubs;
 use http::Http;
+use infinispan::Infinispan;
 use kafka::Kafka;
 use nats::Nats;
 use rabbit::{RabbitMq, RabbitStream};
 use redis::Redis;
+use rocket::RocketMq;
 use stan::Stan;
 use stdout::Stdout;
 
@@ -39,6 +45,8 @@ pub struct Demands {
 }
 
 pub enum Sink {
+    EventHubs(Box<EventHubs>),
+    Infinispan(Infinispan),
     Kinesis(Kinesis),
     PubSub(Box<PubSub>),
     Sns(Sns),
@@ -50,7 +58,12 @@ pub enum Sink {
     RabbitMq(Box<RabbitMq>),
     RabbitStream(Box<RabbitStream>),
     Redis(Box<Redis>),
+    RocketMq(Box<RocketMq>),
     Stan(Stan),
+}
+
+fn java_hash(text: &str) -> i32 {
+    text.encode_utf16().fold(0, |hash: i32, unit| hash.wrapping_mul(31).wrapping_add(unit.into()))
 }
 
 impl Demands {
@@ -74,6 +87,8 @@ impl Sink {
         Ok(match properties.get("debezium.sink.type").unwrap_or("stdout") {
             "stdout" => Self::Stdout(Stdout::new(key, value)),
             "http" => Self::Http(Http::new(properties, value)?),
+            "eventhubs" => Self::EventHubs(EventHubs::connect(properties).await?.into()),
+            "infinispan" => Self::Infinispan(Infinispan::new(properties, value)?),
             "kinesis" => Self::Kinesis(Kinesis::new(properties)?),
             "pubsub" => Self::PubSub(PubSub::new(properties)?.into()),
             "sns" => Self::Sns(Sns::new(properties)?),
@@ -89,6 +104,7 @@ impl Sink {
             }
             "rabbitmq" => Self::RabbitMq(RabbitMq::connect(properties).await?.into()),
             "rabbitmqstream" => Self::RabbitStream(RabbitStream::connect(properties).await?.into()),
+            "rocketmq" => Self::RocketMq(RocketMq::new(properties)?.into()),
             "redis" => Self::Redis(Box::new(Redis::connect(properties).await?)),
             other => return Err(Error::Unknown(other.into())),
         })
@@ -101,12 +117,15 @@ impl Sink {
             Self::Http(sink) => sink.write(batch).await,
             Self::Kafka(sink) => sink.write(batch).await,
             Self::Nats(sink) => sink.write(batch).await,
+            Self::EventHubs(sink) => sink.write(batch).await,
+            Self::Infinispan(sink) => sink.write(batch).await,
             Self::Kinesis(sink) => sink.write(batch).await,
             Self::PubSub(sink) => sink.write(batch).await,
             Self::Sns(sink) => sink.write(batch).await,
             Self::Sqs(sink) => sink.write(batch).await,
             Self::RabbitMq(sink) => sink.write(batch).await,
             Self::RabbitStream(sink) => sink.write(batch).await,
+            Self::RocketMq(sink) => sink.write(batch).await,
             Self::Redis(sink) => sink.write(batch).await,
             Self::Stan(sink) => sink.write(batch).await,
         }

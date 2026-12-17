@@ -10,13 +10,15 @@ pub enum Error {
     Unknown(Box<str>),
     #[error("the HTTP request failed")]
     Http(#[source] reqwest::Error),
+    #[error("the login failed")]
+    Digest(#[from] diqwest::error::Error),
     #[error("the HTTP server answered {0}")]
     Status(reqwest::StatusCode),
     #[error("debezium.sink.http.batch.enabled needs the json value format")]
     BinaryArray,
     #[error("debezium.sink.http.authentication.type is {0:?}, which is not supported")]
     Authentication(Box<str>),
-    #[error("the webhook secret must be 24 to 64 bytes in base64")]
+    #[error("the secret key is not valid (webhooks need 24 to 64 bytes in base64)")]
     Secret,
     #[error("the HTTP login was answered with {0}")]
     Login(reqwest::StatusCode),
@@ -44,7 +46,7 @@ pub enum Error {
     Refused(reqwest::StatusCode, Box<str>),
     #[error("the service rejected {0} messages")]
     Rejected(usize),
-    #[error("a message has {0} bytes, more than SNS takes")]
+    #[error("a message has {0} bytes, more than the sink takes")]
     TooLarge(usize),
     #[error("the answer of the service cannot be read")]
     Xml(#[from] quick_xml::DeError),
@@ -70,6 +72,22 @@ pub enum Error {
     SuperStream(#[from] rabbitmq_stream_client::error::SuperStreamProducerPublishError),
     #[error("this sink needs a key for each message")]
     NoKey,
+    #[error("RocketMQ answered {0}: {1}")]
+    Rocket(i32, Box<str>),
+    #[error("no RocketMQ name server is set")]
+    NoServer,
+    #[error("RocketMQ has no topic {0} and cannot create it")]
+    NoTopic(Box<str>),
+    #[error("producer.acl.enabled needs an access key and a secret key")]
+    NoAccessKey,
+    #[error("Event Hubs did not accept the messages")]
+    Events(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("the Event Hubs connection string has no {0}")]
+    ConnectionString(&'static str),
+    #[error("Event Hubs has no partition {0}")]
+    NoPartition(Box<str>),
+    #[error("a partition key has {0} characters, Event Hubs takes 128")]
+    PartitionKey(usize),
     #[error("NATS did not accept the messages")]
     Nats(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
@@ -83,11 +101,24 @@ impl From<tokio::time::error::Elapsed> for Error {
 impl Error {
     #[must_use]
     pub const fn is_remote(&self) -> bool {
-        !matches!(self, Self::TooLarge(_) | Self::Text(_) | Self::Json(_) | Self::Request(_))
+        !matches!(
+            self,
+            Self::TooLarge(_)
+                | Self::Text(_)
+                | Self::Json(_)
+                | Self::Request(_)
+                | Self::NoKey
+                | Self::NoPartition(_)
+                | Self::PartitionKey(_)
+        )
     }
 
     pub const fn rejected(count: usize) -> Result<(), Self> {
         if count == 0 { Ok(()) } else { Err(Self::Rejected(count)) }
+    }
+
+    pub fn events(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Events(error.into())
     }
 
     pub fn nats(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
