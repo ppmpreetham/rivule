@@ -8,11 +8,13 @@ license-file.workspace = true
 [dependencies]
 async-nats.workspace = true
 base64.workspace = true
+bigdecimal = { workspace = true, optional = true }
 bytes.workspace = true
 chrono.workspace = true
 diqwest.workspace = true
 fe2o3-amqp.workspace = true
 fe2o3-amqp-management.workspace = true
+fluss-rs = { workspace = true, optional = true }
 form_urlencoded.workspace = true
 futures-util.workspace = true
 hex.workspace = true
@@ -52,6 +54,7 @@ standardwebhooks = "1"
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [features]
+fluss = ["dep:bigdecimal", "dep:fluss-rs"]
 pravega = ["dep:pravega-client", "dep:pravega-client-config", "dep:pravega-client-shared"]
 pulsar = ["dep:pulsar"]
 

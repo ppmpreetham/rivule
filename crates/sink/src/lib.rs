@@ -3,6 +3,8 @@ mod batch;
 mod cloud;
 mod error;
 mod eventhubs;
+#[cfg(feature = "fluss")]
+mod fluss;
 mod http;
 mod infinispan;
 mod kafka;
@@ -46,9 +48,12 @@ pub struct Demands {
     pub raw_headers: bool,
     pub raw_text: bool,
     pub tombstones: bool,
+    pub schemas: bool,
 }
 
 pub enum Sink {
+    #[cfg(feature = "fluss")]
+    Fluss(Box<fluss::Fluss>),
     EventHubs(Box<EventHubs>),
     Infinispan(Infinispan),
     Kinesis(Kinesis),
@@ -86,6 +91,7 @@ impl Demands {
             raw_headers: sink == "sns" || sink == "pubsub" && !schemas,
             raw_text: sink == "sns",
             tombstones: sink != "pubsub",
+            schemas: sink == "fluss",
         }
     }
 }
@@ -96,6 +102,10 @@ impl Sink {
             "stdout" => Self::Stdout(Stdout::new(key, value)),
             "http" => Self::Http(Http::new(properties, value)?),
             "eventhubs" => Self::EventHubs(EventHubs::connect(properties).await?.into()),
+            #[cfg(feature = "fluss")]
+            "fluss" => Self::Fluss(Box::pin(fluss::Fluss::connect(properties)).await?.into()),
+            #[cfg(not(feature = "fluss"))]
+            "fluss" => return Err(Error::NotBuilt("fluss")),
             "infinispan" => Self::Infinispan(Infinispan::new(properties, value)?),
             "kinesis" => Self::Kinesis(Kinesis::new(properties)?),
             "pubsub" => Self::PubSub(PubSub::new(properties)?.into()),
@@ -136,6 +146,8 @@ impl Sink {
             Self::Kafka(sink) => sink.write(batch).await,
             Self::Nats(sink) => sink.write(batch).await,
             Self::EventHubs(sink) => sink.write(batch).await,
+            #[cfg(feature = "fluss")]
+            Self::Fluss(sink) => sink.write(batch).await,
             Self::Infinispan(sink) => sink.write(batch).await,
             Self::Kinesis(sink) => sink.write(batch).await,
             Self::PubSub(sink) => sink.write(batch).await,

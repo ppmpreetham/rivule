@@ -106,7 +106,11 @@ impl Layout {
             text,
             demands,
             key: format(properties, "debezium.format.key")?,
-            value: format(properties, "debezium.format.value")?,
+            value: if demands.schemas {
+                Format::Plain(Plain::Json { schemas: true })
+            } else {
+                format(properties, "debezium.format.value")?
+            },
             header,
             transforms: Transforms::new(properties)?,
         })

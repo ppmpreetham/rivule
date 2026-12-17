@@ -88,6 +88,15 @@ pub enum Error {
     NoPartition(Box<str>),
     #[error("a partition key has {0} characters, Event Hubs takes 128")]
     PartitionKey(usize),
+    #[cfg(feature = "fluss")]
+    #[error("Fluss did not accept the messages")]
+    Fluss(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[cfg(feature = "fluss")]
+    #[error("Fluss has no type for the column {0}")]
+    FlussType(Box<str>),
+    #[cfg(feature = "fluss")]
+    #[error("primary.key.mode=upsert needs a primary key in the Fluss table of {0}")]
+    FlussKey(Box<str>),
     #[cfg(feature = "pravega")]
     #[error("Pravega did not accept the messages: {0}")]
     Pravega(Box<str>),
@@ -130,6 +139,11 @@ impl Error {
 
     pub fn events(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Events(error.into())
+    }
+
+    #[cfg(feature = "fluss")]
+    pub fn fluss(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self::Fluss(error.into())
     }
 
     #[cfg(feature = "pravega")]
