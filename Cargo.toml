@@ -32,8 +32,10 @@ form_urlencoded = "1"
 hifijson = "0.5"
 hmac = "0.13"
 http = "1"
+iso8601-duration = "0.2"
 java-properties = "2"
 jks = { version = "0.3", default-features = false, features = ["rand"] }
+lapin = { version = "4", default-features = false, features = ["rustls", "rustls-native-certs", "tokio"] }
 native-tls = "0.2"
 num-bigint = "0.4"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
@@ -45,6 +47,7 @@ pg_walstream = "0.11"
 postgres-native-tls = "0.5"
 postgres-protocol = "0.6"
 prost = "0.14"
+rabbitmq-stream-client = "0.11"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }
 regex = "1"

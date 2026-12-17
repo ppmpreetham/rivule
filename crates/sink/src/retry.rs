@@ -3,7 +3,8 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::iter::successors;
 use std::time::Duration;
 
-use tokio::time::sleep;
+use tokio::time::error::Elapsed;
+use tokio::time::{sleep, timeout};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Retry {
@@ -21,6 +22,13 @@ impl Display for Chain<'_> {
         successors(self.0.source(), |&error| error.source())
             .try_for_each(|error| write!(f, ": {error}"))
     }
+}
+
+pub async fn within<T, E: From<Elapsed>>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    timeout(limit, work).await?
 }
 
 impl Retry {

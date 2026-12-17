@@ -5,6 +5,7 @@ mod error;
 mod http;
 mod kafka;
 mod nats;
+mod rabbit;
 mod redis;
 mod retry;
 mod stan;
@@ -18,6 +19,7 @@ pub use error::Error;
 use http::Http;
 use kafka::Kafka;
 use nats::Nats;
+use rabbit::{RabbitMq, RabbitStream};
 use redis::Redis;
 use stan::Stan;
 use stdout::Stdout;
@@ -45,6 +47,8 @@ pub enum Sink {
     Http(Http),
     Kafka(Kafka),
     Nats(Nats),
+    RabbitMq(Box<RabbitMq>),
+    RabbitStream(Box<RabbitStream>),
     Redis(Box<Redis>),
     Stan(Stan),
 }
@@ -83,6 +87,8 @@ impl Sink {
                 let settings = properties.section("debezium.sink.nats-streaming.")?;
                 Self::Stan(Stan::connect(settings).await?)
             }
+            "rabbitmq" => Self::RabbitMq(RabbitMq::connect(properties).await?.into()),
+            "rabbitmqstream" => Self::RabbitStream(RabbitStream::connect(properties).await?.into()),
             "redis" => Self::Redis(Box::new(Redis::connect(properties).await?)),
             other => return Err(Error::Unknown(other.into())),
         })
@@ -99,6 +105,8 @@ impl Sink {
             Self::PubSub(sink) => sink.write(batch).await,
             Self::Sns(sink) => sink.write(batch).await,
             Self::Sqs(sink) => sink.write(batch).await,
+            Self::RabbitMq(sink) => sink.write(batch).await,
+            Self::RabbitStream(sink) => sink.write(batch).await,
             Self::Redis(sink) => sink.write(batch).await,
             Self::Stan(sink) => sink.write(batch).await,
         }

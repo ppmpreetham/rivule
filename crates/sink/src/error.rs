@@ -52,8 +52,32 @@ pub enum Error {
     Timeout,
     #[error("debezium.sink.pubsub.project.id is not set")]
     NoProject,
+    #[error("RabbitMQ did not accept the messages")]
+    Rabbit(#[from] lapin::Error),
+    #[error("cannot read a keystore")]
+    Keystore(#[from] rivule_client::KeystoreError),
+    #[error("the TLS options of the RabbitMQ stream are not valid: {0}")]
+    StreamTls(&'static str),
+    #[error("cannot connect to the RabbitMQ stream")]
+    Stream(#[from] rabbitmq_stream_client::error::ClientError),
+    #[error("cannot create the RabbitMQ stream")]
+    StreamCreate(#[from] rabbitmq_stream_client::error::StreamCreateError),
+    #[error("cannot open the RabbitMQ stream")]
+    StreamOpen(#[from] rabbitmq_stream_client::error::ProducerCreateError),
+    #[error("the RabbitMQ stream did not accept the messages")]
+    StreamPublish(#[from] rabbitmq_stream_client::error::ProducerPublishError),
+    #[error("the RabbitMQ super stream did not accept the messages")]
+    SuperStream(#[from] rabbitmq_stream_client::error::SuperStreamProducerPublishError),
+    #[error("this sink needs a key for each message")]
+    NoKey,
     #[error("NATS did not accept the messages")]
     Nats(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<tokio::time::error::Elapsed> for Error {
+    fn from(_: tokio::time::error::Elapsed) -> Self {
+        Self::Timeout
+    }
 }
 
 impl Error {
