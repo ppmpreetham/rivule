@@ -9,7 +9,6 @@ use super::config::{Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::kind::Kind;
 use super::pgoutput::{Relation, RelationColumn};
-use super::source::Source;
 use super::table::{Column, Field, Table};
 use super::tls;
 
@@ -186,7 +185,7 @@ impl Catalog<'_> {
             key: (!keys.is_empty()).then_some(key),
             row,
         };
-        let channel = self.engine.define::<Source>(description).await?;
+        let channel = self.engine.define(description).await?;
         let signals = self.config.signals.reads_source() && self.filters.is_signal(schema, name);
         Ok(Table { schema: schema.into(), name: name.into(), columns, keys, signals, channel })
     }

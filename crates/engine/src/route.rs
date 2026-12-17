@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use regex::Regex;
 use rivule_config::flag;
 use serde::Deserialize;
@@ -54,28 +52,26 @@ pub struct RegexSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Destination<'a> {
-    pub topic: Cow<'a, str>,
-    pub key_name: String,
+pub struct Destination {
+    pub topic: String,
+    pub key_name: Option<String>,
     pub value_name: String,
     pub envelope_name: String,
     pub identity: Option<(Box<str>, Box<str>)>,
-    pub renamed: bool,
 }
 
 const fn enabled() -> bool {
     true
 }
 
-impl<'a> Destination<'a> {
-    pub fn new(topic: Cow<'a, str>) -> Self {
+impl Destination {
+    pub fn new(topic: &str) -> Self {
         Self {
-            key_name: format!("{topic}.Key"),
+            key_name: None,
             value_name: format!("{topic}.Value"),
             envelope_name: format!("{topic}.Envelope"),
             identity: None,
-            renamed: false,
-            topic,
+            topic: topic.into(),
         }
     }
 }
@@ -124,7 +120,11 @@ impl Route {
         })
     }
 
-    pub fn apply<'a>(&self, from: Destination<'a>, envelope: bool) -> Destination<'a> {
+    pub fn renames(&self, topic: &str) -> bool {
+        self.topic.apply(topic).is_some_and(|renamed| renamed != topic)
+    }
+
+    pub fn apply(&self, from: Destination, envelope: bool) -> Destination {
         let renames = envelope && self.logical;
         let Some(topic) = self.topic.apply(&from.topic) else { return from };
         let identity = self.identity.as_ref().map(|Identity { name, pattern }| {
@@ -132,12 +132,11 @@ impl Route {
             (name.as_ref().into(), value.as_deref().unwrap_or(&from.topic).into())
         });
         Destination {
-            key_name: if self.logical { format!("{topic}.Key") } else { from.key_name },
+            key_name: if self.logical { Some(format!("{topic}.Key")) } else { from.key_name },
             value_name: if renames { format!("{topic}.Value") } else { from.value_name },
             envelope_name: if renames { format!("{topic}.Envelope") } else { from.envelope_name },
             identity: identity.or(from.identity),
-            renamed: from.renamed || self.logical,
-            topic: topic.into(),
+            topic,
         }
     }
 }

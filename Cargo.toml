@@ -26,11 +26,15 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8"
 envy = "0.4"
 futures-util = { version = "0.3", default-features = false }
-hashbrown = { version = "0.17", default-features = false }
+hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4", features = ["serde"] }
+hifijson = "0.5"
 java-properties = "2"
 native-tls = "0.2"
 num-bigint = "0.4"
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 pg_walstream = "0.11"
 postgres-native-tls = "0.5"
 postgres-protocol = "0.6"
@@ -41,6 +45,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+serde_serializer_quick_unsupported = "1"
 sha2 = "0.11"
 smallvec = "1"
 thiserror = "2"

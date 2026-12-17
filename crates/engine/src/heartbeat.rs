@@ -2,12 +2,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rivule_config::Properties;
-use rivule_core::{Fields, Form, Schema, Type};
+use rivule_core::{Description, Fields, Form, Schema, Type};
 use serde::Deserialize;
 use serde::ser::SerializeMap;
 
 use super::Error;
-use super::channel::{Layout, Notice};
+use super::channel::{Channel, Layout};
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -26,7 +26,7 @@ fn default_prefix() -> String {
 }
 
 pub struct Heartbeat {
-    notice: Notice,
+    channel: Channel,
     server: Box<str>,
     interval: Duration,
     last: Instant,
@@ -49,7 +49,11 @@ impl Fields for Beat {
 }
 
 impl Heartbeat {
-    pub async fn open(properties: &Properties, layout: &Layout) -> Result<Option<Self>, Error> {
+    pub async fn open(
+        properties: &Properties,
+        layout: &Layout,
+        slot: usize,
+    ) -> Result<Option<Self>, Error> {
         let settings = properties.section::<Settings>("debezium.source.")?;
         if settings.interval == 0 {
             return Ok(None);
@@ -64,10 +68,11 @@ impl Heartbeat {
         }
         let key = Schema::logical(Type::Struct, "io.debezium.connector.common.ServerNameKey")
             .field("serverName", Schema::from(Type::String));
-        let value = Schema::logical(Type::Struct, "io.debezium.connector.common.Heartbeat")
+        let row = Schema::logical(Type::Struct, "io.debezium.connector.common.Heartbeat")
             .field("ts_ms", Schema::from(Type::Int64));
+        let table = Description { topic: &topic, key: Some(key), row };
         Ok(Some(Self {
-            notice: layout.notice(&topic, &key, &value).await?,
+            channel: layout.define(slot, table).await?,
             server: settings.server.into(),
             interval: Duration::from_millis(settings.interval),
             last: Instant::now(),
@@ -82,8 +87,8 @@ impl Heartbeat {
         self.interval.saturating_sub(self.last.elapsed())
     }
 
-    pub fn beat(&mut self) -> (&Notice, Server<'_>, Beat) {
+    pub fn beat(&mut self) -> (&Channel, Server<'_>, Beat) {
         self.rest();
-        (&self.notice, Server(&self.server), Beat(Utc::now().timestamp_millis()))
+        (&self.channel, Server(&self.server), Beat(Utc::now().timestamp_millis()))
     }
 }

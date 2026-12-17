@@ -1,14 +1,20 @@
+use std::collections::HashMap;
+
 use bumpalo::Bump;
 use rivule_config::{any_case, flag};
-use rivule_core::{Field as Column, Form, Node, Row, Scalar, Schema, Type};
+use rivule_core::{Field as Column, Form, Node, Row, Scalar, Schema, Source, Type};
 use rivule_format::{Codec, Format, Role};
 use rivule_sink::Draft;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::Error;
+use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
 use super::header::{Constant, write_constants};
+use super::span::{Encoding, Tracer};
+use super::transform::Plan;
+use super::tree::Tree;
 
 const PAYLOAD: &str = "payload";
 const TIMES: [&str; 3] = [
@@ -54,6 +60,14 @@ pub struct Settings {
     pub replacement: String,
     #[serde(rename = "route.tombstone.on.empty.payload", deserialize_with = "flag")]
     tombstones: bool,
+    #[serde(rename = "tracing.span.context.field")]
+    trace_field: String,
+    #[serde(rename = "tracing.span.context.format", deserialize_with = "any_case")]
+    trace_encoding: Encoding,
+    #[serde(rename = "tracing.operation.name")]
+    trace_operation: String,
+    #[serde(rename = "tracing.with.context.field.only", deserialize_with = "flag")]
+    trace_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -93,6 +107,10 @@ impl Default for Settings {
             regex: "(?<routedByValue>.*)".into(),
             replacement: "outbox.event.${routedByValue}".into(),
             tombstones: false,
+            trace_field: "tracingspancontext".into(),
+            trace_encoding: Encoding::default(),
+            trace_operation: "debezium-read".into(),
+            trace_required: true,
         }
     }
 }
@@ -105,7 +123,6 @@ struct Field {
 pub struct Outbox {
     name: Box<str>,
     pub step: usize,
-    row: Schema<'static>,
     route: usize,
     key: usize,
     payload: usize,
@@ -116,7 +133,18 @@ pub struct Outbox {
     expansion: Option<Expansion>,
     invalid: Invalid,
     tombstones: bool,
+    trace: Trace,
 }
+
+struct Trace {
+    at: Option<usize>,
+    encoding: Encoding,
+    operation: Box<str>,
+    required: bool,
+}
+
+pub type Outlets = Tree<Option<Plan>, Option<Outlet>, 1>;
+pub type Routes = hashbrown::HashMap<Vec<u8>, Outlets>;
 
 pub struct Outlet {
     pub topic: Box<str>,
@@ -135,10 +163,10 @@ pub struct Event<'a, R> {
     pub dead: bool,
 }
 
-struct Value<'a, R> {
-    outbox: &'a Outbox,
-    event: &'a Event<'a, R>,
-    form: Form,
+pub struct Value<'a, R> {
+    pub outbox: &'a Outbox,
+    pub event: &'a Event<'a, R>,
+    pub form: Form,
 }
 
 struct Payload<'a, R>(&'a Value<'a, R>);
@@ -160,17 +188,17 @@ impl Outbox {
         settings: &Settings,
         step: usize,
         name: &str,
-        row: Schema<'static>,
+        row: &Schema<'static>,
         header: &Format,
     ) -> Result<Self, Error> {
-        let schema = |at| column(&row, at).schema.as_ref();
+        let schema = |at| column(row, at).schema.as_ref();
         if let Some(name) = &settings.timestamp {
-            let at = position(&row, name, Some(Type::Int64))?;
+            let at = position(row, name, Some(Type::Int64))?;
             if !schema(at).name.as_deref().is_some_and(|name| TIMES.contains(&name)) {
                 return Err(Error::OutboxColumn(name.as_str().into()));
             }
         }
-        let id = Field { name: "id".into(), at: position(&row, &settings.id, None)? };
+        let id = Field { name: "id".into(), at: position(row, &settings.id, None)? };
         let (mut headers, mut fields, mut partition) = (vec![id], None::<Vec<_>>, None);
         for text in settings.additional.split(',').filter(|text| !text.trim().is_empty()) {
             let mut parts = text.split(':').map(str::trim);
@@ -181,10 +209,10 @@ impl Outbox {
             if place == Some("envelope") {
                 fields.get_or_insert_default();
             }
-            if settings.missing == Missing::Ignore && position(&row, column, None).is_err() {
+            if settings.missing == Missing::Ignore && position(row, column, None).is_err() {
                 continue;
             }
-            let at = position(&row, column, kind)?;
+            let at = position(row, column, kind)?;
             let field = Field { name: parts.next().unwrap_or(column).into(), at };
             match place {
                 Some("header") => headers.push(field),
@@ -202,10 +230,10 @@ impl Outbox {
         Ok(Self {
             name: name.trim_end_matches(".Value").into(),
             step,
-            route: position(&row, &settings.route, Some(Type::String))?,
-            key: position(&row, &settings.key, None)?,
-            payload: position(&row, &settings.payload, None)?,
-            version: version.map(|name| position(&row, name, Some(Type::Int32))).transpose()?,
+            route: position(row, &settings.route, Some(Type::String))?,
+            key: position(row, &settings.key, None)?,
+            payload: position(row, &settings.payload, None)?,
+            version: version.map(|name| position(row, name, Some(Type::Int32))).transpose()?,
             partition,
             fields: fields.map(Into::into),
             headers: encoded.into(),
@@ -215,7 +243,12 @@ impl Outbox {
             }),
             invalid: settings.invalid,
             tombstones: settings.tombstones,
-            row,
+            trace: Trace {
+                at: position(row, &settings.trace_field, Some(Type::String)).ok(),
+                encoding: settings.trace_encoding,
+                operation: settings.trace_operation.as_str().into(),
+                required: settings.trace_required,
+            },
         })
     }
 
@@ -226,6 +259,20 @@ impl Outbox {
             Invalid::Fatal => return Err(Error::OutboxUpdate),
         }
         Ok(())
+    }
+
+    pub fn trace<R: Row, S: Source>(
+        &self,
+        tracer: &Tracer,
+        row: &R,
+        stamp: &Stamp<S>,
+    ) -> Result<HashMap<String, String>, Error> {
+        let Trace { at, encoding, operation, required } = &self.trace;
+        match at.map(|at| row.scalar(at)) {
+            Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
+            _ if *required => Ok(HashMap::new()),
+            _ => tracer.record(stamp, operation, None, *encoding),
+        }
     }
 
     pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
@@ -262,27 +309,25 @@ impl Outbox {
         })
     }
 
-    pub const fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn schema(&self, at: usize) -> &Schema<'_> {
-        column(&self.row, at).schema.as_ref()
+    pub fn headers(&self) -> impl Iterator<Item = &str> {
+        self.headers.iter().map(|(field, _)| &*field.name)
     }
 
     pub async fn outlet<R>(
         &self,
         topic: &str,
         headers: Box<[Constant]>,
+        row: &Schema<'static>,
         event: &Event<'_, R>,
         key: &Format,
         value: &Format,
     ) -> Result<Outlet, Error> {
+        let schema = |at| column(row, at).schema.as_ref();
         let payload = event.document.map_or_else(
-            || Node::from(self.schema(self.payload)),
-            |document| document.shape.schema(Some(&column(&self.row, self.payload).name)).into(),
+            || Node::from(schema(self.payload)),
+            |document| document.shape.schema(Some(&column(row, self.payload).name)).into(),
         );
-        let schema = if let Some(fields) = &self.fields {
+        let whole = if let Some(fields) = &self.fields {
             let envelope = Schema {
                 name: Some(format!("{}.{}.Value", self.name, event.route).into()),
                 version: event.version,
@@ -291,7 +336,7 @@ impl Outbox {
             fields
                 .iter()
                 .fold(envelope.field(PAYLOAD, payload), |schema, Field { name, at }| {
-                    schema.field(&**name, self.schema(*at))
+                    schema.field(&**name, column(row, *at).schema.as_ref())
                 })
                 .into()
         } else {
@@ -300,8 +345,8 @@ impl Outbox {
         Ok(Outlet {
             topic: topic.into(),
             headers,
-            key: key.codec(topic, Role::Key, self.schema(self.key)).await?,
-            value: value.codec(topic, Role::Value, schema.as_ref()).await?,
+            key: key.codec(topic, Role::Key, schema(self.key)).await?,
+            value: value.codec(topic, Role::Value, whole.as_ref()).await?,
         })
     }
 

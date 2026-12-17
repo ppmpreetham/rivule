@@ -7,7 +7,7 @@ use chrono::Utc;
 use futures_util::future::poll_immediate;
 use pg_walstream::{CancellationToken, Lsn, Result as Reply};
 use rivule_core::{Change, Operation};
-use rivule_engine::{Channel, Notice};
+use rivule_engine::Channel;
 use rivule_signal::{Inbox, Signal};
 use tokio::time::{sleep, sleep_until, timeout};
 use tokio_postgres::error::SqlState;
@@ -49,7 +49,7 @@ pub struct Progress<'s> {
     tables: HashMap<u32, Table>,
     resume: Resume,
     open: bool,
-    messages: Option<Notice>,
+    messages: Option<Channel>,
 }
 
 #[derive(Clone, Copy)]

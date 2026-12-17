@@ -1,14 +1,17 @@
-use std::fmt::{Formatter, Result as Formatted};
+use std::mem::take;
 
 use bumpalo::Bump;
-use bumpalo::collections::Vec;
+use bumpalo::collections::{String, Vec};
+use hifijson::escape::{Error as Escape, Lex as _};
+use hifijson::num::LexWrite as _;
+use hifijson::str::Error::{Escape as Escaped, Utf8};
+use hifijson::str::LexWrite as _;
+use hifijson::token::Lex;
+use hifijson::{Error, Expect, Read as _, SliceLexer};
 use rivule_core::{Schema, Type};
-use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Deserializer as Json, Error};
+use serde::{Deserialize, Serialize, Serializer};
 
-const EXACT: f64 = 9_223_372_036_854_775_808.0;
-const DIGITS: usize = 19;
+const DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,100 +65,118 @@ pub struct Document<'a> {
     pub shape: Shape<'a>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum Invalid {
+    #[error("it is not valid JSON: {0}")]
+    Syntax(#[from] Error),
+    #[error("it is not a JSON object")]
+    NotAnObject,
+    #[error("a number is too large")]
+    Number,
+    #[error("an array has no known type")]
+    Unknown,
+    #[error("the items of an array have different types")]
+    Mixed,
+}
+
+impl From<Expect> for Invalid {
+    fn from(error: Expect) -> Self {
+        Self::Syntax(error.into())
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Tree<'a> {
+struct Parser<'a> {
     arena: &'a Bump,
-    exact: bool,
+    depth: usize,
 }
 
-impl<'de: 'a, 'a> DeserializeSeed<'de> for Tree<'a> {
-    type Value = Node<'a>;
-
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Node<'a>, D::Error> {
-        deserializer.deserialize_any(self)
-    }
-}
-
-impl<'de: 'a, 'a> Visitor<'de> for Tree<'a> {
-    type Value = Node<'a>;
-
-    fn expecting(&self, formatter: &mut Formatter<'_>) -> Formatted {
-        formatter.write_str("a JSON value")
-    }
-
-    fn visit_unit<E>(self) -> Result<Node<'a>, E> {
-        Ok(Node::Null)
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Node<'a>, E> {
-        Ok(Node::Bool(value))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Node<'a>, E> {
-        Ok(Node::Int(value))
+impl<'a> Parser<'a> {
+    fn text(self, lexer: &mut SliceLexer<'a>) -> Result<&'a str, Error> {
+        let joined = String::new_in(self.arena);
+        let (plain, joined) = lexer.discarded().str_fold(
+            ("", joined),
+            |bytes, (plain, joined)| {
+                let part = str::from_utf8(bytes).map_err(Utf8)?;
+                if joined.is_empty() && plain.is_empty() {
+                    *plain = part;
+                } else {
+                    joined.push_str(part);
+                }
+                Ok::<_, Error>(())
+            },
+            |lexer, (plain, joined)| {
+                joined.push_str(take(plain));
+                let kind = lexer.take_next().ok_or(Escape::Eof).map_err(Escaped)?;
+                joined.push(lexer.escape(kind).map_err(Escaped)?);
+                Ok(())
+            },
+        )?;
+        Ok(if joined.is_empty() { plain } else { joined.into_bump_str() })
     }
 
-    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Node<'a>, E> {
-        value.try_into().map(Node::Int).map_err(E::custom)
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Node<'a>, E> {
-        if value.abs() < EXACT || self.exact {
-            Ok(Node::Double(value))
+    fn number(lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
+        let (text, parts) = lexer.num_string().validated().map_err(Error::from)?;
+        let parsed = if parts.is_int() {
+            text.parse().map(Node::Int).ok()
         } else {
-            Err(E::custom("a number is too large"))
-        }
+            text.parse::<f64>().ok().filter(|value| value.is_finite()).map(Node::Double)
+        };
+        parsed.ok_or(Invalid::Number)
     }
 
-    fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Node<'a>, E> {
-        Ok(Node::Text(text))
-    }
-
-    fn visit_str<E>(self, text: &str) -> Result<Node<'a>, E> {
-        Ok(Node::Text(self.arena.alloc_str(text)))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut from: A) -> Result<Node<'a>, A::Error> {
-        let mut items = Vec::new_in(self.arena);
-        while let Some(item) = from.next_element_seed(self)? {
-            items.push(item);
-        }
-        Ok(Node::Array(items.into_bump_slice()))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Node<'a>, A::Error> {
-        let mut fields = Vec::<(&str, Node<'_>)>::new_in(self.arena);
-        while let Some((Node::Text(name), node)) = from.next_entry_seed(self, self)? {
-            match fields.iter_mut().find(|(known, _)| *known == name) {
-                Some((_, known)) => *known = node,
-                None => fields.push((name, node)),
+    fn node(self, next: u8, lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
+        let depth = self.depth.checked_sub(1).ok_or(Invalid::Syntax(Error::Depth))?;
+        let inner = Self { depth, ..self };
+        Ok(match next {
+            b'a'..=b'z' => {
+                lexer.null_or_bool().ok_or(Expect::Value)?.map_or(Node::Null, Node::Bool)
             }
-        }
-        Ok(Node::Object(fields.into_bump_slice()))
+            b'0'..=b'9' | b'-' => Self::number(lexer)?,
+            b'"' => Node::Text(self.text(lexer)?),
+            b'[' => {
+                let mut items = Vec::new_in(self.arena);
+                lexer.discarded().seq(b']', Lex::ws_peek, |next, lexer| {
+                    items.push(inner.node(next, lexer)?);
+                    Ok::<_, Invalid>(())
+                })?;
+                Node::Array(items.into_bump_slice())
+            }
+            b'{' => {
+                let mut fields = Vec::<(&str, Node<'_>)>::new_in(self.arena);
+                lexer.discarded().seq(b'}', Lex::ws_peek, |next, lexer| {
+                    if next != b'"' {
+                        return Err(Expect::String.into());
+                    }
+                    let name = self.text(lexer)?;
+                    lexer.expect(Lex::ws_peek, b':').ok_or(Expect::Colon)?;
+                    let next = lexer.ws_peek().ok_or(Expect::Value)?;
+                    let node = inner.node(next, lexer)?;
+                    match fields.iter_mut().find(|(known, _)| *known == name) {
+                        Some((_, known)) => *known = node,
+                        None => fields.push((name, node)),
+                    }
+                    Ok::<_, Invalid>(())
+                })?;
+                Node::Object(fields.into_bump_slice())
+            }
+            _ => return Err(Expect::Value.into()),
+        })
     }
-}
-
-fn has_huge_integer(text: &str) -> bool {
-    let mut numbers = text.split(|char: char| !char.is_ascii_digit() && !"+-.eE".contains(char));
-    numbers.any(|number| {
-        number.len() >= DIGITS
-            && number.bytes().skip(1).all(|byte| byte.is_ascii_digit())
-            && number.parse::<i64>().is_err()
-    })
 }
 
 impl Expansion {
-    pub fn parse<'a>(self, text: &'a str, arena: &'a Bump) -> Result<Document<'a>, Error> {
+    pub fn parse<'a>(self, text: &'a str, arena: &'a Bump) -> Result<Document<'a>, Invalid> {
         if !text.starts_with('{') {
-            return Err(Error::custom("the text is not a JSON object"));
+            return Err(Invalid::NotAnObject);
         }
-        let node = Tree { arena, exact: !has_huge_integer(text) }
-            .deserialize(&mut Json::from_str(text))?;
-        let shape = self.shape(node, arena)?;
-        shape.map(|shape| Document { node, shape }).ok_or_else(|| Error::custom("no shape"))
+        let node =
+            Parser { arena, depth: DEPTH }.node(b'{', &mut SliceLexer::new(text.as_bytes()))?;
+        let shape = self.shape(node, arena)?.ok_or(Invalid::Unknown)?;
+        Ok(Document { node, shape })
     }
 
-    fn shape<'a>(self, node: Node<'a>, arena: &'a Bump) -> Result<Option<Shape<'a>>, Error> {
+    fn shape<'a>(self, node: Node<'a>, arena: &'a Bump) -> Result<Option<Shape<'a>>, Invalid> {
         Ok(Some(match node {
             Node::Null => return Ok((self.nulls != Nulls::Ignore).then_some(Shape::Bytes)),
             Node::Bool(_) => Shape::Bool,
@@ -169,12 +190,12 @@ impl Expansion {
             }
             Node::Array(items) => {
                 let merged = items.iter().try_fold(None, |merged: Option<Shape<'_>>, item| {
-                    Ok::<_, Error>(match (merged, self.shape(*item, arena)?) {
+                    Ok::<_, Invalid>(match (merged, self.shape(*item, arena)?) {
                         (Some(left), Some(right)) => Some(left.merge(right, arena)?),
                         (left, right) => left.or(right),
                     })
                 })?;
-                let item = merged.ok_or_else(|| Error::custom("an array has no known type"))?;
+                let item = merged.ok_or(Invalid::Unknown)?;
                 Shape::Array(arena.alloc(item))
             }
             Node::Object(fields) => {
@@ -196,7 +217,7 @@ fn find<'a, T: Copy>(fields: &[(&'a str, T)], at: usize, name: &str) -> Option<(
 }
 
 impl<'a> Shape<'a> {
-    fn merge(self, other: Self, arena: &'a Bump) -> Result<Self, Error> {
+    fn merge(self, other: Self, arena: &'a Bump) -> Result<Self, Invalid> {
         Ok(match (self, other) {
             (Self::Bytes, known)
             | (known, Self::Bytes)
@@ -216,7 +237,7 @@ impl<'a> Shape<'a> {
                 }
                 Self::Object(fields.into_bump_slice())
             }
-            _ => return Err(Error::custom("the items of an array have different types")),
+            _ => return Err(Invalid::Mixed),
         })
     }
 
@@ -291,6 +312,13 @@ mod tests {
             (r#"{"a":98.37282740013183}"#, r#"{"a":98.37282740013183}"#),
             (r#"{"i":1234567890123456789,"a":1e19}"#, r#"{"i":1234567890123456789,"a":1e+19}"#),
             (r#"{"a":12345678901234567890.5}"#, r#"{"a":1.2345678901234567e+19}"#),
+            (r#"{"i":9223372036854775807,"a":1e300}"#, r#"{"i":9223372036854775807,"a":1e+300}"#),
+            (
+                r#"{"a":-0,"b":"92233720368547758080 1.0"}"#,
+                r#"{"a":0,"b":"92233720368547758080 1.0"}"#,
+            ),
+            (r#"{"a":1e19,"b":9223372036854775808.0}"#, r#"{"a":1e+19,"b":9.223372036854776e+18}"#),
+            (r#"{ "a\n\u00e9\ud83d\ude00" : "x\"y" , "b" : "" }"#, r#"{"a\né😀":"x\"y","b":""}"#),
             (r#"{"a":1,"b":3,"a":2} rest"#, r#"{"a":2,"b":3}"#),
             (r#"{"a":[[],[1,null]]}"#, r#"{"a":[[],[1,null]]}"#),
         ];
@@ -312,6 +340,9 @@ mod tests {
             r#"{"a":[1,"b"]}"#,
             r#"{"a":[1,3000000000]}"#,
             r#"{"a":[{"b":1},{"b":"c"}]}"#,
+            r#"{"a":"\x"}"#,
+            r#"{"a":01}"#,
+            r#"{"a":1e999}"#,
             r#"{"a":12345678901234567890}"#,
             r#"{"a":99999999999999999999999}"#,
         ];
@@ -320,11 +351,11 @@ mod tests {
 
     #[test]
     fn expansion_uses_no_heap_once_the_arena_has_grown() {
-        let text = r#"{"a":[{"x":1,"t":"q"},{"y":[true,null]}],"b":{"c":1.5}}"#;
+        let text = r#"{"a":[{"x":1,"t":"q\"\u00e9"},{"y":[true,null]}],"b":{"c":1.5}}"#;
         let (mut arena, mut out) = (Bump::new(), Vec::with_capacity(256));
         let mut write = |arena: &Bump| {
             out.clear();
-            KEEP.parse(text, arena).and_then(|of| serde_json::to_writer(&mut out, &of)).is_ok()
+            KEEP.parse(text, arena).is_ok_and(|of| serde_json::to_writer(&mut out, &of).is_ok())
         };
         for _ in 0..3 {
             assert!(write(&arena));

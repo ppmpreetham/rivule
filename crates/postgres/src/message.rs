@@ -2,8 +2,8 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
-use rivule_core::{Fields, Form, Operation, RawBytes, Schema, Source as _, Type};
-use rivule_engine::{Engine, Error, Notice};
+use rivule_core::{Description, Fields, Form, Operation, RawBytes, Schema, Source as _, Type};
+use rivule_engine::{Channel, Engine, Error};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -76,7 +76,7 @@ impl Fields for Body<'_> {
     }
 }
 
-pub async fn define(engine: &Engine, config: &Config) -> Result<Notice, Error> {
+pub async fn define(engine: &mut Engine, config: &Config) -> Result<Channel, Error> {
     let name = |name| format!("io.debezium.connector.postgresql.{name}");
     let prefix = || Schema::from(Type::String).optional();
     let content = match config.binary {
@@ -93,5 +93,6 @@ pub async fn define(engine: &Engine, config: &Config) -> Result<Notice, Error> {
         .field("source", Source::schema())
         .field("transaction", rivule_engine::transaction_schema())
         .field("message", block);
-    engine.notice(&format!("{}.message", config.topic_prefix), &key, &value).await
+    let topic = &format!("{}.message", config.topic_prefix);
+    engine.define(Description { topic, key: Some(key), row: value }).await
 }

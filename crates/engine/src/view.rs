@@ -1,10 +1,10 @@
-use rivule_core::{Fields, Form, Source};
+use rivule_core::{Fields, Form, Operation, Row, Source};
 use serde::ser::{Error, SerializeMap};
 use serde::{Serialize, Serializer};
 
 use super::context::Stamp;
 use super::header::Plain;
-use super::transform::Reference;
+use super::transform::{Reference, Unwrap};
 
 pub struct Keyed<'a, K> {
     pub key: K,
@@ -23,11 +23,51 @@ impl<K: Fields> Serialize for Keyed<'_, K> {
     }
 }
 
-pub struct Enveloped<'a, R, S> {
+pub struct Event<R: Row> {
+    pub op: Operation,
+    pub key: Option<R::Key>,
+    pub moved: Option<(&'static str, R::Key)>,
     pub before: Option<R>,
     pub after: Option<R>,
-    pub stamp: &'a Stamp<S>,
-    pub form: Form,
+}
+
+pub enum View<'a, R, S> {
+    Enveloped(Enveloped<'a, R, S>),
+    Flat(Flat<'a, R, S>),
+}
+
+impl<'a, R: Row, S: Source> View<'a, R, S> {
+    pub fn new(
+        event: &Event<R>,
+        unwrap: Option<&'a Unwrap>,
+        stamp: &'a Stamp<S>,
+        form: Form,
+    ) -> Option<Self> {
+        let &Event { before, after, .. } = event;
+        let Some(unwrap) = unwrap else {
+            return Some(Self::Enveloped(Enveloped { before, after, stamp, form }));
+        };
+        let row = after.or_else(|| before.filter(|_| unwrap.rewrites()))?;
+        let deleted = if after.is_some() { "false" } else { "true" };
+        let deleted = unwrap.rewrites().then_some(deleted);
+        Some(Self::Flat(Flat { row, deleted, extras: &unwrap.fields, stamp, form }))
+    }
+}
+
+impl<R: Row, S: Source> Serialize for View<'_, R, S> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        match self {
+            Self::Enveloped(view) => view.serialize(serializer),
+            Self::Flat(view) => view.serialize(serializer),
+        }
+    }
+}
+
+pub struct Enveloped<'a, R, S> {
+    before: Option<R>,
+    after: Option<R>,
+    stamp: &'a Stamp<S>,
+    form: Form,
 }
 
 impl<R: Fields + Copy, S: Source> Serialize for Enveloped<'_, R, S> {
@@ -46,11 +86,11 @@ impl<R: Fields + Copy, S: Source> Serialize for Enveloped<'_, R, S> {
 }
 
 pub struct Flat<'a, R, S> {
-    pub row: R,
-    pub deleted: Option<&'static str>,
-    pub extras: &'a [Reference],
-    pub stamp: &'a Stamp<S>,
-    pub form: Form,
+    row: R,
+    deleted: Option<&'static str>,
+    extras: &'a [Reference],
+    stamp: &'a Stamp<S>,
+    form: Form,
 }
 
 impl<R: Fields, S: Source> Serialize for Flat<'_, R, S> {

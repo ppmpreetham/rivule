@@ -16,6 +16,7 @@ pub type Bytes = SmallVec<[u8; 96]>;
 pub enum Form {
     Text,
     Binary,
+    Java,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,7 +32,7 @@ impl Serialize for RawBytes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.1 {
             Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
-            Form::Binary => serializer.serialize_bytes(self.0),
+            Form::Binary | Form::Java => serializer.serialize_bytes(self.0),
         }
     }
 }

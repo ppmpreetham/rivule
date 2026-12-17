@@ -1,14 +1,18 @@
 use std::borrow::Cow;
+use std::slice::Iter;
 
 use rivule_config::{Properties, any_case};
-use rivule_core::Operation;
-use serde::Deserialize;
+use rivule_core::{Operation, Source};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use super::Error;
+use super::context::reference_schema;
+use super::header::{NEW_KEY, OLD_KEY};
 use super::outbox::Settings as OutboxSettings;
-use super::predicate::Condition;
+use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
+use super::tree::{Question, Walk};
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const TRANSACTION: [&str; 3] = ["id", "total_order", "data_collection_order"];
@@ -33,8 +37,10 @@ enum Action {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Plan<'a> {
-    pub place: Destination<'a>,
+pub struct Plan {
+    pub place: Destination,
+    pub dead: bool,
+    pub shared: usize,
     pub unwrap: Option<usize>,
     pub changed: Vec<usize>,
     pub outbox: Option<usize>,
@@ -46,7 +52,19 @@ pub enum Input {
     Change,
     Delete,
     Tombstone,
-    Notice,
+}
+
+#[derive(Clone, Copy)]
+pub struct Start<'a, 's> {
+    pub topic: &'a str,
+    pub headers: &'s [&'s str],
+    from: usize,
+    value: Value,
+    delete: bool,
+    moved: Option<&'s str>,
+    known: fn(&Reference) -> bool,
+    follows_delete: bool,
+    lends: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +167,46 @@ impl Reference {
     }
 }
 
+fn exists<S: Source>(of: &Reference) -> bool {
+    reference_schema::<S>(of).is_some()
+}
+
+impl<'a, 's> Start<'a, 's> {
+    pub const fn notice(topic: &'a str) -> Self {
+        Self {
+            topic,
+            headers: &[],
+            from: 0,
+            value: Value::Flat,
+            delete: false,
+            moved: None,
+            known: |_| false,
+            follows_delete: false,
+            lends: false,
+        }
+    }
+
+    pub fn new<S: Source>(topic: &'a str, input: Input, headers: &'s [&'s str]) -> Self {
+        let change = Self {
+            headers,
+            value: Value::Envelope,
+            moved: Some(NEW_KEY),
+            known: exists::<S>,
+            ..Self::notice(topic)
+        };
+        match input {
+            Input::Change => Self { moved: Some(OLD_KEY), ..change },
+            Input::Delete => Self { delete: true, ..change },
+            Input::Tombstone => Self { value: Value::Null, follows_delete: true, ..change },
+        }
+    }
+
+    pub const fn outbox(topic: &'a str, step: usize, dead: bool, headers: &'s [&'s str]) -> Self {
+        let value = if dead { Value::Null } else { Value::Flat };
+        Self { headers, from: step + 1, value, moved: Some(OLD_KEY), ..Self::notice(topic) }
+    }
+}
+
 impl Unwrap {
     pub const fn rewrites(&self) -> bool {
         matches!(self.deletes, Deletes::Rewrite | Deletes::RewriteWithTombstone)
@@ -160,6 +218,10 @@ impl Unwrap {
 
     const fn keeps_tombstones(&self) -> bool {
         matches!(self.deletes, Deletes::RewriteWithTombstone)
+    }
+
+    pub fn echoes(&self) -> impl Iterator<Item = &Reference> {
+        self.headers.iter().filter(|header| &*header.field == "op")
     }
 
     pub fn drops(&self, op: Operation) -> bool {
@@ -177,10 +239,6 @@ impl Step {
             when: Condition::new(properties, section)?,
             action: Action::new(properties, section, class)?,
         })
-    }
-
-    fn applies(&self, topic: &str, tombstone: bool) -> bool {
-        self.when.as_ref().is_none_or(|when| when.holds(topic, tombstone))
     }
 }
 
@@ -227,73 +285,113 @@ impl Transforms {
         names.map(|name| Step::new(properties, name)).collect::<Result<_, _>>().map(Self)
     }
 
-    pub fn plan<'a>(&self, topic: &'a str, input: Input) -> Result<Option<Plan<'a>>, Error> {
-        let value = match input {
-            Input::Change | Input::Delete => Value::Envelope,
-            Input::Tombstone => Value::Null,
-            Input::Notice => Value::Flat,
-        };
-        self.follow(0, topic.into(), value, input == Input::Delete)
-    }
-
-    pub fn outlet<'a>(
-        &self,
-        outbox: usize,
-        route: &'a str,
-        dead: bool,
-    ) -> Result<Option<Plan<'a>>, Error> {
-        let topic = match self.0.get(outbox).map(|step| &step.action) {
-            Some(Action::Outbox(_, pattern)) => pattern.apply(route),
+    pub fn route<'a>(&self, outbox: usize, route: &'a str) -> Cow<'a, str> {
+        match self.0.get(outbox).map(|step| &step.action) {
+            Some(Action::Outbox(_, pattern)) => pattern.apply(route).map(Into::into),
             _ => None,
-        };
-        let value = if dead { Value::Null } else { Value::Flat };
-        self.follow(outbox + 1, topic.map_or_else(|| route.into(), Into::into), value, false)
+        }
+        .unwrap_or_else(|| route.into())
     }
 
-    fn follow<'a>(
+    pub fn test(&self, step: usize, value: &impl Serialize) -> Result<bool, Error> {
+        match self.0.get(step).and_then(|step| step.when.as_ref()).map(|when| &when.predicate) {
+            Some(Predicate::Field(field)) => field.test(value),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn follow(
         &self,
-        from: usize,
-        topic: Cow<'a, str>,
-        mut value: Value,
-        delete: bool,
-    ) -> Result<Option<Plan<'a>>, Error> {
+        start: Start<'_, '_>,
+        answers: &[bool],
+    ) -> Result<Walk<Option<Plan>>, Error> {
+        let (mut headers, mut answers) = (start.headers.to_vec(), answers.iter());
+        if start.follows_delete {
+            let delete = Start { value: Value::Envelope, delete: true, lends: true, ..start };
+            if let Walk::Ask(question) = self.walk(delete, &mut answers, &mut headers)? {
+                return Ok(Walk::Ask(question));
+            }
+        }
+        self.walk(start, &mut answers, &mut headers)
+    }
+
+    fn walk<'h>(
+        &'h self,
+        start: Start<'_, 'h>,
+        answers: &mut Iter<'_, bool>,
+        headers: &mut Vec<&'h str>,
+    ) -> Result<Walk<Option<Plan>>, Error> {
+        let Start { from, mut value, delete, .. } = start;
         let mut plan = Plan {
-            place: Destination::new(topic),
+            place: Destination::new(start.topic),
+            dead: value == Value::Null,
+            shared: self.0.len(),
             unwrap: None,
             changed: Vec::new(),
             outbox: None,
             echoes: Vec::new(),
         };
         for (at, step) in self.0.iter().enumerate().skip(from) {
-            if !step.applies(&plan.place.topic, value == Value::Null) {
-                continue;
+            if let Some(Condition { predicate, negate }) = &step.when {
+                let mut ask = |question| answers.next().copied().ok_or(question);
+                let holds = match predicate {
+                    Predicate::Topic(pattern) => Ok(pattern.is_match(&plan.place.topic)),
+                    Predicate::Tombstone => Ok(value == Value::Null),
+                    Predicate::Header(name) if start.moved == Some(name) => ask(Question::Moved),
+                    Predicate::Header(name) => Ok(headers.contains(&&**name)),
+                    Predicate::Field(_) if value == Value::Null => Ok(false),
+                    Predicate::Field(_) => ask(Question::Field { step: at, unwrap: plan.unwrap }),
+                };
+                match holds {
+                    Ok(holds) if holds == *negate => continue,
+                    Ok(_) => {}
+                    Err(question) => return Ok(Walk::Ask(question)),
+                }
             }
             match (&step.action, value) {
                 (Action::Route(route), _) if from > 0 && route.logical => {
                     return Err(Error::OutboxCombined);
                 }
                 (Action::Route(route), _) => {
+                    let renames = route.logical && route.renames(&plan.place.topic);
+                    if renames && start.lends {
+                        return Ok(Walk::Done(None));
+                    }
+                    plan.shared = if renames { plan.shared.min(at) } else { plan.shared };
                     plan.place = route.apply(plan.place, value == Value::Envelope);
                 }
                 (Action::Unwrap(unwrap), Value::Envelope) => {
                     plan.unwrap = Some(at);
                     value = if delete && unwrap.nulls() { Value::Null } else { Value::Flat };
+                    let known = |of: &&Reference| (start.known)(of);
+                    headers.extend(unwrap.headers.iter().filter(known).map(|of| &*of.name));
                 }
                 (Action::Unwrap(unwrap), Value::Null) if unwrap.keeps_tombstones() => {
                     plan.echoes.push(at);
+                    headers.extend(unwrap.echoes().map(|of| &*of.name));
                 }
-                (Action::Unwrap(_) | Action::Outbox(..), Value::Null) => return Ok(None),
-                (Action::Outbox(..), Value::Envelope) if delete => return Ok(None),
+                (Action::Unwrap(_) | Action::Outbox(..), Value::Null) => {
+                    return Ok(Walk::Done(None));
+                }
+                (Action::Outbox(..), Value::Envelope) if delete => return Ok(Walk::Done(None)),
                 (Action::Outbox(..), Value::Envelope) if plan.changed.is_empty() => {
                     plan.outbox = Some(at);
                     break;
                 }
                 (Action::Outbox(..), Value::Envelope) => return Err(Error::OutboxCombined),
-                (Action::Changed(_), Value::Envelope) => plan.changed.push(at),
+                (Action::Changed(changed), Value::Envelope) => {
+                    plan.changed.push(at);
+                    headers.extend(
+                        [&changed.different, &changed.same]
+                            .into_iter()
+                            .flatten()
+                            .map(|name| &**name),
+                    );
+                }
                 (Action::Changed(_), _) | (_, Value::Flat) => {}
             }
         }
-        Ok(Some(plan))
+        Ok(Walk::Done(Some(plan)))
     }
 
     pub fn unwrap(&self, at: Option<usize>) -> Option<&Unwrap> {
@@ -320,7 +418,27 @@ impl Transforms {
 
 #[cfg(test)]
 mod tests {
-    use super::{Input, Place, Properties, Reference, Transforms};
+    use rivule_core::{Schema, Type, source};
+
+    use super::{Input, Place, Plan, Properties, Question, Reference, Start, Transforms, Walk};
+
+    source! {
+        #[derive(Clone, Copy)]
+        pub struct Origin<'a>("test.Source") {
+            name: &'a str => Schema::from(Type::String),
+        }
+    }
+
+    fn plan(of: &Transforms, topic: &str, input: Input) -> Option<Plan> {
+        done(of, Start::new::<Origin<'_>>(topic, input, &["context"]))
+    }
+
+    fn done(of: &Transforms, start: Start<'_, '_>) -> Option<Plan> {
+        match of.follow(start, &[]).expect("plan") {
+            Walk::Done(plan) => plan,
+            Walk::Ask(question) => panic!("{question:?}"),
+        }
+    }
 
     #[test]
     fn references_follow_debezium_names() {
@@ -342,11 +460,13 @@ mod tests {
             debezium.transforms.r.topic.replacement=$1all_shards\n";
         let properties = Properties::parse(text).expect("properties");
         let transforms = Transforms::new(&properties).expect("transforms");
-        let place =
-            transforms.plan("s.a.shard_1", Input::Change).expect("plan").expect("kept").place;
-        assert_eq!((&*place.topic, &*place.key_name), ("s.a.all_shards", "s.a.all_shards.Key"));
+        let place = plan(&transforms, "s.a.shard_1", Input::Change).expect("kept").place;
+        assert_eq!(
+            (&*place.topic, place.key_name.as_deref()),
+            ("s.a.all_shards", Some("s.a.all_shards.Key"))
+        );
         assert_eq!(place.identity.as_ref().map(|(_, value)| &**value), Some("s.a.shard_1"));
-        let other = transforms.plan("s.a.other", Input::Change).expect("plan").expect("kept").place;
+        let other = plan(&transforms, "s.a.other", Input::Change).expect("kept").place;
         assert_eq!(other.topic, "s.a.other");
     }
 
@@ -369,7 +489,7 @@ mod tests {
             org.apache.kafka.connect.transforms.predicates.RecordIsTombstone\n";
         let properties = Properties::parse(text).expect("properties");
         let transforms = Transforms::new(&properties).expect("transforms");
-        let plan = |topic, input| transforms.plan(topic, input).expect("plan");
+        let plan = |topic, input| plan(&transforms, topic, input);
         let outbox = plan("s.outbox", Input::Change).expect("kept");
         assert_eq!((outbox.outbox, outbox.unwrap), (Some(0), None));
         assert!(plan("s.outbox", Input::Delete).is_none());
@@ -379,7 +499,8 @@ mod tests {
         let delete = plan("s.outbox2", Input::Delete).expect("kept");
         assert_eq!((&*delete.place.topic, delete.unwrap), ("s.outbox2", Some(1)));
         assert!(plan("s.outbox2", Input::Tombstone).is_none());
-        let outlet = |dead| transforms.outlet(0, "Order", dead).expect("outlet");
+        let topic = &transforms.route(0, "Order");
+        let outlet = |dead| done(&transforms, Start::outbox(topic, 0, dead, &[]));
         assert_eq!(outlet(false).expect("kept").place.topic, "x.outbox.event.Order");
         assert!(outlet(true).is_none());
     }
@@ -391,5 +512,56 @@ mod tests {
             debezium.transforms.u.predicate=p\n";
         let properties = Properties::parse(text).expect("properties");
         assert!(Transforms::new(&properties).is_err());
+    }
+
+    #[test]
+    fn fields_and_moved_keys_fork_the_plan() {
+        let text = "debezium.transforms=route,unwrap,last\n\
+            debezium.transforms.route.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.route.regex=.*\n\
+            debezium.transforms.route.replacement=moved\n\
+            debezium.transforms.route.predicate=moved\n\
+            debezium.transforms.unwrap.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.unwrap.add.headers=op\n\
+            debezium.transforms.unwrap.predicate=paid\n\
+            debezium.transforms.last.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.last.regex=(.*)\n\
+            debezium.transforms.last.replacement=$1.flat\n\
+            debezium.transforms.last.predicate=flat\n\
+            debezium.predicates=moved,paid,flat\n\
+            debezium.predicates.moved.type=\
+            org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.moved.name=__debezium.oldkey\n\
+            debezium.predicates.paid.type=io.debezium.transforms.predicates.FieldValueMatches\n\
+            debezium.predicates.paid.field=after.state\n\
+            debezium.predicates.paid.pattern=paid\n\
+            debezium.predicates.flat.type=\
+            org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.flat.name=__op\n";
+        let properties = Properties::parse(text).expect("properties");
+        let transforms = Transforms::new(&properties).expect("transforms");
+        let walk = |input, answers: &[bool]| {
+            let start = Start::new::<Origin<'_>>("t", input, &[]);
+            transforms.follow(start, answers).expect("plan")
+        };
+        let field = Question::Field { step: 1, unwrap: None };
+        assert!(matches!(walk(Input::Change, &[]), Walk::Ask(Question::Moved)));
+        assert!(matches!(walk(Input::Change, &[true]), Walk::Ask(asked) if asked == field));
+        assert!(matches!(walk(Input::Delete, &[]), Walk::Ask(asked) if asked == field));
+        let topic = |answers: &[bool]| match walk(Input::Change, answers) {
+            Walk::Done(plan) => plan.map(|plan| plan.place.topic),
+            Walk::Ask(_) => None,
+        };
+        assert_eq!(topic(&[false, false]).as_deref(), Some("t"));
+        assert_eq!(topic(&[false, true]).as_deref(), Some("t.flat"));
+        assert_eq!(topic(&[true, false]).as_deref(), Some("moved"));
+        assert_eq!(topic(&[true, true]).as_deref(), Some("moved.flat"));
+        assert!(matches!(walk(Input::Tombstone, &[]), Walk::Ask(asked) if asked == field));
+        let tombstone = |answer| match walk(Input::Tombstone, &[answer]) {
+            Walk::Done(plan) => plan.map(|plan| plan.place.topic),
+            Walk::Ask(_) => None,
+        };
+        assert_eq!(tombstone(false).as_deref(), Some("t"));
+        assert_eq!(tombstone(true).as_deref(), Some("t.flat"));
     }
 }

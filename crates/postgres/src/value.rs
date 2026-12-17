@@ -116,8 +116,11 @@ impl<'a> Value<'a> {
             Kind::Text(_) | Kind::Unstreamed => Self::Text(text),
             Kind::Bytes => match setup.config.binary {
                 BinaryMode::Hex => Self::Text(text.strip_prefix("\\x")?),
-                BinaryMode::Bytes | BinaryMode::Base64 => {
+                BinaryMode::Bytes => {
                     Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: setup.form })
+                }
+                BinaryMode::Base64 => {
+                    Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: Form::Text })
                 }
             },
             Kind::Bit => Self::Bool(text == "1"),
@@ -146,6 +149,7 @@ impl<'a> Value<'a> {
             }
             Kind::Hstore => match setup.config.hstore {
                 HstoreMode::Json => Self::HstoreText(HstoreText(Hstore(text))),
+                HstoreMode::Map if setup.form == Form::Java => Self::Codes(&[]),
                 HstoreMode::Map => Self::Hstore(Hstore(text)),
             },
             _ => Self::geometric(kind, text, setup.form)?,
@@ -186,6 +190,7 @@ impl<'a> Value<'a> {
                 "-Infinity" => "NEGATIVE_INFINITY",
                 _ => text,
             })),
+            (DecimalMode::Precise, Some(_)) if form == Form::Java => Some(Self::Text(text)),
             (DecimalMode::Precise, Some(scale)) => {
                 Some(Self::Blob(Blob { bytes: unscaled(text, scale)?, form }))
             }
@@ -208,12 +213,12 @@ impl<'a> Value<'a> {
         let unused = rest.len();
         let amount = str::from_utf8(&buffer[..buffer.len() - unused]).ok()?;
         match setup.config.decimal {
-            DecimalMode::Precise => {
+            DecimalMode::Precise if setup.form != Form::Java => {
                 let bytes = unscaled(amount, setup.config.money_fraction_digits)?;
                 Some(Self::Blob(Blob { bytes, form: setup.form }))
             }
             DecimalMode::Double => amount.parse().ok().map(Self::Double),
-            DecimalMode::String => Some(Self::Money(money)),
+            DecimalMode::Precise | DecimalMode::String => Some(Self::Money(money)),
         }
     }
 

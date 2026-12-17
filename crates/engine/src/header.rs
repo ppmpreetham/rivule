@@ -9,6 +9,13 @@ use super::Error;
 pub const OLD_KEY: &str = "__debezium.oldkey";
 pub const NEW_KEY: &str = "__debezium.newkey";
 
+pub const CONTEXT: [&str; 4] = [
+    "__debezium.context.connectorLogicalName",
+    "__debezium.context.taskId",
+    "__debezium.context.connectorName",
+    "__debezium.context.runId",
+];
+
 pub type Constant = (Box<str>, Box<[u8]>);
 
 pub struct Plain<T>(pub T, pub Form);

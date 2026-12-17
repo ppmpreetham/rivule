@@ -25,7 +25,7 @@ pub fn check(schema: &Schema<'_>) -> std::result::Result<(), Error> {
     schema.items.as_deref().into_iter().chain(fields).try_for_each(check)
 }
 
-pub fn encode(value: &impl Serialize, out: &mut Vec<u8>) -> std::result::Result<(), Error> {
+pub fn encode(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {
     Ok(value.serialize(&mut Serializer::with_formatter(out, JavaText::default()))?)
 }
 

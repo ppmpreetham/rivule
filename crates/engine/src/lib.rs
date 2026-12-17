@@ -6,11 +6,14 @@ mod header;
 mod heartbeat;
 mod outbox;
 mod predicate;
+mod probe;
 mod route;
+mod span;
 mod transform;
+mod tree;
 mod view;
 
-pub use channel::{Channel, Notice};
+pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 
@@ -44,8 +47,12 @@ pub enum Error {
     OutboxCombined,
     #[error("{0} is not a valid topic name")]
     Topic(Box<str>),
-    #[error("the transforms drop every record of a topic")]
-    Dropped,
+    #[error("a predicate needs a pattern and a valid field path, not {0:?}")]
+    FieldPath(Box<str>),
+    #[error("a predicate cannot be evaluated on the field {0}")]
+    Unevaluable(Box<str>),
+    #[error("cannot export traces")]
+    Tracing(#[from] opentelemetry_otlp::ExporterBuildError),
     #[error("negate must be true or false, not {0}")]
     Negate(Box<str>),
     #[error("the outbox table has no column {0} of the right type")]

@@ -1,42 +1,45 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use rivule_config::Properties;
-use rivule_core::{Description, Fields, Operation, Row, Schema, Source, Type};
+use rivule_core::{Description, Fields, Form, Operation, Row, Schema, Source, Type};
 use rivule_format::{Codec, Format, Plain, Role, Settings};
 use rivule_sink::Draft;
+use serde_json::to_string;
 
 use super::Error;
-use super::context::{envelope_schema, reference_schema};
-use super::header::Constant;
-use super::outbox::{Event, Outbox, Outlet};
+use super::context::{Stamp, envelope_schema, reference_schema};
+use super::header::{CONTEXT, Constant, Plain as PlainFields};
+use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
 use super::route::Destination;
-use super::transform::{Deletes, Input, Plan, Transforms, Unwrap};
-use super::view::Keyed;
-
-const CONTEXT: &str = "__debezium.context.";
+use super::transform::{Deletes, Input, Plan, Start, Transforms, Unwrap};
+use super::tree::{Question, Tree};
+use super::view::{Event, Keyed, View};
 
 pub struct Layout {
     pub key: Format,
     pub value: Format,
     header: Format,
     pub transforms: Transforms,
-    tombstones: bool,
+    pub context: Box<[Constant]>,
+    pub text: Codec,
 }
 
 pub struct Channel {
-    pub path: Path,
-    pub delete: Delete,
-    pub tombstone: Option<Tombstone>,
+    pub shape: u64,
+    pub slot: usize,
+    pub topic: Box<str>,
+    pub key: Option<Schema<'static>>,
+    pub row: Schema<'static>,
     pub key_header: Option<Codec>,
 }
 
+pub type Paths = Tree<Option<Plan>, Option<Path>, 3>;
+
 pub enum Path {
     Table(Box<Table>),
-    Outbox(Box<Outbox>),
-}
-
-pub enum Delete {
-    Same,
-    Dropped,
-    Own(Box<Table>),
+    Outbox(Box<Outbox>, Routes),
+    Tombstone(Tombstone),
+    Notice(Announcement),
 }
 
 pub struct Table {
@@ -44,18 +47,20 @@ pub struct Table {
     pub value: Codec,
     pub null: Option<Codec>,
     pub unwrap: Option<usize>,
+    pub shared: usize,
     pub lists: Box<[List]>,
     pub reference_headers: Box<[Option<Codec>]>,
     pub echoes: Box<[Constant]>,
 }
 
 pub struct List {
+    pub step: usize,
     pub name: Box<str>,
     pub changed: bool,
     pub codec: Codec,
 }
 
-pub struct Notice {
+pub struct Announcement {
     pub address: Address,
     pub value: Codec,
 }
@@ -76,97 +81,149 @@ fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
 }
 
 impl Layout {
-    pub fn new(properties: &Properties, tombstones: bool) -> Result<Self, Error> {
+    pub async fn new(properties: &Properties, context: Option<[&str; 4]>) -> Result<Self, Error> {
         let header = format(properties, "debezium.format.header")?;
         if !matches!(header, Format::Plain(Plain::Json { .. })) {
             return Err(Error::Header);
         }
+        let text = header.codec("", Role::Value, &Type::String.into()).await?;
+        let context = context.into_iter().flat_map(|values| CONTEXT.into_iter().zip(values));
+        let context = context.map(|(name, value)| {
+            let mut bytes = Vec::new();
+            text.encode(|_| value, &mut bytes)?;
+            Ok::<_, Error>((name.into(), bytes.into()))
+        });
         Ok(Self {
+            context: context.collect::<Result<_, _>>()?,
+            text,
             key: format(properties, "debezium.format.key")?,
             value: format(properties, "debezium.format.value")?,
             header,
             transforms: Transforms::new(properties)?,
-            tombstones,
         })
     }
 
-    pub async fn context(&self, entries: [(&str, &str); 4]) -> Result<Box<[Constant]>, Error> {
-        let text = self.header.codec("", Role::Value, &Type::String.into()).await?;
-        let entries = entries.into_iter().map(|(name, value)| {
-            let mut bytes = Vec::new();
-            text.encode(|_| value, &mut bytes)?;
-            Ok((format!("{CONTEXT}{name}").into(), bytes.into()))
-        });
-        entries.collect()
-    }
-
-    pub async fn outlet<R: Row, S: Source>(
+    pub fn answer<R: Row, S: Source>(
         &self,
-        outbox: &Outbox,
-        event: &Event<'_, R>,
-    ) -> Result<Option<Outlet>, Error> {
-        let Some(plan) = self.transforms.outlet(outbox.step, event.route, event.dead)? else {
-            return Ok(None);
-        };
-        let echoes = self.echoes::<S>(&plan.echoes).await?;
-        outbox.outlet(&plan.place.topic, echoes, event, &self.key, &self.value).await.map(Some)
+        question: Question,
+        event: &Event<R>,
+        stamp: &Stamp<S>,
+    ) -> Result<bool, Error> {
+        match question {
+            Question::Moved => Ok(event.moved.is_some()),
+            Question::Field { step, unwrap } => {
+                let view = View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java);
+                view.map_or(Ok(false), |view| self.transforms.test(step, &view))
+            }
+        }
     }
 
-    pub async fn channel<S: Source>(&self, table: Description<'_>) -> Result<Channel, Error> {
-        let name = format!("{}.Key", table.topic);
-        let key = table.key.map(|key| Schema { name: Some(name.into()), ..key });
-        let key = key.as_ref();
-        let plan = |input| self.transforms.plan(table.topic, input);
-        let change = plan(Input::Change)?.ok_or(Error::Dropped)?;
-        let delete = match plan(Input::Delete)? {
-            None => Delete::Dropped,
-            Some(delete) if delete == change => Delete::Same,
-            Some(delete) => Delete::Own(Box::new(self.table::<S>(delete, key, &table.row).await?)),
-        };
-        let tombstone = match plan(Input::Tombstone)?.filter(|_| self.tombstones) {
-            Some(plan) => Some(Tombstone {
-                address: self.address(&plan.place, key).await?,
-                headers: self.echoes::<S>(&plan.echoes).await?,
-            }),
-            None => None,
-        };
-        let key_header = match key {
+    fn headers(&self) -> impl Iterator<Item = &str> {
+        self.context.iter().map(|(name, _)| &**name)
+    }
+
+    pub async fn define(&self, slot: usize, table: Description<'_>) -> Result<Channel, Error> {
+        let Description { topic, key, row } = table;
+        let key = key.map(|key| Schema {
+            name: key.name.or_else(|| Some(format!("{topic}.Key").into())),
+            ..key
+        });
+        let key_header = match &key {
             Some(key) => Some(self.header.codec("", Role::Value, key).await?),
             None => None,
         };
-        let path = match change.outbox.zip(self.transforms.outbox(change.outbox)) {
-            Some((step, settings)) => {
-                let name = &change.place.value_name;
-                let outbox = Outbox::new(settings, step, name, table.row, &self.header).await?;
-                Path::Outbox(Box::new(outbox))
-            }
-            None => Path::Table(Box::new(self.table::<S>(change, key, &table.row).await?)),
-        };
-        Ok(Channel { path, delete, tombstone, key_header })
+        let mut shape = DefaultHasher::new();
+        to_string(&(&key, &row))?.hash(&mut shape);
+        Ok(Channel { shape: shape.finish(), slot, topic: topic.into(), key, row, key_header })
     }
 
-    pub async fn notice(
+    pub async fn path<'t, S: Source>(
         &self,
-        topic: &str,
-        key: &Schema<'_>,
-        value: &Schema<'_>,
-    ) -> Result<Notice, Error> {
-        let plan = self.transforms.plan(topic, Input::Notice)?.ok_or(Error::Dropped)?;
-        let mut place = plan.place;
-        if !place.renamed {
-            place.key_name = key.name.as_deref().unwrap_or_default().into();
+        paths: &'t mut Paths,
+        channel: &Channel,
+        input: Input,
+        ask: impl FnMut(Question) -> Result<bool, Error>,
+    ) -> Result<Option<&'t mut Path>, Error> {
+        let walk = |answers: &[bool]| {
+            let headers = self.headers().collect::<Vec<_>>();
+            self.transforms.follow(Start::new::<S>(&channel.topic, input, &headers), answers)
+        };
+        let build = async |plan: &Option<Plan>| match plan {
+            Some(plan) => self.build::<S>(plan, channel).await.map(Some),
+            None => Ok(None),
+        };
+        Ok(paths.find(input as usize, ask, walk, build).await?.as_mut())
+    }
+
+    async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
+        let Channel { key, row, .. } = channel;
+        let key = key.as_ref();
+        if plan.dead {
+            let address = self.address(&plan.place, key).await?;
+            let headers = self.echoes::<S>(&plan.echoes).await?;
+            return Ok(Path::Tombstone(Tombstone { address, headers }));
         }
-        Ok(Notice {
-            address: self.address(&place, Some(key)).await?,
-            value: self.value.codec(&place.topic, Role::Value, value).await?,
+        Ok(match plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
+            Some((step, settings)) => {
+                let name = &plan.place.value_name;
+                let outbox = Outbox::new(settings, step, name, row, &self.header).await?;
+                Path::Outbox(outbox.into(), Routes::new())
+            }
+            None => Path::Table(self.table::<S>(plan, key, row).await?.into()),
         })
+    }
+
+    pub async fn announcement<'t>(
+        &self,
+        paths: &'t mut Paths,
+        channel: &Channel,
+        value: &impl Fields,
+    ) -> Result<Option<&'t mut Path>, Error> {
+        let ask = |question| match question {
+            Question::Moved => Ok(false),
+            Question::Field { step, .. } => {
+                self.transforms.test(step, &PlainFields(value, Form::Java))
+            }
+        };
+        let walk =
+            |answers: &[bool]| self.transforms.follow(Start::notice(&channel.topic), answers);
+        let build = async |plan: &Option<Plan>| {
+            let Some(Plan { place, .. }) = plan else { return Ok(None) };
+            Ok(Some(Path::Notice(Announcement {
+                address: self.address(place, channel.key.as_ref()).await?,
+                value: self.value.codec(&place.topic, Role::Value, &channel.row).await?,
+            })))
+        };
+        Ok(paths.find(0, ask, walk, build).await?.as_mut())
+    }
+
+    pub async fn outlet<'t, S: Source>(
+        &self,
+        routes: &'t mut Outlets,
+        outbox: &Outbox,
+        row: &Schema<'static>,
+        event: &Routed<'_, impl Row>,
+        ask: impl FnMut(Question) -> Result<bool, Error>,
+    ) -> Result<Option<&'t mut Outlet>, Error> {
+        let walk = |answers: &[bool]| {
+            let topic = self.transforms.route(outbox.step, event.route);
+            let headers = self.headers().chain(outbox.headers()).collect::<Vec<_>>();
+            let start = Start::outbox(&topic, outbox.step, event.dead, &headers);
+            self.transforms.follow(start, answers)
+        };
+        let build = async |plan: &Option<Plan>| {
+            let Some(plan) = plan else { return Ok(None) };
+            let echoes = self.echoes::<S>(&plan.echoes).await?;
+            let topic = &plan.place.topic;
+            outbox.outlet(topic, echoes, row, event, &self.key, &self.value).await.map(Some)
+        };
+        Ok(routes.find(0, ask, walk, build).await?.as_mut())
     }
 
     async fn echoes<S: Source>(&self, unwraps: &[usize]) -> Result<Box<[Constant]>, Error> {
         let mut echoes = Vec::new();
         let unwraps = unwraps.iter().filter_map(|&at| self.transforms.unwrap(Some(at)));
-        let headers = unwraps.flat_map(|unwrap| &unwrap.headers);
-        for header in headers.filter(|header| &*header.field == "op") {
+        for header in unwraps.flat_map(Unwrap::echoes) {
             if let Some(schema) = reference_schema::<S>(header) {
                 let mut bytes = Vec::new();
                 let codec = self.header.codec("", Role::Value, &schema).await?;
@@ -179,17 +236,18 @@ impl Layout {
 
     async fn address(
         &self,
-        place: &Destination<'_>,
+        place: &Destination,
         key: Option<&Schema<'_>>,
     ) -> Result<Address, Error> {
         let key = key.map(|key| {
-            let named = renamed(key, &place.key_name);
+            let name = place.key_name.as_deref().or(key.name.as_deref()).unwrap_or_default();
+            let named = renamed(key, name);
             let identity = place.identity.iter();
             identity
                 .fold(named, |named, (name, _)| named.field(&**name, Schema::from(Type::String)))
         });
         Ok(Address {
-            topic: place.topic.as_ref().into(),
+            topic: place.topic.as_str().into(),
             key: match &key {
                 Some(key) => Some(self.key.codec(&place.topic, Role::Key, key).await?),
                 None => None,
@@ -203,15 +261,15 @@ impl Layout {
 
     async fn table<S: Source>(
         &self,
-        plan: Plan<'_>,
+        plan: &Plan,
         key: Option<&Schema<'_>>,
         row: &Schema<'static>,
     ) -> Result<Table, Error> {
-        let Plan { place, unwrap: unwrap_at, changed, echoes, .. } = plan;
-        let address = self.address(&place, key).await?;
+        let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
+        let address = self.address(place, key).await?;
         let row = renamed(row, &place.value_name);
         let (mut references, mut null) = (Vec::new(), None);
-        let value = match self.transforms.unwrap(unwrap_at) {
+        let value = match self.transforms.unwrap(*unwrap_at) {
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
@@ -231,24 +289,27 @@ impl Layout {
             }
         };
         let mut lists = Vec::new();
-        for names in changed.into_iter().filter_map(|at| self.transforms.changed(at)) {
+        for (step, names) in
+            changed.iter().filter_map(|&at| Some((at, self.transforms.changed(at)?)))
+        {
             for (name, changed) in [(&names.different, true), (&names.same, false)] {
                 let Some(name) = name else { continue };
                 let items = Schema::from(Type::String).optional();
                 let list = Schema::array(items).optional();
                 let list = Schema { name: Some(name.as_str().into()), ..list };
                 let codec = self.header.codec("", Role::Value, &list).await?;
-                lists.push(List { name: name.as_str().into(), changed, codec });
+                lists.push(List { step, name: name.as_str().into(), changed, codec });
             }
         }
         Ok(Table {
             address,
             value,
             null,
-            unwrap: unwrap_at,
+            unwrap: *unwrap_at,
+            shared: *shared,
             lists: lists.into(),
             reference_headers: references.into(),
-            echoes: self.echoes::<S>(&echoes).await?,
+            echoes: self.echoes::<S>(echoes).await?,
         })
     }
 }
