@@ -29,6 +29,7 @@ futures-util = { version = "0.3", default-features = false }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4", features = ["serde"] }
 hifijson = "0.5"
+hmac = "0.13"
 java-properties = "2"
 native-tls = "0.2"
 num-bigint = "0.4"
@@ -41,7 +42,7 @@ postgres-protocol = "0.6"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
@@ -52,7 +53,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

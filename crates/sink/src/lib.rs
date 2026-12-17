@@ -1,3 +1,4 @@
+mod auth;
 mod batch;
 mod error;
 mod http;
@@ -35,7 +36,7 @@ impl Sink {
     pub async fn connect(properties: &Properties, key: Body, value: Body) -> Result<Self, Error> {
         Ok(match properties.get("debezium.sink.type").unwrap_or("stdout") {
             "stdout" => Self::Stdout(Stdout::new(key, value)),
-            "http" => Self::Http(Http::new(properties.section("debezium.sink.http.")?, value)?),
+            "http" => Self::Http(Http::new(properties, value)?),
             "kafka" => Self::Kafka(Kafka::new(properties)?),
             "nats-jetstream" => {
                 let settings = properties.section("debezium.sink.nats-jetstream.")?;
