@@ -1,15 +1,22 @@
 use std::time::Duration;
 
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::cluster::{ClusterClient, ClusterClientBuilder};
+use redis::cluster_async::ClusterConnection;
+use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::{
-    Client, ConnectionAddr, ErrorKind, FromRedisValue, IntoConnectionInfo, Pipeline,
-    RedisConnectionInfo, RedisError, RedisResult,
+    Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind, FromRedisValue,
+    IntoConnectionInfo, Pipeline, RedisConnectionInfo, RedisError, RedisResult, TlsCertificates,
+    cmd, from_redis_value,
 };
+use rivule_config::flag;
 use serde::Deserialize;
 use tokio::time::sleep;
 
-const PORT: u16 = 6379;
-const TRANSIENT: [&str; 4] = ["OOM", "LOADING", "BUSY", "TRYAGAIN"];
+use super::keystore::Keystore;
+
+const TRANSIENT: [&str; 7] =
+    ["OOM", "LOADING", "BUSY", "TRYAGAIN", "CLUSTERDOWN", "MASTERDOWN", "READONLY"];
 
 #[derive(Debug, Deserialize)]
 pub struct RedisSettings {
@@ -26,6 +33,28 @@ pub struct RedisSettings {
     initial_delay: u64,
     #[serde(rename = "retry.max.delay.ms", default = "default_max_delay")]
     max_delay: u64,
+    #[serde(rename = "cluster.enabled", default, deserialize_with = "flag")]
+    cluster: bool,
+    #[serde(rename = "ssl.enabled", default, deserialize_with = "flag")]
+    tls: bool,
+    #[serde(rename = "ssl.hostname.verification.enabled", default, deserialize_with = "flag")]
+    verify: bool,
+    #[serde(rename = "ssl.truststore.path", default)]
+    truststore: String,
+    #[serde(rename = "ssl.truststore.password", default)]
+    truststore_password: String,
+    #[serde(rename = "ssl.keystore.path", default)]
+    keystore: String,
+    #[serde(rename = "ssl.keystore.password", default)]
+    keystore_password: String,
+    #[serde(rename = "wait.enabled", default, deserialize_with = "flag")]
+    wait: bool,
+    #[serde(rename = "wait.timeout.ms", default = "default_wait")]
+    wait_timeout: u64,
+    #[serde(rename = "wait.retry.enabled", default, deserialize_with = "flag")]
+    wait_retry: bool,
+    #[serde(rename = "wait.retry.delay.ms", default = "default_wait")]
+    wait_delay: u64,
 }
 
 const fn default_timeout() -> u64 {
@@ -40,14 +69,34 @@ const fn default_max_delay() -> u64 {
     10_000
 }
 
+const fn default_wait() -> u64 {
+    1000
+}
+
+enum Connection {
+    Single(Box<ConnectionManager>),
+    Cluster(ClusterConnection),
+}
+
 pub struct RedisClient {
-    connection: ConnectionManager,
+    connection: Connection,
     initial_delay: Duration,
     max_delay: Duration,
+    wait: Option<Wait>,
+    pub wait_delay: Duration,
+}
+
+struct Wait {
+    command: Pipeline,
+    retry: bool,
+}
+
+fn invalid(text: &'static str) -> RedisError {
+    (ErrorKind::InvalidClientConfig, text).into()
 }
 
 impl RedisSettings {
-    pub const KEYS: [&'static str; 8] = [
+    pub const KEYS: [&'static str; 11] = [
         "address",
         "db.index",
         "user",
@@ -56,43 +105,157 @@ impl RedisSettings {
         "socket.timeout.ms",
         "retry.initial.delay.ms",
         "retry.max.delay.ms",
+        "cluster.enabled",
+        "ssl.",
+        "wait.",
     ];
 
-    fn address(&self) -> RedisResult<ConnectionAddr> {
-        let Some((host, port)) = self.address.rsplit_once(':') else {
-            return Ok(ConnectionAddr::Tcp(self.address.as_str().into(), PORT));
+    fn node(&self, address: &str) -> RedisResult<ConnectionInfo> {
+        let (host, port) = address
+            .trim()
+            .rsplit_once(':')
+            .ok_or_else(|| invalid("the address must be host:port"))?;
+        let port = port.parse().map_err(|_| invalid("the port is not a number"))?;
+        let host = host.to_owned();
+        let address = if self.tls {
+            ConnectionAddr::TcpTls { host, port, insecure: false, tls_params: None }
+        } else {
+            ConnectionAddr::Tcp(host, port)
         };
-        let port = port.parse().map_err(|_| {
-            RedisError::from((ErrorKind::InvalidClientConfig, "the port is not a number"))
-        })?;
-        Ok(ConnectionAddr::Tcp(host.into(), port))
-    }
-
-    pub async fn connect(&self) -> RedisResult<RedisClient> {
         let login = RedisConnectionInfo::default().set_db(self.database);
         let login = self.user.iter().fold(login, RedisConnectionInfo::set_username);
         let login = self.password.iter().fold(login, RedisConnectionInfo::set_password);
+        Ok(address.into_connection_info()?.set_redis_settings(login))
+    }
+
+    fn certificates(&self) -> RedisResult<TlsCertificates> {
+        let read = |path: &str, password: &str| {
+            let store = (!path.is_empty()).then(|| Keystore::read(path, password, password));
+            store.transpose().map_err(|error| {
+                let text = "cannot read a keystore";
+                RedisError::from((ErrorKind::InvalidClientConfig, text, error.to_string()))
+            })
+        };
+        let keys = read(&self.keystore, &self.keystore_password)?;
+        Ok(TlsCertificates {
+            root_cert: read(&self.truststore, &self.truststore_password)?
+                .map(|store| store.trusted.into()),
+            client_tls: keys.map(|store| ClientTlsConfig {
+                client_cert: store.chain.into(),
+                client_key: store.key.into(),
+            }),
+        })
+    }
+
+    async fn single(&self) -> RedisResult<Connection> {
         let options = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(Duration::from_millis(self.connection_timeout)))
             .set_response_timeout(Some(Duration::from_millis(self.socket_timeout)));
-        let connection =
-            Client::open(self.address()?.into_connection_info()?.set_redis_settings(login))?
-                .get_connection_manager_with_config(options)
-                .await?;
+        let node = self.node(self.address.split(',').next().unwrap_or_default())?;
+        let client = if self.tls {
+            let client = Client::build_with_tls(node, self.certificates()?)?;
+            let node = client.get_connection_info();
+            let mut address = node.addr().to_owned();
+            address.set_danger_accept_invalid_hostnames(!self.verify);
+            Client::open(node.to_owned().set_addr(address))?
+        } else {
+            Client::open(node)?
+        };
+        let connection = client.get_connection_manager_with_config(options).await?;
+        Ok(Connection::Single(Box::new(connection)))
+    }
+
+    async fn cluster(&self) -> RedisResult<Connection> {
+        let nodes = self.address.split(',').map(|address| self.node(address));
+        let builder = ClusterClient::builder(nodes.collect::<RedisResult<Vec<_>>>()?)
+            .connection_timeout(Duration::from_millis(self.connection_timeout))
+            .response_timeout(Duration::from_millis(self.socket_timeout));
+        let builder = self.user.iter().fold(builder, ClusterClientBuilder::username);
+        let builder = self.password.iter().fold(builder, ClusterClientBuilder::password);
+        let builder = if self.tls {
+            builder.certs(self.certificates()?).danger_accept_invalid_hostnames(!self.verify)
+        } else {
+            builder
+        };
+        Ok(Connection::Cluster(builder.build()?.get_async_connection().await?))
+    }
+
+    pub async fn connect(&self) -> RedisResult<RedisClient> {
+        if self.wait && self.wait_timeout == 0 {
+            return Err(invalid("wait.timeout.ms must be positive"));
+        }
+        let mut wait = Pipeline::with_capacity(1);
+        wait.cmd("WAIT").arg(1).arg(self.wait_timeout);
         Ok(RedisClient {
-            connection,
+            connection: if self.cluster { self.cluster().await? } else { self.single().await? },
             initial_delay: Duration::from_millis(self.initial_delay),
             max_delay: Duration::from_millis(self.max_delay),
+            wait: (self.wait && !self.cluster)
+                .then_some(Wait { command: wait, retry: self.wait_retry }),
+            wait_delay: Duration::from_millis(self.wait_delay),
         })
     }
 }
 
+impl Connection {
+    async fn query<T: FromRedisValue>(&mut self, pipeline: &Pipeline) -> RedisResult<T> {
+        match self {
+            Self::Single(connection) => pipeline.query_async(&mut **connection).await,
+            Self::Cluster(connection) => pipeline.query_async(connection).await,
+        }
+    }
+
+    async fn memory(&mut self) -> RedisResult<String> {
+        let mut info = cmd("INFO");
+        info.arg("memory");
+        match self {
+            Self::Single(connection) => info.query_async(&mut **connection).await,
+            Self::Cluster(connection) => {
+                let node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary);
+                Ok(from_redis_value(connection.route_command(info, node).await?)?)
+            }
+        }
+    }
+}
+
 impl RedisClient {
+    #[must_use]
+    pub const fn is_cluster(&self) -> bool {
+        matches!(self.connection, Connection::Cluster(_))
+    }
+
     pub async fn run<T: FromRedisValue>(&mut self, pipeline: &Pipeline) -> RedisResult<T> {
         let mut delay = self.initial_delay;
         loop {
-            match pipeline.query_async(&mut self.connection).await {
+            match self.connection.query(pipeline).await {
                 Ok(value) => return Ok(value),
+                Err(error) => wait_if_transient(error, delay).await?,
+            }
+            delay = (delay * 2).min(self.max_delay);
+        }
+    }
+
+    pub async fn write(&mut self, pipeline: &Pipeline) -> RedisResult<()> {
+        loop {
+            self.run::<()>(pipeline).await?;
+            let Some(Wait { command, retry }) = &self.wait else { return Ok(()) };
+            let (replicas,) = self.connection.query::<(i64,)>(command).await?;
+            if replicas > 0 {
+                return Ok(());
+            }
+            tracing::warn!("no Redis replica confirmed the last write");
+            if !retry {
+                return Ok(());
+            }
+            sleep(self.wait_delay).await;
+        }
+    }
+
+    pub async fn memory(&mut self) -> RedisResult<String> {
+        let mut delay = self.initial_delay;
+        loop {
+            match self.connection.memory().await {
+                Ok(info) => return Ok(info),
                 Err(error) => wait_if_transient(error, delay).await?,
             }
             delay = (delay * 2).min(self.max_delay);
@@ -102,7 +265,10 @@ impl RedisClient {
 
 async fn wait_if_transient(error: RedisError, delay: Duration) -> RedisResult<()> {
     let text = error.to_string();
-    if !error.is_io_error() && !TRANSIENT.iter().any(|code| text.contains(code)) {
+    if !error.is_io_error()
+        && !error.is_cluster_error()
+        && !TRANSIENT.iter().any(|code| text.contains(code))
+    {
         return Err(error);
     }
     tracing::warn!(%error, "Redis is not available, the command is sent again");

@@ -228,7 +228,7 @@ mod tests {
     fn sink(address: &str, options: &str) -> Result<Http, Box<dyn StdError>> {
         let text =
             ["url=http://{address}/", "retry.interval.ms=1"].into_iter().chain(options.lines());
-        let text = text.map(|line| format!("{PREFIX}{line}\n")).collect::<String>();
+        let text = text.map(|line| format!("{PREFIX}{line}\n")).collect::<Vec<_>>().concat();
         let text = text.replace("{address}", address);
         Ok(Http::new(&Properties::parse(&text)?, Body::Json)?)
     }

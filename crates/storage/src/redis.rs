@@ -40,6 +40,6 @@ impl Redis {
     pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
         let mut pipeline = Pipeline::with_capacity(1);
         pipeline.cmd("HSET").arg(&self.hash).arg(key).arg(value).ignore();
-        Ok(self.client.run(&pipeline).await?)
+        Ok(self.client.write(&pipeline).await?)
     }
 }

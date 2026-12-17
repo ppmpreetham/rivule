@@ -7,6 +7,7 @@ use pg_walstream::CancellationToken;
 use rivule_config::Properties;
 use rivule_engine::Engine;
 use rivule_postgres::{Config, NAME, run};
+use rustls::crypto::aws_lc_rs;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(worker_threads = 1)]
@@ -15,6 +16,9 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(stderr)
         .init();
+    aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| miette!("TLS is already set up"))?;
     let path = args().nth(1).ok_or_else(|| miette!("usage: rivule <application.properties>"))?;
     let text = read_to_string(&path).into_diagnostic().wrap_err(path)?;
     let properties = Properties::parse(&text).into_diagnostic()?;
