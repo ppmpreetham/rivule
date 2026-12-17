@@ -8,7 +8,7 @@ const XLOG_DATA: u8 = b'w';
 const EPOCH_MICROS: i64 = 946_684_800_000_000;
 const KEEPALIVE: u8 = b'k';
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Datum<'a> {
     Null,
     Unchanged,

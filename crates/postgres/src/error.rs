@@ -3,6 +3,7 @@ use rivule_client::is_temporary_state;
 use tokio_postgres::error::SqlState;
 
 const AUTHORIZATION: &str = "28";
+const LOST: [&str; 2] = ["08", "57"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -44,6 +45,12 @@ pub enum Error {
     Stopped,
     #[error("the catalog connection is closed")]
     Disconnected,
+    #[error(transparent)]
+    Signal(#[from] rivule_signal::Error),
+    #[error("the table does not exist or is not captured")]
+    NoTable,
+    #[error("the table has no primary key, or the surrogate key is not one of its columns")]
+    NoKey,
     #[error("a replication message is malformed")]
     Malformed,
     #[error("publication {0} does not exist and its automatic creation is disabled")]
@@ -68,6 +75,15 @@ impl Error {
             Some(code) if !is_temporary_state(code.code()) => Self::Setup(Box::new(self)),
             _ => self,
         }
+    }
+
+    pub(super) fn skips_table(&self) -> bool {
+        matches!(self, Self::NoTable | Self::NoKey)
+            || matches!(self, Self::Query(_))
+                && self.code().is_some_and(|code| {
+                    let lost = LOST.iter().any(|class| code.code().starts_with(class));
+                    code == SqlState::QUERY_CANCELED || !lost
+                })
     }
 
     #[must_use]

@@ -1,8 +1,12 @@
+use std::hash::{Hash, Hasher};
+
+use postgres_protocol::escape::escape_identifier;
 use rivule_core::{Fields, Form, Row as Record, Scalar, Schema};
 use rivule_engine::Channel;
 use serde::ser::SerializeMap;
 use serde_json::value::to_raw_value;
 
+use super::catalog::qualified;
 use super::config::Config;
 use super::error::Error;
 use super::kind::Kind;
@@ -15,12 +19,29 @@ pub struct Table {
     pub name: Box<str>,
     pub columns: Box<[Column]>,
     pub keys: Box<[usize]>,
+    pub signals: bool,
     pub channel: Channel,
 }
 
 impl Table {
     pub const fn names(&self) -> (&str, &str) {
         (&self.schema, &self.name)
+    }
+
+    pub fn qualified(&self) -> String {
+        qualified(&self.schema, &self.name)
+    }
+
+    pub fn select(&self) -> String {
+        let columns = self.columns.iter().map(|column| escape_identifier(&column.name));
+        let columns = columns.reduce(|list, column| list + ", " + &column).unwrap_or_default();
+        format!("SELECT {columns} FROM {}", self.qualified())
+    }
+}
+
+impl Column {
+    pub fn is_optional(&self) -> bool {
+        self.field.as_ref().is_none_or(|field| field.optional)
     }
 }
 
@@ -178,6 +199,12 @@ impl Fields for Key<'_> {
             let Some(field) = &column.field else { return Ok(()) };
             map.serialize_entry(&column.name, &field.value(datum, setup))
         })
+    }
+}
+
+impl Hash for Key<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.data().for_each(|(_, datum)| datum.hash(state));
     }
 }
 

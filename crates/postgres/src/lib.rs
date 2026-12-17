@@ -2,6 +2,7 @@ mod catalog;
 mod config;
 mod connector;
 mod error;
+mod incremental;
 mod kind;
 mod literal;
 mod message;

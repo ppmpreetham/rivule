@@ -7,7 +7,7 @@ use tokio::time::{sleep, timeout};
 use super::config::Config;
 use super::connector::Connector;
 use super::error::Error;
-use super::offset::Offset;
+use super::offset::Saved;
 
 const SAVE: Duration = Duration::from_secs(5);
 
@@ -20,14 +20,14 @@ pub async fn run(
     let limit = u32::try_from(config.max_retries).unwrap_or(u32::MAX);
     let (mut last, mut retries) = (None, 0);
     loop {
-        let before = progress(last);
+        let before = progress(last.as_ref());
         let error = match Box::pin(attempt(config, &mut engine, &mut last, stop)).await {
             Err(error) if error.is_retriable() => error,
             result => return result,
         };
-        retries = if progress(last) == before { retries + 1 } else { 1 };
+        retries = if progress(last.as_ref()) == before { retries + 1 } else { 1 };
         if retries > limit {
-            save(&mut engine, last).await;
+            save(&mut engine, last.as_ref()).await;
             return Err(error);
         }
         let cause: &dyn std::error::Error = &error;
@@ -35,30 +35,30 @@ pub async fn run(
         tokio::select! {
             () = sleep(wait) => {}
             () = stop.cancelled() => {
-                save(&mut engine, last).await;
+                save(&mut engine, last.as_ref()).await;
                 return Ok(());
             }
         }
     }
 }
 
-async fn save(engine: &mut Engine, last: Option<Offset>) {
+async fn save(engine: &mut Engine, last: Option<&Saved>) {
     if let Some(offset) = last {
-        let saved = timeout(SAVE, engine.commit(&offset)).await;
+        let saved = timeout(SAVE, engine.commit(offset)).await;
         if !matches!(saved, Ok(Ok(()))) {
             tracing::warn!("the last offset was not saved, some changes are sent again");
         }
     }
 }
 
-fn progress(last: Option<Offset>) -> Option<(Lsn, u64)> {
-    last.map(|offset| (offset.lsn, offset.events))
+fn progress(last: Option<&Saved>) -> Option<(Lsn, u64)> {
+    last.map(|Saved { offset, .. }| (offset.lsn, offset.events))
 }
 
 async fn attempt(
     config: &Config,
     engine: &mut Engine,
-    last: &mut Option<Offset>,
+    last: &mut Option<Saved>,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
     engine.restart();
@@ -68,10 +68,10 @@ async fn attempt(
         () = stop.cancelled() => None,
     };
     match connector {
-        Some(Some(connector)) => connector.stream(stop, last).await,
+        Some(Some(connector)) => connector.stream(stop).await,
         Some(None) => Ok(()),
         None => {
-            save(engine, *last).await;
+            save(engine, last.as_ref()).await;
             Ok(())
         }
     }

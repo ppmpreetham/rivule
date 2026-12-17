@@ -29,6 +29,7 @@ pub enum SnapshotRecord {
     True,
     LastInDataCollection,
     Last,
+    Incremental,
 }
 
 impl SnapshotRecord {

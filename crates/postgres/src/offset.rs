@@ -1,6 +1,8 @@
 use pg_walstream::Lsn;
 use serde::{Deserialize, Serialize};
 
+use super::incremental::Queue;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offset {
     pub lsn: Lsn,
@@ -14,6 +16,14 @@ pub struct Offset {
     pub xid: u32,
     #[serde(rename = "ts_usec")]
     pub micros: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub offset: Offset,
+    #[serde(rename = "incremental_snapshot", default, skip_serializing_if = "Queue::is_empty")]
+    pub queue: Queue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

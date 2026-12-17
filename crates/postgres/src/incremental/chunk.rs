@@ -1,0 +1,150 @@
+use std::num::NonZeroU32;
+
+use postgres_protocol::escape::{escape_identifier, escape_literal};
+use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
+
+use super::queue::{Edge, Request};
+use crate::catalog::{Catalog, relation};
+use crate::error::Error;
+use crate::table::{Column, Table};
+
+pub struct Described {
+    relation: u32,
+}
+
+pub struct Bounded<'q> {
+    relation: u32,
+    last: Option<&'q Edge>,
+    end: &'q Edge,
+}
+
+pub struct Chunk<'q, S> {
+    client: &'q Client,
+    request: &'q Request,
+    table: Table,
+    keys: Box<[usize]>,
+    state: S,
+}
+
+pub struct Filled {
+    pub relation: u32,
+    pub table: Table,
+    pub rows: Vec<SimpleQueryRow>,
+    pub end: Edge,
+}
+
+impl<'q> Chunk<'q, Described> {
+    pub async fn describe<'c: 'q>(
+        catalog: &mut Catalog<'c>,
+        request: &'q Request,
+    ) -> Result<Self, Error> {
+        let (client, schema, name) = (catalog.client, &*request.schema, &*request.table);
+        let found =
+            relation(client, schema, name).await?.filter(|_| catalog.filters.table(schema, name));
+        let relation = found.ok_or(Error::NoTable)?;
+        let table = catalog.table(relation, schema, name).await?;
+        let keys = match &request.surrogate {
+            Some(key) => {
+                table.columns.iter().position(|column| column.name == *key).into_iter().collect()
+            }
+            None => table.keys.iter().copied().collect::<Box<[_]>>(),
+        };
+        if keys.is_empty() {
+            return Err(Error::NoKey);
+        }
+        Ok(Self { client, request, table, keys, state: Described { relation } })
+    }
+
+    pub async fn last_edge(&self) -> Result<Option<Edge>, Error> {
+        let columns = list(self.columns().map(|column| escape_identifier(&column.name)));
+        let order = list(self.columns().map(|column| escape_identifier(&column.name) + " DESC"));
+        let condition = self.request.condition.iter().map(|text| format!(" WHERE ({text})"));
+        let query = format!(
+            "SELECT {columns} FROM {}{} ORDER BY {order} LIMIT 1",
+            self.table.qualified(),
+            condition.collect::<String>()
+        );
+        let rows = rows(self.client, &query).await?;
+        Ok(rows.first().map(|row| edge(row, 0..self.keys.len())))
+    }
+
+    pub fn keys(&self) -> Box<[Box<str>]> {
+        self.columns().map(|column| (*column.name).into()).collect()
+    }
+
+    pub fn between(self, last: Option<&'q Edge>, end: &'q Edge) -> Chunk<'q, Bounded<'q>> {
+        let Self { client, request, table, keys, state: Described { relation } } = self;
+        Chunk { client, request, table, keys, state: Bounded { relation, last, end } }
+    }
+}
+
+impl Chunk<'_, Bounded<'_>> {
+    pub async fn read(self, size: NonZeroU32) -> Result<Option<Filled>, Error> {
+        let Bounded { relation, last, end } = self.state;
+        let after = last.map(|last| format!("{} AND ", bound(self.columns(), ">", last)));
+        let until = bound(self.columns(), "<=", end);
+        let condition = self.request.condition.iter().map(|text| format!(" AND ({text})"));
+        let query = format!(
+            "{} WHERE {}{until}{} ORDER BY {} LIMIT {size}",
+            self.table.select(),
+            after.unwrap_or_default(),
+            condition.collect::<String>(),
+            list(self.columns().map(|column| escape_identifier(&column.name))),
+        );
+        let rows = rows(self.client, &query).await?;
+        let Some(end) = rows.last().map(|row| edge(row, self.keys.iter().copied())) else {
+            return Ok(None);
+        };
+        Ok(Some(Filled { relation, table: self.table, rows, end }))
+    }
+}
+
+impl<S> Chunk<'_, S> {
+    fn columns(&self) -> impl Iterator<Item = &Column> {
+        self.keys.iter().map(|&at| &self.table.columns[at])
+    }
+}
+
+async fn rows(client: &Client, query: &str) -> Result<Vec<SimpleQueryRow>, Error> {
+    let messages = client.simple_query(query).await?.into_iter();
+    let rows = messages.filter_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
+        _ => None,
+    });
+    Ok(rows.collect())
+}
+
+fn edge(row: &SimpleQueryRow, columns: impl Iterator<Item = usize>) -> Edge {
+    columns.map(|at| row.get(at).map(Into::into)).collect()
+}
+
+fn list(items: impl Iterator<Item = String>) -> String {
+    items.reduce(|list, item| list + ", " + &item).unwrap_or_default()
+}
+
+fn bound<'c>(columns: impl Iterator<Item = &'c Column>, operator: &str, edge: &Edge) -> String {
+    let parts = columns.zip(edge).flat_map(|(column, value)| {
+        let name = escape_identifier(&column.name);
+        let null = format!("{name} IS NULL");
+        let null = column.is_optional().then(|| (null, value.is_none().to_string()));
+        null.into_iter().chain(value.as_ref().map(|value| (name, escape_literal(value))))
+    });
+    let (names, values) = parts.unzip::<_, _, Vec<_>, Vec<_>>();
+    format!("ROW({}) {operator} ROW({})", names.join(", "), values.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Column, Edge, bound};
+
+    #[test]
+    fn nulls_come_after_every_value() {
+        let column = |name: &str| Column { name: name.into(), visible: true, field: None };
+        let columns = [column("a"), column("b")];
+        let edge: Edge = [None, Some("it's".into())].into();
+        assert_eq!(
+            bound(columns.iter(), ">", &edge),
+            r#"ROW("a" IS NULL, "b" IS NULL, "b") > ROW(true, false, 'it''s')"#
+        );
+    }
+}

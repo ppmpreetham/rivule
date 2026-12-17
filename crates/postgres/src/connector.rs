@@ -1,15 +1,16 @@
-use pg_walstream::PgReplicationConnection;
+use pg_walstream::{Lsn, PgReplicationConnection};
 use rivule_engine::Engine;
+use tokio::time::Instant;
 use tokio_postgres::Client;
 
 use super::catalog::{self, Catalog};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
-use super::offset::Offset;
+use super::offset::{Offset, Saved};
 
 pub struct Connector<'c, S> {
     pub(super) config: &'c Config,
-    pub(super) filters: Filters,
+    pub(super) filters: Filters<'c>,
     pub(super) client: Client,
     pub(super) engine: &'c mut Engine,
     pub(super) state: S,
@@ -17,10 +18,22 @@ pub struct Connector<'c, S> {
 
 pub struct Connected(pub(super) ());
 
-pub struct Positioned {
+pub struct Link {
+    pub(super) connection: PgReplicationConnection,
+    pub(super) reported: Instant,
+}
+
+impl Link {
+    pub async fn report(&mut self, Lsn(lsn): Lsn) -> Result<(), Error> {
+        self.reported = Instant::now();
+        Ok(self.connection.send_standby_status_update(lsn, lsn, lsn, false).await?)
+    }
+}
+
+pub struct Positioned<'c> {
     pub(super) offset: Offset,
-    pub(super) saved: Offset,
-    pub(super) replication: PgReplicationConnection,
+    pub(super) saved: &'c mut Saved,
+    pub(super) link: Link,
 }
 
 impl<'c> Connector<'c, Connected> {

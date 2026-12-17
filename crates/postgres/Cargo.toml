@@ -10,13 +10,16 @@ base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
+hashbrown.workspace = true
 native-tls.workspace = true
 pg_walstream.workspace = true
 postgres-native-tls.workspace = true
+postgres-protocol.workspace = true
 regex.workspace = true
 rivule-client.workspace = true
 rivule-core.workspace = true
 rivule-engine.workspace = true
+rivule-signal.workspace = true
 serde.workspace = true
 rivule-config.workspace = true
 serde_json.workspace = true
@@ -25,6 +28,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

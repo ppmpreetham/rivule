@@ -1,9 +1,10 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use regex::RegexSet;
 use rivule_config::{Properties, any_case, flag};
 use rivule_core::Operation;
 use rivule_engine::Engine;
+use rivule_signal::Settings;
 use serde::Deserialize;
 
 use super::error::Error;
@@ -80,6 +81,22 @@ pub struct Config {
     message_include: Option<String>,
     #[serde(rename = "message.prefix.exclude.list")]
     message_exclude: Option<String>,
+    #[serde(rename = "signal.data.collection")]
+    signal: Option<String>,
+    #[serde(skip)]
+    pub signals: Settings,
+    #[serde(rename = "read.only", default, deserialize_with = "flag")]
+    pub read_only: bool,
+    #[serde(rename = "incremental.snapshot.chunk.size", default = "default::chunk_size")]
+    pub chunk_size: NonZeroU32,
+    #[serde(
+        rename = "incremental.snapshot.watermarking.strategy",
+        default,
+        deserialize_with = "any_case"
+    )]
+    pub watermarks: Watermarks,
+    #[serde(rename = "incremental.snapshot.allow.schema.changes", default)]
+    _allow_schema_changes: String,
     #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
     pub status_interval: u64,
     #[serde(rename = "skipped.operations", default)]
@@ -111,7 +128,11 @@ pub struct Config {
 }
 
 mod default {
-    use std::num::NonZeroU64;
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    pub const fn chunk_size() -> NonZeroU32 {
+        const { NonZeroU32::new(1024).expect("not zero") }
+    }
 
     pub const fn retries() -> i64 {
         -1
@@ -213,6 +234,14 @@ pub enum SnapshotMode {
     ConfigurationBased,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Watermarks {
+    #[default]
+    InsertInsert,
+    InsertDelete,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reads {
     Never,
@@ -292,7 +321,9 @@ impl TlsMode {
 
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        Ok(properties.section_without("debezium.source.", &Engine::SHARED)?)
+        let shared = [&Engine::SHARED[..], &Settings::OPTIONS].concat();
+        let config = properties.section_without("debezium.source.", &shared)?;
+        Ok(Self { signals: Settings::new(properties)?, ..config })
     }
 
     #[must_use]
@@ -312,8 +343,19 @@ impl Config {
         Policy { reads, streams, recovers }
     }
 
-    pub fn filters(&self) -> Result<Filters, Error> {
+    #[must_use]
+    pub fn signal_table(&self) -> Option<(&str, &str)> {
+        self.signal.as_ref()?.split_once('.')
+    }
+
+    #[must_use]
+    pub fn watermark_table(&self) -> Option<(&str, &str)> {
+        self.signal_table().filter(|_| !self.read_only && self.signals.reads_source())
+    }
+
+    pub fn filters(&self) -> Result<Filters<'_>, Error> {
         Ok(Filters {
+            signal: self.signal_table(),
             schemas: Filter::new(
                 "schema",
                 self.schema_include.as_deref(),
@@ -344,7 +386,8 @@ impl Config {
 }
 
 #[derive(Debug)]
-pub struct Filters {
+pub struct Filters<'c> {
+    signal: Option<(&'c str, &'c str)>,
     schemas: Filter,
     tables: Filter,
     columns: Filter,
@@ -387,13 +430,26 @@ impl Filter {
     }
 }
 
-impl Filters {
+impl Filters<'_> {
     pub fn message(&self, prefix: &str) -> bool {
         self.messages.accepts(prefix)
     }
 
     pub fn table(&self, schema: &str, table: &str) -> bool {
-        self.schemas.accepts(schema) && self.tables.accepts(&format!("{schema}.{table}"))
+        self.is_signal(schema, table)
+            || self.schemas.accepts(schema) && self.tables.accepts(&format!("{schema}.{table}"))
+    }
+
+    pub fn is_signal(&self, schema: &str, table: &str) -> bool {
+        self.signal == Some((schema, table))
+    }
+
+    pub fn rank(&self, schema: &str, table: &str) -> usize {
+        let include = self.tables.include.as_ref();
+        include.map_or(0, |include| {
+            let matches = include.matches(&format!("{schema}.{table}"));
+            matches.iter().next().unwrap_or(usize::MAX)
+        })
     }
 
     pub fn column(&self, schema: &str, table: &str, column: &str) -> bool {
@@ -428,7 +484,8 @@ mod tests {
     #[test]
     fn escaped_commas_stay_in_a_pattern() {
         let text = format!("{REQUIRED}table.include.list=public.t\\\\d{{1\\\\,3}}");
-        let filters = parse(&text).and_then(|config| config.filters()).expect("filters");
+        let config = parse(&text).expect("config");
+        let filters = config.filters().expect("filters");
         assert!(filters.table("public", "t123") && !filters.table("public", "t1234"));
     }
 

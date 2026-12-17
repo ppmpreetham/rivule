@@ -5,18 +5,20 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::future::poll_immediate;
-use pg_walstream::{CancellationToken, Lsn, PgReplicationConnection, Result as Reply};
+use pg_walstream::{CancellationToken, Lsn, Result as Reply};
 use rivule_core::{Change, Operation};
-use rivule_engine::Notice;
-use tokio::time::{sleep, timeout};
+use rivule_engine::{Channel, Notice};
+use rivule_signal::{Inbox, Signal};
+use tokio::time::{sleep, sleep_until, timeout};
 use tokio_postgres::error::SqlState;
 
 use super::catalog::has_messages;
 use super::config::Config;
-use super::connector::{Connector, Positioned};
+use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
+use super::incremental::{Incremental, signal};
 use super::message::{Body, Logical, Prefix, define};
-use super::offset::{Offset, Resume};
+use super::offset::Resume;
 use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::source::Source;
 use super::table::{Row, Table};
@@ -28,22 +30,30 @@ const FATAL: [SqlState; 3] =
     [SqlState::ADMIN_SHUTDOWN, SqlState::CANNOT_CONNECT_NOW, SqlState::UNDEFINED_TABLE];
 
 #[derive(Default)]
-struct Origin {
+pub struct Origin {
     name: String,
     lsn: Lsn,
 }
 
-struct Progress<'s> {
-    stop: &'s CancellationToken,
+impl Origin {
+    pub const fn mark<'a>(&'a self, source: Source<'a>) -> Source<'a> {
+        source.with_origin(self.name.as_str(), self.lsn)
+    }
+}
+
+pub struct Progress<'s> {
+    pub stop: &'s CancellationToken,
+    pub origin: Origin,
+    pub incremental: Incremental,
+    inbox: Inbox<'s>,
     tables: HashMap<u32, Table>,
-    origin: Origin,
     resume: Resume,
     open: bool,
     messages: Option<Notice>,
 }
 
 #[derive(Clone, Copy)]
-enum RowChange<'a> {
+pub enum RowChange<'a> {
     Insert(Tuple<'a>),
     Update(Option<Tuple<'a>>, Tuple<'a>),
     Delete(Tuple<'a>),
@@ -55,14 +65,35 @@ async fn expired(stop: &CancellationToken) {
     sleep(GRACE).await;
 }
 
-struct Attendance<'r> {
-    replication: &'r mut PgReplicationConnection,
+pub struct Attendance<'r> {
+    link: &'r mut Link,
     confirmed: Lsn,
     interval: Duration,
     stop: &'r CancellationToken,
 }
 
-impl Attendance<'_> {
+impl<'r> Attendance<'r> {
+    pub const fn new(
+        config: &Config,
+        link: &'r mut Link,
+        confirmed: Lsn,
+        stop: &'r CancellationToken,
+    ) -> Self {
+        let interval = Duration::from_millis(config.status_interval);
+        Self { link, confirmed, interval, stop }
+    }
+
+    pub async fn unless_stopped<T>(
+        self,
+        work: impl Future<Output = Result<T, impl Into<Error>>>,
+    ) -> Result<Option<T>, Error> {
+        let stop = self.stop;
+        tokio::select! {
+            result = self.during(work) => result.map(Some),
+            () = stop.cancelled() => Ok(None),
+        }
+    }
+
     async fn during<T>(
         self,
         work: impl Future<Output = Result<T, impl Into<Error>>>,
@@ -78,32 +109,25 @@ impl Attendance<'_> {
                     return lost.map_or(Ok(done), Err);
                 }
                 () = &mut stopped => return Err(Error::Stopped),
-                () = sleep(self.interval), if lost.is_none() => {
-                    let Lsn(lsn) = self.confirmed;
-                    let sent = self.replication.send_standby_status_update(lsn, lsn, lsn, false);
-                    lost = sent.await.err().map(Error::from);
+                () = sleep_until(self.link.reported + self.interval), if lost.is_none() => {
+                    lost = self.link.report(self.confirmed).await.err();
                 }
             }
         }
     }
 }
 
-impl Connector<'_, Positioned> {
-    pub async fn stream(
-        mut self,
-        stop: &CancellationToken,
-        last: &mut Option<Offset>,
-    ) -> Result<(), Error> {
-        *last = Some(self.state.offset);
+impl Connector<'_, Positioned<'_>> {
+    pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
         let result = self.run(stop).await;
-        let Self { engine, client, state: Positioned { offset, replication, .. }, .. } = self;
-        drop((client, replication));
+        let Self { engine, client, state: Positioned { offset, saved, link }, .. } = self;
+        drop((client, link));
         let result = match result {
             Err(error) if error.is_retriable() => {
                 tokio::select! {
                     flushed = engine.flush() => {
                         flushed?;
-                        *last = Some(offset);
+                        saved.offset = offset;
                         Err(error)
                     }
                     () = expired(stop) => Err(Error::Stopped),
@@ -118,18 +142,16 @@ impl Connector<'_, Positioned> {
         result
     }
 
-    const fn attend<'r>(
+    pub(super) const fn attend<'r>(
         config: &Config,
-        state: &'r mut Positioned,
+        state: &'r mut Positioned<'_>,
         stop: &'r CancellationToken,
     ) -> Attendance<'r> {
-        let interval = Duration::from_millis(config.status_interval);
-        let Positioned { replication, saved, .. } = state;
-        Attendance { replication, confirmed: saved.processed, interval, stop }
+        Attendance::new(config, &mut state.link, state.saved.offset.processed, stop)
     }
 
     async fn begin(&mut self) -> Result<(), Error> {
-        self.engine.commit(&self.state.offset).await?;
+        self.engine.commit(&*self.state.saved).await?;
         let options = [
             ("proto_version", "1"),
             ("publication_names", self.config.publication.as_str()),
@@ -138,8 +160,10 @@ impl Connector<'_, Positioned> {
         let options = &options[..if has_messages(&self.client).await? { 3 } else { 2 }];
         let limit = self.config.query_timeout.min(i32::MAX.cast_unsigned());
         self.client.batch_execute(&format!("SET statement_timeout = {limit}")).await?;
-        let Positioned { replication, offset, .. } = &mut self.state;
-        replication.start_replication_async(&self.config.slot, offset.processed.0, options).await?;
+        let Positioned { link, offset, .. } = &mut self.state;
+        link.connection
+            .start_replication_async(&self.config.slot, offset.processed.0, options)
+            .await?;
         self.engine.restart();
         Ok(())
     }
@@ -148,24 +172,31 @@ impl Connector<'_, Positioned> {
         tokio::select! {
             begun = self.begin() => begun?,
             () = stop.cancelled() => {
-                let saved = timeout(GRACE, self.engine.commit(&self.state.offset)).await;
+                let saved = timeout(GRACE, self.engine.commit(&*self.state.saved)).await;
                 return Ok(saved.unwrap_or(Ok(()))?);
             }
         }
         let mut progress = Progress {
             stop,
-            tables: HashMap::new(),
             origin: Origin::default(),
+            incremental: Incremental::default(),
+            inbox: Inbox::open(&self.config.signals, &self.config.topic_prefix)?,
+            tables: HashMap::new(),
             resume: Resume::Live,
             open: false,
             messages: None,
         };
         loop {
             self.beat(stop).await?;
+            self.collect(&mut progress).await?;
+            self.obey(&mut progress).await?;
+            if progress.incremental.is_ready(&self.state.saved.queue) {
+                self.read_chunk(&mut progress).await?;
+            }
             if stop.is_cancelled() {
                 break;
             }
-            let Some(received) = self.receive(stop).await? else {
+            let Some(received) = self.receive(&progress).await? else {
                 self.checkpoint(stop, false).await?;
                 continue;
             };
@@ -179,6 +210,7 @@ impl Connector<'_, Positioned> {
                 Frame::Keepalive { end, reply } => {
                     if !progress.open {
                         self.state.offset.catch_up(end);
+                        self.reach(&mut progress, end).await?;
                     }
                     self.checkpoint(stop, reply).await?;
                     if self.client.is_closed() {
@@ -190,16 +222,23 @@ impl Connector<'_, Positioned> {
         self.checkpoint(stop, true).await
     }
 
-    async fn receive(&mut self, stop: &CancellationToken) -> Result<Option<Received>, Error> {
-        let next = self.state.replication.get_copy_data_async(stop);
+    async fn receive(&mut self, progress: &Progress<'_>) -> Result<Option<Received>, Error> {
+        let stop = progress.stop;
+        let next = self.state.link.connection.get_copy_data_async(stop);
         if let Some(received) = poll_immediate(next).await {
             return Ok(Some(received));
         }
         let Self { config, engine, state, .. } = self;
         Self::attend(config, state, stop).during(engine.flush()).await?;
-        let due = (state.saved != state.offset).then(|| engine.until_due());
-        let due = due.into_iter().chain(engine.until_beat()).min();
-        let next = state.replication.get_copy_data_async(stop);
+        let unsaved = state.saved.queue.changed || state.saved.offset != state.offset;
+        let due = [
+            unsaved.then(|| engine.until_due()),
+            engine.until_beat(),
+            progress.inbox.until_due(),
+            progress.incremental.is_ready(&state.saved.queue).then_some(Duration::ZERO),
+        ];
+        let due = due.into_iter().flatten().min();
+        let next = state.link.connection.get_copy_data_async(stop);
         match due {
             Some(due) => Ok(timeout(due, next).await.ok()),
             None => Ok(Some(next.await)),
@@ -213,10 +252,8 @@ impl Connector<'_, Positioned> {
         let Self { config, client, engine, state, .. } = self;
         Self::attend(config, state, stop).during(engine.beat()).await?;
         let Some(query) = &config.heartbeat_query else { return Ok(()) };
-        let result = tokio::select! {
-            result = Self::attend(config, state, stop).during(client.batch_execute(query)) => result,
-            () = stop.cancelled() => return Ok(()),
-        };
+        let beat = Self::attend(config, state, stop).unless_stopped(client.batch_execute(query));
+        let result = beat.await;
         engine.rest();
         match result {
             Err(Error::Query(error)) if !error.code().is_some_and(|code| FATAL.contains(code)) => {
@@ -224,8 +261,23 @@ impl Connector<'_, Positioned> {
                 tracing::error!(error = cause, "the heartbeat query failed");
                 Ok(())
             }
-            result => result,
+            result => result.map(drop),
         }
+    }
+
+    async fn collect(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
+        if progress.inbox.until_due().is_none_or(|due| !due.is_zero()) {
+            return Ok(());
+        }
+        let offset = self.state.offset;
+        for text in progress.inbox.read() {
+            match serde_json::from_str::<Signal>(&text) {
+                Ok(signal) => drop(self.signal(progress, &offset, signal).await?),
+                Err(error) => tracing::warn!(%error, "a signal cannot be read"),
+            }
+        }
+        let changed = self.state.saved.queue.changed;
+        if changed { self.checkpoint(progress.stop, true).await } else { Ok(()) }
     }
 
     async fn apply(
@@ -236,6 +288,7 @@ impl Connector<'_, Positioned> {
     ) -> Result<(), Error> {
         match message {
             Message::Begin { commit, micros, xid } => {
+                self.reach(progress, commit).await?;
                 progress.open = true;
                 progress.origin.name.clear();
                 progress.resume = self.state.offset.begin(commit, xid, micros);
@@ -248,6 +301,7 @@ impl Connector<'_, Positioned> {
             Message::Commit => {
                 progress.open = false;
                 self.state.offset.commit(lsn);
+                self.reach(progress, lsn).await?;
                 self.checkpoint(progress.stop, false).await
             }
             Message::Origin { lsn, name } => {
@@ -266,14 +320,14 @@ impl Connector<'_, Positioned> {
             Message::Delete { relation, old } => {
                 self.change(progress, lsn, relation, RowChange::Delete(old)).await
             }
-            Message::Truncate(relations) if !self.config.skips(Operation::Truncate) => {
+            Message::Truncate(relations) => {
                 for relation in relations.ids() {
                     self.change(progress, lsn, relation, RowChange::Truncate).await?;
                 }
                 Ok(())
             }
             Message::Logical(message) => self.notify(progress, lsn, message).await,
-            Message::Truncate(_) | Message::Other => Ok(()),
+            Message::Other => Ok(()),
         }
     }
 
@@ -305,8 +359,7 @@ impl Connector<'_, Positioned> {
             none => none.insert(define(self.engine, self.config).await?),
         };
         let Self { config, engine, state, .. } = self;
-        let source = Source::new(config, ("", ""), &state.offset)
-            .with_origin(&progress.origin.name, progress.origin.lsn);
+        let source = progress.origin.mark(Source::new(config, ("", ""), &state.offset));
         let xid = source.xid.filter(|_| message.transactional);
         let (source, binary) = (Source { xid, ..source }, config.binary);
         let body = Body { message, source, binary, ts_ms: Utc::now().timestamp_millis() };
@@ -339,14 +392,26 @@ impl Connector<'_, Positioned> {
         relation: u32,
         change: RowChange<'_>,
     ) -> Result<(), Error> {
-        let Some(table) = progress.tables.get(&relation) else { return Ok(()) };
+        let Some(signals) = progress.tables.get(&relation).map(|table| table.signals) else {
+            return Ok(());
+        };
         if !progress.resume.accepts(lsn) {
             return Ok(());
         }
-        self.state.offset.advance(lsn);
         let config = self.config;
+        let mut offset = self.state.offset;
+        offset.advance(lsn);
+        if signals
+            && let Some(signal) = signal(change, config)
+            && !self.signal(progress, &offset, signal).await?
+        {
+            return Ok(());
+        }
+        self.state.offset = offset;
+        let Progress { tables, incremental, origin, stop, .. } = progress;
+        let Some(table) = tables.get(&relation) else { return Ok(()) };
         let row = |tuple, old| Row { table, config, tuple, old };
-        let (operation, change) = match change {
+        let (operation, emitted) = match change {
             RowChange::Insert(new) => (Operation::Create, Change::Create(row(new, None))),
             RowChange::Update(old, new) => {
                 (Operation::Update, Change::Update(old.map(|old| row(old, None)), row(new, old)))
@@ -357,12 +422,32 @@ impl Connector<'_, Positioned> {
         if config.skips(operation) {
             return Ok(());
         }
-        let source = Source::new(config, table.names(), &self.state.offset)
-            .with_origin(&progress.origin.name, progress.origin.lsn);
-        let Self { engine, state, .. } = self;
-        let emitted = engine.emit(&table.channel, change, source);
-        if Self::attend(config, state, progress.stop).during(emitted).await? {
-            self.checkpoint(progress.stop, false).await?;
+        if let Some(window) = &mut incremental.window {
+            let (first, second) = match change {
+                RowChange::Insert(row) | RowChange::Delete(row) => (Some(row), None),
+                RowChange::Update(old, new) => (Some(new), old),
+                RowChange::Truncate => (None, None),
+            };
+            window.forget(relation, first.map(|tuple| row(tuple, second)));
+            if let Some(old) = second {
+                window.forget(relation, Some(row(old, None)));
+            }
+        }
+        let source = origin.mark(Source::new(config, table.names(), &offset));
+        self.send(stop, &table.channel, emitted, source).await
+    }
+
+    pub(super) async fn send(
+        &mut self,
+        stop: &CancellationToken,
+        channel: &Channel,
+        change: Change<Row<'_>>,
+        source: Source<'_>,
+    ) -> Result<(), Error> {
+        let Self { config, engine, state, .. } = self;
+        let emitted = engine.emit(channel, change, source);
+        if Self::attend(config, state, stop).during(emitted).await? {
+            self.checkpoint(stop, false).await?;
         }
         Ok(())
     }
@@ -372,10 +457,11 @@ impl Connector<'_, Positioned> {
             return Ok(());
         }
         let Self { config, engine, state, .. } = self;
-        let offset = state.offset;
-        Self::attend(config, state, stop).during(engine.commit(&offset)).await?;
-        state.saved = offset;
-        let Lsn(lsn) = offset.processed;
-        Ok(state.replication.send_standby_status_update(lsn, lsn, lsn, false).await?)
+        let Positioned { offset, saved, link } = state;
+        let attendance = Attendance::new(config, link, saved.offset.processed, stop);
+        saved.offset = *offset;
+        attendance.during(engine.commit(&**saved)).await?;
+        saved.queue.changed = false;
+        link.report(offset.processed).await
     }
 }

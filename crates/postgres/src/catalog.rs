@@ -1,4 +1,5 @@
 use pg_walstream::Lsn;
+use postgres_protocol::escape::escape_identifier;
 use rivule_core::{Description, Schema, Type as Connect};
 use rivule_engine::Engine;
 use tokio_postgres::types::{Kind as TypeKind, Type};
@@ -56,10 +57,17 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
     Ok(client)
 }
 
-pub async fn captured_tables(client: &Client, filters: &Filters) -> Result<Vec<Row>, Error> {
+pub async fn captured_tables(client: &Client, filters: &Filters<'_>) -> Result<Vec<Row>, Error> {
     let mut tables = client.query(TABLES, &[]).await?;
     tables.retain(|row| filters.table(row.get(1), row.get(2)));
+    tables.sort_by_key(|row| filters.rank(row.get(1), row.get(2)));
     Ok(tables)
+}
+
+pub async fn relation(client: &Client, schema: &str, table: &str) -> Result<Option<u32>, Error> {
+    let query = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+        WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p')";
+    Ok(client.query_opt(query, &[&schema, &table]).await?.map(|row| row.get(0)))
 }
 
 pub async fn has_rows(client: &Client, schema: &str, table: &str) -> Result<bool, Error> {
@@ -92,10 +100,10 @@ pub async fn current_xid(client: &Client) -> Result<u32, Error> {
 pub async fn ensure_publication(
     client: &Client,
     config: &Config,
-    filters: &Filters,
+    filters: &Filters<'_>,
 ) -> Result<(), Error> {
     let name = config.publication.as_str();
-    let publication = quoted(name);
+    let publication = escape_identifier(name);
     let query = "SELECT FROM pg_publication WHERE pubname = $1";
     let exists = client.query_opt(query, &[&name]).await?.is_some();
     let statement = match (config.autocreate, exists) {
@@ -117,12 +125,8 @@ pub async fn ensure_publication(
     Ok(client.batch_execute(&statement).await?)
 }
 
-pub fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
 pub fn qualified(schema: &str, table: &str) -> String {
-    format!("{}.{}", quoted(schema), quoted(table))
+    format!("{}.{}", escape_identifier(schema), escape_identifier(table))
 }
 
 fn topic(prefix: &str, schema: &str, table: &str) -> String {
@@ -133,7 +137,7 @@ fn topic(prefix: &str, schema: &str, table: &str) -> String {
 pub struct Catalog<'c> {
     pub client: &'c Client,
     pub config: &'c Config,
-    pub filters: &'c Filters,
+    pub filters: &'c Filters<'c>,
     pub engine: &'c mut Engine,
 }
 
@@ -183,7 +187,8 @@ impl Catalog<'_> {
             row,
         };
         let channel = self.engine.define::<Source>(description).await?;
-        Ok(Table { schema: schema.into(), name: name.into(), columns, keys, channel })
+        let signals = self.config.signals.reads_source() && self.filters.is_signal(schema, name);
+        Ok(Table { schema: schema.into(), name: name.into(), columns, keys, signals, channel })
     }
 }
 

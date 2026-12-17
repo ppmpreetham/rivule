@@ -4,15 +4,14 @@ use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
 use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions, SlotType};
 use rivule_core::{Change, SnapshotRecord};
+use tokio::time::Instant;
 use tokio_postgres::SimpleQueryMessage;
 
-use super::catalog::{
-    captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows, qualified, quoted,
-};
+use super::catalog::{captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows};
 use super::config::{Policy, Reads};
-use super::connector::{Connected, Connector, Positioned};
+use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
-use super::offset::Offset;
+use super::offset::{Offset, Saved};
 use super::pgoutput::Tuple;
 use super::source::Source;
 use super::table::{Row, Table};
@@ -42,14 +41,12 @@ struct Slot {
 impl<'c> Connector<'c, Connected> {
     pub async fn position(
         mut self,
-        last: &mut Option<Offset>,
-    ) -> Result<Option<Connector<'c, Positioned>>, Error> {
+        last: &'c mut Option<Saved>,
+    ) -> Result<Option<Connector<'c, Positioned<'c>>>, Error> {
         let Policy { reads, streams, recovers } = self.config.policy();
         let resumes = last.is_some() || reads != Reads::Always;
-        let saved = match *last {
-            None => self.engine.load::<Offset>().await?,
-            last => last,
-        };
+        let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };
+        let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
             if reads != Reads::Never && !(resumes && saved.is_some()) {
                 let start = current_lsn(&self.client).await?;
@@ -74,6 +71,7 @@ impl<'c> Connector<'c, Connected> {
             }
             Some(error) => return Err(error),
         };
+        let queue = saved.and_then(|_| last.take().or(stored)).map(|saved| saved.queue);
         let offset = match (saved, confirmed) {
             (Some(offset), _) => offset,
             (None, Some(start)) => self.first_offset(Slot { start, exported: None }).await?,
@@ -83,7 +81,9 @@ impl<'c> Connector<'c, Connected> {
             }
         };
         let Self { config, filters, client, engine, .. } = self;
-        let state = Positioned { offset, saved: offset, replication };
+        let saved = last.insert(Saved { offset, queue: queue.unwrap_or_default() });
+        let link = Link { connection: replication, reported: Instant::now() };
+        let state = Positioned { offset, saved, link };
         Ok(Some(Connector { config, filters, client, engine, state }))
     }
 
@@ -136,14 +136,7 @@ impl<'c> Connector<'c, Connected> {
 
     async fn read(&mut self, table: &Table, place: &Place, offset: &Offset) -> Result<(), Error> {
         let Self { config, client, engine, .. } = self;
-        let columns = table
-            .columns
-            .iter()
-            .map(|column| quoted(&column.name))
-            .reduce(|list, column| list + ", " + &column)
-            .unwrap_or_default();
-        let query = format!("SELECT {columns} FROM {}", qualified(&table.schema, &table.name));
-        let rows = client.simple_query_raw(&query).await?;
+        let rows = client.simple_query_raw(&table.select()).await?;
         let mut rows = pin!(
             rows.try_filter(|message| future::ready(matches!(message, SimpleQueryMessage::Row(_))))
                 .peekable()
