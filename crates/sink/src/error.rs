@@ -88,6 +88,9 @@ pub enum Error {
     NoPartition(Box<str>),
     #[error("a partition key has {0} characters, Event Hubs takes 128")]
     PartitionKey(usize),
+    #[cfg(feature = "pravega")]
+    #[error("Pravega did not accept the messages: {0}")]
+    Pravega(Box<str>),
     #[cfg(feature = "pulsar")]
     #[error("Pulsar did not accept the messages: {0}")]
     Pulsar(#[from] pulsar::Error),
@@ -127,6 +130,11 @@ impl Error {
 
     pub fn events(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
         Self::Events(error.into())
+    }
+
+    #[cfg(feature = "pravega")]
+    pub fn pravega(error: impl std::fmt::Display) -> Self {
+        Self::Pravega(error.to_string().into())
     }
 
     pub fn nats(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {

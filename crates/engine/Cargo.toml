@@ -34,6 +34,7 @@ allocation-counter = "0.8"
 tokio.workspace = true
 
 [features]
+pravega = ["rivule-sink/pravega"]
 pulsar = ["rivule-sink/pulsar"]
 
 [lints]

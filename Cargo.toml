@@ -52,6 +52,9 @@ percent-encoding = "2"
 pg_walstream = "0.11"
 postgres-native-tls = "0.5"
 postgres-protocol = "0.6"
+pravega-client = "0.3"
+pravega-client-config = "0.3"
+pravega-client-shared = "0.3"
 prost = "0.14"
 rabbitmq-stream-client = "0.11"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
@@ -129,6 +132,7 @@ tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [features]
+pravega = ["rivule-engine/pravega"]
 pulsar = ["rivule-engine/pulsar"]
 
 [lints]
