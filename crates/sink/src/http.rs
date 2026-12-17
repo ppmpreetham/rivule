@@ -25,6 +25,7 @@ const AUTH: &str = "authentication.";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    #[serde(default)]
     url: String,
     #[serde(rename = "timeout.ms", default = "default::timeout")]
     timeout: u64,
@@ -86,6 +87,9 @@ impl Http {
         if let Ok(url) = var("K_SINK") {
             settings.url = url;
         }
+        if settings.url.is_empty() {
+            return Err(Error::NoUrl);
+        }
         if settings.batch && body != Body::Json {
             return Err(Error::BinaryArray);
         }
@@ -93,7 +97,8 @@ impl Http {
             .timeout(Duration::from_millis(settings.timeout))
             .redirect(Policy::none())
             .build()?;
-        let content_type = if body == Body::Bytes { "avro/bytes" } else { "application/json" };
+        let avro = properties.get("debezium.format.value").is_some_and(|of| of.trim() == "avro");
+        let content_type = if avro { "avro/bytes" } else { "application/json" };
         let auth = Auth::new(properties, &format!("{PREFIX}{AUTH}"))?;
         Ok(Self { client, settings, content_type, body: Vec::new(), auth })
     }
@@ -137,7 +142,7 @@ impl Http {
             };
             Ok((name, value.map_err(|_| Error::Header)?))
         };
-        message.headers().map(header).collect()
+        message.unique_headers().map(header).collect()
     }
 
     async fn send(&mut self, message: &Message<'_>, body: Bytes) -> Result<(), Error> {
@@ -300,7 +305,7 @@ mod tests {
             authentication.oauth2.client_auth_method=client_secret_post";
         let answers = [
             r#"{"expires_in":0,"jwt":"T","jwt_refresh_token":"R","refresh_token_expires_in":9}"#,
-            r#"{"access_token":"T","expires_in":100,"token_type":"x"}"#,
+            r#"{"access_token":"T","expires_in":"100","token_type":"x"}"#,
         ];
         for (options, answer) in [jwt, oauth].into_iter().zip(answers) {
             let listener = TcpListener::bind("127.0.0.1:0").await?;

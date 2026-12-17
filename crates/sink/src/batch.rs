@@ -1,5 +1,6 @@
 use std::mem::take;
 use std::ops::Range;
+use std::str::Utf8Error;
 
 use bytes::Bytes;
 
@@ -11,6 +12,7 @@ pub struct Batch {
     bytes: Bytes,
     records: Vec<Record>,
     headers: Vec<(Span, Span)>,
+    raw: bool,
 }
 
 #[derive(Debug)]
@@ -38,6 +40,11 @@ pub struct Draft<'b> {
 }
 
 impl Batch {
+    #[must_use]
+    pub fn new(raw: bool) -> Self {
+        Self { raw, ..Self::default() }
+    }
+
     #[must_use]
     pub const fn len(&self) -> usize {
         self.records.len()
@@ -68,6 +75,12 @@ impl Batch {
             headers: &self.headers[record.headers.start..record.headers.end],
             bytes: &self.bytes,
         })
+    }
+
+    pub fn sorted(&self, group: impl Fn(&str) -> &str) -> Vec<Message<'_>> {
+        let mut messages = self.messages().collect::<Vec<_>>();
+        messages.sort_by(|left, right| group(left.topic).cmp(group(right.topic)));
+        messages
     }
 
     pub fn draft(&mut self, topic: &str) -> Draft<'_> {
@@ -112,6 +125,9 @@ impl Draft<'_> {
     ) -> Result<(), E> {
         let name = self.batch.append(name.as_bytes());
         let value = self.batch.write(write)?;
+        if self.batch.raw && self.batch.draft[value.start..] == *b"null" {
+            return Ok(());
+        }
         self.batch.headers.push((name, value));
         Ok(())
     }
@@ -123,9 +139,25 @@ impl Draft<'_> {
 }
 
 impl<'b> Message<'b> {
+    pub fn key_text(&self) -> Result<Option<&'b str>, Utf8Error> {
+        self.key.map(str::from_utf8).transpose()
+    }
+
+    pub fn value_text(&self) -> Result<&'b str, Utf8Error> {
+        str::from_utf8(self.value.unwrap_or_default())
+    }
+
     #[must_use]
     pub fn share(&self, part: &[u8]) -> Bytes {
         self.bytes.slice_ref(part)
+    }
+
+    pub fn unique_headers(&self) -> impl Iterator<Item = (&'b str, &'b [u8])> {
+        let repeats = |at, name| self.headers().skip(at + 1).any(|(later, _)| later == name);
+        self.headers()
+            .enumerate()
+            .filter(move |&(at, (name, _))| !repeats(at, name))
+            .map(|(_, header)| header)
     }
 
     pub fn headers(&self) -> impl ExactSizeIterator<Item = (&'b str, &'b [u8])> {

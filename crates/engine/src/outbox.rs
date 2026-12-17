@@ -3,12 +3,13 @@ use std::collections::HashMap;
 use bumpalo::Bump;
 use rivule_config::{any_case, flag};
 use rivule_core::{Field as Column, Form, Node, Row, Scalar, Schema, Source, Type};
-use rivule_format::{Codec, Format, Role};
+use rivule_format::Codec;
 use rivule_sink::Draft;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::Error;
+use super::channel::Layout;
 use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
 use super::header::{Constant, write_constants};
@@ -189,7 +190,7 @@ impl Outbox {
         step: usize,
         name: &str,
         row: &Schema<'static>,
-        header: &Format,
+        layout: &Layout,
     ) -> Result<Self, Error> {
         let schema = |at| column(row, at).schema.as_ref();
         if let Some(name) = &settings.timestamp {
@@ -223,7 +224,7 @@ impl Outbox {
         }
         let mut encoded = Vec::with_capacity(headers.len());
         for field in headers {
-            let codec = header.codec("", Role::Value, schema(field.at)).await?;
+            let codec = layout.header_codec(schema(field.at)).await?;
             encoded.push((field, codec));
         }
         let version = settings.version.as_deref().filter(|_| fields.is_some());
@@ -319,8 +320,7 @@ impl Outbox {
         headers: Box<[Constant]>,
         row: &Schema<'static>,
         event: &Event<'_, R>,
-        key: &Format,
-        value: &Format,
+        layout: &Layout,
     ) -> Result<Outlet, Error> {
         let schema = |at| column(row, at).schema.as_ref();
         let payload = event.document.map_or_else(
@@ -345,8 +345,8 @@ impl Outbox {
         Ok(Outlet {
             topic: topic.into(),
             headers,
-            key: key.codec(topic, Role::Key, schema(self.key)).await?,
-            value: value.codec(topic, Role::Value, whole.as_ref()).await?,
+            key: layout.key_codec(topic, schema(self.key)).await?,
+            value: layout.payload_codec(topic, whole.as_ref()).await?,
         })
     }
 

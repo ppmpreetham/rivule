@@ -1,0 +1,238 @@
+use std::env::var;
+use std::fmt::Write;
+use std::time::Duration;
+
+use reqsign::google::default_signer;
+use reqsign::{default_context, google::Credential};
+use rivule_config::{Properties, flag};
+use serde::{Deserialize, Serialize, Serializer};
+use tokio::time::timeout;
+
+use super::{Cloud, Encoded, client};
+use crate::batch::{Batch, Message};
+use crate::error::Error;
+use crate::retry::Retry;
+
+const PREFIX: &str = "debezium.sink.pubsub.";
+const MOST: usize = 1000;
+const OVERHEAD: usize = 64;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    #[serde(rename = "project.id")]
+    project: Option<String>,
+    #[serde(rename = "ordering.enabled", default = "default::enabled", deserialize_with = "flag")]
+    ordered: bool,
+    #[serde(rename = "ordering.key")]
+    key: Option<String>,
+    #[serde(rename = "null.key", default = "default::null")]
+    null_key: String,
+    #[serde(rename = "batch.element.count.threshold", default = "default::count")]
+    count: usize,
+    #[serde(rename = "batch.request.byte.threshold", default = "default::bytes")]
+    bytes: usize,
+    #[serde(rename = "retry.total.timeout.ms", default = "default::total")]
+    total: u64,
+    #[serde(rename = "retry.max.rpc.timeout.ms", default = "default::request")]
+    request: u64,
+    #[serde(rename = "retry.initial.delay.ms", default = "default::delay")]
+    delay: u64,
+    #[serde(rename = "retry.delay.multiplier", default = "default::multiplier")]
+    multiplier: f64,
+    #[serde(rename = "retry.max.delay.ms", default = "default::forever")]
+    max_delay: u64,
+    #[serde(rename = "wait.message.delivery.timeout.ms", default = "default::wait")]
+    wait: u64,
+    address: Option<String>,
+    region: Option<String>,
+    #[serde(rename = "batch.delay.threshold.ms")]
+    _batch_delay: Option<String>,
+    #[serde(rename = "flowcontrol.enabled")]
+    _flow: Option<String>,
+    #[serde(rename = "flowcontrol.max.outstanding.messages")]
+    _flow_messages: Option<String>,
+    #[serde(rename = "flowcontrol.max.outstanding.bytes")]
+    _flow_bytes: Option<String>,
+    #[serde(rename = "retry.initial.rpc.timeout.ms")]
+    _first_request: Option<String>,
+    #[serde(rename = "retry.rpc.timeout.multiplier")]
+    _request_multiplier: Option<String>,
+    #[serde(rename = "concurrency.threads")]
+    _threads: Option<String>,
+    #[serde(rename = "compression.threshold.bytes")]
+    _compression: Option<String>,
+    #[serde(rename = "channel.shutdown.timeout.ms")]
+    _shutdown: Option<String>,
+}
+
+mod default {
+    pub const fn enabled() -> bool {
+        true
+    }
+
+    pub fn null() -> String {
+        "default".into()
+    }
+
+    pub const fn count() -> usize {
+        100
+    }
+
+    pub const fn bytes() -> usize {
+        9_500_000
+    }
+
+    pub const fn total() -> u64 {
+        60_000
+    }
+
+    pub const fn request() -> u64 {
+        10_000
+    }
+
+    pub const fn delay() -> u64 {
+        5
+    }
+
+    pub const fn multiplier() -> f64 {
+        2.0
+    }
+
+    pub const fn forever() -> u64 {
+        u32::MAX as u64
+    }
+
+    pub const fn wait() -> u64 {
+        30_000
+    }
+}
+
+#[derive(Serialize)]
+struct Request<'a, M> {
+    messages: &'a [M],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Entry<'a> {
+    data: Encoded<'a>,
+    attributes: Attributes<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ordering_key: Option<&'a str>,
+}
+
+struct Attributes<'a>(Message<'a>);
+
+impl Serialize for Attributes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let text = |(name, value)| (name, str::from_utf8(value).unwrap_or_default());
+        serializer.collect_map(self.0.unique_headers().map(text))
+    }
+}
+
+pub struct PubSub {
+    cloud: Cloud<Credential>,
+    base: String,
+    settings: Settings,
+    url: String,
+    body: Vec<u8>,
+}
+
+impl PubSub {
+    pub fn new(properties: &Properties) -> Result<Self, Error> {
+        let settings = properties.section::<Settings>(PREFIX)?;
+        let project = settings.project.as_deref().map(ToOwned::to_owned);
+        let project = project.or_else(|| var("GOOGLE_CLOUD_PROJECT").ok());
+        let project = project.ok_or(Error::NoProject)?;
+        let server = match (&settings.address, &settings.region) {
+            (Some(address), _) => format!("http://{address}"),
+            (None, Some(region)) => format!("https://{region}-pubsub.googleapis.com"),
+            (None, None) => "https://pubsub.googleapis.com".into(),
+        };
+        let signer =
+            settings.address.is_none().then(|| default_signer(default_context(), "pubsub"));
+        let client = client(Duration::from_millis(settings.request))?;
+        Ok(Self {
+            cloud: Cloud { client, signer },
+            base: format!("{server}/v1/projects/{project}/topics/"),
+            settings,
+            url: String::new(),
+            body: Vec::new(),
+        })
+    }
+
+    pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
+        let wait = Duration::from_millis(self.settings.wait);
+        timeout(wait, self.publish(batch)).await.map_err(|_| Error::Timeout)?
+    }
+
+    async fn publish(&mut self, batch: &Batch) -> Result<(), Error> {
+        let Self { cloud, base, settings, url, body } = self;
+        let retry = Retry {
+            attempts: u32::MAX,
+            delay: Duration::from_millis(settings.delay),
+            longest: Duration::from_millis(settings.max_delay),
+            factor: settings.multiplier,
+        };
+        let total = Duration::from_millis(settings.total);
+        let messages = batch.sorted(|topic| topic);
+        let mut entries = Vec::with_capacity(settings.count.min(messages.len()));
+        for messages in messages.chunk_by(|left, right| left.topic == right.topic) {
+            url.clear();
+            let _ = write!(url, "{base}{}:publish", messages[0].topic);
+            let mut messages = messages.iter().peekable();
+            while messages.peek().is_some() {
+                let mut size = 0;
+                entries.clear();
+                while entries.len() < settings.count.clamp(1, MOST)
+                    && let Some(message) = messages.next_if(|message| {
+                        size += encoded_size(message);
+                        entries.is_empty() || size <= settings.bytes
+                    })
+                {
+                    entries.push(settings.entry(*message)?);
+                }
+                let send = async || {
+                    body.clear();
+                    serde_json::to_writer(&mut *body, &Request { messages: &entries })?;
+                    cloud.post(url, &[("content-type", "application/json")], body).await
+                };
+                let sent = timeout(total, retry.run(send, is_temporary)).await;
+                sent.map_err(|_| Error::Timeout)??;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Settings {
+    fn entry<'a>(&'a self, message: Message<'a>) -> Result<Entry<'a>, Error> {
+        let key = match &self.key {
+            _ if !self.ordered => None,
+            Some(key) => Some(key.as_str()),
+            None => Some(message.key_text()?.unwrap_or(&self.null_key)),
+        };
+        let data = Encoded(message.value.unwrap_or_default());
+        Ok(Entry { data, attributes: Attributes(message), ordering_key: key })
+    }
+}
+
+fn encoded_size(message: &Message<'_>) -> usize {
+    let headers = message.headers().map(|(name, value)| name.len() + 2 * value.len() + OVERHEAD);
+    let key = message.key.map_or(0, |key| 2 * key.len());
+    message.value.map_or(0, |value| value.len().div_ceil(3) * 4)
+        + key
+        + headers.sum::<usize>()
+        + OVERHEAD
+}
+
+fn is_temporary(error: &Error) -> bool {
+    match error {
+        Error::Refused(status, _) => {
+            status.is_server_error() || [408, 409, 429, 499].contains(&status.as_u16())
+        }
+        Error::Http(_) => true,
+        _ => false,
+    }
+}

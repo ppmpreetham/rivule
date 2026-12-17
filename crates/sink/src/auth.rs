@@ -7,7 +7,8 @@ use hmac::{HmacReset, KeyInit, Mac};
 use reqwest::header::AUTHORIZATION;
 use reqwest::{Client, Method, RequestBuilder, Response};
 use rivule_config::{Properties, any_case};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
 
@@ -99,7 +100,7 @@ struct Login<'a> {
 
 #[derive(Deserialize)]
 struct JwtAnswer {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number")]
     expires_in: u64,
     jwt: String,
     #[serde(default)]
@@ -109,7 +110,7 @@ struct JwtAnswer {
 #[derive(Deserialize)]
 struct OAuthAnswer {
     access_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number")]
     expires_in: u64,
 }
 
@@ -121,6 +122,12 @@ mod default {
     pub const fn refresh_minutes() -> i64 {
         1440
     }
+}
+
+fn number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let number = value.as_u64().or_else(|| value.as_str()?.trim().parse().ok());
+    number.ok_or_else(|| D::Error::custom("the lifetime of the token is not a number"))
 }
 
 impl Token {

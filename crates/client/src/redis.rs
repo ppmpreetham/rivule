@@ -15,10 +15,9 @@ use tokio::time::sleep;
 
 use super::keystore::Keystore;
 
-const TRANSIENT: [&str; 7] =
-    ["OOM", "LOADING", "BUSY", "TRYAGAIN", "CLUSTERDOWN", "MASTERDOWN", "READONLY"];
+const TRANSIENT: [&str; 5] = ["OOM", "LOADING", "BUSY", "TRYAGAIN", "CLUSTERDOWN"];
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RedisSettings {
     address: String,
     #[serde(rename = "db.index", default)]
@@ -96,7 +95,7 @@ fn invalid(text: &'static str) -> RedisError {
 }
 
 impl RedisSettings {
-    pub const KEYS: [&'static str; 11] = [
+    pub const KEYS: [&'static str; 20] = [
         "address",
         "db.index",
         "user",
@@ -106,8 +105,17 @@ impl RedisSettings {
         "retry.initial.delay.ms",
         "retry.max.delay.ms",
         "cluster.enabled",
-        "ssl.",
-        "wait.",
+        "ssl.enabled",
+        "ssl.hostname.verification.enabled",
+        "ssl.truststore.path",
+        "ssl.truststore.password",
+        "ssl.truststore.type",
+        "ssl.keystore.path",
+        "ssl.keystore.password",
+        "ssl.keystore.type",
+        "wait.enabled",
+        "wait.timeout.ms",
+        "wait.retry",
     ];
 
     fn node(&self, address: &str) -> RedisResult<ConnectionInfo> {
@@ -147,10 +155,15 @@ impl RedisSettings {
         })
     }
 
+    const fn answer(&self) -> Duration {
+        let wait = if self.wait { self.wait_timeout } else { 0 };
+        Duration::from_millis(self.socket_timeout + wait)
+    }
+
     async fn single(&self) -> RedisResult<Connection> {
         let options = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(Duration::from_millis(self.connection_timeout)))
-            .set_response_timeout(Some(Duration::from_millis(self.socket_timeout)));
+            .set_response_timeout(Some(self.answer()));
         let node = self.node(self.address.split(',').next().unwrap_or_default())?;
         let client = if self.tls {
             let client = Client::build_with_tls(node, self.certificates()?)?;
@@ -239,7 +252,13 @@ impl RedisClient {
         loop {
             self.run::<()>(pipeline).await?;
             let Some(Wait { command, retry }) = &self.wait else { return Ok(()) };
-            let (replicas,) = self.connection.query::<(i64,)>(command).await?;
+            let replicas = match self.connection.query::<(i64,)>(command).await {
+                Ok((replicas,)) => replicas,
+                Err(error) => {
+                    wait_if_transient(error, self.wait_delay).await?;
+                    continue;
+                }
+            };
             if replicas > 0 {
                 return Ok(());
             }
@@ -263,15 +282,41 @@ impl RedisClient {
     }
 }
 
+fn is_transient(error: &RedisError) -> bool {
+    let known = |code: &str| TRANSIENT.contains(&code);
+    let aborted = || {
+        let causes = error.to_owned().into_server_errors();
+        causes.is_some_and(|causes| causes.iter().any(|(_, cause)| known(cause.code())))
+    };
+    error.is_io_error() || error.is_cluster_error() || error.code().is_some_and(known) || aborted()
+}
+
 async fn wait_if_transient(error: RedisError, delay: Duration) -> RedisResult<()> {
-    let text = error.to_string();
-    if !error.is_io_error()
-        && !error.is_cluster_error()
-        && !TRANSIENT.iter().any(|code| text.contains(code))
-    {
+    if !is_transient(&error) {
         return Err(error);
     }
     tracing::warn!(%error, "Redis is not available, the command is sent again");
     sleep(delay).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use redis::parse_redis_value;
+
+    use super::is_transient;
+
+    #[test]
+    fn a_server_that_is_not_ready_is_waited_for() {
+        let transient = |answer: &str| {
+            let answer = parse_redis_value(answer.as_bytes()).and_then(redis::Value::extract_error);
+            is_transient(&answer.expect_err("an error"))
+        };
+        for code in ["LOADING", "OOM", "BUSY", "TRYAGAIN", "CLUSTERDOWN"] {
+            assert!(transient(&format!("-{code} some text\r\n")), "{code}");
+        }
+        for code in ["WRONGTYPE", "READONLY", "NOAUTH", "ERR"] {
+            assert!(!transient(&format!("-{code} LOADING text\r\n")), "{code}");
+        }
+    }
 }

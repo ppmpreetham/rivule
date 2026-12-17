@@ -1,4 +1,6 @@
-use std::fmt::Display;
+use std::error::Error;
+use std::fmt::{Display, Formatter, Result as Formatted};
+use std::iter::successors;
 use std::time::Duration;
 
 use tokio::time::sleep;
@@ -11,12 +13,22 @@ pub struct Retry {
     pub factor: f64,
 }
 
+struct Chain<'a>(&'a (dyn Error + 'static));
+
+impl Display for Chain<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        write!(f, "{}", self.0)?;
+        successors(self.0.source(), |&error| error.source())
+            .try_for_each(|error| write!(f, ": {error}"))
+    }
+}
+
 impl Retry {
     pub const fn constant(attempts: u32, delay: Duration) -> Self {
         Self { attempts, delay, longest: delay, factor: 1.0 }
     }
 
-    pub async fn run<T, E: Display>(
+    pub async fn run<T, E: Error + 'static>(
         &self,
         mut action: impl AsyncFnMut() -> Result<T, E>,
         is_temporary: impl Fn(&E) -> bool,
@@ -27,7 +39,7 @@ impl Retry {
                 Err(error) if attempt < self.attempts && is_temporary(&error) => error,
                 result => return result,
             };
-            tracing::warn!(%error, attempt, "the sink failed, it is tried again");
+            tracing::warn!(error = %Chain(&error), attempt, "the sink failed, it is tried again");
             sleep(delay).await;
             attempt += 1;
             delay = delay.mul_f64(self.factor).min(self.longest);

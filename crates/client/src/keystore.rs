@@ -24,7 +24,7 @@ pub enum KeystoreError {
     Tls(#[from] rustls::Error),
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Keystore {
     pub trusted: String,
     pub chain: String,

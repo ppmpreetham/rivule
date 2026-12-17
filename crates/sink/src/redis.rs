@@ -179,7 +179,7 @@ fn add(pipeline: &mut Pipeline, settings: &Settings, message: &Message<'_>, name
         }
         Format::Extended => {
             entry.arg("key").arg(key).arg("value").arg(value);
-            for (header, value) in message.headers() {
+            for (header, value) in message.unique_headers() {
                 name.clear();
                 name.extend(header.chars().flat_map(char::to_uppercase));
                 entry.arg(&*name).arg(value);

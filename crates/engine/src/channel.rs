@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use rivule_config::Properties;
 use rivule_core::{Description, Fields, Form, Operation, Row, Schema, Source, Type};
 use rivule_format::{Codec, Format, Plain, Role, Settings};
-use rivule_sink::Draft;
+use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
 
 use super::Error;
@@ -15,11 +15,14 @@ use super::transform::{Deletes, Input, Plan, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Keyed, View};
 
+const TEXT: Format = Format::Plain(Plain::Text);
+
 pub struct Layout {
     pub key: Format,
     pub value: Format,
     header: Format,
     pub transforms: Transforms,
+    demands: Demands,
     pub context: Box<[Constant]>,
     pub text: Codec,
 }
@@ -81,12 +84,17 @@ fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
 }
 
 impl Layout {
-    pub async fn new(properties: &Properties, context: Option<[&str; 4]>) -> Result<Self, Error> {
+    pub async fn new(
+        properties: &Properties,
+        context: Option<[&str; 4]>,
+        demands: Demands,
+    ) -> Result<Self, Error> {
         let header = format(properties, "debezium.format.header")?;
         if !matches!(header, Format::Plain(Plain::Json { .. })) {
             return Err(Error::Header);
         }
-        let text = header.codec("", Role::Value, &Type::String.into()).await?;
+        let text = if demands.raw_headers { &TEXT } else { &header };
+        let text = text.codec("", Role::Value, &Type::String.into()).await?;
         let context = context.into_iter().flat_map(|values| CONTEXT.into_iter().zip(values));
         let context = context.map(|(name, value)| {
             let mut bytes = Vec::new();
@@ -96,6 +104,7 @@ impl Layout {
         Ok(Self {
             context: context.collect::<Result<_, _>>()?,
             text,
+            demands,
             key: format(properties, "debezium.format.key")?,
             value: format(properties, "debezium.format.value")?,
             header,
@@ -118,6 +127,33 @@ impl Layout {
         }
     }
 
+    pub async fn header_codec(&self, schema: &Schema<'_>) -> Result<Codec, Error> {
+        self.codec(self.demands.raw_headers, &self.header, "", Role::Value, schema).await
+    }
+
+    pub async fn key_codec(&self, topic: &str, schema: &Schema<'_>) -> Result<Codec, Error> {
+        self.codec(self.demands.raw_text, &self.key, topic, Role::Key, schema).await
+    }
+
+    pub async fn payload_codec(&self, topic: &str, schema: &Schema<'_>) -> Result<Codec, Error> {
+        let raw = self.demands.raw_text && schema.r#type == Type::String;
+        self.codec(raw, &self.value, topic, Role::Value, schema).await
+    }
+
+    async fn codec(
+        &self,
+        raw: bool,
+        format: &Format,
+        topic: &str,
+        role: Role,
+        schema: &Schema<'_>,
+    ) -> Result<Codec, Error> {
+        if raw && let Ok(codec) = TEXT.codec(topic, role, schema).await {
+            return Ok(codec);
+        }
+        Ok(format.codec(topic, role, schema).await?)
+    }
+
     fn headers(&self) -> impl Iterator<Item = &str> {
         self.context.iter().map(|(name, _)| &**name)
     }
@@ -129,7 +165,7 @@ impl Layout {
             ..key
         });
         let key_header = match &key {
-            Some(key) => Some(self.header.codec("", Role::Value, key).await?),
+            Some(key) => Some(self.header_codec(key).await?),
             None => None,
         };
         let mut shape = DefaultHasher::new();
@@ -166,7 +202,7 @@ impl Layout {
         Ok(match plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
             Some((step, settings)) => {
                 let name = &plan.place.value_name;
-                let outbox = Outbox::new(settings, step, name, row, &self.header).await?;
+                let outbox = Outbox::new(settings, step, name, row, self).await?;
                 Path::Outbox(outbox.into(), Routes::new())
             }
             None => Path::Table(self.table::<S>(plan, key, row).await?.into()),
@@ -215,7 +251,7 @@ impl Layout {
             let Some(plan) = plan else { return Ok(None) };
             let echoes = self.echoes::<S>(&plan.echoes).await?;
             let topic = &plan.place.topic;
-            outbox.outlet(topic, echoes, row, event, &self.key, &self.value).await.map(Some)
+            outbox.outlet(topic, echoes, row, event, self).await.map(Some)
         };
         Ok(routes.find(0, ask, walk, build).await?.as_mut())
     }
@@ -226,7 +262,7 @@ impl Layout {
         for header in unwraps.flat_map(Unwrap::echoes) {
             if let Some(schema) = reference_schema::<S>(header) {
                 let mut bytes = Vec::new();
-                let codec = self.header.codec("", Role::Value, &schema).await?;
+                let codec = self.header_codec(&schema).await?;
                 codec.encode(|_| Operation::Delete, &mut bytes)?;
                 echoes.push((header.name.as_ref().into(), bytes.into()));
             }
@@ -249,7 +285,7 @@ impl Layout {
         Ok(Address {
             topic: place.topic.as_str().into(),
             key: match &key {
-                Some(key) => Some(self.key.codec(&place.topic, Role::Key, key).await?),
+                Some(key) => Some(self.key_codec(&place.topic, key).await?),
                 None => None,
             },
             identity: place
@@ -277,7 +313,7 @@ impl Layout {
             Some(unwrap) => {
                 for header in &unwrap.headers {
                     references.push(match reference_schema::<S>(header) {
-                        Some(schema) => Some(self.header.codec("", Role::Value, &schema).await?),
+                        Some(schema) => Some(self.header_codec(&schema).await?),
                         None => None,
                     });
                 }
@@ -297,7 +333,7 @@ impl Layout {
                 let items = Schema::from(Type::String).optional();
                 let list = Schema::array(items).optional();
                 let list = Schema { name: Some(name.as_str().into()), ..list };
-                let codec = self.header.codec("", Role::Value, &list).await?;
+                let codec = self.header_codec(&list).await?;
                 lists.push(List { step, name: name.as_str().into(), changed, codec });
             }
         }

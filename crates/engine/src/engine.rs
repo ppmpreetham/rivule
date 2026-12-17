@@ -6,7 +6,7 @@ use bumpalo::Bump;
 use rivule_config::{Properties, flag};
 use rivule_core::{Change, Description, Fields, Form, Operation, Row, Source};
 use rivule_format::{Format, Plain as PlainFormat};
-use rivule_sink::{Batch, Body, Draft, Sink};
+use rivule_sink::{Batch, Body, Demands, Draft, Sink};
 use rivule_storage::OffsetStore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
@@ -166,13 +166,14 @@ impl Engine {
             .section_without::<OffsetSettings>("debezium.source.offset.", &["storage"])?;
         let run = Uuid::now_v7().to_string();
         let context = settings.context.then_some([&*settings.prefix, "0", connector, &run]);
-        let layout = Layout::new(properties, context).await?;
+        let demands = Demands::new(properties);
+        let layout = Layout::new(properties, context, demands).await?;
         Ok(Self {
             sink: Sink::connect(properties, body(&layout.key), body(&layout.value)).await?,
             store: OffsetStore::open(properties).await?,
-            batch: Batch::default(),
+            batch: Batch::new(demands.raw_headers),
             limit: settings.batch.get(),
-            tombstones: settings.tombstones,
+            tombstones: settings.tombstones && demands.tombstones,
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
