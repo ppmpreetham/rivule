@@ -1,0 +1,100 @@
+use std::fs::{OpenOptions, read_to_string};
+use std::io::ErrorKind;
+use std::iter::from_fn;
+use std::time::{Duration, Instant};
+
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::{Message, TopicPartitionList};
+use tokio::task::block_in_place;
+
+use super::{Error, Settings};
+
+pub struct Inbox<'s> {
+    file: Option<&'s str>,
+    kafka: Option<Kafka<'s>>,
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+struct Kafka<'s> {
+    consumer: BaseConsumer,
+    name: &'s str,
+    timeout: Duration,
+}
+
+impl<'s> Inbox<'s> {
+    pub fn open(settings: &'s Settings, name: &'s str) -> Result<Self, Error> {
+        let kafka = settings.reads_kafka().then(|| Kafka::open(settings, name)).transpose()?;
+        let interval = Duration::from_millis(settings.interval.get());
+        Ok(Self { file: settings.file(), kafka, interval, last: None })
+    }
+
+    #[must_use]
+    pub fn until_due(&self) -> Option<Duration> {
+        (self.file.is_some() || self.kafka.is_some()).then(|| {
+            self.last.map_or(Duration::ZERO, |last| self.interval.saturating_sub(last.elapsed()))
+        })
+    }
+
+    pub fn read(&mut self) -> Vec<String> {
+        self.last = Some(Instant::now());
+        let mut signals = self.file.map(lines).unwrap_or_default();
+        if let Some(kafka) = &self.kafka {
+            signals.extend(block_in_place(|| kafka.read()));
+        }
+        signals
+    }
+}
+
+fn lines(path: &str) -> Vec<String> {
+    let taken = read_to_string(path).and_then(|text| {
+        if !text.is_empty() {
+            OpenOptions::new().write(true).truncate(true).open(path)?;
+        }
+        Ok(text)
+    });
+    match taken {
+        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).map(Into::into).collect(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            tracing::warn!(%error, path, "the signal file cannot be read");
+            Vec::new()
+        }
+    }
+}
+
+impl<'s> Kafka<'s> {
+    fn open(settings: &'s Settings, name: &'s str) -> Result<Self, Error> {
+        let mut config = ClientConfig::new();
+        config
+            .set("bootstrap.servers", settings.servers.as_deref().ok_or(Error::NoServers)?)
+            .set("group.id", &settings.group)
+            .set("auto.offset.reset", "earliest");
+        for (key, value) in &settings.consumer {
+            config.set(key, value);
+        }
+        let consumer = config.create::<BaseConsumer>()?;
+        let mut assignment = TopicPartitionList::new();
+        match &settings.topic {
+            Some(topic) => assignment.add_partition(topic, 0),
+            None => assignment.add_partition(&format!("{name}-signal"), 0),
+        };
+        consumer.assign(&assignment)?;
+        Ok(Self { consumer, name, timeout: Duration::from_millis(settings.timeout) })
+    }
+
+    fn read(&self) -> impl Iterator<Item = String> {
+        let messages = from_fn(|| {
+            let message = self.consumer.poll(self.timeout)?;
+            message.inspect_err(|error| tracing::warn!(%error, "cannot read the signal topic")).ok()
+        });
+        messages.filter_map(|message| {
+            if message.key() != Some(self.name.as_bytes()) {
+                tracing::info!("a signal for another connector was skipped");
+                return None;
+            }
+            Some(str::from_utf8(message.payload()?).ok()?.into())
+        })
+    }
+}

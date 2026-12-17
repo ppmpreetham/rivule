@@ -14,6 +14,7 @@ rivule-core = { path = "crates/core" }
 rivule-engine = { path = "crates/engine" }
 rivule-format = { path = "crates/format" }
 rivule-postgres = { path = "crates/postgres" }
+rivule-signal = { path = "crates/signal" }
 rivule-sink = { path = "crates/sink" }
 rivule-storage = { path = "crates/storage" }
 arrayvec = "0.7"
@@ -25,12 +26,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 encoding_rs = "0.8"
 envy = "0.4"
 futures-util = { version = "0.3", default-features = false }
+hashbrown = { version = "0.17", default-features = false }
 hex = { version = "0.4", features = ["serde"] }
 java-properties = "2"
 native-tls = "0.2"
 num-bigint = "0.4"
 pg_walstream = "0.11"
 postgres-native-tls = "0.5"
+postgres-protocol = "0.6"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["connection-manager", "tokio-comp"] }
 regex = "1"
@@ -70,6 +73,7 @@ unreadable_literal = "allow"
 implicit_hasher = "allow"
 many_single_char_names = "allow"
 needless_for_each = "allow"
+struct_excessive_bools = "allow"
 significant_drop_tightening = "warn"
 redundant_clone = "warn"
 use_self = "warn"

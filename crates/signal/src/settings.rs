@@ -1,0 +1,82 @@
+use std::num::NonZeroU64;
+
+use rivule_config::Properties;
+use serde::Deserialize;
+
+use super::Error;
+
+const SECTION: &str = "debezium.source.signal.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Channel {
+    Source,
+    File,
+    Kafka,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Settings {
+    #[serde(rename = "enabled.channels")]
+    channels: Vec<Channel>,
+    #[serde(rename = "poll.interval.ms")]
+    pub(super) interval: NonZeroU64,
+    #[serde(rename = "file")]
+    file: String,
+    #[serde(rename = "kafka.topic")]
+    pub(super) topic: Option<String>,
+    #[serde(rename = "kafka.bootstrap.servers")]
+    pub(super) servers: Option<String>,
+    #[serde(rename = "kafka.groupId")]
+    pub(super) group: String,
+    #[serde(rename = "kafka.poll.timeout.ms")]
+    pub(super) timeout: u64,
+    #[serde(skip)]
+    pub(super) consumer: Vec<(String, String)>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            channels: vec![Channel::Source],
+            interval: const { NonZeroU64::new(5000).expect("not zero") },
+            file: "file-signals.txt".into(),
+            topic: None,
+            servers: None,
+            group: "kafka-signal".into(),
+            timeout: 0,
+            consumer: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub const OPTIONS: [&'static str; 5] = [
+        "signal.enabled.channels",
+        "signal.poll.interval.ms",
+        "signal.file",
+        "signal.kafka",
+        "signal.consumer",
+    ];
+
+    pub fn new(properties: &Properties) -> Result<Self, Error> {
+        let settings = properties.section_without(SECTION, &["data.collection", "consumer"])?;
+        let consumer = properties.pairs("debezium.source.signal.consumer.");
+        let consumer = consumer.map(|(key, value)| (key.into(), value.into())).collect();
+        Ok(Self { consumer, ..settings })
+    }
+
+    #[must_use]
+    pub fn reads_source(&self) -> bool {
+        self.channels.contains(&Channel::Source)
+    }
+
+    pub(super) fn reads_kafka(&self) -> bool {
+        self.channels.contains(&Channel::Kafka)
+    }
+
+    pub(super) fn file(&self) -> Option<&str> {
+        self.channels.contains(&Channel::File).then_some(&self.file)
+    }
+}

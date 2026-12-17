@@ -2123,20 +2123,38 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-util",
+ "hashbrown",
  "native-tls",
  "pg_walstream",
  "postgres-native-tls",
+ "postgres-protocol",
  "regex",
  "rivule-client",
  "rivule-config",
  "rivule-core",
  "rivule-engine",
+ "rivule-signal",
  "serde",
  "serde_json",
  "smallvec",
  "thiserror",
  "tokio",
  "tokio-postgres",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "rivule-signal"
+version = "0.1.0"
+dependencies = [
+ "rdkafka",
+ "regex",
+ "rivule-config",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "tracing",
 ]
 
