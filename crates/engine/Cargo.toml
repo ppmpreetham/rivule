@@ -33,5 +33,8 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 allocation-counter = "0.8"
 tokio.workspace = true
 
+[features]
+pulsar = ["rivule-sink/pulsar"]
+
 [lints]
 workspace = true

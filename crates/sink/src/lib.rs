@@ -7,6 +7,8 @@ mod http;
 mod infinispan;
 mod kafka;
 mod nats;
+#[cfg(feature = "pulsar")]
+mod pulsar;
 mod rabbit;
 mod redis;
 mod retry;
@@ -55,6 +57,8 @@ pub enum Sink {
     Http(Http),
     Kafka(Kafka),
     Nats(Nats),
+    #[cfg(feature = "pulsar")]
+    Pulsar(Box<pulsar::Pulsar>),
     RabbitMq(Box<RabbitMq>),
     RabbitStream(Box<RabbitStream>),
     Redis(Box<Redis>),
@@ -102,6 +106,12 @@ impl Sink {
                 let settings = properties.section("debezium.sink.nats-streaming.")?;
                 Self::Stan(Stan::connect(settings).await?)
             }
+            #[cfg(feature = "pulsar")]
+            "pulsar" => {
+                Self::Pulsar(Box::pin(pulsar::Pulsar::connect(properties, value)).await?.into())
+            }
+            #[cfg(not(feature = "pulsar"))]
+            "pulsar" => return Err(Error::NotBuilt("pulsar")),
             "rabbitmq" => Self::RabbitMq(RabbitMq::connect(properties).await?.into()),
             "rabbitmqstream" => Self::RabbitStream(RabbitStream::connect(properties).await?.into()),
             "rocketmq" => Self::RocketMq(RocketMq::new(properties)?.into()),
@@ -123,6 +133,8 @@ impl Sink {
             Self::PubSub(sink) => sink.write(batch).await,
             Self::Sns(sink) => sink.write(batch).await,
             Self::Sqs(sink) => sink.write(batch).await,
+            #[cfg(feature = "pulsar")]
+            Self::Pulsar(sink) => sink.write(batch).await,
             Self::RabbitMq(sink) => sink.write(batch).await,
             Self::RabbitStream(sink) => sink.write(batch).await,
             Self::RocketMq(sink) => sink.write(batch).await,

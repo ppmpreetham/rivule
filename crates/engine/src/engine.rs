@@ -169,7 +169,8 @@ impl Engine {
         let demands = Demands::new(properties);
         let layout = Layout::new(properties, context, demands).await?;
         Ok(Self {
-            sink: Sink::connect(properties, body(&layout.key), body(&layout.value)).await?,
+            sink: Box::pin(Sink::connect(properties, body(&layout.key), body(&layout.value)))
+                .await?,
             store: OffsetStore::open(properties).await?,
             batch: Batch::new(demands.raw_headers),
             limit: settings.batch.get(),
@@ -248,7 +249,7 @@ impl Engine {
 
     pub async fn flush(&mut self) -> Result<(), Error> {
         if !self.batch.is_empty() {
-            self.sink.write(&mut self.batch).await?;
+            Box::pin(self.sink.write(&mut self.batch)).await?;
             self.batch.clear();
         }
         Ok(())

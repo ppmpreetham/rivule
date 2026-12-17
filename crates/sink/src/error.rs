@@ -88,6 +88,14 @@ pub enum Error {
     NoPartition(Box<str>),
     #[error("a partition key has {0} characters, Event Hubs takes 128")]
     PartitionKey(usize),
+    #[cfg(feature = "pulsar")]
+    #[error("Pulsar did not accept the messages: {0}")]
+    Pulsar(#[from] pulsar::Error),
+    #[cfg(feature = "pulsar")]
+    #[error("the Pulsar login {0} is not supported, only tokens are")]
+    PulsarLogin(Box<str>),
+    #[error("this build has no support for {0}, build it with --features {0}")]
+    NotBuilt(&'static str),
     #[error("NATS did not accept the messages")]
     Nats(#[source] Box<dyn std::error::Error + Send + Sync>),
 }

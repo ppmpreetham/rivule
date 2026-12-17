@@ -27,6 +27,7 @@ prost.workspace = true
 rabbitmq-stream-client.workspace = true
 rdkafka.workspace = true
 redis.workspace = true
+pulsar = { workspace = true, optional = true }
 quick-xml.workspace = true
 reqsign.workspace = true
 reqwest.workspace = true
@@ -46,6 +47,9 @@ uuid.workspace = true
 fe2o3-amqp = { workspace = true, features = ["acceptor"] }
 standardwebhooks = "1"
 tokio = { workspace = true, features = ["io-util", "net"] }
+
+[features]
+pulsar = ["dep:pulsar"]
 
 [lints]
 workspace = true

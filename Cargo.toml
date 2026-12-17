@@ -57,6 +57,7 @@ rabbitmq-stream-client = "0.11"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }
 regex = "1"
+pulsar = { version = "6", default-features = false, features = ["compression", "tokio-rustls-runtime"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 reqsign = { version = "0.21", default-features = false, features = ["aws", "default-context", "default-crypto", "google"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
@@ -126,6 +127,9 @@ rivule-postgres.workspace = true
 rustls.workspace = true
 tokio.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[features]
+pulsar = ["rivule-engine/pulsar"]
 
 [lints]
 workspace = true
