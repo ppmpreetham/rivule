@@ -182,6 +182,7 @@ impl Catalog<'_> {
         let key = keys.iter().copied().try_fold(Connect::Struct.into(), describe)?;
         let description = Description {
             topic: &topic(&self.config.topic_prefix, schema, name),
+            table: Some(name),
             key: (!keys.is_empty()).then_some(key),
             row,
         };

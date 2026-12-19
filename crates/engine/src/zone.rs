@@ -1,0 +1,546 @@
+use std::fmt::{Display, Formatter, Result as Formatted, Write as _};
+use std::io::Write;
+use std::str::FromStr;
+use std::sync::LazyLock;
+
+use arrayvec::ArrayVec;
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDateTime, NaiveTime, Offset,
+    TimeZone, Timelike, Utc,
+};
+use chrono_tz::Tz;
+use regex::Regex;
+use rivule_core::Schema;
+use serde::ser::Error as _;
+use serde::{Deserialize, Serialize, Serializer};
+use serde_serializer_quick_unsupported::serializer_unsupported;
+
+use super::Error;
+
+const ZONED: &str = "io.debezium.time.ZonedTimestamp";
+const UNSUPPORTED: [&str; 6] = [
+    "io.debezium.time.Date",
+    "io.debezium.time.MicroTime",
+    "io.debezium.time.NanoTime",
+    "io.debezium.time.Time",
+    "org.apache.kafka.connect.data.Date",
+    "org.apache.kafka.connect.data.Time",
+];
+const TEXT: usize = 64;
+
+static LIST: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    let name = r#"[".A-Za-z0-9_\t\n\x0B\x0C\r -]+"#;
+    Regex::new(&format!(r"^\[(source|topic|{name}):({name}(?::{name})?(?:,|\]$))+$")).ok()
+});
+static OFFSET: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"^[+-]\d{2}:\d{2}(:\d{2})?$").ok());
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(rename = "converted.timezone", default)]
+    zone: String,
+    #[serde(rename = "include.list")]
+    include: Option<String>,
+    #[serde(rename = "exclude.list")]
+    exclude: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Fixed(FixedOffset),
+    Named(Tz),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Zoned,
+    ZonedTime,
+    Milli,
+    Micro,
+    Nano,
+    EpochMilli,
+    EpochMicro,
+    EpochNano,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shift {
+    pub zone: Zone,
+    pub unit: Unit,
+}
+
+type Rules = Vec<(Option<Box<str>>, Vec<Box<str>>)>;
+
+#[derive(Debug, Default)]
+struct Lists {
+    topics: Rules,
+    tables: Rules,
+    plain: Rules,
+}
+
+#[derive(Debug)]
+enum Mode {
+    All,
+    Include(Lists),
+    Exclude(Lists),
+}
+
+#[derive(Debug)]
+pub struct Converter {
+    zone: Zone,
+    mode: Mode,
+}
+
+#[derive(Debug, Default)]
+pub struct Shifts {
+    pub before: Vec<(usize, Shift)>,
+    pub after: Vec<(usize, Shift)>,
+    pub source: Vec<(Box<str>, Shift)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pick<'a> {
+    Nothing,
+    All,
+    Include(&'a [Box<str>]),
+    Exclude(&'a [Box<str>]),
+}
+
+fn list(text: Option<&str>) -> Vec<&str> {
+    let Some(text) = text else { return Vec::new() };
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut items = text.split(',').collect::<Vec<_>>();
+    while items.last().is_some_and(|item| item.is_empty()) {
+        items.pop();
+    }
+    items.iter().map(|item| item.trim()).collect()
+}
+
+fn valid(items: &[&str], name: &'static str) -> Result<(), Error> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let text = format!("[{}]", items.join(", "));
+    if !LIST.as_ref().is_some_and(|list| list.is_match(&text)) {
+        return Err(Error::Timezone(name));
+    }
+    Ok(())
+}
+
+impl Zone {
+    fn parse(text: &str) -> Option<Self> {
+        if OFFSET.as_ref().is_some_and(|offset| offset.is_match(text)) {
+            let sign = if text.starts_with('-') { -1 } else { 1 };
+            let mut parts = text[1..].split(':').map(|part| part.parse::<i32>().unwrap_or(0));
+            let (hours, minutes) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+            let seconds = parts.next().unwrap_or(0);
+            let total = hours * 3600 + minutes * 60 + seconds;
+            if hours > 18 || minutes > 59 || seconds > 59 || total > 18 * 3600 {
+                return None;
+            }
+            return FixedOffset::east_opt(sign * total).map(Self::Fixed);
+        }
+        Tz::from_str(text).ok().map(Self::Named)
+    }
+
+    fn local(self, local: NaiveDateTime) -> i64 {
+        match self {
+            Self::Fixed(offset) => offset.local_minus_utc().into(),
+            Self::Named(zone) => match zone.offset_from_local_datetime(&local) {
+                LocalResult::Single(offset) | LocalResult::Ambiguous(offset, _) => {
+                    offset.fix().local_minus_utc().into()
+                }
+                LocalResult::None => zone
+                    .offset_from_utc_datetime(&(local - Duration::days(1)))
+                    .fix()
+                    .local_minus_utc()
+                    .into(),
+            },
+        }
+    }
+
+    fn instant(self, at: NaiveDateTime) -> i64 {
+        match self {
+            Self::Fixed(offset) => offset.local_minus_utc().into(),
+            Self::Named(zone) => zone.offset_from_utc_datetime(&at).fix().local_minus_utc().into(),
+        }
+    }
+}
+
+fn lookup<'a>(rules: &'a Rules, name: Option<&str>) -> Option<&'a [Box<str>]> {
+    rules.iter().find(|(key, _)| key.as_deref() == name).map(|(_, fields)| &fields[..])
+}
+
+impl Converter {
+    pub fn new(settings: &Settings) -> Result<Self, Error> {
+        let name = settings.zone.trim();
+        if name.is_empty() {
+            return Err(Error::Timezone("converted.timezone"));
+        }
+        let include = list(settings.include.as_deref());
+        let exclude = list(settings.exclude.as_deref());
+        if include.is_empty() {
+            valid(&exclude, "exclude.list")?;
+        } else {
+            valid(&include, "include.list")?;
+        }
+        let zone = Zone::parse(name).ok_or(Error::Timezone("converted.timezone"))?;
+        if !include.is_empty() && !exclude.is_empty() {
+            return Err(Error::TimezoneLists);
+        }
+        let mode = match (include.is_empty(), exclude.is_empty()) {
+            (false, _) => Mode::Include(Self::lists(&include)),
+            (_, false) => Mode::Exclude(Self::lists(&exclude)),
+            _ => Mode::All,
+        };
+        Ok(Self { zone, mode })
+    }
+
+    fn lists(items: &[&str]) -> Lists {
+        let mut lists = Lists::default();
+        let mut prefix: Option<&str> = None;
+        for item in items {
+            let parts = list_parts(item);
+            let (own, name, field) = match parts.as_slice() {
+                [name] => (None, Some(*name), None),
+                [first, name, rest @ ..]
+                    if first.eq_ignore_ascii_case("source")
+                        || first.eq_ignore_ascii_case("topic") =>
+                {
+                    (Some(*first), Some(*name), rest.first().copied())
+                }
+                [name, field] | [name, field, _] => (None, Some(*name), Some(*field)),
+                _ => (None, None, None),
+            };
+            if own.is_some() {
+                prefix = own;
+            }
+            let rules = match prefix {
+                Some("topic") => &mut lists.topics,
+                Some("source") => &mut lists.tables,
+                _ => &mut lists.plain,
+            };
+            let key = name.map(Into::into);
+            let at = rules.iter().position(|(existing, _)| *existing == key);
+            let at = at.unwrap_or_else(|| {
+                rules.push((key, Vec::new()));
+                rules.len() - 1
+            });
+            if let Some(field) = field {
+                rules[at].1.push(field.into());
+            }
+        }
+        lists
+    }
+
+    fn pick<'a>(&'a self, topic: &str, table: Option<&str>) -> Pick<'a> {
+        let find = |lists: &'a Lists| {
+            lookup(&lists.topics, Some(topic))
+                .or_else(|| lookup(&lists.tables, table))
+                .or_else(|| lookup(&lists.plain, Some(topic)))
+                .or_else(|| lookup(&lists.plain, table))
+        };
+        match &self.mode {
+            Mode::All => Pick::All,
+            Mode::Include(lists) => match find(lists) {
+                Some([]) => Pick::All,
+                Some(fields) => Pick::Include(fields),
+                None => Pick::Nothing,
+            },
+            Mode::Exclude(lists) => match find(lists) {
+                None => Pick::All,
+                Some([]) => Pick::Nothing,
+                Some(fields) => Pick::Exclude(fields),
+            },
+        }
+    }
+
+    pub fn shifts(
+        &self,
+        topic: &str,
+        table: Option<&str>,
+        row: &Schema<'_>,
+        source: &Schema<'_>,
+    ) -> Shifts {
+        let pick = self.pick(topic, table);
+        let mut shifts = Shifts::default();
+        if pick == Pick::Nothing {
+            return shifts;
+        }
+        let fields: &[Box<str>] = match pick {
+            Pick::Include(fields) | Pick::Exclude(fields) => fields,
+            Pick::All | Pick::Nothing => &[],
+        };
+        let side = |prefix: &str, name: &str| {
+            fields.iter().any(|field| {
+                let sided =
+                    ["source.", "before.", "after."].iter().any(|side| field.starts_with(side));
+                field.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('.')) == Some(name)
+                    || (prefix != "source" && !sided && **field == *name)
+            })
+        };
+        let listed = |prefix: &str| {
+            fields
+                .iter()
+                .any(|field| field.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('.')))
+        };
+        let chosen = |prefix: &str, name: &str| match pick {
+            Pick::All => true,
+            Pick::Include(_) => side(prefix, name),
+            Pick::Exclude(_) => !side(prefix, name),
+            Pick::Nothing => false,
+        };
+        for (at, field) in row.fields.iter().flatten().enumerate() {
+            for (prefix, list) in [("before", &mut shifts.before), ("after", &mut shifts.after)] {
+                if !chosen(prefix, &field.name) {
+                    continue;
+                }
+                if let Some(unit) = self.unit(field.schema.as_ref(), &field.name, false) {
+                    list.push((at, Shift { zone: self.zone, unit }));
+                }
+            }
+        }
+        if !matches!(pick, Pick::All) && listed("source") {
+            for field in source.fields.iter().flatten() {
+                if !chosen("source", &field.name) {
+                    continue;
+                }
+                if let Some(unit) = self.unit(field.schema.as_ref(), &field.name, true) {
+                    shifts
+                        .source
+                        .push((field.name.as_ref().into(), Shift { zone: self.zone, unit }));
+                }
+            }
+        }
+        shifts
+    }
+
+    fn unit(&self, schema: &Schema<'_>, name: &str, source: bool) -> Option<Unit> {
+        let unit = match (schema.name.as_deref(), name) {
+            (Some(ZONED), _) => Unit::Zoned,
+            (Some("io.debezium.time.ZonedTime"), _) => Unit::ZonedTime,
+            (Some("io.debezium.time.MicroTimestamp"), _) => Unit::Micro,
+            (Some("io.debezium.time.NanoTimestamp"), _) => Unit::Nano,
+            (Some("io.debezium.time.Timestamp" | "org.apache.kafka.connect.data.Timestamp"), _) => {
+                Unit::Milli
+            }
+            (Some(logical), _) if UNSUPPORTED.contains(&logical) => {
+                tracing::warn!(
+                    logical,
+                    field = name,
+                    "TimezoneConverter skips an unsupported logical type"
+                );
+                return None;
+            }
+            (None, "ts_ms") if source => Unit::EpochMilli,
+            (None, "ts_us") if source => Unit::EpochMicro,
+            (None, "ts_ns") if source => Unit::EpochNano,
+            _ => return None,
+        };
+        Some(unit)
+    }
+}
+
+fn list_parts(item: &str) -> Vec<&str> {
+    let mut parts = item.split(':').collect::<Vec<_>>();
+    while parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    if parts.len() > 3 { Vec::new() } else { parts }
+}
+
+pub enum Captured {
+    Int(i64),
+    Text(ArrayVec<u8, TEXT>),
+    Nothing,
+}
+
+struct Capture;
+
+#[derive(Debug)]
+struct Missed;
+
+impl Display for Missed {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        f.write_str("not a time value")
+    }
+}
+
+impl std::error::Error for Missed {}
+
+impl serde::ser::Error for Missed {
+    fn custom<T: Display>(_: T) -> Self {
+        Self
+    }
+}
+
+impl Serializer for Capture {
+    type Ok = Captured;
+    type Error = Missed;
+
+    serializer_unsupported! {
+        err = (Missed);
+        bool i8 i16 u8 u16 u32 u64 f32 f64 char bytes unit_struct unit_variant newtype_variant seq
+        tuple tuple_struct tuple_variant map struct struct_variant i128 u128
+    }
+
+    fn serialize_i32(self, value: i32) -> Result<Captured, Missed> {
+        Ok(Captured::Int(value.into()))
+    }
+
+    fn serialize_i64(self, value: i64) -> Result<Captured, Missed> {
+        Ok(Captured::Int(value))
+    }
+
+    fn serialize_str(self, text: &str) -> Result<Captured, Missed> {
+        self.collect_str(text)
+    }
+
+    fn collect_str<T: Display + ?Sized>(self, value: &T) -> Result<Captured, Missed> {
+        let mut text = ArrayVec::new();
+        write!(text, "{value}").map_err(|_| Missed)?;
+        Ok(Captured::Text(text))
+    }
+
+    fn serialize_none(self) -> Result<Captured, Missed> {
+        Ok(Captured::Nothing)
+    }
+
+    fn serialize_unit(self) -> Result<Captured, Missed> {
+        Ok(Captured::Nothing)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Captured, Missed> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<Captured, Missed> {
+        value.serialize(self)
+    }
+}
+
+struct Moment(DateTime<FixedOffset>);
+
+struct Clock(NaiveTime, i32);
+
+fn offset(f: &mut Formatter<'_>, seconds: i32) -> Formatted {
+    if seconds == 0 {
+        return f.write_char('Z');
+    }
+    let (sign, seconds) = if seconds < 0 { ('-', -seconds) } else { ('+', seconds) };
+    write!(f, "{sign}{:02}:{:02}", seconds / 3600, seconds / 60 % 60)?;
+    if seconds % 60 != 0 {
+        write!(f, ":{:02}", seconds % 60)?;
+    }
+    Ok(())
+}
+
+fn clock(f: &mut Formatter<'_>, time: NaiveTime) -> Formatted {
+    write!(f, "{:02}:{:02}:{:02}", time.hour(), time.minute(), time.second())?;
+    let mut nanos = time.nanosecond() % 1_000_000_000;
+    if nanos == 0 {
+        return Ok(());
+    }
+    let mut width = 9;
+    while nanos.is_multiple_of(10) {
+        nanos /= 10;
+        width -= 1;
+    }
+    write!(f, ".{nanos:0width$}")
+}
+
+impl Display for Moment {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        let local = self.0.naive_local();
+        let year = local.year();
+        match year {
+            10000.. => write!(f, "+{year}")?,
+            0..=9999 => write!(f, "{year:04}")?,
+            _ => write!(f, "-{:04}", -year)?,
+        }
+        write!(f, "-{:02}-{:02}T", local.month(), local.day())?;
+        clock(f, local.time())?;
+        offset(f, self.0.offset().local_minus_utc())
+    }
+}
+
+impl Display for Clock {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        clock(f, self.0)?;
+        offset(f, self.1)
+    }
+}
+
+impl Shift {
+    pub fn write<T: Serialize + ?Sized, S: Serializer>(
+        self,
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let captured = value.serialize(Capture).map_err(S::Error::custom)?;
+        let failed = || S::Error::custom("TimezoneConverter cannot convert a value");
+        match (self.unit, captured) {
+            (_, Captured::Nothing) => serializer.serialize_none(),
+            (Unit::Zoned, Captured::Text(text)) => {
+                let text = str::from_utf8(&text).map_err(|_| failed())?;
+                let moment = DateTime::<FixedOffset>::from_str(text).map_err(|_| failed())?;
+                let seconds = self.zone.local(moment.naive_local());
+                let target = FixedOffset::east_opt(i32::try_from(seconds).map_err(|_| failed())?)
+                    .ok_or_else(failed)?;
+                serializer.collect_str(&Moment(moment.with_timezone(&target)))
+            }
+            (Unit::ZonedTime, Captured::Text(text)) => {
+                let text = str::from_utf8(&text).map_err(|_| failed())?;
+                let (time, original) = parse_time(text).ok_or_else(failed)?;
+                let now = i32::try_from(self.zone.instant(Utc::now().naive_utc()))
+                    .map_err(|_| failed())?;
+                let shifted =
+                    time.overflowing_add_signed(Duration::seconds(i64::from(now - original))).0;
+                serializer.collect_str(&Clock(shifted, now))
+            }
+            (unit, Captured::Int(value)) => {
+                let scale = match unit {
+                    Unit::Milli | Unit::EpochMilli => 1_000,
+                    Unit::Micro | Unit::EpochMicro => 1_000_000,
+                    _ => 1_000_000_000,
+                };
+                let (first, last) = (NaiveDateTime::MIN, NaiveDateTime::MAX);
+                let range = first.and_utc().timestamp()..=last.and_utc().timestamp();
+                let seconds = value.div_euclid(scale).clamp(*range.start(), *range.end());
+                let at = DateTime::from_timestamp(seconds, 0).ok_or_else(failed)?.naive_utc();
+                let shifted = match unit {
+                    Unit::EpochMilli | Unit::EpochMicro | Unit::EpochNano => {
+                        value.wrapping_add(self.zone.instant(at).wrapping_mul(scale))
+                    }
+                    _ => value.wrapping_sub(self.zone.local(at).wrapping_mul(scale)),
+                };
+                serializer.serialize_i64(shifted)
+            }
+            _ => Err(failed()),
+        }
+    }
+}
+
+fn parse_time(text: &str) -> Option<(NaiveTime, i32)> {
+    let (time, seconds) = if let Some(time) = text.strip_suffix('Z') {
+        (time, 0)
+    } else {
+        let at = text.rfind(['+', '-'])?;
+        let (time, zone) = text.split_at(at);
+        let sign = if zone.starts_with('-') { -1 } else { 1 };
+        let mut parts = zone[1..].split(':').map(|part| part.parse::<i32>().ok());
+        let seconds =
+            parts.next()?? * 3600 + parts.next()?? * 60 + parts.next().flatten().unwrap_or(0);
+        (time, sign * seconds)
+    };
+    Some((NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()?, seconds))
+}

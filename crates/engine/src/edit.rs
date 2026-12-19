@@ -2,13 +2,15 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::io::Write;
 
 use arrayvec::ArrayVec;
-use rivule_core::{Fields, Form, Row, Schema, Type};
+use rivule_core::{Fields, Form, Row, Schema, Source, Type};
 use rivule_format::{write_java, write_json};
 use serde::Deserialize;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use serde_serializer_quick_unsupported::serializer_unsupported;
 
 use super::Error;
+use super::zone::Shift;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const CHAIN: usize = 3;
@@ -30,13 +32,15 @@ pub struct Stringify {
 pub enum Edit {
     Json,
     Decimal,
+    Zone(Shift),
 }
 
 pub type Chain = ArrayVec<Edit, CHAIN>;
 
 #[derive(Debug, Default)]
 pub struct Edits {
-    chains: Box<[Chain]>,
+    sides: [Box<[Chain]>; 2],
+    source: Vec<(Box<str>, Chain)>,
     any: bool,
 }
 
@@ -44,12 +48,26 @@ pub struct Edited<'a, R> {
     pub row: R,
     pub edits: &'a Edits,
     pub raw: bool,
+    pub side: usize,
 }
+
+pub struct Sourced<'a, S> {
+    pub source: &'a S,
+    pub edits: &'a Edits,
+}
+
+struct ShiftMap<'m, M> {
+    map: &'m mut M,
+    shifts: &'m [(Box<str>, Chain)],
+    chain: Option<&'m Chain>,
+}
+
+struct Named<'a>(&'a [(Box<str>, Chain)]);
 
 struct EditMap<'m, M, R> {
     map: &'m mut M,
     row: &'m R,
-    edits: &'m Edits,
+    chains: &'m [Chain],
     at: usize,
     chain: Option<&'m Chain>,
 }
@@ -120,28 +138,45 @@ impl Edit {
 
     const fn form(self) -> Form {
         match self {
-            Self::Json => Form::Text,
+            Self::Json | Self::Zone(_) => Form::Text,
             Self::Decimal => Form::Java,
         }
     }
 
-    pub fn schema(self, schema: &Schema<'_>) -> Schema<'static> {
+    fn schema(self, schema: &Schema<'_>) -> Option<Schema<'static>> {
         let text = Schema::from(Type::String);
-        if schema.optional { text.optional() } else { text }
+        match self {
+            Self::Zone(_) => None,
+            Self::Json | Self::Decimal => {
+                Some(if schema.optional { text.optional() } else { text })
+            }
+        }
     }
 }
 
 impl Edits {
     pub fn new(columns: usize) -> Self {
-        Self { chains: (0..columns).map(|_| Chain::new()).collect(), any: false }
+        let side = || (0..columns).map(|_| Chain::new()).collect();
+        Self { sides: [side(), side()], source: Vec::new(), any: false }
     }
 
-    pub fn push(&mut self, at: usize, edit: Edit) {
-        if let Some(chain) = self.chains.get_mut(at)
-            && chain.try_push(edit).is_ok()
-        {
+    pub fn push(&mut self, side: usize, at: usize, edit: Edit) -> Result<(), Error> {
+        if let Some(chain) = self.sides.get_mut(side).and_then(|chains| chains.get_mut(at)) {
+            chain.try_push(edit).map_err(|_| Error::Edits)?;
             self.any = true;
         }
+        Ok(())
+    }
+
+    pub fn shift_source(&mut self, field: Box<str>, shift: Shift) -> Result<(), Error> {
+        let at = self.source.iter().position(|(name, _)| *name == field);
+        let at = at.unwrap_or_else(|| {
+            self.source.push((field, Chain::new()));
+            self.source.len() - 1
+        });
+        self.source[at].1.try_push(Edit::Zone(shift)).map_err(|_| Error::Edits)?;
+        self.any = true;
+        Ok(())
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -153,9 +188,11 @@ impl Edits {
             return row;
         }
         let mut row = row;
-        for (field, chain) in row.fields.iter_mut().flatten().zip(&self.chains) {
+        for (field, chain) in row.fields.iter_mut().flatten().zip(&self.sides[1]) {
             for edit in chain {
-                field.schema = edit.schema(field.schema.as_ref()).into();
+                if let Some(schema) = edit.schema(field.schema.as_ref()) {
+                    field.schema = schema.into();
+                }
             }
         }
         row
@@ -171,7 +208,8 @@ impl<R: Row> Fields for Edited<'_, R> {
                 self.row.write(form, map)
             };
         }
-        let mut edited = EditMap { map, row: &self.row, edits: self.edits, at: 0, chain: None };
+        let chains = &self.edits.sides[self.side.min(1)];
+        let mut edited = EditMap { map, row: &self.row, chains, at: 0, chain: None };
         if self.raw {
             self.row.write_stored(form, &mut edited)
         } else {
@@ -185,7 +223,7 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
     type Error = M::Error;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
-        self.chain = self.edits.chains.get(self.at).filter(|chain| !chain.is_empty());
+        self.chain = self.chains.get(self.at).filter(|chain| !chain.is_empty());
         self.at += 1;
         self.map.serialize_key(key)
     }
@@ -202,15 +240,18 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
     }
 }
 
-struct Applied<'a, T> {
+struct Applied<'a, T: ?Sized> {
     value: &'a T,
     chain: &'a [Edit],
 }
 
-impl<T: Serialize> Serialize for Applied<'_, T> {
+impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.chain.split_last() {
             None => self.value.serialize(serializer),
+            Some((&Edit::Zone(shift), rest)) => {
+                shift.write(&Applied { value: self.value, chain: rest }, serializer)
+            }
             Some((&edit, rest)) => {
                 let inner = Applied { value: self.value, chain: rest };
                 serializer.collect_str(&Text(&inner, edit))
@@ -224,7 +265,7 @@ impl<T: Serialize> Display for Text<'_, T> {
         let mut sink = Sink(f);
         let written = match self.1 {
             Edit::Json => write_json(self.0, &mut sink),
-            Edit::Decimal => write_java(self.0, &mut sink),
+            Edit::Decimal | Edit::Zone(_) => write_java(self.0, &mut sink),
         };
         written.map_err(|_| std::fmt::Error)
     }
@@ -239,5 +280,71 @@ impl Write for Sink<'_, '_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+impl<S: Source> Serialize for Sourced<'_, S> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        if self.edits.source.is_empty() {
+            return self.source.serialize(serializer);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        let mut shifted = ShiftMap { map: &mut map, shifts: &self.edits.source, chain: None };
+        self.source.write_all(&mut shifted)?;
+        map.end()
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for ShiftMap<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
+        self.chain = key.serialize(Named(self.shifts)).ok().flatten();
+        self.map.serialize_key(key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
+        match self.chain {
+            Some(chain) => self.map.serialize_value(&Applied { value, chain }),
+            None => self.map.serialize_value(value),
+        }
+    }
+
+    fn end(self) -> Result<(), M::Error> {
+        Ok(())
+    }
+}
+
+impl<'a> Serializer for Named<'a> {
+    type Ok = Option<&'a Chain>;
+    type Error = Unnamed;
+
+    serializer_unsupported! {
+        err = (Unnamed);
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes none some unit unit_struct
+        unit_variant newtype_struct newtype_variant seq tuple tuple_struct tuple_variant map
+        struct struct_variant i128 u128
+    }
+
+    fn serialize_str(self, name: &str) -> Result<Option<&'a Chain>, Unnamed> {
+        Ok(self.0.iter().find(|(field, _)| **field == *name).map(|(_, chain)| chain))
+    }
+}
+
+#[derive(Debug)]
+struct Unnamed;
+
+impl Display for Unnamed {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        f.write_str("not a field name")
+    }
+}
+
+impl std::error::Error for Unnamed {}
+
+impl serde::ser::Error for Unnamed {
+    fn custom<T: Display>(_: T) -> Self {
+        Self
     }
 }

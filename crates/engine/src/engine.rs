@@ -558,8 +558,12 @@ mod tests {
         let text = "debezium.source.topic.prefix=t\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n";
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
-        let description =
-            Description { topic: "t.a", key: Some(schema()), row: schema().optional() };
+        let description = Description {
+            topic: "t.a",
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+        };
         let channel = engine.define(description).await?;
         let (old, new) = (Line("old"), Line("new \" text"));
         engine.emit(&channel, Change::Update(Some(old), new), Origin { name: "n" }).await?;
@@ -586,7 +590,8 @@ mod tests {
             debezium.transforms.p.partition.payload.fields=key.text\n\
             debezium.transforms.p.partition.topic.num=3\n";
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
-        let description = Description { topic: "t.a", key: Some(schema()), row: schema() };
+        let description =
+            Description { topic: "t.a", table: Some("a"), key: Some(schema()), row: schema() };
         let channel = engine.define(description).await?;
         let row = Line("route");
         engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }).await?;
@@ -610,7 +615,8 @@ mod tests {
             debezium.transforms.o.table.field.event.payload=text\n\
             debezium.transforms.o.table.expand.json.payload=true\n";
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
-        let table = Description { topic: "t.a", key: Some(schema()), row: schema() };
+        let table =
+            Description { topic: "t.a", table: Some("a"), key: Some(schema()), row: schema() };
         let channel = engine.define(table).await?;
         let row = Line(r#"{"a":[1,null],"b":null}"#);
         engine.emit(&channel, Change::Create(row), Origin { name: "n" }).await?;

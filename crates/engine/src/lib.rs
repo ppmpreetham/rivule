@@ -14,6 +14,7 @@ mod span;
 mod transform;
 mod tree;
 mod view;
+mod zone;
 
 pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
@@ -77,6 +78,12 @@ pub enum Error {
     StringifyShared,
     #[error("the transform option {0} is not valid")]
     Option(&'static str),
+    #[error("TimezoneConverter takes include.list or exclude.list, not both")]
+    TimezoneLists,
+    #[error("a column has more than three column edits")]
+    Edits,
+    #[error("TimezoneConverter needs a valid {0}")]
+    Timezone(&'static str),
     #[error("an outbox row was updated")]
     OutboxUpdate,
 }

@@ -24,6 +24,7 @@ bigdecimal = "0.4"
 bumpalo = { version = "3", features = ["collections"] }
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono-tz = "0.10"
 diqwest = "3"
 encoding_rs = "0.8"
 envy = "0.4"

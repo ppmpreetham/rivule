@@ -33,6 +33,11 @@ macro_rules! source {
                     _ => Ok(()),
                 }
             }
+
+            fn write_all<M: serde::ser::SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+                $(map.serialize_entry($crate::source!(@label $field $($label)?), &self.$field)?;)+
+                Ok(())
+            }
         }
     };
     (@label $field:ident $label:literal) => { $label };

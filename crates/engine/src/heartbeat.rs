@@ -70,7 +70,7 @@ impl Heartbeat {
             .field("serverName", Schema::from(Type::String));
         let row = Schema::logical(Type::Struct, "io.debezium.connector.common.Heartbeat")
             .field("ts_ms", Schema::from(Type::Int64));
-        let table = Description { topic: &topic, key: Some(key), row };
+        let table = Description { topic: &topic, table: None, key: Some(key), row };
         Ok(Some(Self {
             channel: layout.define(slot, table).await?,
             server: settings.server.into(),

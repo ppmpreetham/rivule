@@ -35,6 +35,7 @@ pub struct Layout {
 
 pub struct Channel {
     pub shape: u64,
+    pub table: Option<Box<str>>,
     pub slot: usize,
     pub topic: Box<str>,
     pub key: Option<Schema<'static>>,
@@ -251,7 +252,7 @@ impl Layout {
     }
 
     pub async fn define(&self, slot: usize, table: Description<'_>) -> Result<Channel, Error> {
-        let Description { topic, key, row } = table;
+        let Description { topic, table, key, row } = table;
         let key = key.map(|key| Schema {
             name: key.name.or_else(|| Some(format!("{topic}.Key").into())),
             ..key
@@ -262,7 +263,15 @@ impl Layout {
         };
         let mut shape = DefaultHasher::new();
         to_string(&(&key, &row))?.hash(&mut shape);
-        Ok(Channel { shape: shape.finish(), slot, topic: topic.into(), key, row, key_header })
+        Ok(Channel {
+            shape: shape.finish(),
+            table: table.map(Into::into),
+            slot,
+            topic: topic.into(),
+            key,
+            row,
+            key_header,
+        })
     }
 
     pub async fn path<'t, S: Source>(
@@ -309,7 +318,10 @@ impl Layout {
             return Ok(Path::Outbox(outbox.into(), Routes::new()));
         }
         let partition = self.router::<S>(plan, channel);
-        Ok(Path::Table(Box::new(Table { partition, ..self.table::<S>(plan, key, row).await? })))
+        Ok(Path::Table(Box::new(Table {
+            partition,
+            ..self.table::<S>(plan, key, row, channel.table.as_deref()).await?
+        })))
     }
 
     pub async fn reroute<'t, R: Row, S: Source>(
@@ -450,11 +462,12 @@ impl Layout {
         plan: &Plan,
         key: Option<&Schema<'_>>,
         row: &Schema<'static>,
+        table: Option<&str>,
     ) -> Result<Table, Error> {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
-        let edits = self.edits(plan, row)?;
+        let edits = self.edits::<S>(plan, row, table)?;
         let row = edits.schema(renamed(row, &place.value_name));
         let (mut references, mut null) = (Vec::new(), None);
         let value = match self.transforms.unwrap(*unwrap_at) {
@@ -504,17 +517,35 @@ impl Layout {
         })
     }
 
-    fn edits(&self, plan: &Plan, row: &Schema<'_>) -> Result<Edits, Error> {
+    fn edits<S: Source>(
+        &self,
+        plan: &Plan,
+        row: &Schema<'_>,
+        table: Option<&str>,
+    ) -> Result<Edits, Error> {
         if plan.edits.is_empty() {
             return Ok(Edits::default());
         }
         let mut edits = Edits::new(row.fields.as_ref().map_or(0, Vec::len));
-        for &(at, flat) in &plan.edits {
-            let Some(stringify) = self.transforms.stringify(at) else { continue };
+        for (at, flat, topic) in &plan.edits {
             let edited = edits.schema(renamed(row, ""));
-            for column in stringify.targets(&edited, flat)? {
+            if let Some(converter) = self.transforms.timezone(*at) {
+                let shifts = converter.shifts(topic, table, &edited, &S::schema());
+                for (side, list) in [(0, shifts.before), (1, shifts.after)] {
+                    for (column, shift) in list {
+                        edits.push(side, column, Edit::Zone(shift))?;
+                    }
+                }
+                for (field, shift) in shifts.source {
+                    edits.shift_source(field, shift)?;
+                }
+            }
+            let Some(stringify) = self.transforms.stringify(*at) else { continue };
+            for column in stringify.targets(&edited, *flat)? {
                 let fields = edited.fields.as_deref().unwrap_or_default();
-                edits.push(column, Edit::of(fields[column].schema.as_ref()));
+                let edit = Edit::of(fields[column].schema.as_ref());
+                edits.push(0, column, edit)?;
+                edits.push(1, column, edit)?;
             }
         }
         Ok(edits)

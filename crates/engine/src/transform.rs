@@ -15,6 +15,7 @@ use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
 use super::tree::{Question, Walk};
+use super::zone::Converter;
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const TRANSACTION: [&str; 3] = ["id", "total_order", "data_collection_order"];
@@ -38,6 +39,7 @@ enum Action {
     Outbox(Box<OutboxSettings>, Pattern),
     Partition(Partitioning),
     Stringify(Stringify),
+    Timezone(Box<Converter>),
     Inert,
 }
 
@@ -53,7 +55,7 @@ pub struct Plan {
     pub reroute: Option<usize>,
     pub nulled: bool,
     pub partitions: Vec<(usize, bool)>,
-    pub edits: Vec<(usize, bool)>,
+    pub edits: Vec<(usize, bool, Box<str>)>,
 }
 
 impl Plan {
@@ -85,7 +87,11 @@ impl Plan {
             reroute: self.reroute,
             nulled: self.nulled,
             partitions: self.partitions[..].into(),
-            edits: self.edits[..].into(),
+            edits: self
+                .edits
+                .iter()
+                .map(|(at, flat, topic)| (*at, *flat, topic.as_ref().into()))
+                .collect(),
         }
     }
 }
@@ -421,6 +427,9 @@ impl Action {
                 read::<VectorSettings>(properties, section)?;
                 Self::Inert
             }
+            "io.debezium.transforms.TimezoneConverter" => {
+                Self::Timezone(Box::new(Converter::new(&read(properties, section)?)?))
+            }
             "io.debezium.transforms.StringifyFields" => {
                 Self::Stringify(Stringify::new(&read(properties, section)?)?)
             }
@@ -542,13 +551,18 @@ impl Transforms {
                             .map(|name| &**name),
                     );
                 }
-                (Action::Stringify(_), Value::Envelope | Value::Flat) => {
-                    plan.edits.push((at, value == Value::Flat));
+                (Action::Stringify(_), Value::Envelope | Value::Flat)
+                | (Action::Timezone(_), Value::Envelope) => {
+                    let topic = plan.place.topic.as_str().into();
+                    plan.edits.push((at, value == Value::Flat, topic));
                 }
                 (Action::Partition(_), Value::Envelope | Value::Null) => {
                     plan.partitions.push((at, value == Value::Null));
                 }
-                (Action::Changed(_) | Action::Stringify(_) | Action::Inert, _)
+                (
+                    Action::Changed(_) | Action::Stringify(_) | Action::Timezone(_) | Action::Inert,
+                    _,
+                )
                 | (_, Value::Flat) => {}
             }
         }
@@ -565,6 +579,13 @@ impl Transforms {
     pub fn changed(&self, at: usize) -> Option<&Changed> {
         match &self.0.get(at)?.action {
             Action::Changed(changed) => Some(changed),
+            _ => None,
+        }
+    }
+
+    pub fn timezone(&self, at: usize) -> Option<&Converter> {
+        match &self.0.get(at)?.action {
+            Action::Timezone(converter) => Some(converter),
             _ => None,
         }
     }

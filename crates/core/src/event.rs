@@ -100,11 +100,14 @@ pub trait Source: Serialize + Copy {
         name: &str,
         map: &mut M,
     ) -> Result<(), M::Error>;
+
+    fn write_all<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error>;
 }
 
 #[derive(Debug)]
 pub struct Description<'a> {
     pub topic: &'a str,
+    pub table: Option<&'a str>,
     pub key: Option<Schema<'static>>,
     pub row: Schema<'static>,
 }
