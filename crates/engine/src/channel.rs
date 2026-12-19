@@ -11,12 +11,13 @@ use super::Error;
 use super::context::{Stamp, envelope_schema, reference_schema};
 use super::edit::{Edit, Edits};
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
+use super::lift::{Available, Lifts, Moved};
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
 use super::partition::Router;
 use super::route::Destination;
-use super::transform::{Deletes, Input, Plan, Start, Transforms, Unwrap};
+use super::transform::{Deletes, Input, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
-use super::view::{Event, Keyed, View, bit};
+use super::view::{Event, Extra, Keyed, View, bit};
 
 const TEXT: Format = Format::Plain(Plain::Text);
 const LEGS: usize = 10_000;
@@ -30,6 +31,7 @@ pub struct Layout {
     pub transforms: Transforms,
     demands: Demands,
     pub context: Box<[Constant]>,
+    context_text: Box<[(&'static str, Box<str>)]>,
     pub text: Codec,
 }
 
@@ -74,6 +76,13 @@ pub struct Table {
     pub dropping: Option<Box<Dropping>>,
     pub partition: Box<[Router]>,
     pub edits: Edits,
+    pub lifts: Lifts,
+    pub traces: Box<[Trace]>,
+}
+
+pub struct Trace {
+    pub column: Option<usize>,
+    pub step: usize,
 }
 
 pub struct Dropping {
@@ -182,14 +191,16 @@ impl Layout {
         }
         let text = if demands.raw_headers { &TEXT } else { &header };
         let text = text.codec("", Role::Value, &Type::String.into()).await?;
-        let context = context.into_iter().flat_map(|values| CONTEXT.into_iter().zip(values));
-        let context = context.map(|(name, value)| {
+        let named = || context.into_iter().flat_map(|values| CONTEXT.into_iter().zip(values));
+        let context_text = named().map(|(name, value)| (name, value.into())).collect();
+        let context = named().map(|(name, value)| {
             let mut bytes = Vec::new();
             text.encode(|_| value, &mut bytes)?;
             Ok::<_, Error>((name.into(), bytes.into()))
         });
         Ok(Self {
             context: context.collect::<Result<_, _>>()?,
+            context_text,
             text,
             demands,
             key: format(properties, "debezium.format.key")?,
@@ -212,9 +223,10 @@ impl Layout {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Field { step, unwrap } => {
-                let edits = &Edits::default();
+                let (edits, lifts) = (&Edits::default(), &Lifts::default());
+                let extra = Extra { skip: &[], edits, lifts };
                 let view =
-                    View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, &[], edits);
+                    View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, extra);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
         }
@@ -469,10 +481,14 @@ impl Layout {
         let dropping = self.dropping::<S>(plan, key, row)?;
         let edits = self.edits::<S>(plan, row, table)?;
         let row = edits.schema(renamed(row, &place.value_name));
+        let traces = self.traces(plan, &row)?;
         let (mut references, mut null) = (Vec::new(), None);
+        let lifts;
         let value = match self.transforms.unwrap(*unwrap_at) {
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
+                lifts = self.lifts::<S>(plan, &schema)?;
+                let schema = lifted::<S>(schema, &lifts);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
             }
             Some(unwrap) => {
@@ -486,6 +502,8 @@ impl Layout {
                     null = Some(self.value.codec(&place.topic, Role::Value, &row).await?);
                 }
                 let schema = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
+                lifts = self.lifts::<S>(plan, &schema)?;
+                let schema = lifted::<S>(schema, &lifts);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
             }
         };
@@ -514,7 +532,67 @@ impl Layout {
             dropping,
             partition: Box::default(),
             edits,
+            lifts,
+            traces,
         })
+    }
+
+    fn traces(&self, plan: &Plan, row: &Schema<'_>) -> Result<Box<[Trace]>, Error> {
+        let fields = row.fields.as_deref().unwrap_or_default();
+        let traces = plan.traces.iter().filter_map(|&step| {
+            let settings = self.transforms.activate(step)?;
+            let column = fields.iter().position(|field| field.name == settings.field);
+            let text = column.is_none_or(|at| fields[at].schema.as_ref().r#type == Type::String);
+            Some(if text {
+                Ok(Trace { column, step })
+            } else {
+                Err(Error::TraceField(settings.field.as_str().into()))
+            })
+        });
+        traces.collect()
+    }
+
+    fn lifts<S: Source>(&self, plan: &Plan, value: &Schema<'_>) -> Result<Lifts, Error> {
+        if plan.lifts.is_empty() {
+            return Ok(Lifts::default());
+        }
+        let context =
+            self.context_text.iter().map(|(name, text)| (*name, &**text)).collect::<Vec<_>>();
+        let (mut fields, mut moved) = (Vec::new(), Vec::new());
+        let flat = plan.unwrap.is_some();
+        for &(at, stage) in &plan.lifts {
+            let Some(lift) = self.transforms.lift(at) else { continue };
+            let unwrap = plan.unwrap.filter(|&step| step < at);
+            let unwrap =
+                self.transforms.unwrap(unwrap).into_iter().flat_map(|unwrap| &unwrap.headers);
+            let gone = |name: &str, source: Option<usize>| {
+                moved.iter().any(|done: &Moved| {
+                    *done.name == *name
+                        && done.step < at
+                        && source.is_none_or(|source| done.step > source)
+                })
+            };
+            let source = plan.unwrap;
+            let known =
+                unwrap.filter(|of| reference_schema::<S>(of).is_some() && !gone(&of.name, source));
+            let references = known.map(Reference::copy).collect::<Vec<_>>();
+            let lists = plan.changed.iter().filter(|&&step| step < at);
+            let lists = lists.filter_map(|&step| Some((step, self.transforms.changed(step)?)));
+            let lists = lists.flat_map(|(step, of)| {
+                [(of.different.as_deref(), true, step), (of.same.as_deref(), false, step)]
+            });
+            let lists = lists.filter_map(|(name, changed, step)| {
+                let name = name?;
+                (!gone(name, Some(step))).then_some((name, changed))
+            });
+            let lists = lists.collect::<Vec<_>>();
+            let context = context.iter().filter(|(name, _)| !gone(name, None)).copied();
+            let context = context.collect::<Vec<_>>();
+            let available = Available { context: &context, references: &references, lists: &lists };
+            let value = (stage == flat).then_some(value);
+            lift.lift(&available, value, &mut fields, &mut moved, (at, stage))?;
+        }
+        Ok(Lifts { fields: fields.into(), moved: moved.into() })
     }
 
     fn edits<S: Source>(
@@ -628,7 +706,7 @@ impl Layout {
             at += 1;
             !bit(&dropping.mask, at - 1)
         });
-        let value = self.payload_codec(topic, &value).await?;
+        let value = self.payload_codec(topic, &lifted::<S>(value, &table.lifts)).await?;
         let key = match (&channel.key, &dropping.key_name) {
             (Some(key), Some(name)) if dropping.key_mask.iter().any(|&word| word != 0) => {
                 let mut key = renamed(key, name);
@@ -650,6 +728,13 @@ impl Layout {
         dropping.variants.insert(dropping.mask.as_slice().into(), Variant { value, key });
         Ok(())
     }
+}
+
+fn lifted<'a, S: Source>(schema: Schema<'a>, lifts: &Lifts) -> Schema<'a> {
+    lifts.fields.iter().fold(schema, |schema, lift| match lift.schema::<S>() {
+        Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
+        None => schema,
+    })
 }
 
 fn renamed<'a>(schema: &'a Schema<'_>, name: &'a str) -> Schema<'a> {

@@ -5,6 +5,7 @@ use serde::{Serialize, Serializer};
 use super::context::Stamp;
 use super::edit::{Edited, Edits, Sourced};
 use super::header::Plain;
+use super::lift::Lifts;
 use super::transform::{Reference, Unwrap};
 
 pub fn bit(mask: &[u64], at: usize) -> bool {
@@ -40,6 +41,20 @@ impl<M: SerializeMap> SerializeMap for Skip<'_, M> {
 
     fn end(self) -> Result<(), M::Error> {
         Ok(())
+    }
+}
+
+pub struct Changes<R> {
+    pub rows: Option<(R, R)>,
+    pub changed: bool,
+}
+
+impl<R: Row> Serialize for Changes<R> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let names = self.rows.into_iter().flat_map(|(old, new)| new.changes(old));
+        serializer.collect_seq(
+            names.filter(|(_, changed)| *changed == self.changed).map(|(name, _)| name),
+        )
     }
 }
 
@@ -80,12 +95,11 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
         unwrap: Option<&'a Unwrap>,
         stamp: &'a Stamp<S>,
         form: Form,
-        skip: &'a [u64],
-        edits: &'a Edits,
+        extra: Extra<'a>,
     ) -> Option<Self> {
         let &Event { before, after, .. } = event;
         let Some(unwrap) = unwrap else {
-            return Some(Self::Enveloped(Enveloped { before, after, stamp, form, edits }));
+            return Some(Self::Enveloped(Enveloped { before, after, stamp, form, extra }));
         };
         let row = after.or_else(|| before.filter(|_| unwrap.rewrites()))?;
         let deleted = if after.is_some() { "false" } else { "true" };
@@ -97,9 +111,9 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
             extras: &unwrap.fields,
             stamp,
             form,
-            skip,
-            edits,
+            extra,
             side,
+            rows: before.zip(after),
         }))
     }
 }
@@ -118,23 +132,31 @@ pub struct Enveloped<'a, R, S> {
     after: Option<R>,
     stamp: &'a Stamp<S>,
     form: Form,
-    edits: &'a Edits,
+    extra: Extra<'a>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Extra<'a> {
+    pub skip: &'a [u64],
+    pub edits: &'a Edits,
+    pub lifts: &'a Lifts,
 }
 
 impl<R: Row, S: Source> Serialize for Enveloped<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut map = serializer.serialize_map(None)?;
         let raw = self.form == Form::String;
-        let edited =
-            |side| move |row| Plain(Edited { row, edits: self.edits, raw, side }, self.form);
+        let edits = self.extra.edits;
+        let edited = |side| move |row| Plain(Edited { row, edits, raw, side }, self.form);
         map.serialize_entry("before", &self.before.map(edited(0)))?;
         map.serialize_entry("after", &self.after.map(edited(1)))?;
-        map.serialize_entry("source", &Sourced { source: &self.stamp.source, edits: self.edits })?;
+        map.serialize_entry("source", &Sourced { source: &self.stamp.source, edits })?;
         map.serialize_entry("transaction", &None::<()>)?;
         map.serialize_entry("op", &self.stamp.op)?;
         map.serialize_entry("ts_ms", &self.stamp.ts_ms)?;
         map.serialize_entry("ts_us", &self.stamp.ts_us)?;
         map.serialize_entry("ts_ns", &self.stamp.ts_ns)?;
+        self.extra.lifts.write(self.before.zip(self.after), self.stamp, &mut map)?;
         map.end()
     }
 }
@@ -145,22 +167,25 @@ pub struct Flat<'a, R, S> {
     extras: &'a [Reference],
     stamp: &'a Stamp<S>,
     form: Form,
-    skip: &'a [u64],
-    edits: &'a Edits,
+    extra: Extra<'a>,
     side: usize,
+    rows: Option<(R, R)>,
 }
 
 impl<R: Row, S: Source> Serialize for Flat<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut map = serializer.serialize_map(None)?;
-        let dropping = self.skip.iter().any(|&word| word != 0);
-        let raw = self.form == Form::String && self.deleted.is_none() && !dropping;
-        let edited = Edited { row: self.row, edits: self.edits, raw, side: self.side };
-        edited.write(self.form, &mut Skip::new(&mut map, self.skip))?;
+        let Extra { skip, edits, lifts } = self.extra;
+        let dropping = skip.iter().any(|&word| word != 0);
+        let lifting = !lifts.fields.is_empty();
+        let raw = self.form == Form::String && self.deleted.is_none() && !dropping && !lifting;
+        let edited = Edited { row: self.row, edits, raw, side: self.side };
+        edited.write(self.form, &mut Skip::new(&mut map, skip))?;
         if let Some(deleted) = self.deleted {
             map.serialize_entry("__deleted", deleted)?;
         }
         self.extras.iter().try_for_each(|extra| self.stamp.write(extra, &mut map))?;
+        lifts.write(self.rows, self.stamp, &mut map)?;
         map.end()
     }
 }

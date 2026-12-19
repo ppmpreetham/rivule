@@ -10,10 +10,12 @@ use super::Error;
 use super::context::reference_schema;
 use super::edit::Stringify;
 use super::header::{NEW_KEY, OLD_KEY};
+use super::lift::HeaderToValue;
 use super::outbox::Settings as OutboxSettings;
 use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
+use super::span::ActivateSettings;
 use super::tree::{Question, Walk};
 use super::zone::Converter;
 
@@ -40,6 +42,8 @@ enum Action {
     Partition(Partitioning),
     Stringify(Stringify),
     Timezone(Box<Converter>),
+    Lift(HeaderToValue),
+    Activate(ActivateSettings),
     Inert,
 }
 
@@ -56,6 +60,8 @@ pub struct Plan {
     pub nulled: bool,
     pub partitions: Vec<(usize, bool)>,
     pub edits: Vec<(usize, bool, Box<str>)>,
+    pub lifts: Vec<(usize, bool)>,
+    pub traces: Vec<usize>,
 }
 
 impl Plan {
@@ -72,6 +78,8 @@ impl Plan {
             nulled: false,
             partitions: Vec::new(),
             edits: Vec::new(),
+            lifts: Vec::new(),
+            traces: Vec::new(),
         }
     }
 
@@ -87,6 +95,8 @@ impl Plan {
             reroute: self.reroute,
             nulled: self.nulled,
             partitions: self.partitions[..].into(),
+            lifts: self.lifts[..].into(),
+            traces: self.traces[..].into(),
             edits: self
                 .edits
                 .iter()
@@ -245,6 +255,14 @@ fn prefix() -> String {
 }
 
 impl Reference {
+    pub fn copy(&self) -> Self {
+        Self {
+            place: self.place,
+            field: self.field.as_ref().into(),
+            name: self.name.as_ref().into(),
+        }
+    }
+
     fn list(prefix: &str, list: &str) -> Box<[Self]> {
         list.split(',')
             .map(str::trim)
@@ -427,6 +445,12 @@ impl Action {
                 read::<VectorSettings>(properties, section)?;
                 Self::Inert
             }
+            "io.debezium.transforms.tracing.ActivateTracingSpan" => {
+                Self::Activate(read(properties, section)?)
+            }
+            "io.debezium.transforms.HeaderToValue" => {
+                Self::Lift(HeaderToValue::new(&read(properties, section)?)?)
+            }
             "io.debezium.transforms.TimezoneConverter" => {
                 Self::Timezone(Box::new(Converter::new(&read(properties, section)?)?))
             }
@@ -556,11 +580,20 @@ impl Transforms {
                     let topic = plan.place.topic.as_str().into();
                     plan.edits.push((at, value == Value::Flat, topic));
                 }
+                (Action::Activate(_), Value::Envelope) => plan.traces.push(at),
+                (Action::Lift(_), Value::Envelope | Value::Flat) => {
+                    plan.lifts.push((at, value == Value::Flat));
+                }
                 (Action::Partition(_), Value::Envelope | Value::Null) => {
                     plan.partitions.push((at, value == Value::Null));
                 }
                 (
-                    Action::Changed(_) | Action::Stringify(_) | Action::Timezone(_) | Action::Inert,
+                    Action::Changed(_)
+                    | Action::Stringify(_)
+                    | Action::Timezone(_)
+                    | Action::Lift(_)
+                    | Action::Activate(_)
+                    | Action::Inert,
                     _,
                 )
                 | (_, Value::Flat) => {}
@@ -579,6 +612,20 @@ impl Transforms {
     pub fn changed(&self, at: usize) -> Option<&Changed> {
         match &self.0.get(at)?.action {
             Action::Changed(changed) => Some(changed),
+            _ => None,
+        }
+    }
+
+    pub fn activate(&self, at: usize) -> Option<&ActivateSettings> {
+        match &self.0.get(at)?.action {
+            Action::Activate(settings) => Some(settings),
+            _ => None,
+        }
+    }
+
+    pub fn lift(&self, at: usize) -> Option<&HeaderToValue> {
+        match &self.0.get(at)?.action {
+            Action::Lift(lift) => Some(lift),
             _ => None,
         }
     }

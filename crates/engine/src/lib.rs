@@ -5,6 +5,7 @@ mod edit;
 mod engine;
 mod header;
 mod heartbeat;
+mod lift;
 mod outbox;
 mod partition;
 mod predicate;
@@ -84,6 +85,12 @@ pub enum Error {
     Edits,
     #[error("TimezoneConverter needs a valid {0}")]
     Timezone(&'static str),
+    #[error("HeaderToValue needs valid {0}")]
+    Lift(&'static str),
+    #[error("HeaderToValue cannot add the field {0}: nested or already there")]
+    LiftField(Box<str>),
+    #[error("the tracing span context column {0} is not text")]
+    TraceField(Box<str>),
     #[error("an outbox row was updated")]
     OutboxUpdate,
 }

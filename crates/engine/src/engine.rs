@@ -4,12 +4,12 @@ use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use rivule_config::{Properties, flag};
-use rivule_core::{Change, Description, Fields, Form, Operation, Row, Source};
+use rivule_core::{Change, Description, Fields, Form, Operation, Row, Scalar, Source};
 use rivule_format::{Format, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
 use rivule_storage::OffsetStore;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ use super::outbox::Value;
 use super::span::Tracer;
 use super::transform::Input;
 use super::tree::Question;
+use super::view::{Changes, Extra};
 use super::view::{Event, Single, View};
 
 const BATCH: NonZeroUsize = NonZeroUsize::new(2048).expect("not zero");
@@ -90,20 +91,6 @@ pub struct Engine {
 struct Slot {
     shape: u64,
     paths: Paths,
-}
-
-struct Changes<R> {
-    rows: Option<(R, R)>,
-    changed: bool,
-}
-
-impl<R: Row> Serialize for Changes<R> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let names = self.rows.into_iter().flat_map(|(old, new)| new.changes(old));
-        serializer.collect_seq(
-            names.filter(|(_, changed)| *changed == self.changed).map(|(name, _)| name),
-        )
-    }
 }
 
 impl Slot {
@@ -339,7 +326,7 @@ impl Engine {
                 {
                     layout.variant::<S>(table, channel).await?;
                 }
-                return write(layout, batch, table, channel, event, stamp);
+                return write(layout, batch, table, channel, event, stamp, tracer.as_ref());
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
@@ -407,7 +394,7 @@ impl Engine {
         write_constants(headers, &mut draft)?;
         let delete = layout.path::<S>(paths, channel, Input::Delete, ask).await?;
         if let Some(Path::Table(table)) = delete {
-            write_additions(layout, &mut draft, table, table.shared, event, stamp)?;
+            write_additions(layout, &mut draft, table, table.shared, event, stamp, None)?;
         }
         draft.finish();
         Ok(())
@@ -421,9 +408,12 @@ fn write_additions<R: Row, S: Source>(
     steps: usize,
     event: &Event<R>,
     stamp: &Stamp<S>,
+    valued: Option<bool>,
 ) -> Result<(), Error> {
+    let kept = |name: &str, source| !table.lifts.moves(name, Some(source), valued);
     let rows = event.before.zip(event.after);
-    for List { name, changed, codec, .. } in table.lists.iter().filter(|list| list.step < steps) {
+    let lists = table.lists.iter().filter(|list| list.step < steps && kept(&list.name, list.step));
+    for List { name, changed, codec, .. } in lists {
         draft.header(name, |out| codec.encode(|_| Changes { rows, changed: *changed }, out))?;
     }
     let headers = layout
@@ -432,7 +422,9 @@ fn write_additions<R: Row, S: Source>(
         .into_iter()
         .flat_map(|unwrap| &unwrap.headers);
     for (header, codec) in headers.zip(&table.reference_headers) {
-        if let Some(codec) = codec {
+        if let Some(codec) = codec
+            && kept(&header.name, table.unwrap.unwrap_or_default())
+        {
             draft
                 .header(&header.name, |out| codec.encode(|_| Single { of: header, stamp }, out))?;
         }
@@ -447,6 +439,7 @@ fn write<R: Row, S: Source>(
     channel: &Channel,
     event: &Event<R>,
     stamp: &Stamp<S>,
+    tracer: Option<&Tracer>,
 ) -> Result<(), Error> {
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
@@ -466,13 +459,38 @@ fn write<R: Row, S: Source>(
         table.address.write(&mut draft, key, key_codec)?;
     }
     write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
-    write_constants(&layout.context, &mut draft)?;
-    write_additions(layout, &mut draft, table, usize::MAX, event, stamp)?;
+    let valued = unwrap.is_none_or(|unwrap| event.after.is_some() || unwrap.rewrites());
+    for (name, value) in
+        layout.context.iter().filter(|(name, _)| !table.lifts.moves(name, None, Some(valued)))
+    {
+        draft.header(name, |out| {
+            out.extend_from_slice(value);
+            Ok::<_, Error>(())
+        })?;
+    }
+    write_additions(layout, &mut draft, table, usize::MAX, event, stamp, Some(valued))?;
     write_constants(&table.echoes, &mut draft)?;
+    if let Some(tracer) = tracer {
+        let mut carried = HashMap::new();
+        for trace in &table.traces {
+            let Some(settings) = layout.transforms.activate(trace.step) else { continue };
+            let text = event.after.as_ref().zip(trace.column).map(|(row, at)| row.scalar(at));
+            let text = match text {
+                Some(Scalar::Text(text)) => Some(text),
+                _ if settings.required() => continue,
+                _ => None,
+            };
+            carried.extend(tracer.record(stamp, &settings.operation, text, settings.encoding)?);
+        }
+        for (name, value) in carried {
+            draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
+        }
+    }
     let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
     let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
     let codec = variant.map_or(&table.value, |variant| &variant.value);
-    let view = |form| View::new(event, unwrap, stamp, form, skip, &table.edits);
+    let extra = Extra { skip, edits: &table.edits, lifts: &table.lifts };
+    let view = |form| View::new(event, unwrap, stamp, form, extra);
     if view(Form::Java).is_some() {
         draft.value(|out| codec.encode(view, out))?;
     } else if let Some(codec) = &table.null {

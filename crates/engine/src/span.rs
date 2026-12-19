@@ -8,7 +8,7 @@ use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{ExporterBuildError, SpanExporter};
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
-use rivule_config::Properties;
+use rivule_config::{Properties, any_case};
 use rivule_core::Source;
 use serde::Deserialize;
 use serde_json::{Map, Value, json, to_value};
@@ -26,6 +26,35 @@ pub enum Encoding {
     #[default]
     Properties,
     Json,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActivateSettings {
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(rename = "tracing.span.context.field", default = "context_field")]
+    pub field: String,
+    #[serde(rename = "tracing.span.context.format", default, deserialize_with = "any_case")]
+    pub encoding: Encoding,
+    #[serde(rename = "tracing.operation.name", default = "operation")]
+    pub operation: String,
+    #[serde(rename = "tracing.with.context.field.only", default)]
+    only: String,
+}
+
+impl ActivateSettings {
+    pub fn required(&self) -> bool {
+        self.only.trim().eq_ignore_ascii_case("true")
+    }
+}
+
+fn context_field() -> String {
+    "tracingspancontext".into()
+}
+
+fn operation() -> String {
+    "debezium-read".into()
 }
 
 pub struct Tracer {
