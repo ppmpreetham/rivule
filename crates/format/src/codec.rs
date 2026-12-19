@@ -108,10 +108,7 @@ impl TryFrom<Settings> for Format {
 impl Plain {
     fn codec(self, schema: &Schema<'_>) -> Result<Codec, Error> {
         Ok(match self {
-            Self::Text => {
-                text::check(schema)?;
-                Codec::Text
-            }
+            Self::Text => Codec::Text,
             Self::Json { schemas: false } => Codec::Json,
             Self::Json { schemas: true } => {
                 let schema = serde_json::to_string(schema)?;
@@ -174,7 +171,8 @@ impl Codec {
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
         let value = &view(match self {
-            Self::Json | Self::JsonSchema(_) | Self::Text => Form::Text,
+            Self::Json | Self::JsonSchema(_) => Form::Text,
+            Self::Text => Form::String,
             Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } => Form::Binary,
         });
         match self {

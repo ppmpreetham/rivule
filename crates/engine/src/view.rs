@@ -6,16 +6,53 @@ use super::context::Stamp;
 use super::header::Plain;
 use super::transform::{Reference, Unwrap};
 
+pub fn bit(mask: &[u64], at: usize) -> bool {
+    mask.get(at / 64).is_some_and(|word| word >> (at % 64) & 1 == 1)
+}
+
+pub struct Skip<'m, M> {
+    map: &'m mut M,
+    mask: &'m [u64],
+    at: usize,
+    skipping: bool,
+}
+
+impl<'m, M> Skip<'m, M> {
+    pub const fn new(map: &'m mut M, mask: &'m [u64]) -> Self {
+        Self { map, mask, at: 0, skipping: false }
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for Skip<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
+        self.skipping = bit(self.mask, self.at);
+        self.at += 1;
+        if self.skipping { Ok(()) } else { self.map.serialize_key(key) }
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
+        if self.skipping { Ok(()) } else { self.map.serialize_value(value) }
+    }
+
+    fn end(self) -> Result<(), M::Error> {
+        Ok(())
+    }
+}
+
 pub struct Keyed<'a, K> {
     pub key: K,
     pub identity: Option<&'a (Box<str>, Box<str>)>,
     pub form: Form,
+    pub skip: &'a [u64],
 }
 
 impl<K: Fields> Serialize for Keyed<'_, K> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        self.key.write(self.form, &mut map)?;
+        self.key.write(self.form, &mut Skip::new(&mut map, self.skip))?;
         if let Some((name, value)) = self.identity {
             map.serialize_entry(name, value)?;
         }
@@ -42,6 +79,7 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
         unwrap: Option<&'a Unwrap>,
         stamp: &'a Stamp<S>,
         form: Form,
+        skip: &'a [u64],
     ) -> Option<Self> {
         let &Event { before, after, .. } = event;
         let Some(unwrap) = unwrap else {
@@ -50,7 +88,7 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
         let row = after.or_else(|| before.filter(|_| unwrap.rewrites()))?;
         let deleted = if after.is_some() { "false" } else { "true" };
         let deleted = unwrap.rewrites().then_some(deleted);
-        Some(Self::Flat(Flat { row, deleted, extras: &unwrap.fields, stamp, form }))
+        Some(Self::Flat(Flat { row, deleted, extras: &unwrap.fields, stamp, form, skip }))
     }
 }
 
@@ -91,12 +129,13 @@ pub struct Flat<'a, R, S> {
     extras: &'a [Reference],
     stamp: &'a Stamp<S>,
     form: Form,
+    skip: &'a [u64],
 }
 
 impl<R: Fields, S: Source> Serialize for Flat<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut map = serializer.serialize_map(None)?;
-        self.row.write(self.form, &mut map)?;
+        self.row.write(self.form, &mut Skip::new(&mut map, self.skip))?;
         if let Some(deleted) = self.deleted {
             map.serialize_entry("__deleted", deleted)?;
         }

@@ -7,6 +7,7 @@ use serde::{Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
 
 const NUMBER: usize = 32;
+const TEXT: usize = 512;
 
 type Found = Result<bool, Error>;
 
@@ -55,6 +56,12 @@ impl<'p, F: Fn(&str) -> bool> Serializer for Probe<'p, F> {
         err = (Error);
         char bytes none unit unit_struct newtype_variant seq tuple tuple_struct
         tuple_variant struct_variant i128 u128
+    }
+
+    fn collect_str<T: std::fmt::Display + ?Sized>(self, value: &T) -> Found {
+        let mut text = ArrayVec::<u8, TEXT>::new();
+        std::io::Write::write_fmt(&mut text, format_args!("{value}")).map_err(|_| Error)?;
+        self.serialize_str(str::from_utf8(&text).map_err(|_| Error)?)
     }
 
     fn serialize_str(self, text: &str) -> Found {

@@ -97,9 +97,10 @@ impl Demands {
 }
 
 impl Sink {
-    pub async fn connect(properties: &Properties, key: Body, value: Body) -> Result<Self, Error> {
+    pub async fn connect(properties: &Properties, bodies: [Body; 3]) -> Result<Self, Error> {
+        let [key, value, header] = bodies;
         Ok(match properties.get("debezium.sink.type").unwrap_or("stdout") {
-            "stdout" => Self::Stdout(Stdout::new(key, value)),
+            "stdout" => Self::Stdout(Stdout::new(key, value, header)),
             "http" => Self::Http(Http::new(properties, value)?),
             "eventhubs" => Self::EventHubs(EventHubs::connect(properties).await?.into()),
             #[cfg(feature = "fluss")]

@@ -14,7 +14,9 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::Error;
-use super::channel::{Announcement, Channel, Layout, List, Path, Paths, Table, Tombstone};
+use super::channel::{
+    Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone,
+};
 use super::context::Stamp;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
@@ -127,7 +129,7 @@ async fn announce(
     let Some(Path::Notice(Announcement { address, value: codec })) = path else { return Ok(()) };
     let mut draft = batch.draft(&address.topic);
     draft.partition(partition);
-    address.write(&mut draft, key)?;
+    address.write(&mut draft, key, None)?;
     draft.value(|out| codec.encode(|form| Plain(value, form), out))?;
     draft.finish();
     Ok(())
@@ -169,8 +171,11 @@ impl Engine {
         let demands = Demands::new(properties);
         let layout = Layout::new(properties, context, demands).await?;
         Ok(Self {
-            sink: Box::pin(Sink::connect(properties, body(&layout.key), body(&layout.value)))
-                .await?,
+            sink: Box::pin(Sink::connect(
+                properties,
+                [&layout.key, &layout.value, &layout.header].map(body),
+            ))
+            .await?,
             store: OffsetStore::open(properties).await?,
             batch: Batch::new(demands.raw_headers),
             limit: settings.batch.get(),
@@ -319,8 +324,23 @@ impl Engine {
         let Self { layout, slots, batch, arena, lookup, tracer, .. } = self;
         let paths = Slot::paths(slots, channel);
         let ask = |question| layout.answer(question, event, stamp);
-        let (outbox, routes, row) = match layout.path::<S>(paths, channel, input, ask).await? {
-            Some(Path::Table(table)) => return write(layout, batch, table, channel, event, stamp),
+        let path = match layout.path::<S>(paths, channel, input, ask).await? {
+            Some(Path::Routed(routed)) => {
+                let ask = |question| layout.answer(question, event, stamp);
+                layout.reroute::<R, S>(routed, channel, input, event, ask).await?
+            }
+            path => path,
+        };
+        let (outbox, routes, row) = match path {
+            Some(Path::Table(table)) => {
+                if let Some(dropping) = table.dropping.as_deref_mut()
+                    && dropping.mark(event)
+                    && !dropping.known()
+                {
+                    layout.variant::<S>(table, channel).await?;
+                }
+                return write(layout, batch, table, channel, event, stamp);
+            }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
@@ -372,10 +392,15 @@ impl Engine {
         let ask = |question| layout.answer(question, event, stamp);
         let paths = Slot::paths(slots, channel);
         let path = layout.path::<S>(paths, channel, Input::Tombstone, ask).await?;
-        let Some(Path::Tombstone(Tombstone { address, headers })) = path else { return Ok(()) };
+        let Some(Path::Tombstone(Tombstone { address, headers, partition })) = path else {
+            return Ok(());
+        };
         let mut draft = batch.draft(&address.topic);
+        draft.partition(
+            partition.iter().rev().find_map(|router| router.partition(event, stamp, true)),
+        );
         if let Some(key) = event.key {
-            address.write(&mut draft, key)?;
+            address.write(&mut draft, key, None)?;
         }
         write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
         write_constants(&layout.context, &mut draft)?;
@@ -427,17 +452,29 @@ fn write<R: Row, S: Source>(
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(());
     }
+    let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
+    draft.partition(
+        table.partition.iter().rev().find_map(|router| router.partition(event, stamp, false)),
+    );
     if let Some(key) = event.key {
-        table.address.write(&mut draft, key)?;
+        let key_codec = dropped.as_ref().and_then(|dropped| {
+            let codec = dropped.variant.and_then(|variant| variant.key.as_ref());
+            let codec = codec.or_else(|| table.address.key());
+            codec.map(|codec| (codec, dropped.key_mask))
+        });
+        table.address.write(&mut draft, key, key_codec)?;
     }
     write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
     write_constants(&layout.context, &mut draft)?;
     write_additions(layout, &mut draft, table, usize::MAX, event, stamp)?;
     write_constants(&table.echoes, &mut draft)?;
-    let view = |form| View::new(event, unwrap, stamp, form);
+    let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
+    let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
+    let codec = variant.map_or(&table.value, |variant| &variant.value);
+    let view = |form| View::new(event, unwrap, stamp, form, skip);
     if view(Form::Java).is_some() {
-        draft.value(|out| table.value.encode(view, out))?;
+        draft.value(|out| codec.encode(view, out))?;
     } else if let Some(codec) = &table.null {
         draft.value(|out| codec.encode(|_| None::<()>, out))?;
     }
@@ -530,6 +567,34 @@ mod tests {
         engine.batch.seal();
         engine.batch.clear();
         let heap = emit(&mut engine, &channel, Change::Update(Some(new), new));
+        assert_eq!((engine.batch.len(), heap), (1, 0));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routed_and_trimmed_events_use_no_heap_once_known() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=c,p,u\n\
+            debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+            debezium.transforms.c.header.unchanged.name=Same\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.route.by.field=text\n\
+            debezium.transforms.u.drop.fields.header.name=Same\n\
+            debezium.transforms.u.drop.fields.keep.schema.compatible=false\n\
+            debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+            debezium.transforms.p.partition.payload.fields=key.text\n\
+            debezium.transforms.p.partition.topic.num=3\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let description = Description { topic: "t.a", key: Some(schema()), row: schema() };
+        let channel = engine.define(description).await?;
+        let row = Line("route");
+        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        assert_eq!((message.topic, message.partition), ("route", Some(108_704_329 % 3)));
+        engine.batch.clear();
+        let heap = emit(&mut engine, &channel, Change::Update(Some(row), row));
         assert_eq!((engine.batch.len(), heap), (1, 0));
         Ok(())
     }

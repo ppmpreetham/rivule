@@ -1,15 +1,15 @@
 use std::io::Write;
 
 use rivule_core::{
-    Blob, Circle, Form, Geometry, HexText, Iso, Line, Point, Shape, Span, bits, parse_date,
-    parse_time, parse_timestamp, serialize_text, unscaled,
+    Blob, Circle, Form, Geometry, HexText, Iso, JavaDecimal, Line, Point, Shape, Span, bits,
+    parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
 };
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
 use super::kind::Kind;
-use super::literal::{Hstore, HstoreText, Money, Unescaped, elements};
+use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped, elements};
 
 const DAY_MICROS: i64 = 86_400_000_000;
 const END_OF_DAY: &str = "24:00:00";
@@ -44,6 +44,8 @@ pub enum Value<'a> {
     Hstore(Hstore<'a>),
     HstoreText(HstoreText<'a>),
     Money(Money<'a>),
+    JavaDecimal(JavaDecimal<'a>),
+    JavaMap(JavaMap<'a>),
     Marker([Marker<'a>; 1]),
     Single(Marker<'a>),
     Codes(&'a [u8]),
@@ -73,7 +75,7 @@ pub enum Marker<'a> {
     Text(&'a str),
     Bytes(&'a str, Form),
     Json(&'a str),
-    Map(&'a str),
+    Map(&'a str, Form),
 }
 
 impl Serialize for Marker<'_> {
@@ -86,7 +88,10 @@ impl Serialize for Marker<'_> {
             Self::Json(text) => {
                 serialize_text(&format_args!(r#"{{"{text}":"{text}"}}"#), serializer)
             }
-            Self::Map(text) => serializer.collect_map([(text, text)]),
+            Self::Map(text, Form::String) => {
+                serializer.collect_str(&format_args!("{{{text}={text}}}"))
+            }
+            Self::Map(text, _) => serializer.collect_map([(text, text)]),
         }
     }
 }
@@ -149,6 +154,9 @@ impl<'a> Value<'a> {
             }
             Kind::Hstore => match setup.config.hstore {
                 HstoreMode::Json => Self::HstoreText(HstoreText(Hstore(text))),
+                HstoreMode::Map if setup.form == Form::String => {
+                    Self::JavaMap(JavaMap(Hstore(text)))
+                }
                 HstoreMode::Map if setup.form == Form::Java => Self::Codes(&[]),
                 HstoreMode::Map => Self::Hstore(Hstore(text)),
             },
@@ -168,7 +176,7 @@ impl<'a> Value<'a> {
             (Kind::Int(_) | Kind::Date, true) => Self::Codes(text.as_bytes()),
             (Kind::Hstore, false) => match setup.config.hstore {
                 HstoreMode::Json => Self::Single(Marker::Json(text)),
-                HstoreMode::Map => Self::Single(Marker::Map(text)),
+                HstoreMode::Map => Self::Single(Marker::Map(text, setup.form)),
             },
             _ => Self::Null,
         }
@@ -190,7 +198,9 @@ impl<'a> Value<'a> {
                 "-Infinity" => "NEGATIVE_INFINITY",
                 _ => text,
             })),
-            (DecimalMode::Precise, Some(_)) if form == Form::Java => Some(Self::Text(text)),
+            (DecimalMode::Precise, Some(_)) if form.is_java() => {
+                Some(Self::JavaDecimal(JavaDecimal(text)))
+            }
             (DecimalMode::Precise, Some(scale)) => {
                 Some(Self::Blob(Blob { bytes: unscaled(text, scale)?, form }))
             }
@@ -213,7 +223,7 @@ impl<'a> Value<'a> {
         let unused = rest.len();
         let amount = str::from_utf8(&buffer[..buffer.len() - unused]).ok()?;
         match setup.config.decimal {
-            DecimalMode::Precise if setup.form != Form::Java => {
+            DecimalMode::Precise if !setup.form.is_java() => {
                 let bytes = unscaled(amount, setup.config.money_fraction_digits)?;
                 Some(Self::Blob(Blob { bytes, form: setup.form }))
             }

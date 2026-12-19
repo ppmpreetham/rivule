@@ -23,8 +23,6 @@ pub enum Error {
     Protobuf(#[from] protobuf::Error),
     #[error("Protobuf has no type for {0}")]
     ProtobufSchema(&'static str),
-    #[error("simplestring cannot hold bytes, decimals or maps, use other handling modes")]
-    TextType,
     #[error("the delegate converter {0} is not supported")]
     Delegate(Box<str>),
     #[error("the binary format needs a delegate.converter.type for values that are not bytes")]

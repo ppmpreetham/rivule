@@ -1,6 +1,5 @@
 use std::io::{Result, Write};
 
-use rivule_core::{Schema, Type};
 use serde::Serialize;
 use serde_json::Serializer;
 use serde_json::ser::{CharEscape, Formatter};
@@ -15,14 +14,6 @@ struct JavaText {
     name: SmallVec<[u8; 64]>,
     naming: bool,
     begun: u128,
-}
-
-pub fn check(schema: &Schema<'_>) -> std::result::Result<(), Error> {
-    if matches!(schema.r#type, Type::Bytes | Type::Map) {
-        return Err(Error::TextType);
-    }
-    let fields = schema.fields.iter().flatten().map(|field| field.schema.as_ref());
-    schema.items.as_deref().into_iter().chain(fields).try_for_each(check)
 }
 
 pub fn encode(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {

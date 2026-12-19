@@ -7,6 +7,8 @@ use num_bigint::BigInt;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
+use super::{JavaBuffer, JavaBytes};
+
 const I128_DIGITS: usize = 38;
 const CHUNK: usize = 48;
 
@@ -17,6 +19,14 @@ pub enum Form {
     Text,
     Binary,
     Java,
+    String,
+}
+
+impl Form {
+    #[must_use]
+    pub const fn is_java(self) -> bool {
+        matches!(self, Self::Java | Self::String)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +43,7 @@ impl Serialize for RawBytes<'_> {
         match self.1 {
             Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
             Form::Binary | Form::Java => serializer.serialize_bytes(self.0),
+            Form::String => serializer.collect_str(&JavaBytes(self.0)),
         }
     }
 }
@@ -62,12 +73,14 @@ impl Display for HexText<'_> {
 
 impl Serialize for HexText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        if self.form == Form::Text {
-            return serializer.collect_str(self);
-        }
         let digit = |byte: u8| char::from(byte).to_digit(16).unwrap_or(0).to_le_bytes()[0];
         let pairs = self.text.as_bytes().as_chunks().0;
-        serializer.collect_seq(pairs.iter().map(|&[high, low]| digit(high) << 4 | digit(low)))
+        let bytes = pairs.iter().map(|&[high, low]| digit(high) << 4 | digit(low));
+        match self.form {
+            Form::Text => serializer.collect_str(self),
+            Form::String => serializer.collect_str(&JavaBuffer(pairs.len())),
+            Form::Binary | Form::Java => serializer.collect_seq(bytes),
+        }
     }
 }
 

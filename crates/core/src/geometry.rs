@@ -1,4 +1,5 @@
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 
 use super::{Blob, Form, Schema, Type};
 
@@ -97,11 +98,31 @@ pub struct Geometry {
     extensions: Extensions,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct Extensions {
-    r#type: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: &'static str,
     closed: Option<&'static str>,
+    form: Form,
+}
+
+impl Serialize for Extensions {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { kind, closed, form } = *self;
+        if form == Form::String {
+            return match closed {
+                Some(closed) => {
+                    serializer.collect_str(&format_args!("{{type={kind}, closed={closed}}}"))
+                }
+                None => serializer.collect_str(&format_args!("{{type={kind}}}")),
+            };
+        }
+        let mut map = serializer.serialize_map(Some(1 + usize::from(closed.is_some())))?;
+        map.serialize_entry("type", kind)?;
+        if let Some(closed) = closed {
+            map.serialize_entry("closed", closed)?;
+        }
+        map.end()
+    }
 }
 
 impl Geometry {
@@ -128,8 +149,9 @@ impl Geometry {
             wkb: shape.wkb(points, form),
             srid: None,
             extensions: Extensions {
-                r#type: kind,
+                kind,
                 closed: closed.map(|closed| if closed { "true" } else { "false" }),
+                form,
             },
         }
     }

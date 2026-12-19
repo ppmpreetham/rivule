@@ -65,6 +65,19 @@ const fn enabled() -> bool {
 }
 
 impl Destination {
+    pub fn retopic(&self, topic: &str) -> Self {
+        Self {
+            topic: topic.into(),
+            key_name: self.key_name.as_deref().map(Into::into),
+            value_name: self.value_name.as_str().into(),
+            envelope_name: self.envelope_name.as_str().into(),
+            identity: self
+                .identity
+                .as_ref()
+                .map(|(name, value)| (name.as_ref().into(), value.as_ref().into())),
+        }
+    }
+
     pub fn new(topic: &str) -> Self {
         Self {
             key_name: None,

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::slice::Iter;
 
-use rivule_config::{Properties, any_case};
+use rivule_config::{Properties, any_case, flag};
 use rivule_core::{Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use super::Error;
 use super::context::reference_schema;
 use super::header::{NEW_KEY, OLD_KEY};
 use super::outbox::Settings as OutboxSettings;
+use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
 use super::tree::{Question, Walk};
@@ -34,6 +35,7 @@ enum Action {
     Unwrap(Unwrap),
     Changed(Changed),
     Outbox(Box<OutboxSettings>, Pattern),
+    Partition(Partitioning),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,6 +47,41 @@ pub struct Plan {
     pub changed: Vec<usize>,
     pub outbox: Option<usize>,
     pub echoes: Vec<usize>,
+    pub reroute: Option<usize>,
+    pub nulled: bool,
+    pub partitions: Vec<(usize, bool)>,
+}
+
+impl Plan {
+    fn start(topic: &str, dead: bool, steps: usize) -> Self {
+        Self {
+            place: Destination::new(topic),
+            dead,
+            shared: steps,
+            unwrap: None,
+            changed: Vec::new(),
+            outbox: None,
+            echoes: Vec::new(),
+            reroute: None,
+            nulled: false,
+            partitions: Vec::new(),
+        }
+    }
+
+    pub fn retopic(&self, topic: &str) -> Self {
+        Self {
+            place: self.place.retopic(topic),
+            dead: self.dead,
+            shared: self.shared,
+            unwrap: self.unwrap,
+            changed: self.changed[..].into(),
+            outbox: self.outbox,
+            echoes: self.echoes[..].into(),
+            reroute: self.reroute,
+            nulled: self.nulled,
+            partitions: self.partitions[..].into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +102,8 @@ pub struct Start<'a, 's> {
     known: fn(&Reference) -> bool,
     follows_delete: bool,
     lends: bool,
+    dead: bool,
+    base: Option<&'s Plan>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +139,24 @@ struct UnwrapSettings {
     header_prefix: String,
     #[serde(rename = "add.headers", default)]
     headers: String,
+    #[serde(rename = "route.by.field", default)]
+    route: String,
+    #[serde(rename = "drop.fields.header.name", default)]
+    drop: String,
+    #[serde(rename = "drop.fields.from.key", default, deserialize_with = "flag")]
+    drop_key: bool,
+    #[serde(
+        rename = "drop.fields.keep.schema.compatible",
+        default = "yes",
+        deserialize_with = "flag"
+    )]
+    compatible: bool,
+    #[serde(rename = "replace.null.with.default", default = "yes", deserialize_with = "flag")]
+    _replace_null: bool,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +175,15 @@ pub struct Unwrap {
     pub deletes: Deletes,
     pub fields: Box<[Reference]>,
     pub headers: Box<[Reference]>,
+    pub route: Option<Box<str>>,
+    pub drop: Option<Drop>,
+}
+
+#[derive(Debug)]
+pub struct Drop {
+    pub header: Box<str>,
+    pub key: bool,
+    pub compatible: bool,
 }
 
 #[derive(Debug)]
@@ -147,7 +213,7 @@ impl Reference {
             .collect()
     }
 
-    fn new(prefix: &str, text: &str) -> Self {
+    pub fn new(prefix: &str, text: &str) -> Self {
         let (path, alias) =
             text.split_once(':').map_or((text, None), |(path, name)| (path, Some(name)));
         let (parent, field) =
@@ -183,6 +249,8 @@ impl<'a, 's> Start<'a, 's> {
             known: |_| false,
             follows_delete: false,
             lends: false,
+            dead: false,
+            base: None,
         }
     }
 
@@ -197,13 +265,29 @@ impl<'a, 's> Start<'a, 's> {
         match input {
             Input::Change => Self { moved: Some(OLD_KEY), ..change },
             Input::Delete => Self { delete: true, ..change },
-            Input::Tombstone => Self { value: Value::Null, follows_delete: true, ..change },
+            Input::Tombstone => {
+                Self { value: Value::Null, follows_delete: true, dead: true, ..change }
+            }
+        }
+    }
+
+    pub fn reroute<S: Source>(
+        topic: &'a str,
+        input: Input,
+        base: &'s Plan,
+        headers: &'s [&'s str],
+    ) -> Self {
+        Self {
+            from: base.reroute.map_or(0, |at| at + 1),
+            value: if base.nulled { Value::Null } else { Value::Flat },
+            base: Some(base),
+            ..Self::new::<S>(topic, input, headers)
         }
     }
 
     pub const fn outbox(topic: &'a str, step: usize, dead: bool, headers: &'s [&'s str]) -> Self {
         let value = if dead { Value::Null } else { Value::Flat };
-        Self { headers, from: step + 1, value, moved: Some(OLD_KEY), ..Self::notice(topic) }
+        Self { headers, from: step + 1, value, moved: Some(OLD_KEY), dead, ..Self::notice(topic) }
     }
 }
 
@@ -264,11 +348,24 @@ impl Action {
             }
             "io.debezium.transforms.ExtractNewRecordState" => {
                 let settings = read::<UnwrapSettings>(properties, section)?;
+                let filled = |text: String| {
+                    let text = text.trim();
+                    (!text.is_empty()).then(|| Box::<str>::from(text))
+                };
                 Self::Unwrap(Unwrap {
                     deletes: settings.deletes,
                     fields: Reference::list(&settings.field_prefix, &settings.fields),
                     headers: Reference::list(&settings.header_prefix, &settings.headers),
+                    route: filled(settings.route),
+                    drop: filled(settings.drop).map(|header| Drop {
+                        header,
+                        key: settings.drop_key,
+                        compatible: settings.compatible,
+                    }),
                 })
+            }
+            "io.debezium.transforms.partitions.PartitionRouting" => {
+                Self::Partition(Partitioning::new(&read(properties, section)?)?)
             }
             "io.debezium.transforms.ExtractChangedRecordState" => {
                 Self::Changed(read(properties, section)?)
@@ -322,14 +419,9 @@ impl Transforms {
         headers: &mut Vec<&'h str>,
     ) -> Result<Walk<Option<Plan>>, Error> {
         let Start { from, mut value, delete, .. } = start;
-        let mut plan = Plan {
-            place: Destination::new(start.topic),
-            dead: value == Value::Null,
-            shared: self.0.len(),
-            unwrap: None,
-            changed: Vec::new(),
-            outbox: None,
-            echoes: Vec::new(),
+        let mut plan = match start.base {
+            Some(base) => Plan { dead: false, reroute: None, ..base.retopic(start.topic) },
+            None => Plan::start(start.topic, start.dead, self.0.len()),
         };
         for (at, step) in self.0.iter().enumerate().skip(from) {
             if let Some(Condition { predicate, negate }) = &step.when {
@@ -349,7 +441,7 @@ impl Transforms {
                 }
             }
             match (&step.action, value) {
-                (Action::Route(route), _) if from > 0 && route.logical => {
+                (Action::Route(route), _) if from > 0 && start.base.is_none() && route.logical => {
                     return Err(Error::OutboxCombined);
                 }
                 (Action::Route(route), _) => {
@@ -365,6 +457,11 @@ impl Transforms {
                     value = if delete && unwrap.nulls() { Value::Null } else { Value::Flat };
                     let known = |of: &&Reference| (start.known)(of);
                     headers.extend(unwrap.headers.iter().filter(known).map(|of| &*of.name));
+                    if unwrap.route.is_some() {
+                        plan.reroute = Some(at);
+                        plan.nulled = value == Value::Null;
+                        return Ok(Walk::Done(Some(plan)));
+                    }
                 }
                 (Action::Unwrap(unwrap), Value::Null) if unwrap.keeps_tombstones() => {
                     plan.echoes.push(at);
@@ -388,6 +485,9 @@ impl Transforms {
                             .map(|name| &**name),
                     );
                 }
+                (Action::Partition(_), Value::Envelope | Value::Null) => {
+                    plan.partitions.push((at, value == Value::Null));
+                }
                 (Action::Changed(_), _) | (_, Value::Flat) => {}
             }
         }
@@ -404,6 +504,13 @@ impl Transforms {
     pub fn changed(&self, at: usize) -> Option<&Changed> {
         match &self.0.get(at)?.action {
             Action::Changed(changed) => Some(changed),
+            _ => None,
+        }
+    }
+
+    pub fn partitioning(&self, at: usize) -> Option<&Partitioning> {
+        match &self.0.get(at)?.action {
+            Action::Partition(partitioning) => Some(partitioning),
             _ => None,
         }
     }

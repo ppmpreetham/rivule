@@ -7,6 +7,7 @@ use regex::Regex;
 use rivule_core::serialize_text;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use smallvec::SmallVec;
 
 use super::kind::Kind;
 
@@ -117,6 +118,53 @@ impl Serialize for Hstore<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct HstoreText<'a>(pub Hstore<'a>);
 
+#[derive(Debug, Clone, Copy)]
+pub struct JavaMap<'a>(pub Hstore<'a>);
+
+impl Display for JavaMap<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let hash = |key: &str| {
+            let (mut chars, mut hash, mut units) = (key.chars(), 0_i32, [0; 2]);
+            while let Some(char) = chars.next() {
+                let char = if char == '\\' { chars.next().unwrap_or(char) } else { char };
+                for &unit in char.encode_utf16(&mut units).iter() {
+                    hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
+                }
+            }
+            let hash = hash.cast_unsigned();
+            hash ^ hash >> 16
+        };
+        let mut entries = SmallVec::<[(u32, &str, Option<&str>); 16]>::new();
+        let mut buckets = 16_u32;
+        for (key, value) in self.0.pairs() {
+            let spread = hash(key);
+            let mask = buckets - 1;
+            let bin = entries.iter().filter(|(other, ..)| other & mask == spread & mask).count();
+            entries.push((spread, key, value));
+            if bin >= 8 && buckets < 64 {
+                buckets *= 2;
+            }
+            if entries.len() * 4 > buckets as usize * 3 {
+                buckets *= 2;
+            }
+        }
+        let mask = buckets - 1;
+        entries.sort_by_key(|(spread, ..)| spread & mask);
+        f.write_char('{')?;
+        for (at, (_, key, value)) in entries.iter().enumerate() {
+            let value = value.map_or(Unescaped("null"), Unescaped);
+            write!(f, "{}{}={value}", if at == 0 { "" } else { ", " }, Unescaped(key))?;
+        }
+        f.write_char('}')
+    }
+}
+
+impl Serialize for JavaMap<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
+        serializer.collect_str(self)
+    }
+}
+
 struct Quoted<'a>(&'a str);
 
 impl Display for Quoted<'_> {
@@ -190,6 +238,15 @@ const fn supports_default(kind: Kind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{Hstore, HstoreText, Kind, default_text};
+
+    #[test]
+    fn maps_print_in_java_hash_map_order() {
+        let crowded = r#""a0"=>"1", "a@"=>"1", "aP"=>"1", "a`"=>"1", "ap"=>"1", "b!"=>"1", "b1"=>"1", "bA"=>"1", "bQ"=>"1""#;
+        let java = "{a0=1, aP=1, ap=1, b1=1, bQ=1, a@=1, a`=1, b!=1, bA=1}";
+        assert_eq!(super::JavaMap(super::Hstore(crowded)).to_string(), java);
+        let small = r#""b"=>"2", "a"=>NULL"#;
+        assert_eq!(super::JavaMap(super::Hstore(small)).to_string(), "{a=null, b=2}");
+    }
     use crate::kind::{Text, Width};
 
     const INT: Kind = Kind::Int(Width::Int);

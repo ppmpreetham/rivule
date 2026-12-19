@@ -1,8 +1,9 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+use arrayvec::ArrayVec;
 use rivule_config::Properties;
 use rivule_core::{Description, Fields, Form, Operation, Row, Schema, Source, Type};
-use rivule_format::{Codec, Format, Plain, Role, Settings};
+use rivule_format::{Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
 
@@ -10,17 +11,21 @@ use super::Error;
 use super::context::{Stamp, envelope_schema, reference_schema};
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
+use super::partition::Router;
 use super::route::Destination;
 use super::transform::{Deletes, Input, Plan, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
-use super::view::{Event, Keyed, View};
+use super::view::{Event, Keyed, View, bit};
 
 const TEXT: Format = Format::Plain(Plain::Text);
+const LEGS: usize = 10_000;
+const ROUTE: usize = 1024;
+const VARIANTS: usize = 1024;
 
 pub struct Layout {
     pub key: Format,
     pub value: Format,
-    header: Format,
+    pub header: Format,
     pub transforms: Transforms,
     demands: Demands,
     pub context: Box<[Constant]>,
@@ -38,7 +43,17 @@ pub struct Channel {
 
 pub type Paths = Tree<Option<Plan>, Option<Path>, 3>;
 
+pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1>>;
+
+pub struct Rerouted {
+    base: Plan,
+    column: Option<usize>,
+    name: Box<str>,
+    legs: Legs,
+}
+
 pub enum Path {
+    Routed(Box<Rerouted>),
     Table(Box<Table>),
     Outbox(Box<Outbox>, Routes),
     Tombstone(Tombstone),
@@ -54,6 +69,74 @@ pub struct Table {
     pub lists: Box<[List]>,
     pub reference_headers: Box<[Option<Codec>]>,
     pub echoes: Box<[Constant]>,
+    pub dropping: Option<Box<Dropping>>,
+    pub partition: Box<[Router]>,
+}
+
+pub struct Dropping {
+    changed: bool,
+    droppable: Box<[u64]>,
+    keys: Box<[Option<usize>]>,
+    value_name: Box<str>,
+    key_name: Option<Box<str>>,
+    mask: Vec<u64>,
+    key_mask: Vec<u64>,
+    variants: hashbrown::HashMap<Box<[u64]>, Variant>,
+    schemaless: bool,
+}
+
+pub struct Variant {
+    pub value: Codec,
+    pub key: Option<Codec>,
+}
+
+pub struct Dropped<'a> {
+    pub variant: Option<&'a Variant>,
+    pub mask: &'a [u64],
+    pub key_mask: &'a [u64],
+}
+
+fn set(mask: &mut [u64], at: usize) {
+    if let Some(word) = mask.get_mut(at / 64) {
+        *word |= 1 << (at % 64);
+    }
+}
+
+impl Dropping {
+    pub fn mark<R: Row>(&mut self, event: &Event<R>) -> bool {
+        self.mask.iter_mut().for_each(|word| *word = 0);
+        self.key_mask.iter_mut().for_each(|word| *word = 0);
+        let (Operation::Update, Some(before), Some(after)) = (event.op, event.before, event.after)
+        else {
+            return false;
+        };
+        for (at, (_, changed)) in after.changes(before).enumerate() {
+            if changed == self.changed && bit(&self.droppable, at) {
+                set(&mut self.mask, at);
+            }
+        }
+        for (at, row) in self.keys.iter().enumerate() {
+            if row.is_some_and(|row| bit(&self.mask, row)) {
+                set(&mut self.key_mask, at);
+            }
+        }
+        self.mask.iter().any(|&word| word != 0)
+    }
+
+    pub fn known(&self) -> bool {
+        self.schemaless || self.variants.contains_key(self.mask.as_slice())
+    }
+
+    pub fn current(&self) -> Option<Dropped<'_>> {
+        if !self.mask.iter().any(|&word| word != 0) {
+            return None;
+        }
+        let variant = self.variants.get(self.mask.as_slice());
+        if variant.is_none() && !self.schemaless {
+            return None;
+        }
+        Some(Dropped { variant, mask: &self.mask, key_mask: &self.key_mask })
+    }
 }
 
 pub struct List {
@@ -77,6 +160,7 @@ pub struct Address {
 pub struct Tombstone {
     pub address: Address,
     pub headers: Box<[Constant]>,
+    pub partition: Box<[Router]>,
 }
 
 fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
@@ -90,7 +174,7 @@ impl Layout {
         demands: Demands,
     ) -> Result<Self, Error> {
         let header = format(properties, "debezium.format.header")?;
-        if !matches!(header, Format::Plain(Plain::Json { .. })) {
+        if !matches!(header, Format::Plain(_)) {
             return Err(Error::Header);
         }
         let text = if demands.raw_headers { &TEXT } else { &header };
@@ -125,7 +209,7 @@ impl Layout {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Field { step, unwrap } => {
-                let view = View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java);
+                let view = View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, &[]);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
         }
@@ -198,19 +282,77 @@ impl Layout {
     async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
         let Channel { key, row, .. } = channel;
         let key = key.as_ref();
+        let route = plan.reroute.and_then(|at| self.transforms.unwrap(Some(at)));
+        if let Some(name) = route.and_then(|unwrap| unwrap.route.as_deref()) {
+            let mut fields = row.fields.iter().flatten();
+            let text = |field: &rivule_core::Field<'_>| {
+                field.name == name && field.schema.as_ref().r#type == Type::String
+            };
+            let column = fields.position(text);
+            let base = plan.retopic(&plan.place.topic);
+            let name = name.into();
+            return Ok(Path::Routed(Box::new(Rerouted { base, column, name, legs: Legs::new() })));
+        }
         if plan.dead {
             let address = self.address(&plan.place, key).await?;
             let headers = self.echoes::<S>(&plan.echoes).await?;
-            return Ok(Path::Tombstone(Tombstone { address, headers }));
+            let partition = self.router::<S>(plan, channel);
+            return Ok(Path::Tombstone(Tombstone { address, headers, partition }));
         }
-        Ok(match plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
-            Some((step, settings)) => {
-                let name = &plan.place.value_name;
-                let outbox = Outbox::new(settings, step, name, row, self).await?;
-                Path::Outbox(outbox.into(), Routes::new())
-            }
-            None => Path::Table(self.table::<S>(plan, key, row).await?.into()),
-        })
+        if let Some((step, settings)) = plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
+            let name = &plan.place.value_name;
+            let outbox = Outbox::new(settings, step, name, row, self).await?;
+            return Ok(Path::Outbox(outbox.into(), Routes::new()));
+        }
+        let partition = self.router::<S>(plan, channel);
+        Ok(Path::Table(Box::new(Table { partition, ..self.table::<S>(plan, key, row).await? })))
+    }
+
+    pub async fn reroute<'t, R: Row, S: Source>(
+        &self,
+        routed: &'t mut Rerouted,
+        channel: &Channel,
+        input: Input,
+        event: &Event<R>,
+        ask: impl FnMut(Question) -> Result<bool, Error>,
+    ) -> Result<Option<&'t mut Path>, Error> {
+        let Rerouted { base, column, name, legs } = routed;
+        if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
+            return Ok(None);
+        }
+        let column = column.ok_or_else(|| Error::RouteField(name.as_ref().into()))?;
+        let row = if event.op == Operation::Delete { event.before } else { event.after };
+        let mut text = ArrayVec::<u8, ROUTE>::new();
+        if let Some(value) = row.as_ref().and_then(|row| row.value(column, Form::Java)) {
+            write_java(&value, &mut text).map_err(|_| Error::RouteField(name.as_ref().into()))?;
+        }
+        let text = str::from_utf8(&text).unwrap_or_default();
+        let topic = if text.trim_matches(|char| char <= ' ').is_empty() {
+            base.place.topic.as_str()
+        } else {
+            text
+        };
+        if legs.len() >= LEGS && !legs.contains_key(topic) {
+            legs.clear();
+        }
+        let leg = legs.entry_ref(topic).or_default();
+        let walk = |answers: &[bool]| {
+            let unwrap = self.transforms.unwrap(base.unwrap).into_iter();
+            let added = unwrap
+                .flat_map(|unwrap| &unwrap.headers)
+                .filter(|of| reference_schema::<S>(of).is_some());
+            let lists = base.changed.iter().filter_map(|&at| self.transforms.changed(at));
+            let lists =
+                lists.flat_map(|of| [&of.different, &of.same]).flatten().map(String::as_str);
+            let headers =
+                self.headers().chain(lists).chain(added.map(|of| &*of.name)).collect::<Vec<_>>();
+            self.transforms.follow(Start::reroute::<S>(topic, input, base, &headers), answers)
+        };
+        let build = async |plan: &Option<Plan>| match plan {
+            Some(plan) => self.build::<S>(plan, channel).await.map(Some),
+            None => Ok(None),
+        };
+        Ok(leg.find(0, ask, walk, build).await?.as_mut())
     }
 
     pub async fn announcement<'t>(
@@ -307,6 +449,7 @@ impl Layout {
     ) -> Result<Table, Error> {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
+        let dropping = self.dropping::<S>(plan, key, row)?;
         let row = renamed(row, &place.value_name);
         let (mut references, mut null) = (Vec::new(), None);
         let value = match self.transforms.unwrap(*unwrap_at) {
@@ -350,7 +493,109 @@ impl Layout {
             lists: lists.into(),
             reference_headers: references.into(),
             echoes: self.echoes::<S>(echoes).await?,
+            dropping,
+            partition: Box::default(),
         })
+    }
+
+    fn router<S: Source>(&self, plan: &Plan, channel: &Channel) -> Box<[Router]> {
+        let steps = plan.partitions.iter().filter_map(|&(at, keys)| {
+            let partitioning = self.transforms.partitioning(at)?;
+            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, keys))
+        });
+        steps.collect()
+    }
+
+    fn dropping<S: Source>(
+        &self,
+        plan: &Plan,
+        key: Option<&Schema<'_>>,
+        row: &Schema<'_>,
+    ) -> Result<Option<Box<Dropping>>, Error> {
+        let Some(at) = plan.unwrap else { return Ok(None) };
+        let Some(unwrap) = self.transforms.unwrap(Some(at)) else { return Ok(None) };
+        let Some(drop) = &unwrap.drop else { return Ok(None) };
+        let lists = plan.changed.iter().filter(|&&step| step < at);
+        let lists = lists.filter_map(|&step| self.transforms.changed(step));
+        let mut lists = lists.flat_map(|of| [(&of.different, true), (&of.same, false)]);
+        let Some((_, changed)) = lists.find(|(name, _)| name.as_deref() == Some(&*drop.header))
+        else {
+            let added = unwrap.headers.iter().filter(|of| reference_schema::<S>(of).is_some());
+            let mut names = self.headers().chain(added.map(|of| &*of.name));
+            let other = names.any(|name| name == &*drop.header);
+            return if other {
+                Err(Error::DropHeader(drop.header.as_ref().into()))
+            } else {
+                Ok(None)
+            };
+        };
+        let fields = row.fields.as_deref().unwrap_or_default();
+        let words = fields.len().div_ceil(64);
+        let mut droppable = vec![0; words];
+        for (at, field) in fields.iter().enumerate() {
+            if !drop.compatible || field.schema.as_ref().optional {
+                set(&mut droppable, at);
+            }
+        }
+        let keys =
+            key.filter(|_| drop.key).and_then(|key| key.fields.as_deref()).unwrap_or_default();
+        let keys = keys.iter().map(|key| {
+            let optional = !drop.compatible || key.schema.as_ref().optional;
+            fields.iter().position(|field| field.name == key.name).filter(|_| optional)
+        });
+        let keys = keys.collect::<Box<[_]>>();
+        let place = &plan.place;
+        Ok(Some(Box::new(Dropping {
+            changed,
+            droppable: droppable.into(),
+            key_mask: vec![0; keys.len().div_ceil(64)],
+            keys,
+            value_name: place.value_name.as_str().into(),
+            key_name: key.map(|key| {
+                place.key_name.as_deref().or(key.name.as_deref()).unwrap_or_default().into()
+            }),
+            mask: vec![0; words],
+            variants: hashbrown::HashMap::new(),
+            schemaless: !self.value.depends_on_schema() && !self.key.depends_on_schema(),
+        })))
+    }
+
+    pub async fn variant<S: Source>(
+        &self,
+        table: &mut Table,
+        channel: &Channel,
+    ) -> Result<(), Error> {
+        let Some(dropping) = table.dropping.as_deref_mut() else { return Ok(()) };
+        let Some(unwrap) = self.transforms.unwrap(table.unwrap) else { return Ok(()) };
+        let topic = &table.address.topic;
+        let row = renamed(&channel.row, &dropping.value_name);
+        let mut value = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
+        let mut at = 0;
+        value.fields.get_or_insert_default().retain(|_| {
+            at += 1;
+            !bit(&dropping.mask, at - 1)
+        });
+        let value = self.payload_codec(topic, &value).await?;
+        let key = match (&channel.key, &dropping.key_name) {
+            (Some(key), Some(name)) if dropping.key_mask.iter().any(|&word| word != 0) => {
+                let mut key = renamed(key, name);
+                let identity = table.address.identity.iter();
+                key = identity
+                    .fold(key, |key, (name, _)| key.field(&**name, Schema::from(Type::String)));
+                let mut at = 0;
+                key.fields.get_or_insert_default().retain(|_| {
+                    at += 1;
+                    !bit(&dropping.key_mask, at - 1)
+                });
+                Some(self.key_codec(topic, &key).await?)
+            }
+            _ => None,
+        };
+        if dropping.variants.len() >= VARIANTS {
+            dropping.variants.clear();
+        }
+        dropping.variants.insert(dropping.mask.as_slice().into(), Variant { value, key });
+        Ok(())
     }
 }
 
@@ -376,9 +621,22 @@ fn flat_schema<'a, S: Source>(unwrap: &'a Unwrap, row: Schema<'a>) -> Schema<'a>
 }
 
 impl Address {
-    pub fn write(&self, draft: &mut Draft<'_>, key: impl Fields) -> Result<(), Error> {
-        let Some(codec) = &self.key else { return Ok(()) };
+    pub const fn key(&self) -> Option<&Codec> {
+        self.key.as_ref()
+    }
+
+    pub fn write(
+        &self,
+        draft: &mut Draft<'_>,
+        key: impl Fields,
+        dropped: Option<(&Codec, &[u64])>,
+    ) -> Result<(), Error> {
+        let (codec, skip) = match (dropped, &self.key) {
+            (Some((codec, skip)), _) => (codec, skip),
+            (None, Some(codec)) => (codec, &[][..]),
+            (None, None) => return Ok(()),
+        };
         let identity = self.identity.as_ref();
-        Ok(draft.key(|out| codec.encode(|form| Keyed { key, identity, form }, out))?)
+        Ok(draft.key(|out| codec.encode(|form| Keyed { key, identity, form, skip }, out))?)
     }
 }

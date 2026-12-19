@@ -2,7 +2,9 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
-use rivule_core::{Description, Fields, Form, Operation, RawBytes, Schema, Source as _, Type};
+use rivule_core::{
+    Description, Fields, Form, JavaBuffer, Operation, RawBytes, Schema, Source as _, Type,
+};
 use rivule_engine::{Channel, Engine, Error};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -49,6 +51,9 @@ impl Display for Hex<'_> {
 impl Serialize for Content<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.mode {
+            BinaryMode::Bytes if self.form == Form::String => {
+                serializer.collect_str(&JavaBuffer(self.bytes.len()))
+            }
             BinaryMode::Bytes => RawBytes(self.bytes, self.form).serialize(serializer),
             BinaryMode::Base64 => {
                 serializer.collect_str(&Base64Display::new(self.bytes, &STANDARD))

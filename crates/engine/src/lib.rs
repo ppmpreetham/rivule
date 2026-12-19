@@ -5,6 +5,7 @@ mod engine;
 mod header;
 mod heartbeat;
 mod outbox;
+mod partition;
 mod predicate;
 mod probe;
 mod route;
@@ -33,7 +34,7 @@ pub enum Error {
     Pattern(#[from] regex::Error),
     #[error("the option debezium.{0} is not supported")]
     UnknownOption(Box<str>),
-    #[error("debezium.format.header must be json")]
+    #[error("debezium.format.header must be json or simplestring")]
     Header,
     #[error("the transform {0} is not supported")]
     UnknownTransform(Box<str>),
@@ -61,6 +62,12 @@ pub enum Error {
     Placement(Box<str>),
     #[error("an outbox row has no value to route by")]
     OutboxRoute,
+    #[error("the header {0} of drop.fields.header.name holds no list of fields")]
+    DropHeader(Box<str>),
+    #[error("route.by.field names no text column {0}")]
+    RouteField(Box<str>),
+    #[error("PartitionRouting needs a valid {0}")]
+    Partition(&'static str),
     #[error("an outbox row was updated")]
     OutboxUpdate,
 }

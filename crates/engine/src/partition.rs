@@ -1,0 +1,655 @@
+use std::fmt::{Display, Formatter, Result as Formatted};
+use std::io::Write;
+
+use arrayvec::ArrayVec;
+use rivule_core::{Form, Operation, Row, Schema, Source, Type};
+use serde::ser::{Error as SerError, SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_serializer_quick_unsupported::serializer_unsupported;
+use smallvec::SmallVec;
+
+use super::Error;
+use super::context::{Stamp, reference_schema};
+use super::transform::Reference;
+use super::view::{Event, Single};
+
+const SEED: u64 = 9001;
+const TEXT: usize = 1100;
+const LIMBS: usize = 112;
+const DAY_MILLIS: i64 = 86_400_000;
+const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(rename = "partition.payload.fields")]
+    fields: String,
+    #[serde(rename = "partition.topic.num")]
+    count: String,
+    #[serde(rename = "partition.hash.function", default)]
+    hash: String,
+}
+
+#[derive(Debug)]
+pub struct Partitioning {
+    targets: Box<[Target]>,
+    count: i32,
+    murmur: bool,
+}
+
+#[derive(Debug)]
+enum Target {
+    Key(Box<str>),
+    Row(Side, Box<str>),
+    Stamp(Box<str>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Before,
+    After,
+    Change,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Int,
+    Long,
+    Float,
+    Double,
+    Bool,
+    Text,
+    Decimal,
+    Date,
+    Moment,
+    Bytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    One(Leaf),
+    List(Leaf),
+}
+
+#[derive(Debug)]
+pub struct Router {
+    fields: Box<[Resolved]>,
+    count: i32,
+    murmur: bool,
+    keys: bool,
+}
+
+#[derive(Debug)]
+enum Resolved {
+    Key(usize, Kind),
+    Row(Side, usize, Kind),
+    Stamp(Reference, Kind),
+}
+
+#[derive(Debug)]
+struct Failed;
+
+impl Display for Failed {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        f.write_str("not hashable")
+    }
+}
+
+impl std::error::Error for Failed {}
+
+impl SerError for Failed {
+    fn custom<T: Display>(_: T) -> Self {
+        Self
+    }
+}
+
+fn split(text: &str, by: char) -> SmallVec<[&str; 8]> {
+    let mut parts = text.split(by).collect::<SmallVec<[&str; 8]>>();
+    while parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    parts.iter_mut().for_each(|part| *part = part.trim());
+    parts
+}
+
+impl Partitioning {
+    pub fn new(settings: &Settings) -> Result<Self, Error> {
+        let fields = split(&settings.fields, ',');
+        if fields.is_empty() || fields.iter().any(|field| field.is_empty()) {
+            return Err(Error::Partition("partition.payload.fields"));
+        }
+        let count = settings.count.parse::<i32>().ok().filter(|&count| count > 0);
+        let count = count.ok_or(Error::Partition("partition.topic.num"))?;
+        let murmur = settings.hash.trim().eq_ignore_ascii_case("murmur");
+        let targets = fields.into_iter().filter_map(Target::new).collect();
+        Ok(Self { targets, count, murmur })
+    }
+
+    pub fn resolve<S: Source>(
+        &self,
+        key: Option<&Schema<'_>>,
+        row: &Schema<'_>,
+        keys: bool,
+    ) -> Router {
+        let columns = row.fields.as_deref().unwrap_or_default();
+        let column = |name: &str| columns.iter().position(|field| field.name == name);
+        let kind = |at: usize| Kind::of(columns[at].schema.as_ref());
+        let fields = self.targets.iter().filter_map(|target| match target {
+            Target::Key(name) => {
+                let fields = key.and_then(|key| key.fields.as_deref()).unwrap_or_default();
+                let field = fields.iter().find(|field| field.name == **name)?;
+                Some(Resolved::Key(column(name)?, Kind::of(field.schema.as_ref())?))
+            }
+            Target::Row(side, name) => {
+                column(name).and_then(|at| Some(Resolved::Row(*side, at, kind(at)?)))
+            }
+            Target::Stamp(text) => {
+                let of = Reference::new("", text);
+                let kind = Kind::of(&reference_schema::<S>(&of)?)?;
+                Some(Resolved::Stamp(of, kind))
+            }
+        });
+        Router { fields: fields.collect(), count: self.count, murmur: self.murmur, keys }
+    }
+}
+
+impl Target {
+    fn new(text: &str) -> Option<Self> {
+        Some(match split(text, '.').as_slice() {
+            ["key", field] => Self::Key((*field).into()),
+            [field @ ("op" | "ts_ms" | "ts_us" | "ts_ns")] => Self::Stamp((*field).into()),
+            [place @ ("source" | "transaction"), field] => {
+                Self::Stamp(format!("{place}.{field}").into())
+            }
+            [side @ ("before" | "after" | "change"), field] => {
+                let side = match *side {
+                    "before" => Side::Before,
+                    "after" => Side::After,
+                    _ => Side::Change,
+                };
+                Self::Row(side, (*field).into())
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Leaf {
+    fn of(schema: &Schema<'_>) -> Option<Self> {
+        Some(match (schema.name.as_deref(), schema.r#type) {
+            (Some(DECIMAL), _) => Self::Decimal,
+            (Some("org.apache.kafka.connect.data.Date"), _) => Self::Date,
+            (
+                Some(
+                    "org.apache.kafka.connect.data.Time"
+                    | "org.apache.kafka.connect.data.Timestamp",
+                ),
+                _,
+            ) => Self::Moment,
+            (_, Type::Int16 | Type::Int32) => Self::Int,
+            (_, Type::Int64) => Self::Long,
+            (_, Type::Float) => Self::Float,
+            (_, Type::Double) => Self::Double,
+            (_, Type::Boolean) => Self::Bool,
+            (_, Type::String) => Self::Text,
+            (_, Type::Bytes) => Self::Bytes,
+            _ => return None,
+        })
+    }
+}
+
+impl Kind {
+    fn of(schema: &Schema<'_>) -> Option<Self> {
+        match (schema.r#type, schema.items.as_deref()) {
+            (Type::Array, Some(items)) => Leaf::of(items).map(Self::List),
+            _ => Leaf::of(schema).map(Self::One),
+        }
+    }
+}
+
+impl Router {
+    pub fn partition<R: Row, S: Source>(
+        &self,
+        event: &Event<R>,
+        stamp: &Stamp<S>,
+        dead: bool,
+    ) -> Option<i32> {
+        if matches!(event.op, Operation::Truncate | Operation::Message) {
+            return None;
+        }
+        let keys = dead || self.keys;
+        let current = event.after.or(event.before);
+        let change = if event.op == Operation::Delete { event.before } else { event.after };
+        let mut found = false;
+        let mut total = 0_i32;
+        for field in &self.fields {
+            let hashed = match *field {
+                Resolved::Key(at, kind) => {
+                    current.as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
+                }
+                Resolved::Row(..) | Resolved::Stamp(..) if keys => None,
+                Resolved::Row(side, at, kind) => {
+                    let row = match side {
+                        Side::Before => event.before,
+                        Side::After => event.after,
+                        Side::Change => change,
+                    };
+                    row.as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
+                }
+                Resolved::Stamp(ref of, kind) => self.hash(kind, Single { of, stamp }),
+            };
+            if let Some(hashed) = hashed {
+                found = true;
+                total = total.wrapping_add(hashed);
+            }
+        }
+        let positive = total & i32::MAX;
+        found.then(|| if positive == i32::MAX { 0 } else { positive } % self.count)
+    }
+
+    fn hash(&self, kind: Kind, value: impl Serialize) -> Option<i32> {
+        value.serialize(Hasher { kind, murmur: self.murmur }).ok().flatten()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hasher {
+    kind: Kind,
+    murmur: bool,
+}
+
+type Found = Result<Option<i32>, Failed>;
+
+const fn long(value: i64) -> i32 {
+    (value ^ (value.cast_unsigned() >> 32).cast_signed()) as i32
+}
+
+const fn double(value: f64) -> i32 {
+    let bits = if value.is_nan() { 0x7ff8_0000_0000_0000 } else { value.to_bits() };
+    long(bits.cast_signed())
+}
+
+const fn float(value: f32) -> i32 {
+    (if value.is_nan() { 0x7fc0_0000 } else { value.to_bits() }).cast_signed()
+}
+
+#[cfg(test)]
+fn java_text(text: &str) -> i32 {
+    let mut hash = JavaText(0);
+    let _ = std::fmt::Write::write_str(&mut hash, text);
+    hash.0
+}
+
+struct JavaText(i32);
+
+impl std::fmt::Write for JavaText {
+    fn write_str(&mut self, text: &str) -> Formatted {
+        for unit in text.encode_utf16() {
+            self.0 = self.0.wrapping_mul(31).wrapping_add(i32::from(unit));
+        }
+        Ok(())
+    }
+}
+
+fn decimal(text: &str) -> Option<i32> {
+    let (mantissa, exponent) = text.split_once(['E', 'e']).unwrap_or((text, "0"));
+    let exponent = exponent.parse::<i64>().ok()?;
+    let (negative, digits) =
+        mantissa.strip_prefix('-').map_or((false, mantissa), |rest| (true, rest));
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let scale = i32::try_from((fraction.len() as i64).checked_sub(exponent)?).ok()?;
+    let mut limbs = [0_u32; LIMBS];
+    let mut used = 0;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        let mut carry = u64::from(char::from(digit).to_digit(10)?);
+        for limb in &mut limbs[..used] {
+            let value = u64::from(*limb) * 10 + carry;
+            *limb = value as u32;
+            carry = value >> 32;
+        }
+        if carry > 0 {
+            *limbs.get_mut(used)? = carry as u32;
+            used += 1;
+        }
+    }
+    let magnitude = limbs[..used]
+        .iter()
+        .rev()
+        .fold(0_i32, |hash, &limb| hash.wrapping_mul(31).wrapping_add(limb.cast_signed()));
+    let signed = if negative { magnitude.wrapping_neg() } else { magnitude };
+    Some(signed.wrapping_mul(31).wrapping_add(scale))
+}
+
+impl Hasher {
+    fn code(self, code: i32) -> i32 {
+        if self.murmur { Murmur::of(&code.to_le_bytes()) } else { code }
+    }
+
+    const fn leaf(self) -> Option<Leaf> {
+        match self.kind {
+            Kind::One(leaf) => Some(leaf),
+            Kind::List(_) => None,
+        }
+    }
+}
+
+macro_rules! integers {
+    ($($method:ident: $type:ty),+) => {
+        $(fn $method(self, value: $type) -> Found {
+            self.serialize_i64(i64::from(value))
+        })+
+    };
+}
+
+impl Serializer for Hasher {
+    type Ok = Option<i32>;
+    type Error = Failed;
+    type SerializeSeq = Sequence;
+
+    integers!(
+        serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_u8: u8,
+        serialize_u16: u16, serialize_u32: u32
+    );
+
+    serializer_unsupported! {
+        err = (Failed);
+        char unit_struct newtype_variant tuple tuple_struct tuple_variant map struct
+        struct_variant i128 u128
+    }
+
+    fn serialize_u64(self, value: u64) -> Found {
+        self.serialize_i64(value.cast_signed())
+    }
+
+    fn serialize_i64(self, value: i64) -> Found {
+        Ok(match self.leaf() {
+            Some(Leaf::Int) => Some(self.code(value as i32)),
+            Some(Leaf::Long | Leaf::Moment) => Some(self.code(long(value))),
+            Some(Leaf::Date) => Some(self.code(long(value.wrapping_mul(DAY_MILLIS)))),
+            Some(Leaf::Double) => Some(self.code(double(value as f64))),
+            Some(Leaf::Float) => Some(self.code(float(value as f32))),
+            _ => None,
+        })
+    }
+
+    fn serialize_f64(self, value: f64) -> Found {
+        Ok(match self.leaf() {
+            Some(Leaf::Double) => Some(self.code(double(value))),
+            Some(Leaf::Float) => Some(self.code(float(value as f32))),
+            _ => None,
+        })
+    }
+
+    fn serialize_f32(self, value: f32) -> Found {
+        self.serialize_f64(f64::from(value))
+    }
+
+    fn serialize_bool(self, value: bool) -> Found {
+        Ok(Some(self.code(if value { 1231 } else { 1237 })))
+    }
+
+    fn serialize_str(self, text: &str) -> Found {
+        self.collect_str(text)
+    }
+
+    fn collect_str<T: Display + ?Sized>(self, value: &T) -> Found {
+        if self.leaf() == Some(Leaf::Text) {
+            if self.murmur {
+                let mut stream = Murmur::new();
+                write!(stream, "{value}").map_err(|_| Failed)?;
+                return Ok(Some(stream.finish()));
+            }
+            let mut hash = JavaText(0);
+            std::fmt::Write::write_fmt(&mut hash, format_args!("{value}")).map_err(|_| Failed)?;
+            return Ok(Some(hash.0));
+        }
+        let mut text = ArrayVec::<u8, TEXT>::new();
+        write!(text, "{value}").map_err(|_| Failed)?;
+        let text = str::from_utf8(&text).map_err(|_| Failed)?;
+        Ok(match self.leaf() {
+            Some(Leaf::Decimal) => decimal(text).map(|code| self.code(code)),
+            Some(Leaf::Double) => text.parse().ok().map(|value| self.code(double(value))),
+            Some(Leaf::Float) => text.parse().ok().map(|value| self.code(float(value))),
+            _ => None,
+        })
+    }
+
+    fn serialize_bytes(self, bytes: &[u8]) -> Found {
+        if self.murmur {
+            return Ok(Some(Murmur::of(bytes)));
+        }
+        let code = bytes.iter().fold(1_i32, |hash, &byte| {
+            hash.wrapping_mul(31).wrapping_add(i32::from(byte.cast_signed()))
+        });
+        Ok(Some(code))
+    }
+
+    fn serialize_none(self) -> Found {
+        Ok(None)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Found {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Found {
+        Ok(None)
+    }
+
+    fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Found {
+        self.collect_str(variant)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Found {
+        value.serialize(self)
+    }
+
+    fn serialize_seq(self, _: Option<usize>) -> Result<Sequence, Failed> {
+        match self.kind {
+            Kind::One(Leaf::Bytes) => Ok(Sequence::Buffer { hasher: self, sum: 0, power: 1 }),
+            Kind::List(leaf) => Ok(Sequence::List { hasher: self, leaf, hash: 1 }),
+            Kind::One(_) => Err(Failed),
+        }
+    }
+}
+
+enum Sequence {
+    Buffer { hasher: Hasher, sum: i32, power: i32 },
+    List { hasher: Hasher, leaf: Leaf, hash: i32 },
+}
+
+struct Byte;
+
+impl Serializer for Byte {
+    type Ok = u8;
+    type Error = Failed;
+
+    serializer_unsupported! {
+        err = (Failed);
+        bool i8 i16 i32 i64 u16 u32 u64 f32 f64 char str bytes none some unit unit_struct
+        unit_variant newtype_struct newtype_variant seq tuple tuple_struct tuple_variant map
+        struct struct_variant i128 u128
+    }
+
+    fn serialize_u8(self, value: u8) -> Result<u8, Failed> {
+        Ok(value)
+    }
+}
+
+impl SerializeSeq for Sequence {
+    type Ok = Option<i32>;
+    type Error = Failed;
+
+    fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Failed> {
+        match self {
+            Self::Buffer { sum, power, .. } => {
+                let byte = i32::from(value.serialize(Byte)?.cast_signed());
+                *sum = sum.wrapping_add(byte.wrapping_mul(*power));
+                *power = power.wrapping_mul(31);
+            }
+            Self::List { leaf, hash, .. } => {
+                let element = Hasher { kind: Kind::One(*leaf), murmur: false };
+                let code = value.serialize(element)?.unwrap_or_default();
+                *hash = hash.wrapping_mul(31).wrapping_add(code);
+            }
+        }
+        Ok(())
+    }
+
+    fn end(self) -> Found {
+        Ok(Some(match self {
+            Self::Buffer { hasher, sum, power } => hasher.code(power.wrapping_add(sum)),
+            Self::List { hasher, hash, .. } => hasher.code(hash),
+        }))
+    }
+}
+
+struct Murmur {
+    h1: u64,
+    h2: u64,
+    c1: u64,
+    c2: u64,
+    block: [u8; 16],
+    filled: usize,
+    length: u64,
+}
+
+impl Murmur {
+    const fn new() -> Self {
+        Self {
+            h1: 0x9368_e53c_2f6a_f274 ^ SEED,
+            h2: 0x586d_cd20_8f7c_d3fd ^ SEED,
+            c1: 0x87c3_7b91_1142_53d5,
+            c2: 0x4cf5_ad43_2745_937f,
+            block: [0; 16],
+            filled: 0,
+            length: 0,
+        }
+    }
+
+    fn of(bytes: &[u8]) -> i32 {
+        let mut stream = Self::new();
+        stream.push(bytes);
+        stream.finish()
+    }
+
+    const fn mix(&mut self, k1: u64, k2: u64) {
+        let k1 = k1.wrapping_mul(self.c1).rotate_left(23).wrapping_mul(self.c2);
+        self.h1 = (self.h1 ^ k1).wrapping_add(self.h2);
+        self.h2 = self.h2.rotate_left(41);
+        let k2 = k2.wrapping_mul(self.c2).rotate_left(23).wrapping_mul(self.c1);
+        self.h2 = (self.h2 ^ k2).wrapping_add(self.h1);
+        self.h1 = self.h1.wrapping_mul(3).wrapping_add(0x52dc_e729);
+        self.h2 = self.h2.wrapping_mul(3).wrapping_add(0x3849_5ab5);
+        self.c1 = self.c1.wrapping_mul(5).wrapping_add(0x7b7d_159c);
+        self.c2 = self.c2.wrapping_mul(5).wrapping_add(0x6bce_6396);
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.block[self.filled] = byte;
+            self.filled += 1;
+            self.length += 1;
+            if self.filled == 16 {
+                let (low, high) = self.block.split_at(8);
+                let word = |half: &[u8]| {
+                    half.iter().rev().fold(0, |word, &byte| word << 8 | u64::from(byte))
+                };
+                let (k1, k2) = (word(low), word(high));
+                self.mix(k1, k2);
+                self.filled = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> i32 {
+        if self.filled > 0 {
+            let mut words = [0_u64; 2];
+            for (at, &byte) in self.block[..self.filled].iter().enumerate() {
+                words[at / 8] ^= i64::from(byte.cast_signed()).cast_unsigned() << (8 * (at % 8));
+            }
+            self.mix(words[0], words[1]);
+        }
+        self.h2 ^= self.length;
+        self.h1 = self.h1.wrapping_add(self.h2);
+        self.h2 = self.h2.wrapping_add(self.h1);
+        let (h1, h2) = (finish(self.h1), finish(self.h2));
+        (h1.wrapping_add(h2) >> 32) as i32
+    }
+}
+
+impl Write for Murmur {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.push(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+const fn finish(mut value: u64) -> u64 {
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    value ^ value >> 33
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Serialize;
+
+    use super::{Hasher, Kind, Leaf, Murmur, decimal, double, float, java_text, long};
+
+    #[test]
+    fn hashes_match_java() {
+        assert_eq!(java_text("\u{e9}\u{1F600}"), 1_996_812);
+        assert_eq!((long(-5), long(9_007_199_254_740_993)), (4, 2_097_153));
+        assert_eq!(
+            (double(1.5), double(f64::NAN), float(0.1)),
+            (1_073_217_536, 2_146_959_360, 1_036_831_949)
+        );
+        assert_eq!(decimal("12.50"), Some(38_752));
+        assert_eq!(decimal("-0.0000001"), Some(-24));
+        assert_eq!(decimal("1E-7"), Some(38));
+        assert_eq!(decimal("-123456789012345678901234567890123456789012.5"), Some(-353_812_690));
+        let buffer = [0_u8, 0xff, 0x10][..]
+            .serialize(Hasher { kind: Kind::One(Leaf::Bytes), murmur: false });
+        assert_eq!(buffer.ok().flatten(), Some(45_136));
+    }
+
+    #[test]
+    fn options_follow_java_splitting() {
+        let settings = |fields: &str| super::Settings {
+            _type: String::new(),
+            fields: fields.into(),
+            count: "3".into(),
+            hash: String::new(),
+        };
+        assert!(super::Partitioning::new(&settings("change.tags,change.nums,")).is_ok());
+        assert!(super::Partitioning::new(&settings("a,,b")).is_err());
+        assert!(super::Partitioning::new(&settings(",a")).is_err());
+    }
+
+    #[test]
+    fn murmur_is_the_infinispan_variant() {
+        for (text, hash) in [
+            ("", 89_125_410),
+            ("a", -1_119_243_492),
+            ("debezium", -1_727_670_965),
+            ("0123456789abcdef", 26_898_387),
+            ("0123456789abcdefg", -1_536_414_354),
+            ("h\u{e9}llo w\u{f6}rld, more than sixteen bytes \u{ff}\u{20ac}", -1_727_024_445),
+        ] {
+            assert_eq!(Murmur::of(text.as_bytes()), hash, "{text}");
+        }
+        let bytes = [0x80, 1, 0xff, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x90];
+        assert_eq!(Murmur::of(&bytes), -2_066_433_658);
+        assert_eq!(Murmur::of(&1250_i32.to_le_bytes()), 1_534_744_700);
+        assert_eq!(Murmur::of(&(-7_i32).to_le_bytes()), -1_990_014_637);
+    }
+}
