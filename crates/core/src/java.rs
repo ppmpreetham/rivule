@@ -1,4 +1,5 @@
-use std::fmt::{Display, Formatter, Result};
+use std::fmt::{Display, Formatter, Result, Write};
+use std::iter::repeat_n;
 
 use serde::{Serialize, Serializer};
 
@@ -24,32 +25,41 @@ impl Display for JavaBuffer {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct JavaDecimal<'a>(pub &'a str);
+pub struct JavaDecimal<'a> {
+    pub text: &'a str,
+    pub scale: usize,
+}
 
 impl Display for JavaDecimal<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        let (sign, number) = self.0.strip_prefix('-').map_or(("", self.0), |rest| ("-", rest));
-        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-        let digits = || whole.bytes().chain(fraction.bytes());
-        let leading = digits().take_while(|&digit| digit == b'0').count();
-        let count = (whole.len() + fraction.len()).saturating_sub(leading).max(1);
-        let adjusted = count as i64 - 1 - fraction.len() as i64;
-        if fraction.is_empty()
-            || adjusted >= -6
-            || !number.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
-        {
-            return f.write_str(self.0);
+        let text = self.text;
+        let (sign, number) = text.strip_prefix('-').map_or(("", text), |rest| ("-", rest));
+        if !number.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+            return f.write_str(text);
         }
-        let mut significant =
-            digits().skip(leading.min(whole.len() + fraction.len() - 1)).map(char::from);
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let pad = self.scale.saturating_sub(fraction.len());
+        let digits = || whole.bytes().chain(fraction.bytes()).chain(repeat_n(b'0', pad));
+        let total = whole.len() + fraction.len() + pad;
+        let places = fraction.len() + pad;
+        let leading = digits().take_while(|&digit| digit == b'0').count();
+        let adjusted = total.saturating_sub(leading).max(1) as i64 - 1 - places as i64;
+        if places == 0 || adjusted >= -6 {
+            f.write_str(text)?;
+            if pad > 0 && fraction.is_empty() {
+                f.write_str(".")?;
+            }
+            return repeat_n('0', pad).try_for_each(|zero| f.write_char(zero));
+        }
+        let mut significant = digits().skip(leading.min(total - 1)).map(char::from);
         f.write_str(sign)?;
         if let Some(first) = significant.next() {
-            write!(f, "{first}")?;
+            f.write_char(first)?;
         }
         let mut rest = significant.peekable();
         if rest.peek().is_some() {
             f.write_str(".")?;
-            rest.try_for_each(|digit| write!(f, "{digit}"))?;
+            rest.try_for_each(|digit| f.write_char(digit))?;
         }
         write!(f, "E{adjusted}")
     }
@@ -67,17 +77,20 @@ mod tests {
 
     #[test]
     fn decimals_print_like_big_decimal() {
-        for (text, java) in [
-            ("12.50", "12.50"),
-            ("0.000001", "0.000001"),
-            ("0.0000001", "1E-7"),
-            ("-0.00000012", "-1.2E-7"),
-            ("0.00000010", "1.0E-7"),
-            ("0.000000000", "0E-9"),
-            ("1000", "1000"),
-            ("NaN", "NaN"),
+        for (text, scale, java) in [
+            ("12.50", 0, "12.50"),
+            ("0.000001", 0, "0.000001"),
+            ("0.0000001", 0, "1E-7"),
+            ("-0.00000012", 0, "-1.2E-7"),
+            ("0.00000010", 0, "1.0E-7"),
+            ("0.000000000", 0, "0E-9"),
+            ("1000", 0, "1000"),
+            ("NaN", 2, "NaN"),
+            ("1.5", 2, "1.50"),
+            ("-7", 3, "-7.000"),
+            ("0", 9, "0E-9"),
         ] {
-            assert_eq!(JavaDecimal(text).to_string(), java, "{text}");
+            assert_eq!(JavaDecimal { text, scale }.to_string(), java, "{text}");
         }
     }
 

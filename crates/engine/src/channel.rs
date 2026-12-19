@@ -9,6 +9,7 @@ use serde_json::to_string;
 
 use super::Error;
 use super::context::{Stamp, envelope_schema, reference_schema};
+use super::edit::{Edit, Edits};
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
 use super::partition::Router;
@@ -71,6 +72,7 @@ pub struct Table {
     pub echoes: Box<[Constant]>,
     pub dropping: Option<Box<Dropping>>,
     pub partition: Box<[Router]>,
+    pub edits: Edits,
 }
 
 pub struct Dropping {
@@ -209,7 +211,9 @@ impl Layout {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Field { step, unwrap } => {
-                let view = View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, &[]);
+                let edits = &Edits::default();
+                let view =
+                    View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, &[], edits);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
         }
@@ -450,7 +454,8 @@ impl Layout {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
-        let row = renamed(row, &place.value_name);
+        let edits = self.edits(plan, row)?;
+        let row = edits.schema(renamed(row, &place.value_name));
         let (mut references, mut null) = (Vec::new(), None);
         let value = match self.transforms.unwrap(*unwrap_at) {
             None => {
@@ -495,7 +500,24 @@ impl Layout {
             echoes: self.echoes::<S>(echoes).await?,
             dropping,
             partition: Box::default(),
+            edits,
         })
+    }
+
+    fn edits(&self, plan: &Plan, row: &Schema<'_>) -> Result<Edits, Error> {
+        if plan.edits.is_empty() {
+            return Ok(Edits::default());
+        }
+        let mut edits = Edits::new(row.fields.as_ref().map_or(0, Vec::len));
+        for &(at, flat) in &plan.edits {
+            let Some(stringify) = self.transforms.stringify(at) else { continue };
+            let edited = edits.schema(renamed(row, ""));
+            for column in stringify.targets(&edited, flat)? {
+                let fields = edited.fields.as_deref().unwrap_or_default();
+                edits.push(column, Edit::of(fields[column].schema.as_ref()));
+            }
+        }
+        Ok(edits)
     }
 
     fn router<S: Source>(&self, plan: &Plan, channel: &Channel) -> Box<[Router]> {
@@ -568,7 +590,7 @@ impl Layout {
         let Some(dropping) = table.dropping.as_deref_mut() else { return Ok(()) };
         let Some(unwrap) = self.transforms.unwrap(table.unwrap) else { return Ok(()) };
         let topic = &table.address.topic;
-        let row = renamed(&channel.row, &dropping.value_name);
+        let row = table.edits.schema(renamed(&channel.row, &dropping.value_name));
         let mut value = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
         let mut at = 0;
         value.fields.get_or_insert_default().retain(|_| {

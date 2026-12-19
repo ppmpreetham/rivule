@@ -2,7 +2,7 @@ use std::io::{Result, Write};
 
 use serde::Serialize;
 use serde_json::Serializer;
-use serde_json::ser::{CharEscape, Formatter};
+use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 use smallvec::SmallVec;
 
 use super::Error;
@@ -41,21 +41,56 @@ impl JavaText {
         value: impl std::fmt::Debug + std::fmt::UpperExp,
     ) -> Result<()> {
         self.start(writer)?;
-        if plain {
-            return write!(writer, "{value:?}");
-        }
-        let mut buffer = [0; 32];
-        let mut rest = &mut buffer[..];
-        write!(rest, "{value:E}")?;
-        let used = 32 - rest.len();
-        let at = buffer.iter().position(|byte| *byte == b'E').unwrap_or(used);
-        let (digits, power) = buffer[..used].split_at(at);
-        writer.write_all(digits)?;
-        if !digits.contains(&b'.') {
-            writer.write_all(b".0")?;
-        }
-        writer.write_all(power)
+        real(writer, plain, value)
     }
+}
+
+fn real<W: Write + ?Sized>(
+    writer: &mut W,
+    plain: bool,
+    value: impl std::fmt::Debug + std::fmt::UpperExp,
+) -> Result<()> {
+    if plain {
+        return write!(writer, "{value:?}");
+    }
+    let mut buffer = [0; 32];
+    let mut rest = &mut buffer[..];
+    write!(rest, "{value:E}")?;
+    let used = 32 - rest.len();
+    let at = buffer.iter().position(|byte| *byte == b'E').unwrap_or(used);
+    let (digits, power) = buffer[..used].split_at(at);
+    writer.write_all(digits)?;
+    if !digits.contains(&b'.') {
+        writer.write_all(b".0")?;
+    }
+    writer.write_all(power)
+}
+
+struct JavaNumbers;
+
+impl Formatter for JavaNumbers {
+    fn write_char_escape<W: Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        escape: CharEscape,
+    ) -> Result<()> {
+        match escape {
+            CharEscape::AsciiControl(byte) => write!(writer, "\\u{byte:04X}"),
+            other => CompactFormatter.write_char_escape(writer, other),
+        }
+    }
+
+    fn write_f32<W: Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> Result<()> {
+        real(writer, value == 0.0 || PLAIN_DOUBLES.contains(&value.abs().into()), value)
+    }
+
+    fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> Result<()> {
+        real(writer, value == 0.0 || PLAIN_DOUBLES.contains(&value.abs()), value)
+    }
+}
+
+pub fn write_json(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {
+    Ok(value.serialize(&mut Serializer::with_formatter(out, JavaNumbers))?)
 }
 
 macro_rules! integers {

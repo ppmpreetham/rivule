@@ -6361,6 +6361,7 @@ name = "rivule-format"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "arrayvec",
  "base64 0.22.1",
  "reqwest 0.13.5",
  "rivule-config",

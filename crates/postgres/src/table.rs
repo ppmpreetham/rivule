@@ -96,6 +96,14 @@ impl Field {
         Value::new(kind, self.array, text, setup).unwrap_or(Value::Null)
     }
 
+    fn stored<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {
+        match datum {
+            Datum::Null if self.optional => Value::Null,
+            Datum::Text(_) if self.optional && self.kind == Kind::Unstreamed => Value::Null,
+            datum => self.value(datum, setup),
+        }
+    }
+
     fn value<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {
         match datum {
             Datum::Null => self.absent(setup),
@@ -165,6 +173,19 @@ impl<'a> Record for Row<'a> {
             .zip(old.columns())
             .filter(|((column, ..), _)| column.visible)
             .map(|((column, _, new), (_, _, old))| (&column.name, new != old))
+    }
+
+    fn stored(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
+        let (_, field, datum) = self.shown().nth(at)?;
+        let setup = Setup { config: self.config, form };
+        Some(field.stored(datum, setup)).filter(|value| !matches!(value, Value::Null))
+    }
+
+    fn write_stored<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        let setup = Setup { config: self.config, form };
+        self.shown().try_for_each(|(column, field, datum)| {
+            map.serialize_entry(&column.name, &field.stored(datum, setup))
+        })
     }
 
     fn value(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {

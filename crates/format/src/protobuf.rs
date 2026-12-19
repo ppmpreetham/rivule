@@ -6,6 +6,7 @@ use serde::{Serialize, Serializer};
 
 use super::proto::{Kind, Message, Root, Slot};
 
+const TEXT: usize = 1024;
 const VARINT: u32 = 0;
 const FIXED64: u32 = 1;
 const DELIMITED: u32 = 2;
@@ -218,6 +219,17 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
 
     fn serialize_bytes(self, value: &[u8]) -> Result<(), Error> {
         self.blob(value)
+    }
+
+    fn collect_str<T: std::fmt::Display + ?Sized>(self, value: &T) -> Result<(), Error> {
+        let mut text = arrayvec::ArrayVec::<u8, TEXT>::new();
+        if std::io::Write::write_fmt(&mut text, format_args!("{value}")).is_ok() {
+            return self.blob(&text);
+        }
+        let mut text = String::new();
+        std::fmt::Write::write_fmt(&mut text, format_args!("{value}"))
+            .map_err(|_| Error::Mismatch("a value cannot be written as text"))?;
+        self.blob(text.as_bytes())
     }
 
     fn serialize_none(self) -> Result<(), Error> {

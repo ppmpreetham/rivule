@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Error;
 use super::context::reference_schema;
+use super::edit::Stringify;
 use super::header::{NEW_KEY, OLD_KEY};
 use super::outbox::Settings as OutboxSettings;
 use super::partition::Partitioning;
@@ -36,6 +37,8 @@ enum Action {
     Changed(Changed),
     Outbox(Box<OutboxSettings>, Pattern),
     Partition(Partitioning),
+    Stringify(Stringify),
+    Inert,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +53,7 @@ pub struct Plan {
     pub reroute: Option<usize>,
     pub nulled: bool,
     pub partitions: Vec<(usize, bool)>,
+    pub edits: Vec<(usize, bool)>,
 }
 
 impl Plan {
@@ -65,6 +69,7 @@ impl Plan {
             reroute: None,
             nulled: false,
             partitions: Vec::new(),
+            edits: Vec::new(),
         }
     }
 
@@ -80,6 +85,7 @@ impl Plan {
             reroute: self.reroute,
             nulled: self.nulled,
             partitions: self.partitions[..].into(),
+            edits: self.edits[..].into(),
         }
     }
 }
@@ -157,6 +163,34 @@ struct UnwrapSettings {
 
 const fn yes() -> bool {
     true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwapSettings {
+    #[serde(rename = "type")]
+    _type: String,
+    srids: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormatSettings {
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(default = "wkb")]
+    format: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VectorSettings {
+    #[serde(rename = "type")]
+    _type: String,
+}
+
+fn wkb() -> String {
+    "wkb".into()
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,6 +401,29 @@ impl Action {
             "io.debezium.transforms.partitions.PartitionRouting" => {
                 Self::Partition(Partitioning::new(&read(properties, section)?)?)
             }
+            "io.debezium.transforms.SwapGeometryCoordinates" => {
+                let settings = read::<SwapSettings>(properties, section)?;
+                let srids = settings.srids.as_deref().unwrap_or("4326").split(',');
+                if srids.map(str::trim).any(|srid| srid.parse::<i32>().is_err()) {
+                    return Err(Error::Option("srids"));
+                }
+                Self::Inert
+            }
+            "io.debezium.transforms.GeometryFormatTransformer" => {
+                let settings = read::<FormatSettings>(properties, section)?;
+                let format = settings.format.trim();
+                if !["wkb", "ewkb"].iter().any(|known| format.eq_ignore_ascii_case(known)) {
+                    return Err(Error::Option("format"));
+                }
+                Self::Inert
+            }
+            "io.debezium.transforms.VectorToJsonConverter" => {
+                read::<VectorSettings>(properties, section)?;
+                Self::Inert
+            }
+            "io.debezium.transforms.StringifyFields" => {
+                Self::Stringify(Stringify::new(&read(properties, section)?)?)
+            }
             "io.debezium.transforms.ExtractChangedRecordState" => {
                 Self::Changed(read(properties, section)?)
             }
@@ -485,10 +542,14 @@ impl Transforms {
                             .map(|name| &**name),
                     );
                 }
+                (Action::Stringify(_), Value::Envelope | Value::Flat) => {
+                    plan.edits.push((at, value == Value::Flat));
+                }
                 (Action::Partition(_), Value::Envelope | Value::Null) => {
                     plan.partitions.push((at, value == Value::Null));
                 }
-                (Action::Changed(_), _) | (_, Value::Flat) => {}
+                (Action::Changed(_) | Action::Stringify(_) | Action::Inert, _)
+                | (_, Value::Flat) => {}
             }
         }
         Ok(Walk::Done(Some(plan)))
@@ -504,6 +565,13 @@ impl Transforms {
     pub fn changed(&self, at: usize) -> Option<&Changed> {
         match &self.0.get(at)?.action {
             Action::Changed(changed) => Some(changed),
+            _ => None,
+        }
+    }
+
+    pub fn stringify(&self, at: usize) -> Option<&Stringify> {
+        match &self.0.get(at)?.action {
+            Action::Stringify(stringify) => Some(stringify),
             _ => None,
         }
     }

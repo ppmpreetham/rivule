@@ -80,6 +80,14 @@ pub trait Row: Fields + Copy {
 
     fn value(&self, at: usize, form: Form) -> Option<impl Serialize>;
 
+    fn stored(&self, at: usize, form: Form) -> Option<impl Serialize> {
+        self.value(at, form)
+    }
+
+    fn write_stored<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        self.write(form, map)
+    }
+
     fn scalar(&self, at: usize) -> Scalar<'_>;
 }
 

@@ -198,8 +198,8 @@ impl<'a> Value<'a> {
                 "-Infinity" => "NEGATIVE_INFINITY",
                 _ => text,
             })),
-            (DecimalMode::Precise, Some(_)) if form.is_java() => {
-                Some(Self::JavaDecimal(JavaDecimal(text)))
+            (DecimalMode::Precise, Some(scale)) if form.is_java() => {
+                Some(Self::JavaDecimal(JavaDecimal { text, scale }))
             }
             (DecimalMode::Precise, Some(scale)) => {
                 Some(Self::Blob(Blob { bytes: unscaled(text, scale)?, form }))

@@ -472,7 +472,7 @@ fn write<R: Row, S: Source>(
     let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
     let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
     let codec = variant.map_or(&table.value, |variant| &variant.value);
-    let view = |form| View::new(event, unwrap, stamp, form, skip);
+    let view = |form| View::new(event, unwrap, stamp, form, skip, &table.edits);
     if view(Form::Java).is_some() {
         draft.value(|out| codec.encode(view, out))?;
     } else if let Some(codec) = &table.null {

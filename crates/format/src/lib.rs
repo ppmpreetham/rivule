@@ -7,7 +7,7 @@ mod text;
 
 pub use codec::{Codec, Format, Plain, Settings};
 pub use registry::Role;
-pub use text::encode as write_java;
+pub use text::{encode as write_java, write_json};
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 

@@ -1,6 +1,7 @@
 mod channel;
 mod context;
 mod document;
+mod edit;
 mod engine;
 mod header;
 mod heartbeat;
@@ -68,6 +69,14 @@ pub enum Error {
     RouteField(Box<str>),
     #[error("PartitionRouting needs a valid {0}")]
     Partition(&'static str),
+    #[error("StringifyFields cannot use the path {0}")]
+    Stringify(Box<str>),
+    #[error(
+        "StringifyFields must retype the same fields of before and after, which share one schema"
+    )]
+    StringifyShared,
+    #[error("the transform option {0} is not valid")]
+    Option(&'static str),
     #[error("an outbox row was updated")]
     OutboxUpdate,
 }

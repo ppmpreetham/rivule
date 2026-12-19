@@ -3,6 +3,7 @@ use serde::ser::{Error, SerializeMap};
 use serde::{Serialize, Serializer};
 
 use super::context::Stamp;
+use super::edit::{Edited, Edits};
 use super::header::Plain;
 use super::transform::{Reference, Unwrap};
 
@@ -80,15 +81,16 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
         stamp: &'a Stamp<S>,
         form: Form,
         skip: &'a [u64],
+        edits: &'a Edits,
     ) -> Option<Self> {
         let &Event { before, after, .. } = event;
         let Some(unwrap) = unwrap else {
-            return Some(Self::Enveloped(Enveloped { before, after, stamp, form }));
+            return Some(Self::Enveloped(Enveloped { before, after, stamp, form, edits }));
         };
         let row = after.or_else(|| before.filter(|_| unwrap.rewrites()))?;
         let deleted = if after.is_some() { "false" } else { "true" };
         let deleted = unwrap.rewrites().then_some(deleted);
-        Some(Self::Flat(Flat { row, deleted, extras: &unwrap.fields, stamp, form, skip }))
+        Some(Self::Flat(Flat { row, deleted, extras: &unwrap.fields, stamp, form, skip, edits }))
     }
 }
 
@@ -106,13 +108,16 @@ pub struct Enveloped<'a, R, S> {
     after: Option<R>,
     stamp: &'a Stamp<S>,
     form: Form,
+    edits: &'a Edits,
 }
 
-impl<R: Fields + Copy, S: Source> Serialize for Enveloped<'_, R, S> {
+impl<R: Row, S: Source> Serialize for Enveloped<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("before", &self.before.map(|row| Plain(row, self.form)))?;
-        map.serialize_entry("after", &self.after.map(|row| Plain(row, self.form)))?;
+        let raw = self.form == Form::String;
+        let edited = |row| Plain(Edited { row, edits: self.edits, raw }, self.form);
+        map.serialize_entry("before", &self.before.map(edited))?;
+        map.serialize_entry("after", &self.after.map(edited))?;
         map.serialize_entry("source", &self.stamp.source)?;
         map.serialize_entry("transaction", &None::<()>)?;
         map.serialize_entry("op", &self.stamp.op)?;
@@ -130,12 +135,16 @@ pub struct Flat<'a, R, S> {
     stamp: &'a Stamp<S>,
     form: Form,
     skip: &'a [u64],
+    edits: &'a Edits,
 }
 
-impl<R: Fields, S: Source> Serialize for Flat<'_, R, S> {
+impl<R: Row, S: Source> Serialize for Flat<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut map = serializer.serialize_map(None)?;
-        self.row.write(self.form, &mut Skip::new(&mut map, self.skip))?;
+        let dropping = self.skip.iter().any(|&word| word != 0);
+        let raw = self.form == Form::String && self.deleted.is_none() && !dropping;
+        let edited = Edited { row: self.row, edits: self.edits, raw };
+        edited.write(self.form, &mut Skip::new(&mut map, self.skip))?;
         if let Some(deleted) = self.deleted {
             map.serialize_entry("__deleted", deleted)?;
         }
