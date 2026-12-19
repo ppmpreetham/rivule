@@ -25,6 +25,10 @@ source! {
         origin: Option<&'a str> => Schema::from(Type::String).optional(),
         origin_lsn: Option<Lsn> => Schema::from(Type::Int64).optional(),
     }
+    sizing |source| {
+        let commit = usize::from(source.sequence.commit.is_some());
+        if source.snapshot == SnapshotRecord::False { (commit + 6, 61) } else { (commit + 7, 0) }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -6361,11 +6361,13 @@ version = "0.1.0"
 dependencies = [
  "allocation-counter",
  "arrayvec",
+ "base64 0.22.1",
  "bumpalo",
  "chrono",
  "chrono-tz",
  "hashbrown 0.17.2",
  "hifijson",
+ "num-bigint 0.4.8",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

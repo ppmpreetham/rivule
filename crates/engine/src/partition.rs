@@ -15,7 +15,7 @@ use super::view::{Event, Single};
 
 const SEED: u64 = 9001;
 const TEXT: usize = 1100;
-const LIMBS: usize = 112;
+pub const LIMBS: usize = 112;
 const DAY_MILLIS: i64 = 86_400_000;
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 
@@ -293,27 +293,54 @@ impl std::fmt::Write for JavaText {
     }
 }
 
-fn decimal(text: &str) -> Option<i32> {
-    let (mantissa, exponent) = text.split_once(['E', 'e']).unwrap_or((text, "0"));
-    let exponent = exponent.parse::<i64>().ok()?;
-    let (negative, digits) =
-        mantissa.strip_prefix('-').map_or((false, mantissa), |rest| (true, rest));
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let scale = i32::try_from((fraction.len() as i64).checked_sub(exponent)?).ok()?;
-    let mut limbs = [0_u32; LIMBS];
-    let mut used = 0;
-    for digit in whole.bytes().chain(fraction.bytes()) {
-        let mut carry = u64::from(char::from(digit).to_digit(10)?);
-        for limb in &mut limbs[..used] {
-            let value = u64::from(*limb) * 10 + carry;
-            *limb = value as u32;
-            carry = value >> 32;
+pub struct Magnitude {
+    pub negative: bool,
+    pub limbs: [u32; LIMBS],
+    pub used: usize,
+    pub scale: i32,
+}
+
+impl Magnitude {
+    pub fn parse(text: &str) -> Option<Self> {
+        let (mantissa, exponent) = text.split_once(['E', 'e']).unwrap_or((text, "0"));
+        let exponent = exponent.parse::<i64>().ok()?;
+        let (negative, digits) =
+            mantissa.strip_prefix('-').map_or((false, mantissa), |rest| (true, rest));
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let scale = i32::try_from((fraction.len() as i64).checked_sub(exponent)?).ok()?;
+        let mut limbs = [0_u32; LIMBS];
+        let mut used = 0;
+        for digit in whole.bytes().chain(fraction.bytes()) {
+            let mut carry = u64::from(char::from(digit).to_digit(10)?);
+            for limb in &mut limbs[..used] {
+                let value = u64::from(*limb) * 10 + carry;
+                *limb = value as u32;
+                carry = value >> 32;
+            }
+            if carry > 0 {
+                *limbs.get_mut(used)? = carry as u32;
+                used += 1;
+            }
         }
-        if carry > 0 {
-            *limbs.get_mut(used)? = carry as u32;
-            used += 1;
-        }
+        Some(Self { negative, limbs, used, scale })
     }
+
+    pub fn signed_len(&self) -> usize {
+        let limbs = &self.limbs[..self.used];
+        let power = self.negative
+            && limbs.split_last().is_some_and(|(top, rest)| {
+                top.is_power_of_two() && rest.iter().all(|&limb| limb == 0)
+            });
+        let bits = limbs
+            .last()
+            .map_or(0, |top| 32 * (self.used - 1) + (32 - top.leading_zeros() as usize));
+        let bits = if power { bits - 1 } else { bits };
+        bits / 8 + 1
+    }
+}
+
+fn decimal(text: &str) -> Option<i32> {
+    let Magnitude { negative, limbs, used, scale } = Magnitude::parse(text)?;
     let magnitude = limbs[..used]
         .iter()
         .rev()

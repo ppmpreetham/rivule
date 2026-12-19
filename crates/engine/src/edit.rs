@@ -10,6 +10,7 @@ use serde::{Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
 
 use super::Error;
+use super::enforce::{Cut, CutMap};
 use super::zone::Shift;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
@@ -49,6 +50,7 @@ pub struct Edited<'a, R> {
     pub edits: &'a Edits,
     pub raw: bool,
     pub side: usize,
+    pub cuts: &'a [Cut],
 }
 
 pub struct Sourced<'a, S> {
@@ -201,6 +203,17 @@ impl Edits {
 
 impl<R: Row> Fields for Edited<'_, R> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+        if self.cuts.iter().any(|cut| cut.side() == self.side) {
+            let (cuts, side) = (self.cuts, self.side);
+            let mut cut = CutMap { map, cuts, side, form, at: 0, cut: None };
+            return self.emit(form, &mut cut);
+        }
+        self.emit(form, map)
+    }
+}
+
+impl<R: Row> Edited<'_, R> {
+    fn emit<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         if self.edits.is_empty() {
             return if self.raw {
                 self.row.write_stored(form, map)

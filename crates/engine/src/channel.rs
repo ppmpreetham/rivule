@@ -10,8 +10,10 @@ use serde_json::to_string;
 use super::Error;
 use super::context::{Stamp, envelope_schema, reference_schema};
 use super::edit::{Edit, Edits};
+use super::enforce::Enforcing;
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
-use super::lift::{Available, Lifts, Moved};
+use super::lift::{Available, Lift, Lifts, Moved};
+use super::neo4j::CudTable;
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
 use super::partition::Router;
 use super::route::Destination;
@@ -77,7 +79,10 @@ pub struct Table {
     pub partition: Box<[Router]>,
     pub edits: Edits,
     pub lifts: Lifts,
+    pub bare: Option<Codec>,
     pub traces: Box<[Trace]>,
+    pub enforce: Option<Enforcing>,
+    pub cud: Option<Box<CudTable>>,
 }
 
 pub struct Trace {
@@ -224,7 +229,7 @@ impl Layout {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Field { step, unwrap } => {
                 let (edits, lifts) = (&Edits::default(), &Lifts::default());
-                let extra = Extra { skip: &[], edits, lifts };
+                let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: false };
                 let view =
                     View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, extra);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
@@ -295,7 +300,9 @@ impl Layout {
     ) -> Result<Option<&'t mut Path>, Error> {
         let walk = |answers: &[bool]| {
             let headers = self.headers().collect::<Vec<_>>();
-            self.transforms.follow(Start::new::<S>(&channel.topic, input, &headers), answers)
+            let start =
+                Start::new::<S>(&channel.topic, input, &headers).table(channel.table.as_deref());
+            self.transforms.follow(start, answers)
         };
         let build = async |plan: &Option<Plan>| match plan {
             Some(plan) => self.build::<S>(plan, channel).await.map(Some),
@@ -480,15 +487,49 @@ impl Layout {
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
         let edits = self.edits::<S>(plan, row, table)?;
+        let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
+        let enforce = plan.enforce.as_ref().and_then(|(step, topic)| {
+            let settings = self.transforms.enforce(*step)?;
+            let envelope = envelope_schema::<S>(&place.envelope_name, &row);
+            let changed = plan.changed.iter().filter(|&&at| at < *step);
+            let changed = changed.filter_map(|&at| self.transforms.changed(at));
+            let lists = changed
+                .map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
+            let headers = self.context.len() + lists.sum::<usize>();
+            let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
+            Some(Enforcing::new(settings, &envelope, key, fixed))
+        });
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
+        let mut bare = None;
+        let edited = plan.edits.iter().map(|(at, ..)| *at);
+        let edited = edited.chain(plan.enforce.as_ref().map(|(at, _)| *at)).min();
+        if plan.cud.zip(edited).is_some_and(|(step, edited)| edited < step) {
+            return Err(Error::Neo4j(
+                "Neo4jCudConverter after StringifyFields, TimezoneConverter or EnforceRecordSize is not supported".into(),
+            ));
+        }
+        let cud = plan
+            .cud
+            .and_then(|step| self.transforms.cud(step))
+            .and_then(|cud| cud.compile(table?, &row))
+            .map(Box::new);
         let value = match self.transforms.unwrap(*unwrap_at) {
+            _ if cud.is_some() => {
+                lifts = Lifts::default();
+                self.value.codec(&place.topic, Role::Value, &Schema::from(Type::String)).await?
+            }
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
-                lifts = self.lifts::<S>(plan, &schema)?;
-                let schema = lifted::<S>(schema, &lifts);
+                lifts = self.lifts::<S>(plan, &schema, original, table)?;
+                if lifts.fields.iter().any(Lift::describes) {
+                    let schema = envelope_schema::<S>(&place.envelope_name, &row);
+                    let schema = lifted::<S>(schema, &lifts, true);
+                    bare = Some(self.value.codec(&place.topic, Role::Value, &schema).await?);
+                }
+                let schema = lifted::<S>(schema, &lifts, false);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
             }
             Some(unwrap) => {
@@ -502,8 +543,8 @@ impl Layout {
                     null = Some(self.value.codec(&place.topic, Role::Value, &row).await?);
                 }
                 let schema = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
-                lifts = self.lifts::<S>(plan, &schema)?;
-                let schema = lifted::<S>(schema, &lifts);
+                lifts = self.lifts::<S>(plan, &schema, original, table)?;
+                let schema = lifted::<S>(schema, &lifts, false);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
             }
         };
@@ -533,7 +574,10 @@ impl Layout {
             partition: Box::default(),
             edits,
             lifts,
+            bare,
             traces,
+            enforce,
+            cud,
         })
     }
 
@@ -552,7 +596,13 @@ impl Layout {
         traces.collect()
     }
 
-    fn lifts<S: Source>(&self, plan: &Plan, value: &Schema<'_>) -> Result<Lifts, Error> {
+    fn lifts<S: Source>(
+        &self,
+        plan: &Plan,
+        value: &Schema<'_>,
+        original: &Schema<'_>,
+        table: Option<&str>,
+    ) -> Result<Lifts, Error> {
         if plan.lifts.is_empty() {
             return Ok(Lifts::default());
         }
@@ -561,6 +611,16 @@ impl Layout {
         let (mut fields, mut moved) = (Vec::new(), Vec::new());
         let flat = plan.unwrap.is_some();
         for &(at, stage) in &plan.lifts {
+            if self.transforms.describes(at) {
+                if stage == flat {
+                    if fields.iter().any(|lift: &Lift| &*lift.field == "sourceSchema") {
+                        return Err(Error::LiftField("sourceSchema".into()));
+                    }
+                    let id = table.unwrap_or_default();
+                    fields.push(Lift::source_schema(id, value, original)?);
+                }
+                continue;
+            }
             let Some(lift) = self.transforms.lift(at) else { continue };
             let unwrap = plan.unwrap.filter(|&step| step < at);
             let unwrap =
@@ -706,7 +766,7 @@ impl Layout {
             at += 1;
             !bit(&dropping.mask, at - 1)
         });
-        let value = self.payload_codec(topic, &lifted::<S>(value, &table.lifts)).await?;
+        let value = self.payload_codec(topic, &lifted::<S>(value, &table.lifts, false)).await?;
         let key = match (&channel.key, &dropping.key_name) {
             (Some(key), Some(name)) if dropping.key_mask.iter().any(|&word| word != 0) => {
                 let mut key = renamed(key, name);
@@ -730,8 +790,9 @@ impl Layout {
     }
 }
 
-fn lifted<'a, S: Source>(schema: Schema<'a>, lifts: &Lifts) -> Schema<'a> {
-    lifts.fields.iter().fold(schema, |schema, lift| match lift.schema::<S>() {
+fn lifted<'a, S: Source>(schema: Schema<'a>, lifts: &Lifts, bare: bool) -> Schema<'a> {
+    let lifts = lifts.fields.iter().filter(|lift| !bare || !lift.describes());
+    lifts.fold(schema, |schema, lift| match lift.schema::<S>() {
         Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
         None => schema,
     })

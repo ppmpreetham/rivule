@@ -109,6 +109,8 @@ pub struct Config {
     pub interval: IntervalMode,
     #[serde(rename = "hstore.handling.mode", default, deserialize_with = "any_case")]
     pub hstore: HstoreMode,
+    #[serde(rename = "include.schema.comments", default, deserialize_with = "flag")]
+    pub comments: bool,
     #[serde(rename = "money.fraction.digits", default = "default::money_fraction_digits")]
     pub money_fraction_digits: usize,
     #[serde(rename = "unavailable.value.placeholder", default = "default::placeholder")]
@@ -125,6 +127,10 @@ pub struct Config {
     column_include: Option<String>,
     #[serde(rename = "column.exclude.list")]
     column_exclude: Option<String>,
+    #[serde(rename = "column.propagate.source.type")]
+    propagate_columns: Option<String>,
+    #[serde(rename = "datatype.propagate.source.type")]
+    propagate_types: Option<String>,
 }
 
 mod default {
@@ -376,6 +382,18 @@ impl Config {
                 self.message_include.as_deref(),
                 self.message_exclude.as_deref(),
             )?,
+            propagated: [
+                Filter::new(
+                    "column.propagate.source.type",
+                    self.propagate_columns.as_deref(),
+                    None,
+                )?,
+                Filter::new(
+                    "datatype.propagate.source.type",
+                    self.propagate_types.as_deref(),
+                    None,
+                )?,
+            ],
         })
     }
 
@@ -392,6 +410,7 @@ pub struct Filters<'c> {
     tables: Filter,
     columns: Filter,
     messages: Filter,
+    propagated: [Filter; 2],
 }
 
 #[derive(Debug)]
@@ -450,6 +469,15 @@ impl Filters<'_> {
             let matches = include.matches(&format!("{schema}.{table}"));
             matches.iter().next().unwrap_or(usize::MAX)
         })
+    }
+
+    pub fn propagates(&self, schema: &str, table: &str, column: &str, kind: &str) -> bool {
+        let [columns, kinds] = &self.propagated;
+        let matches = |filter: &Filter, name: String| {
+            filter.include.as_ref().is_some_and(|set| set.is_match(&name))
+        };
+        matches(columns, format!("{schema}.{table}.{column}"))
+            || matches(kinds, format!("{schema}.{table}.{kind}"))
     }
 
     pub fn column(&self, schema: &str, table: &str, column: &str) -> bool {

@@ -102,6 +102,10 @@ pub trait Source: Serialize + Copy {
     ) -> Result<(), M::Error>;
 
     fn write_all<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error>;
+
+    fn sizing(&self) -> (usize, u64) {
+        (0, 0)
+    }
 }
 
 #[derive(Debug)]

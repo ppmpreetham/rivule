@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use super::Error;
 use super::context::reference_schema;
 use super::edit::Stringify;
+use super::enforce::{Enforce, EnforceSettings};
 use super::header::{NEW_KEY, OLD_KEY};
-use super::lift::HeaderToValue;
+use super::lift::{HeaderToValue, SchemaSettings};
+use super::neo4j::{Cud, CudSettings};
 use super::outbox::Settings as OutboxSettings;
 use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
@@ -44,6 +46,9 @@ enum Action {
     Timezone(Box<Converter>),
     Lift(HeaderToValue),
     Activate(ActivateSettings),
+    Describe,
+    Enforce(Enforce),
+    Cud(Box<Cud>),
     Inert,
 }
 
@@ -62,6 +67,8 @@ pub struct Plan {
     pub edits: Vec<(usize, bool, Box<str>)>,
     pub lifts: Vec<(usize, bool)>,
     pub traces: Vec<usize>,
+    pub enforce: Option<(usize, Box<str>)>,
+    pub cud: Option<usize>,
 }
 
 impl Plan {
@@ -80,6 +87,8 @@ impl Plan {
             edits: Vec::new(),
             lifts: Vec::new(),
             traces: Vec::new(),
+            enforce: None,
+            cud: None,
         }
     }
 
@@ -97,6 +106,8 @@ impl Plan {
             partitions: self.partitions[..].into(),
             lifts: self.lifts[..].into(),
             traces: self.traces[..].into(),
+            enforce: self.enforce.as_ref().map(|(at, topic)| (*at, topic.as_ref().into())),
+            cud: self.cud,
             edits: self
                 .edits
                 .iter()
@@ -113,9 +124,33 @@ pub enum Input {
     Tombstone,
 }
 
+impl Condition {
+    fn applies(
+        &self,
+        plan: &Plan,
+        value: Value,
+        moved: Option<&str>,
+        headers: &[&str],
+        answers: &mut Iter<'_, bool>,
+        at: usize,
+    ) -> Result<bool, Question> {
+        let mut ask = |question| answers.next().copied().ok_or(question);
+        let holds = match &self.predicate {
+            Predicate::Topic(pattern) => Ok(pattern.is_match(&plan.place.topic)),
+            Predicate::Tombstone => Ok(value == Value::Null),
+            Predicate::Header(name) if moved == Some(&**name) => ask(Question::Moved),
+            Predicate::Header(name) => Ok(headers.contains(&&**name)),
+            Predicate::Field(_) if value == Value::Null => Ok(false),
+            Predicate::Field(_) => ask(Question::Field { step: at, unwrap: plan.unwrap }),
+        }?;
+        Ok(holds != self.negate)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Start<'a, 's> {
     pub topic: &'a str,
+    pub table: Option<&'a str>,
     pub headers: &'s [&'s str],
     from: usize,
     value: Value,
@@ -299,6 +334,7 @@ impl<'a, 's> Start<'a, 's> {
     pub const fn notice(topic: &'a str) -> Self {
         Self {
             topic,
+            table: None,
             headers: &[],
             from: 0,
             value: Value::Flat,
@@ -310,6 +346,10 @@ impl<'a, 's> Start<'a, 's> {
             dead: false,
             base: None,
         }
+    }
+
+    pub const fn table(self, table: Option<&'a str>) -> Self {
+        Self { table, ..self }
     }
 
     pub fn new<S: Source>(topic: &'a str, input: Input, headers: &'s [&'s str]) -> Self {
@@ -448,6 +488,16 @@ impl Action {
             "io.debezium.transforms.tracing.ActivateTracingSpan" => {
                 Self::Activate(read(properties, section)?)
             }
+            "io.debezium.transforms.Neo4jCudConverter" => {
+                Self::Cud(Box::new(Cud::new(&read::<CudSettings>(properties, section)?)?))
+            }
+            "io.debezium.transforms.EnforceRecordSize" => {
+                Self::Enforce(Enforce::new(&read::<EnforceSettings>(properties, section)?)?)
+            }
+            "io.debezium.transforms.ExtractSchemaToNewRecord" => {
+                read::<SchemaSettings>(properties, section)?.check()?;
+                Self::Describe
+            }
             "io.debezium.transforms.HeaderToValue" => {
                 Self::Lift(HeaderToValue::new(&read(properties, section)?)?)
             }
@@ -514,19 +564,10 @@ impl Transforms {
             None => Plan::start(start.topic, start.dead, self.0.len()),
         };
         for (at, step) in self.0.iter().enumerate().skip(from) {
-            if let Some(Condition { predicate, negate }) = &step.when {
-                let mut ask = |question| answers.next().copied().ok_or(question);
-                let holds = match predicate {
-                    Predicate::Topic(pattern) => Ok(pattern.is_match(&plan.place.topic)),
-                    Predicate::Tombstone => Ok(value == Value::Null),
-                    Predicate::Header(name) if start.moved == Some(name) => ask(Question::Moved),
-                    Predicate::Header(name) => Ok(headers.contains(&&**name)),
-                    Predicate::Field(_) if value == Value::Null => Ok(false),
-                    Predicate::Field(_) => ask(Question::Field { step: at, unwrap: plan.unwrap }),
-                };
-                match holds {
-                    Ok(holds) if holds == *negate => continue,
-                    Ok(_) => {}
+            if let Some(condition) = &step.when {
+                match condition.applies(&plan, value, start.moved, headers, answers, at) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
                     Err(question) => return Ok(Walk::Ask(question)),
                 }
             }
@@ -581,6 +622,15 @@ impl Transforms {
                     plan.edits.push((at, value == Value::Flat, topic));
                 }
                 (Action::Activate(_), Value::Envelope) => plan.traces.push(at),
+                (Action::Describe, Value::Envelope) => plan.lifts.push((at, false)),
+                (Action::Cud(cud), Value::Null) if !cud.tombstones => return Ok(Walk::Done(None)),
+                (Action::Cud(cud), Value::Envelope) if cud.maps(start.table) => {
+                    plan.cud = Some(at);
+                    break;
+                }
+                (Action::Enforce(_), Value::Envelope) if plan.enforce.is_none() => {
+                    plan.enforce = Some((at, plan.place.topic.as_str().into()));
+                }
                 (Action::Lift(_), Value::Envelope | Value::Flat) => {
                     plan.lifts.push((at, value == Value::Flat));
                 }
@@ -593,6 +643,9 @@ impl Transforms {
                     | Action::Timezone(_)
                     | Action::Lift(_)
                     | Action::Activate(_)
+                    | Action::Describe
+                    | Action::Enforce(_)
+                    | Action::Cud(_)
                     | Action::Inert,
                     _,
                 )
@@ -621,6 +674,24 @@ impl Transforms {
             Action::Activate(settings) => Some(settings),
             _ => None,
         }
+    }
+
+    pub fn cud(&self, at: usize) -> Option<&Cud> {
+        match &self.0.get(at)?.action {
+            Action::Cud(cud) => Some(cud),
+            _ => None,
+        }
+    }
+
+    pub fn enforce(&self, at: usize) -> Option<Enforce> {
+        match &self.0.get(at)?.action {
+            Action::Enforce(enforce) => Some(*enforce),
+            _ => None,
+        }
+    }
+
+    pub fn describes(&self, at: usize) -> bool {
+        self.0.get(at).is_some_and(|step| matches!(step.action, Action::Describe))
     }
 
     pub fn lift(&self, at: usize) -> Option<&HeaderToValue> {

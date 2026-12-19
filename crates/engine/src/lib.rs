@@ -2,10 +2,12 @@ mod channel;
 mod context;
 mod document;
 mod edit;
+mod enforce;
 mod engine;
 mod header;
 mod heartbeat;
 mod lift;
+mod neo4j;
 mod outbox;
 mod partition;
 mod predicate;
@@ -91,6 +93,16 @@ pub enum Error {
     LiftField(Box<str>),
     #[error("the tracing span context column {0} is not text")]
     TraceField(Box<str>),
+    #[error(
+        "ExtractSchemaToNewRecord needs column.propagate.source.type or datatype.propagate.source.type set to .*"
+    )]
+    SourceTypes,
+    #[error("EnforceRecordSize needs a valid {0}")]
+    Enforce(&'static str),
+    #[error("EnforceRecordSize cannot truncate a decimal or bits column")]
+    EnforceDecimal,
+    #[error("{0}")]
+    Neo4j(Box<str>),
     #[error("an outbox row was updated")]
     OutboxUpdate,
 }

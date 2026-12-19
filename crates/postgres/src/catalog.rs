@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use pg_walstream::Lsn;
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{Description, Schema, Type as Connect};
@@ -29,7 +31,8 @@ const COLUMNS: &str = "WITH RECURSIVE base AS ( \
         e.oid, e.typname, e.typtype, pg_get_expr(d.adbin, d.adrelid), \
         array_position((k.indkey::int2[])[0:k.indnkeyatts - 1], b.attnum), \
         (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum \
-            WHERE enumtypid = COALESCE(e.oid, t.oid)) \
+            WHERE enumtypid = COALESCE(e.oid, t.oid)), \
+        (SELECT typname FROM pg_type WHERE oid = b.declared), col_description($1, b.attnum) \
     FROM base b JOIN pg_type t ON t.oid = b.oid AND t.typtype <> 'd' \
     LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A' \
     LEFT JOIN pg_attrdef d ON d.adrelid = $1 AND d.adnum = b.attnum \
@@ -171,15 +174,24 @@ impl Catalog<'_> {
         let visible = |column: &str| self.filters.column(schema, name, column);
         let columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
         let keys = Definition::keys(of);
-        let describe = |shape: Schema<'static>, at: usize| match &columns[at].field {
+        let describe = |shape: Schema<'static>, at: usize, value: bool| match &columns[at].field {
             Some(field) => {
-                Ok(shape.field(of[at].name.to_owned(), field.schema(of[at].allowed, self.config)?))
+                let column = field.schema(of[at].allowed, self.config)?;
+                let kind = of[at].type_name();
+                let column = if value && self.filters.propagates(schema, name, of[at].name, kind) {
+                    of[at].propagated(column, self.config.comments)
+                } else {
+                    column
+                };
+                Ok(shape.field(of[at].name.to_owned(), column))
             }
             None => Ok::<_, Error>(shape),
         };
         let mut shown = (0..of.len()).filter(|&at| columns[at].visible);
-        let row = shown.try_fold(Schema::from(Connect::Struct).optional(), describe)?;
-        let key = keys.iter().copied().try_fold(Connect::Struct.into(), describe)?;
+        let row = Schema::from(Connect::Struct).optional();
+        let row = shown.try_fold(row, |shape, at| describe(shape, at, true))?;
+        let mut key = keys.iter().copied();
+        let key = key.try_fold(Connect::Struct.into(), |shape, at| describe(shape, at, false))?;
         let description = Description {
             topic: &topic(&self.config.topic_prefix, schema, name),
             table: Some(name),
@@ -208,6 +220,8 @@ struct Definition<'a> {
     key: Option<i32>,
     streamed: bool,
     allowed: Option<&'a str>,
+    declared: Cow<'a, str>,
+    comment: Option<&'a str>,
 }
 
 impl Definition<'_> {
@@ -226,7 +240,102 @@ impl Definition<'_> {
         Column { name: self.name.into(), visible: visible(self.name), field }
     }
 
-    const fn streamed(self, modifier: i32) -> Self {
+    fn unbounded(&self) -> bool {
+        self.streamed || self.element.is_none() && *self.declared != *self.base.name
+    }
+
+    fn type_name(&self) -> &str {
+        let serial = self.default.is_some_and(|default| default.contains("nextval("));
+        match &*self.declared {
+            "int2" if serial => "smallserial",
+            "int4" if serial => "serial",
+            "int8" if serial => "bigserial",
+            declared => declared,
+        }
+    }
+
+    fn propagated(&self, schema: Schema<'static>, comments: bool) -> Schema<'static> {
+        let oid = self.element.as_ref().map_or(self.base.oid, |element| element.oid);
+        let modifier = self.modifier;
+        let seconds = match modifier {
+            -1 => 7,
+            0 => 0,
+            1 => 3,
+            digits => digits + 1,
+        };
+        let known = |kind: &Type| oid == kind.oid();
+        let length = match () {
+            () if known(&Type::INT2) => 5,
+            () if known(&Type::INT4) || known(&Type::OID) => 10,
+            () if known(&Type::INT8) => 19,
+            () if known(&Type::FLOAT4) => 8,
+            () if known(&Type::FLOAT8) => 17,
+            () if known(&Type::NUMERIC) && modifier == -1 && self.unbounded() => 131_089,
+            () if known(&Type::NUMERIC) && modifier == -1 => 0,
+            () if known(&Type::NUMERIC) => ((modifier - 4) >> 16) & 0xffff,
+            () if known(&Type::CHAR) || known(&Type::BOOL) => 1,
+            () if known(&Type::BPCHAR) || known(&Type::VARCHAR) || known(&Type::VARBIT) => {
+                if modifier == -1 {
+                    i32::MAX
+                } else if known(&Type::VARBIT) {
+                    modifier
+                } else {
+                    modifier - 4
+                }
+            }
+            () if known(&Type::BIT) => modifier,
+            () if known(&Type::DATE) => 13,
+            () if known(&Type::TIME) => 8 + seconds,
+            () if known(&Type::TIMETZ) => 14 + seconds,
+            () if known(&Type::TIMESTAMP) => 22 + seconds,
+            () if known(&Type::TIMESTAMPTZ) => 28 + seconds,
+            () if known(&Type::INTERVAL) => 49,
+            () => i32::MAX,
+        };
+        let scale = match () {
+            () if known(&Type::FLOAT4) => 8,
+            () if known(&Type::FLOAT8) => 17,
+            () if known(&Type::NUMERIC) && modifier == -1 && self.unbounded() => 0,
+            () if known(&Type::NUMERIC) && modifier == -1 => -1,
+            () if known(&Type::NUMERIC) => (modifier - 4) & 0xffff,
+            () if known(&Type::TIME)
+                || known(&Type::TIMETZ)
+                || known(&Type::TIMESTAMP)
+                || known(&Type::TIMESTAMPTZ) =>
+            {
+                if modifier == -1 {
+                    6
+                } else {
+                    modifier
+                }
+            }
+            () if known(&Type::INTERVAL) => {
+                if modifier == -1 {
+                    6
+                } else {
+                    modifier & 0xffff
+                }
+            }
+            () => 0,
+        };
+        let schema = schema
+            .parameter("__debezium.source.column.type", self.type_name().to_uppercase())
+            .parameter("__debezium.source.column.length", length.to_string());
+        let schema = if scale < 0 {
+            schema
+        } else {
+            schema.parameter("__debezium.source.column.scale", scale.to_string())
+        };
+        let schema = match self.comment.filter(|comment| comments && !comment.is_empty()) {
+            Some(comment) => {
+                schema.parameter("__debezium.source.column.comment", comment.to_owned())
+            }
+            None => schema,
+        };
+        schema.parameter("__debezium.source.column.name", self.name.to_owned())
+    }
+
+    fn streamed(self, modifier: i32) -> Self {
         let modifier = if modifier == -1 { self.modifier } else { modifier };
         Self { modifier, streamed: true, ..self }
     }
@@ -257,6 +366,8 @@ impl<'a> From<&'a Row> for Definition<'a> {
             key: row.get(11),
             streamed: false,
             allowed: row.get(12),
+            declared: Cow::Borrowed(row.get(13)),
+            comment: row.get(14),
         }
     }
 }
@@ -277,6 +388,9 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
             key: None,
             streamed: true,
             allowed: None,
+            comment: None,
+            declared: Type::from_oid(column.oid)
+                .map_or(Cow::Borrowed(""), |builtin| builtin.name().to_owned().into()),
         }
     }
 }

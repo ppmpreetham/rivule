@@ -1,6 +1,6 @@
 use rivule_core::{Row, Schema, Source, Type};
-use serde::Deserialize;
 use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::Error;
 use super::context::{Stamp, reference_schema};
@@ -31,6 +31,97 @@ pub enum Origin {
     Text(Box<str>),
     Reference(Reference),
     List(bool, Box<str>),
+    Schema(Box<SourceSchema>),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaSettings {
+    #[serde(rename = "type")]
+    _type: String,
+    #[serde(rename = "schema.name.adjustment.mode", default)]
+    adjustment: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct SourceSchema {
+    id: Box<str>,
+    columns: Box<[Column]>,
+}
+
+#[derive(Debug, Serialize)]
+struct Column {
+    name: Box<str>,
+    #[serde(rename = "typeName")]
+    type_name: Box<str>,
+    length: Option<i32>,
+    scale: Option<i32>,
+    comment: Option<Box<str>>,
+}
+
+const TYPE: &str = "__debezium.source.column.type";
+const NAME: &str = "__debezium.source.column.name";
+
+impl SchemaSettings {
+    pub fn check(&self) -> Result<(), Error> {
+        match self.adjustment.as_deref().map(|mode| mode.trim().to_ascii_lowercase()) {
+            None => Ok(()),
+            Some(mode) if ["none", "avro", "avro_unicode"].contains(&mode.as_str()) => Ok(()),
+            Some(_) => Err(Error::Option("schema.name.adjustment.mode")),
+        }
+    }
+}
+
+impl SourceSchema {
+    pub fn new(id: &str, row: &Schema<'_>) -> Result<Self, Error> {
+        let columns = row.fields.iter().flatten().map(|field| {
+            let parameters = &field.schema.as_ref().parameters;
+            let text =
+                |key: &str| parameters.get(key).map(|value| Box::<str>::from(value.as_ref()));
+            let number = |key: &str| parameters.get(key).and_then(|value| value.parse().ok());
+            Ok(Column {
+                name: text(NAME).ok_or(Error::SourceTypes)?,
+                type_name: text(TYPE).ok_or(Error::SourceTypes)?,
+                length: number("__debezium.source.column.length"),
+                scale: number("__debezium.source.column.scale"),
+                comment: text("__debezium.source.column.comment"),
+            })
+        });
+        Ok(Self { id: id.into(), columns: columns.collect::<Result<_, Error>>()? })
+    }
+
+    fn schema() -> Schema<'static> {
+        let column = Schema::logical(Type::Struct, "io.debezium.connector.source.schema.Column")
+            .field("name", Schema::from(Type::String))
+            .field("typeName", Schema::from(Type::String))
+            .field("length", Schema::from(Type::Int32).optional())
+            .field("scale", Schema::from(Type::Int32).optional())
+            .field("comment", Schema::from(Type::String).optional());
+        let table = Schema::logical(Type::Struct, "io.debezium.connector.source.schema.Table")
+            .field("columns", Schema::array(column));
+        Schema::logical(Type::Struct, "io.debezium.connector.source.Schema")
+            .field("id", Schema::from(Type::String))
+            .field("table", table)
+    }
+}
+
+impl Serialize for SourceSchema {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("table", &Table(&self.columns))?;
+        map.end()
+    }
+}
+
+struct Table<'a>(&'a [Column]);
+
+impl Serialize for Table<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("columns", self.0)?;
+        map.end()
+    }
 }
 
 #[derive(Debug)]
@@ -68,6 +159,21 @@ fn list<'a>(text: &'a str, name: &'static str) -> Result<Vec<&'a str>, Error> {
         return Err(Error::Lift(name));
     }
     Ok(items)
+}
+
+impl Lift {
+    pub const fn describes(&self) -> bool {
+        matches!(self.origin, Origin::Schema(_))
+    }
+
+    pub fn source_schema(id: &str, value: &Schema<'_>, row: &Schema<'_>) -> Result<Self, Error> {
+        let taken = value.fields.iter().flatten().any(|existing| existing.name == "sourceSchema");
+        if taken {
+            return Err(Error::LiftField("sourceSchema".into()));
+        }
+        let origin = Origin::Schema(Box::new(SourceSchema::new(id, row)?));
+        Ok(Self { field: "sourceSchema".into(), origin })
+    }
 }
 
 impl HeaderToValue {
@@ -129,6 +235,7 @@ impl Lift {
         match &self.origin {
             Origin::Text(_) => Some(Schema::from(Type::String)),
             Origin::Reference(of) => reference_schema::<S>(of),
+            Origin::Schema(_) => Some(SourceSchema::schema()),
             Origin::List(_, name) => {
                 let list = Schema::array(Schema::from(Type::String).optional()).optional();
                 Some(Schema { name: Some(name.as_ref().to_owned().into()), ..list })
@@ -152,11 +259,13 @@ impl Lifts {
         rows: Option<(R, R)>,
         stamp: &Stamp<S>,
         map: &mut M,
+        bare: bool,
     ) -> Result<(), M::Error> {
-        for lift in &self.fields {
+        for lift in self.fields.iter().filter(|lift| !bare || !lift.describes()) {
             match &lift.origin {
                 Origin::Text(text) => map.serialize_entry(&lift.field, text)?,
                 Origin::Reference(of) => map.serialize_entry(&lift.field, &Single { of, stamp })?,
+                Origin::Schema(schema) => map.serialize_entry(&lift.field, schema)?,
                 Origin::List(changed, _) => {
                     map.serialize_entry(&lift.field, &Changes { rows, changed: *changed })?;
                 }

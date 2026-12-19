@@ -5,6 +5,7 @@ macro_rules! source {
         pub struct $name:ident<$life:lifetime>($schema:literal) {
             $($field:ident $(as $label:literal)?: $type:ty => $node:expr,)+
         }
+        $(sizing |$this:ident| $sizing:expr)?
     ) => {
         $(#[$meta])*
         #[derive(serde::Serialize)]
@@ -38,6 +39,11 @@ macro_rules! source {
                 $(map.serialize_entry($crate::source!(@label $field $($label)?), &self.$field)?;)+
                 Ok(())
             }
+
+            $(fn sizing(&self) -> (usize, u64) {
+                let $this = self;
+                $sizing
+            })?
         }
     };
     (@label $field:ident $label:literal) => { $label };

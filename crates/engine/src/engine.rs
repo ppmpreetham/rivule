@@ -18,13 +18,16 @@ use super::channel::{
     Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone,
 };
 use super::context::Stamp;
+use super::edit::Edited;
+use super::enforce::Cuts;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
+use super::neo4j::{CudValue, Verdict};
 use super::outbox::Value;
 use super::span::Tracer;
 use super::transform::Input;
 use super::tree::Question;
-use super::view::{Changes, Extra};
+use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
 
 const BATCH: NonZeroUsize = NonZeroUsize::new(2048).expect("not zero");
@@ -445,6 +448,39 @@ fn write<R: Row, S: Source>(
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(());
     }
+    let cud = match table.cud.as_deref().map(|cud| (cud, cud.verdict(event))) {
+        None => None,
+        Some((_, Ok(Verdict::Drop))) => return Ok(()),
+        Some((cud, Ok(Verdict::Emit(row, delete)))) => Some(CudValue { table: cud, row, delete }),
+        Some((_, Err(error))) => {
+            tracing::error!(%error, "Neo4jCudConverter failed, the event is skipped");
+            return Ok(());
+        }
+    };
+    let cuts = match &table.enforce {
+        Some(enforce) => {
+            let (edits, lifts) = (&table.edits, &table.lifts);
+            let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
+            let (offsets, unset) = stamp.source.sizing();
+            let headers = usize::from(event.moved.is_some()) + offsets;
+            let key =
+                event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
+            let value = View::new(event, None, stamp, Form::Java, extra);
+            let edited = |side| move |row| Edited { row, edits, raw: true, side, cuts: &[] };
+            let rows = [event.before.map(edited(0)), event.after.map(edited(1))];
+            match enforce.cuts(headers, unset, key.as_ref(), &value, &rows) {
+                Err(Error::EnforceDecimal) => {
+                    tracing::warn!(
+                        topic = &*table.address.topic,
+                        "EnforceRecordSize cannot truncate a decimal or bits column, the event is skipped"
+                    );
+                    return Ok(());
+                }
+                cuts => cuts?,
+            }
+        }
+        None => Cuts::new(),
+    };
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
     draft.partition(
@@ -489,9 +525,14 @@ fn write<R: Row, S: Source>(
     let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
     let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
     let codec = variant.map_or(&table.value, |variant| &variant.value);
-    let extra = Extra { skip, edits: &table.edits, lifts: &table.lifts };
+    let empty = event.before.is_none() && event.after.is_none();
+    let codec = table.bare.as_ref().filter(|_| empty).unwrap_or(codec);
+    let extra = Extra { skip, edits: &table.edits, lifts: &table.lifts, cuts: &[], stored: false };
+    let extra = Extra { cuts: &cuts, ..extra };
     let view = |form| View::new(event, unwrap, stamp, form, extra);
-    if view(Form::Java).is_some() {
+    if let Some(cud) = &cud {
+        draft.value(|out| codec.encode(|_| cud, out))?;
+    } else if view(Form::Java).is_some() {
         draft.value(|out| codec.encode(view, out))?;
     } else if let Some(codec) = &table.null {
         draft.value(|out| codec.encode(|_| None::<()>, out))?;
