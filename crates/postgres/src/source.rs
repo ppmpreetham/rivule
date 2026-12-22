@@ -29,6 +29,7 @@ source! {
         let commit = usize::from(source.sequence.commit.is_some());
         if source.snapshot == SnapshotRecord::False { (commit + 6, 61) } else { (commit + 7, 0) }
     }
+    cloud ["name", "lsn", "txId", "sequence"]
 }
 
 #[derive(Debug, Clone, Copy)]

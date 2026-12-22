@@ -2,13 +2,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use arrayvec::ArrayVec;
 use rivule_config::Properties;
-use rivule_core::{Description, Fields, Form, Operation, Row, Schema, Source, Type};
-use rivule_format::{Codec, Format, Plain, Role, Settings, write_java};
+use rivule_core::{Description, Fields, Form, Namer, Operation, Row, Schema, Source, Type};
+use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
 
 use super::Error;
-use super::context::{Stamp, envelope_schema, reference_schema};
+use super::cloud::{Clouded, connector};
+use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
 use super::edit::{Edit, Edits};
 use super::enforce::Enforcing;
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
@@ -16,7 +17,7 @@ use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
 use super::partition::Router;
-use super::route::Destination;
+use super::route::{Destination, adjusted};
 use super::transform::{Deletes, Input, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
@@ -27,6 +28,8 @@ const ROUTE: usize = 1024;
 const VARIANTS: usize = 1024;
 
 pub struct Layout {
+    pub names: Option<Namer>,
+    pub server: Box<str>,
     pub key: Format,
     pub value: Format,
     pub header: Format,
@@ -40,6 +43,7 @@ pub struct Layout {
 pub struct Channel {
     pub shape: u64,
     pub table: Option<Box<str>>,
+    pub database: Option<Box<str>>,
     pub slot: usize,
     pub topic: Box<str>,
     pub key: Option<Schema<'static>>,
@@ -69,6 +73,7 @@ pub enum Path {
 pub struct Table {
     pub address: Address,
     pub value: Codec,
+    pub cloud: Option<Box<Clouded>>,
     pub null: Option<Codec>,
     pub unwrap: Option<usize>,
     pub shared: usize,
@@ -189,6 +194,8 @@ impl Layout {
         properties: &Properties,
         context: Option<[&str; 4]>,
         demands: Demands,
+        names: Option<Namer>,
+        server: &str,
     ) -> Result<Self, Error> {
         let header = format(properties, "debezium.format.header")?;
         if !matches!(header, Format::Plain(_)) {
@@ -203,12 +210,20 @@ impl Layout {
             text.encode(|_| value, &mut bytes)?;
             Ok::<_, Error>((name.into(), bytes.into()))
         });
+        let key = format(properties, "debezium.format.key")?;
+        if matches!(key, Format::CloudEvents(_)) {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "cloudevents is only supported as the value format".into(),
+            )));
+        }
         Ok(Self {
+            names,
+            server: server.into(),
             context: context.collect::<Result<_, _>>()?,
             context_text,
             text,
             demands,
-            key: format(properties, "debezium.format.key")?,
+            key,
             value: if demands.schemas {
                 Format::Plain(Plain::Json { schemas: true })
             } else {
@@ -269,9 +284,9 @@ impl Layout {
     }
 
     pub async fn define(&self, slot: usize, table: Description<'_>) -> Result<Channel, Error> {
-        let Description { topic, table, key, row } = table;
+        let Description { topic, database, table, key, row } = table;
         let key = key.map(|key| Schema {
-            name: key.name.or_else(|| Some(format!("{topic}.Key").into())),
+            name: key.name.or_else(|| Some(adjusted(self.names, format!("{topic}.Key")).into())),
             ..key
         });
         let key_header = match &key {
@@ -283,6 +298,7 @@ impl Layout {
         Ok(Channel {
             shape: shape.finish(),
             table: table.map(Into::into),
+            database: database.map(Into::into),
             slot,
             topic: topic.into(),
             key,
@@ -300,8 +316,9 @@ impl Layout {
     ) -> Result<Option<&'t mut Path>, Error> {
         let walk = |answers: &[bool]| {
             let headers = self.headers().collect::<Vec<_>>();
-            let start =
-                Start::new::<S>(&channel.topic, input, &headers).table(channel.table.as_deref());
+            let start = Start::new::<S>(&channel.topic, input, &headers)
+                .table(channel.table.as_deref())
+                .names(self.names);
             self.transforms.follow(start, answers)
         };
         let build = async |plan: &Option<Plan>| match plan {
@@ -339,7 +356,9 @@ impl Layout {
         let partition = self.router::<S>(plan, channel);
         Ok(Path::Table(Box::new(Table {
             partition,
-            ..self.table::<S>(plan, key, row, channel.table.as_deref()).await?
+            ..self
+                .table::<S>(plan, key, row, channel.table.as_deref(), channel.database.as_deref())
+                .await?
         })))
     }
 
@@ -482,6 +501,7 @@ impl Layout {
         key: Option<&Schema<'_>>,
         row: &Schema<'static>,
         table: Option<&str>,
+        database: Option<&str>,
     ) -> Result<Table, Error> {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
@@ -516,6 +536,7 @@ impl Layout {
             .and_then(|step| self.transforms.cud(step))
             .and_then(|cud| cud.compile(table?, &row))
             .map(Box::new);
+        let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), &row, database).await?;
         let value = match self.transforms.unwrap(*unwrap_at) {
             _ if cud.is_some() => {
                 lifts = Lifts::default();
@@ -564,6 +585,7 @@ impl Layout {
         Ok(Table {
             address,
             value,
+            cloud,
             null,
             unwrap: *unwrap_at,
             shared: *shared,
@@ -579,6 +601,40 @@ impl Layout {
             enforce,
             cud,
         })
+    }
+
+    async fn cloud<S: Source>(
+        &self,
+        plan: &Plan,
+        (cud, dropping, edits): (&Option<Box<CudTable>>, &Option<Box<Dropping>>, &Edits),
+        row: &Schema<'_>,
+        database: Option<&str>,
+    ) -> Result<Option<Box<Clouded>>, Error> {
+        let Format::CloudEvents(cloud) = &self.value else { return Ok(None) };
+        if self.transforms.unwrap(plan.unwrap).is_some() {
+            return Ok(None);
+        }
+        if cud.is_some() || dropping.is_some() || edits.shifts_source() {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "cloudevents after DropFields, Neo4jCudConverter or a TimezoneConverter on source fields is not supported".into(),
+            )));
+        }
+        if S::CLOUD_ID.is_empty() {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "No usable CloudEvents converters for this connector".into(),
+            )));
+        }
+        let (source, transaction) = (S::schema(), transaction_schema());
+        let shape = CloudShape {
+            connector: connector(&source),
+            server: &self.server,
+            database: database.unwrap_or_default(),
+            source: &source,
+            transaction: &transaction,
+            row,
+        };
+        let codec = cloud.codec(&plan.place.topic, &shape).await?;
+        Ok(Some(Box::new(Clouded::new::<S>(codec, cloud.extensions))))
     }
 
     fn traces(&self, plan: &Plan, row: &Schema<'_>) -> Result<Box<[Trace]>, Error> {

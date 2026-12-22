@@ -1,10 +1,14 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
-use rivule_config::{Properties, flag};
-use rivule_core::{Change, Description, Fields, Form, Operation, Row, Scalar, Source};
+use rivule_config::{Properties, any_case, flag};
+use rivule_core::{
+    Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Row, Scalar,
+    Source,
+};
 use rivule_format::{Format, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
 use rivule_storage::OffsetStore;
@@ -17,6 +21,7 @@ use super::Error;
 use super::channel::{
     Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone,
 };
+use super::cloud::{Clouded, Event as Cloud};
 use super::context::Stamp;
 use super::edit::Edited;
 use super::enforce::Cuts;
@@ -47,6 +52,10 @@ struct Settings {
     context: bool,
     #[serde(rename = "max.batch.size", default = "default_batch")]
     batch: NonZeroUsize,
+    #[serde(rename = "schema.name.adjustment.mode", default, deserialize_with = "any_case")]
+    schema_names: Adjustment,
+    #[serde(rename = "field.name.adjustment.mode", default, deserialize_with = "any_case")]
+    field_names: Adjustment,
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +97,9 @@ pub struct Engine {
     tombstones: bool,
     heartbeat: Option<Heartbeat>,
     tracer: Option<Tracer>,
+    schema_names: Adjuster,
+    field_names: Adjuster,
+    scratch: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -120,21 +132,26 @@ async fn announce(
     let mut draft = batch.draft(&address.topic);
     draft.partition(partition);
     address.write(&mut draft, key, None)?;
-    draft.value(|out| codec.encode(|form| Plain(value, form), out))?;
+    if !codec.is_null() {
+        draft.value(|out| codec.encode(|form| Plain(value, form), out))?;
+    }
     draft.finish();
     Ok(())
 }
 
 const fn body(format: &Format) -> Body {
     match format {
-        Format::Plain(PlainFormat::Json { .. }) => Body::Json,
+        Format::Plain(PlainFormat::Json { .. }) | Format::Registered(_) => Body::Json,
         Format::Plain(PlainFormat::Text) => Body::Text,
-        Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) => Body::Bytes,
+        Format::CloudEvents(cloud) if cloud.is_json() => Body::Json,
+        Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) | Format::CloudEvents(_) => {
+            Body::Bytes
+        }
     }
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 9] = [
+    pub const SHARED: [&'static str; 11] = [
         "offset.",
         "tombstones.on.delete",
         "max.batch.size",
@@ -144,6 +161,8 @@ impl Engine {
         "heartbeat.interval.ms",
         "topic.heartbeat.prefix",
         "topic.heartbeat.name",
+        "schema.name.adjustment.mode",
+        "field.name.adjustment.mode",
     ];
 
     pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
@@ -159,7 +178,11 @@ impl Engine {
         let run = Uuid::now_v7().to_string();
         let context = settings.context.then_some([&*settings.prefix, "0", connector, &run]);
         let demands = Demands::new(properties);
-        let layout = Layout::new(properties, context, demands).await?;
+        let schema_names = Adjuster::new(settings.schema_names, NameKind::Schema);
+        let field_names = Adjuster::new(settings.field_names, NameKind::Field);
+        let layout =
+            Layout::new(properties, context, demands, schema_names.namer(), &settings.prefix)
+                .await?;
         Ok(Self {
             sink: Box::pin(Sink::connect(
                 properties,
@@ -180,6 +203,9 @@ impl Engine {
             topics: HashMap::new(),
             slots: vec![Slot::default()],
             tracer: Tracer::from_env()?,
+            scratch: Vec::new(),
+            schema_names,
+            field_names,
         })
     }
 
@@ -250,7 +276,16 @@ impl Engine {
         Ok(())
     }
 
+    pub fn field_name<'a>(&mut self, column: &'a str) -> Result<Cow<'a, str>, Error> {
+        Ok(self.field_names.adjust(column)?)
+    }
+
     pub async fn define(&mut self, table: Description<'_>) -> Result<Channel, Error> {
+        let suffixes =
+            ["Value", "Envelope"].into_iter().chain(table.key.is_some().then_some("Key"));
+        for suffix in suffixes {
+            self.schema_names.adjust(&format!("{}.{suffix}", table.topic))?;
+        }
         let known = self.topics.get(table.topic).copied();
         let slot = known.unwrap_or(self.slots.len());
         if known.is_none() {
@@ -311,7 +346,7 @@ impl Engine {
     ) -> Result<(), Error> {
         let stamp = &Stamp::now(source, event.op);
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
-        let Self { layout, slots, batch, arena, lookup, tracer, .. } = self;
+        let Self { layout, slots, batch, arena, lookup, tracer, scratch, .. } = self;
         let paths = Slot::paths(slots, channel);
         let ask = |question| layout.answer(question, event, stamp);
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
@@ -329,7 +364,8 @@ impl Engine {
                 {
                     layout.variant::<S>(table, channel).await?;
                 }
-                return write(layout, batch, table, channel, event, stamp, tracer.as_ref());
+                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
+                return write(writing, table, channel, event, stamp);
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
@@ -435,15 +471,36 @@ fn write_additions<R: Row, S: Source>(
     Ok(())
 }
 
+fn write_cloud<R: Row, S: Source>(
+    draft: &mut Draft<'_>,
+    cloud: &Clouded,
+    event: &Event<R>,
+    stamp: &Stamp<S>,
+    extra: Extra<'_>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let (before, after) = (event.before, event.after);
+    Cloud::<R, S>::encode_data(cloud, before, after, extra, scratch)?;
+    let encoded = &**scratch;
+    let event = |form| Cloud { cloud, before, after, stamp, form, extra, encoded };
+    Ok(draft.value(|out| cloud.codec.event.encode(event, out))?)
+}
+
+struct Writing<'a> {
+    layout: &'a Layout,
+    batch: &'a mut Batch,
+    scratch: &'a mut Vec<u8>,
+    tracer: Option<&'a Tracer>,
+}
+
 fn write<R: Row, S: Source>(
-    layout: &Layout,
-    batch: &mut Batch,
+    writing: Writing<'_>,
     table: &Table,
     channel: &Channel,
     event: &Event<R>,
     stamp: &Stamp<S>,
-    tracer: Option<&Tracer>,
 ) -> Result<(), Error> {
+    let Writing { layout, batch, scratch, tracer } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(());
@@ -530,12 +587,16 @@ fn write<R: Row, S: Source>(
     let extra = Extra { skip, edits: &table.edits, lifts: &table.lifts, cuts: &[], stored: false };
     let extra = Extra { cuts: &cuts, ..extra };
     let view = |form| View::new(event, unwrap, stamp, form, extra);
-    if let Some(cud) = &cud {
-        draft.value(|out| codec.encode(|_| cud, out))?;
-    } else if view(Form::Java).is_some() {
-        draft.value(|out| codec.encode(view, out))?;
-    } else if let Some(codec) = &table.null {
-        draft.value(|out| codec.encode(|_| None::<()>, out))?;
+    match (&table.cloud, &cud) {
+        (Some(cloud), _) => write_cloud(&mut draft, cloud, event, stamp, extra, scratch)?,
+        (None, _) if codec.is_null() => {}
+        (None, Some(cud)) => draft.value(|out| codec.encode(|_| cud, out))?,
+        (None, None) if view(Form::Java).is_some() => draft.value(|out| codec.encode(view, out))?,
+        (None, None) => {
+            if let Some(codec) = &table.null {
+                draft.value(|out| codec.encode(|_| None::<()>, out))?;
+            }
+        }
     }
     draft.finish();
     Ok(())
@@ -619,6 +680,7 @@ mod tests {
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
         let description = Description {
             topic: "t.a",
+            database: None,
             table: Some("a"),
             key: Some(schema()),
             row: schema().optional(),
@@ -649,8 +711,13 @@ mod tests {
             debezium.transforms.p.partition.payload.fields=key.text\n\
             debezium.transforms.p.partition.topic.num=3\n";
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
-        let description =
-            Description { topic: "t.a", table: Some("a"), key: Some(schema()), row: schema() };
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+        };
         let channel = engine.define(description).await?;
         let row = Line("route");
         engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }).await?;
@@ -674,8 +741,13 @@ mod tests {
             debezium.transforms.o.table.field.event.payload=text\n\
             debezium.transforms.o.table.expand.json.payload=true\n";
         let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
-        let table =
-            Description { topic: "t.a", table: Some("a"), key: Some(schema()), row: schema() };
+        let table = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+        };
         let channel = engine.define(table).await?;
         let row = Line(r#"{"a":[1,null],"b":null}"#);
         engine.emit(&channel, Change::Create(row), Origin { name: "n" }).await?;

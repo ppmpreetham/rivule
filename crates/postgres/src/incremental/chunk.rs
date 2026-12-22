@@ -139,7 +139,8 @@ mod tests {
 
     #[test]
     fn nulls_come_after_every_value() {
-        let column = |name: &str| Column { name: name.into(), visible: true, field: None };
+        let column =
+            |name: &str| Column { name: name.into(), label: None, visible: true, field: None };
         let columns = [column("a"), column("b")];
         let edge: Edge = [None, Some("it's".into())].into();
         assert_eq!(

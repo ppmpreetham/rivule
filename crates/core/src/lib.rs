@@ -4,6 +4,7 @@ mod geometry;
 mod java;
 mod macros;
 mod moment;
+mod names;
 mod schema;
 mod text;
 
@@ -12,5 +13,6 @@ pub use event::{Change, Description, Fields, Operation, Row, Scalar, SnapshotRec
 pub use geometry::{Circle, Geometry, Line, Point, Shape};
 pub use java::{JavaBuffer, JavaBytes, JavaDecimal};
 pub use moment::{Iso, Span, parse_date, parse_time, parse_timestamp};
+pub use names::{Adjuster, Adjustment, Conflict, Kind as NameKind, Namer};
 pub use schema::{Field, Node, Schema, Type};
 pub use text::serialize_text;

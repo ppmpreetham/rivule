@@ -1,6 +1,8 @@
 use regex::Regex;
-use rivule_config::flag;
+use rivule_config::{any_case, flag};
+use rivule_core::{Adjustment, NameKind, Namer};
 use serde::Deserialize;
+use std::borrow::Cow;
 
 use super::Error;
 
@@ -9,6 +11,7 @@ pub struct Route {
     pub topic: Pattern,
     identity: Option<Identity>,
     pub logical: bool,
+    names: Option<Namer>,
 }
 
 #[derive(Debug)]
@@ -40,6 +43,8 @@ pub struct RouteSettings {
     field_regex: Option<String>,
     #[serde(rename = "key.field.replacement", default)]
     field_replacement: String,
+    #[serde(rename = "schema.name.adjustment.mode", default, deserialize_with = "any_case")]
+    adjustment: Adjustment,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +69,13 @@ const fn enabled() -> bool {
     true
 }
 
+pub fn adjusted(names: Option<Namer>, name: String) -> String {
+    match names.map(|names| names.adjust(&name)) {
+        Some(Cow::Owned(adjusted)) => adjusted,
+        _ => name,
+    }
+}
+
 impl Destination {
     pub fn retopic(&self, topic: &str) -> Self {
         Self {
@@ -78,11 +90,12 @@ impl Destination {
         }
     }
 
-    pub fn new(topic: &str) -> Self {
+    pub fn new(topic: &str, names: Option<Namer>) -> Self {
+        let name = |suffix: &str| adjusted(names, format!("{topic}.{suffix}"));
         Self {
             key_name: None,
-            value_name: format!("{topic}.Value"),
-            envelope_name: format!("{topic}.Envelope"),
+            value_name: name("Value"),
+            envelope_name: name("Envelope"),
             identity: None,
             topic: topic.into(),
         }
@@ -111,7 +124,7 @@ impl TryFrom<RegexSettings> for Route {
 
     fn try_from(settings: RegexSettings) -> Result<Self, Error> {
         let topic = Pattern::new(&settings.regex, &settings.replacement)?;
-        Ok(Self { topic, identity: None, logical: false })
+        Ok(Self { topic, identity: None, logical: false, names: None })
     }
 }
 
@@ -130,6 +143,8 @@ impl Route {
             topic: Pattern::new(&settings.regex, &settings.replacement)?,
             identity: settings.unique.then(|| identity(pattern)),
             logical: true,
+            names: (settings.adjustment != Adjustment::None)
+                .then_some(Namer { adjustment: settings.adjustment, kind: NameKind::Schema }),
         })
     }
 
@@ -145,9 +160,21 @@ impl Route {
             (name.as_ref().into(), value.as_deref().unwrap_or(&from.topic).into())
         });
         Destination {
-            key_name: if self.logical { Some(format!("{topic}.Key")) } else { from.key_name },
-            value_name: if renames { format!("{topic}.Value") } else { from.value_name },
-            envelope_name: if renames { format!("{topic}.Envelope") } else { from.envelope_name },
+            key_name: if self.logical {
+                Some(adjusted(self.names, format!("{topic}.Key")))
+            } else {
+                from.key_name
+            },
+            value_name: if renames {
+                adjusted(self.names, format!("{topic}.Value"))
+            } else {
+                from.value_name
+            },
+            envelope_name: if renames {
+                adjusted(self.names, format!("{topic}.Envelope"))
+            } else {
+                from.envelope_name
+            },
             identity: identity.or(from.identity),
             topic,
         }

@@ -72,7 +72,7 @@ reqwest = { version = "0.13", default-features = false, features = ["form", "jso
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
-serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }
 serde_serializer_quick_unsupported = "1"
 serde_amqp = "0.18"
 sha1 = "0.11"

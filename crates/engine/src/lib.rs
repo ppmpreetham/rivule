@@ -1,4 +1,5 @@
 mod channel;
+mod cloud;
 mod context;
 mod document;
 mod edit;
@@ -25,6 +26,8 @@ pub use engine::Engine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Names(#[from] rivule_core::Conflict),
     #[error(transparent)]
     Config(#[from] rivule_config::Error),
     #[error(transparent)]

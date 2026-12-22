@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -38,8 +37,8 @@ pub struct Schema<'a> {
     pub version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<&'a str>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub parameters: BTreeMap<&'a str, Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Parameters::is_empty")]
+    pub parameters: Parameters<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Box<RawValue>>,
 }
@@ -92,7 +91,7 @@ impl From<Type> for Schema<'_> {
             name: None,
             version: None,
             doc: None,
-            parameters: BTreeMap::new(),
+            parameters: Parameters::default(),
             default: None,
         }
     }
@@ -130,7 +129,11 @@ impl<'a> Schema<'a> {
 
     #[must_use]
     pub fn parameter(mut self, name: &'a str, value: impl Into<Cow<'a, str>>) -> Self {
-        self.parameters.insert(name, value.into());
+        let value = value.into();
+        match self.parameters.0.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, old)) => *old = value,
+            None => self.parameters.0.push((name, value)),
+        }
         self
     }
 
@@ -150,5 +153,26 @@ impl<'a> Schema<'a> {
                 Node::Shared(_) => None,
             }
         })
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Parameters<'a>(pub Vec<(&'a str, Cow<'a, str>)>);
+
+impl Parameters<'_> {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&Cow<'_, str>> {
+        self.0.iter().find(|(known, _)| *known == key).map(|(_, value)| value)
+    }
+}
+
+impl Serialize for Parameters<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(key, value)| (key, value)))
     }
 }

@@ -1,3 +1,4 @@
+use rivule_core::Adjustment;
 use rivule_core::{Row, Schema, Source, Type};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
@@ -64,11 +65,11 @@ const NAME: &str = "__debezium.source.column.name";
 
 impl SchemaSettings {
     pub fn check(&self) -> Result<(), Error> {
-        match self.adjustment.as_deref().map(|mode| mode.trim().to_ascii_lowercase()) {
-            None => Ok(()),
-            Some(mode) if ["none", "avro", "avro_unicode"].contains(&mode.as_str()) => Ok(()),
-            Some(_) => Err(Error::Option("schema.name.adjustment.mode")),
-        }
+        let Some(mode) = self.adjustment.as_deref() else { return Ok(()) };
+        let mode = mode.trim().to_ascii_lowercase();
+        serde_json::from_value::<Adjustment>(serde_json::Value::String(mode))
+            .map(drop)
+            .map_err(|_| Error::Option("schema.name.adjustment.mode"))
     }
 }
 

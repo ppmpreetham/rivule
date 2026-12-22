@@ -5,7 +5,8 @@ macro_rules! source {
         pub struct $name:ident<$life:lifetime>($schema:literal) {
             $($field:ident $(as $label:literal)?: $type:ty => $node:expr,)+
         }
-        $(sizing |$this:ident| $sizing:expr)?
+        $(sizing |$this:ident| $sizing:block)?
+        $(cloud [$($id:literal),+ $(,)?])?
     ) => {
         $(#[$meta])*
         #[derive(serde::Serialize)]
@@ -14,6 +15,8 @@ macro_rules! source {
         }
 
         impl $crate::Source for $name<'_> {
+            $(const CLOUD_ID: &'static [&'static str] = &[$($id),+];)?
+
             fn schema() -> $crate::Schema<'static> {
                 $crate::Schema::logical($crate::Type::Struct, $schema)
                     $(.field($crate::source!(@label $field $($label)?), $node))+

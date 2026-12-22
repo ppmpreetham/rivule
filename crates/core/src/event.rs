@@ -92,6 +92,8 @@ pub trait Row: Fields + Copy {
 }
 
 pub trait Source: Serialize + Copy {
+    const CLOUD_ID: &'static [&'static str] = &[];
+
     fn schema() -> Schema<'static>;
 
     fn write_field<M: SerializeMap>(
@@ -111,6 +113,7 @@ pub trait Source: Serialize + Copy {
 #[derive(Debug)]
 pub struct Description<'a> {
     pub topic: &'a str,
+    pub database: Option<&'a str>,
     pub table: Option<&'a str>,
     pub key: Option<Schema<'static>>,
     pub row: Schema<'static>,

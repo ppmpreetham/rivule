@@ -8,7 +8,7 @@ use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex;
 use hifijson::{Error, Expect, Read as _, SliceLexer};
-use rivule_core::{Schema, Type};
+use rivule_core::{Namer, Schema, Type};
 use serde::{Deserialize, Serialize, Serializer};
 
 const DEPTH: usize = 128;
@@ -33,6 +33,7 @@ pub enum EmptyArrays {
 pub struct Expansion {
     pub nulls: Nulls,
     pub empty_arrays: EmptyArrays,
+    pub names: Option<Namer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,6 +68,10 @@ pub struct Document<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Invalid {
+    #[error(
+        "The Kafka Connect schema name '{0}' is not a valid Avro schema name and its replacement '{1}' conflicts with another different schema '{2}'"
+    )]
+    Conflict(Box<str>, Box<str>, Box<str>),
     #[error("it is not valid JSON: {0}")]
     Syntax(#[from] Error),
     #[error("it is not a JSON object")]
@@ -200,7 +205,29 @@ impl Expansion {
             }
             Node::Object(fields) => {
                 let mut shapes = Vec::with_capacity_in(fields.len(), arena);
-                for &(name, node) in fields {
+                for &(original, node) in fields {
+                    let name = match self.names.filter(|names| !names.is_valid(original)) {
+                        Some(names) => {
+                            let mut adjusted = String::new_in(arena);
+                            names.write(original, &mut adjusted).map_err(|_| Invalid::Unknown)?;
+                            adjusted.into_bump_str()
+                        }
+                        None => original,
+                    };
+                    if shapes.iter().any(|&(known, _)| known == name) {
+                        let first = fields.iter().find(|&&(other, _)| {
+                            self.names.is_some_and(|names| names.adjust(other) == name)
+                        });
+                        let first = first.map_or(name, |&(other, _)| other);
+                        if name != original && first != name && first != original {
+                            return Err(Invalid::Conflict(
+                                original.into(),
+                                name.into(),
+                                first.into(),
+                            ));
+                        }
+                        continue;
+                    }
                     shapes.extend(self.shape(node, arena)?.map(|shape| (name, shape)));
                 }
                 Shape::Object(shapes.into_bump_slice())
@@ -295,9 +322,13 @@ mod tests {
 
     use super::{Bump, EmptyArrays, Expansion, Nulls};
 
-    const DROP: Expansion = Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore };
-    const KEEP: Expansion =
-        Expansion { nulls: Nulls::OptionalBytes, empty_arrays: EmptyArrays::OptionalString };
+    const DROP: Expansion =
+        Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore, names: None };
+    const KEEP: Expansion = Expansion {
+        nulls: Nulls::OptionalBytes,
+        empty_arrays: EmptyArrays::OptionalString,
+        names: None,
+    };
 
     fn expand(rules: Expansion, text: &str) -> Option<String> {
         let arena = Bump::new();

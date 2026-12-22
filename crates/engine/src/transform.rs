@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::slice::Iter;
 
 use rivule_config::{Properties, any_case, flag};
-use rivule_core::{Operation, Source};
+use rivule_core::{Namer, Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -72,9 +72,9 @@ pub struct Plan {
 }
 
 impl Plan {
-    fn start(topic: &str, dead: bool, steps: usize) -> Self {
+    fn start(topic: &str, names: Option<Namer>, dead: bool, steps: usize) -> Self {
         Self {
-            place: Destination::new(topic),
+            place: Destination::new(topic, names),
             dead,
             shared: steps,
             unwrap: None,
@@ -151,6 +151,7 @@ impl Condition {
 pub struct Start<'a, 's> {
     pub topic: &'a str,
     pub table: Option<&'a str>,
+    pub names: Option<Namer>,
     pub headers: &'s [&'s str],
     from: usize,
     value: Value,
@@ -335,6 +336,7 @@ impl<'a, 's> Start<'a, 's> {
         Self {
             topic,
             table: None,
+            names: None,
             headers: &[],
             from: 0,
             value: Value::Flat,
@@ -350,6 +352,10 @@ impl<'a, 's> Start<'a, 's> {
 
     pub const fn table(self, table: Option<&'a str>) -> Self {
         Self { table, ..self }
+    }
+
+    pub const fn names(self, names: Option<Namer>) -> Self {
+        Self { names, ..self }
     }
 
     pub fn new<S: Source>(topic: &'a str, input: Input, headers: &'s [&'s str]) -> Self {
@@ -561,7 +567,7 @@ impl Transforms {
         let Start { from, mut value, delete, .. } = start;
         let mut plan = match start.base {
             Some(base) => Plan { dead: false, reroute: None, ..base.retopic(start.topic) },
-            None => Plan::start(start.topic, start.dead, self.0.len()),
+            None => Plan::start(start.topic, start.names, start.dead, self.0.len()),
         };
         for (at, step) in self.0.iter().enumerate().skip(from) {
             if let Some(condition) = &step.when {

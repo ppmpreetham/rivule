@@ -4,6 +4,7 @@ use rivule_core::{
     Blob, Circle, Form, Geometry, HexText, Iso, JavaDecimal, Line, Point, Shape, Span, bits,
     parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
 };
+use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
@@ -300,9 +301,11 @@ impl<'a> Array<'a> {
 impl Serialize for Array<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let delimiter = if self.kind == Kind::Box { ';' } else { ',' };
-        serializer.collect_seq(
-            elements(self.body, delimiter).map(|(text, quoted)| self.element(text, quoted)),
-        )
+        let mut seq = serializer.serialize_seq(Some(elements(self.body, delimiter).count()))?;
+        for (text, quoted) in elements(self.body, delimiter) {
+            seq.serialize_element(&self.element(text, quoted))?;
+        }
+        seq.end()
     }
 }
 

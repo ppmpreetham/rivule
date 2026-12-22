@@ -181,6 +181,10 @@ impl Edits {
         Ok(())
     }
 
+    pub const fn shifts_source(&self) -> bool {
+        !self.source.is_empty()
+    }
+
     pub const fn is_empty(&self) -> bool {
         !self.any
     }

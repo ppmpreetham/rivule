@@ -14,6 +14,14 @@ const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
 pub struct Names<'s> {
     seen: Vec<&'s str>,
     anonymous: Vec<Value>,
+    space: String,
+}
+
+fn relative(full: &str, space: &str) -> Value {
+    match full.rsplit_once('.') {
+        Some((namespace, name)) if namespace == space => name.into(),
+        _ => full.into(),
+    }
 }
 
 impl<'s> Names<'s> {
@@ -28,20 +36,22 @@ impl<'s> Names<'s> {
 
     fn base(&mut self, schema: &'s Schema<'_>) -> Value {
         match schema.r#type {
-            Type::Boolean => annotated("boolean", schema),
-            Type::Int16 | Type::Int32 => annotated("int", schema),
-            Type::Int64 => annotated("long", schema),
-            Type::Float => annotated("float", schema),
-            Type::Double => annotated("double", schema),
-            Type::String => annotated("string", schema),
-            Type::Bytes => annotated("bytes", schema),
+            Type::Boolean => annotated("boolean", schema, []),
+            Type::Int16 | Type::Int32 => annotated("int", schema, []),
+            Type::Int64 => annotated("long", schema, []),
+            Type::Float => annotated("float", schema, []),
+            Type::Double => annotated("double", schema, []),
+            Type::String => annotated("string", schema, []),
+            Type::Bytes => annotated("bytes", schema, []),
             Type::Array => {
-                let items = schema.items.as_deref().map(|items| self.convert(items));
-                with(annotated("array", schema), [("items", items)])
+                let items =
+                    schema.items.as_deref().map_or(Value::Null, |items| self.convert(items));
+                annotated("array", schema, [("items", items)])
             }
             Type::Map => {
-                let values = schema.values.as_deref().map(|values| self.convert(values));
-                with(annotated("map", schema), [("values", values)])
+                let values =
+                    schema.values.as_deref().map_or(Value::Null, |values| self.convert(values));
+                annotated("map", schema, [("values", values)])
             }
             Type::Struct => self.record(schema),
         }
@@ -49,7 +59,7 @@ impl<'s> Names<'s> {
 
     fn record(&mut self, schema: &'s Schema<'_>) -> Value {
         let full = match schema.name.as_deref() {
-            Some(name) if self.seen.contains(&name) => return name.into(),
+            Some(name) if self.seen.contains(&name) => return relative(name, &self.space),
             Some(name) => {
                 self.seen.push(name);
                 Cow::Borrowed(name)
@@ -62,23 +72,19 @@ impl<'s> Names<'s> {
                     at => format!("{ANONYMOUS}{}", at + 1).into(),
                 };
                 if known.is_some() {
-                    return name.into();
+                    return relative(&name, &self.space);
                 }
                 self.anonymous.push(shape);
                 name
             }
         };
         let (namespace, name) = full.rsplit_once('.').unwrap_or(("", &full));
+        let outer = std::mem::replace(&mut self.space, namespace.into());
         let fields =
             schema.fields.iter().flatten().map(|field| self.field(field)).collect::<Value>();
-        with(
-            annotated("record", schema),
-            [
-                ("name", Some(name.into())),
-                ("namespace", Some(namespace.into())),
-                ("fields", Some(fields)),
-            ],
-        )
+        self.space = outer;
+        let head = [("name", name.into()), ("namespace", namespace.into()), ("fields", fields)];
+        annotated("record", schema, head)
     }
 
     fn field(&mut self, field: &'s Field<'_>) -> Value {
@@ -99,31 +105,32 @@ fn with<const N: usize>(mut base: Value, entries: [(&str, Option<Value>); N]) ->
     base
 }
 
-fn annotated(name: &str, schema: &Schema<'_>) -> Value {
+fn annotated<const N: usize>(name: &str, schema: &Schema<'_>, head: [(&str, Value); N]) -> Value {
     let mut map = Map::new();
+    map.insert("type".into(), name.into());
+    map.extend(head.into_iter().map(|(key, value)| (key.to_owned(), value)));
     let mut put = |key: &str, value: Option<Value>| {
         map.extend(value.map(|value| (key.to_owned(), value)));
     };
     put("connect.type", (schema.r#type == Type::Int16).then(|| "int16".into()));
-    put("connect.name", schema.name.as_deref().map(Into::into));
-    put("connect.version", schema.version.map(Into::into));
     put("connect.doc", schema.doc.map(Into::into));
-    put("connect.default", default(schema));
+    put("connect.version", schema.version.map(Into::into));
     put("connect.parameters", (!schema.parameters.is_empty()).then(|| json!(schema.parameters)));
+    put("connect.default", default(schema));
+    put("connect.name", schema.name.as_deref().map(Into::into));
     if schema.name.as_deref() == Some(DECIMAL) {
         let number = |key, missing| {
             schema.parameters.get(key).map_or(missing, AsRef::as_ref).parse::<u32>().ok()
         };
         put("logicalType", Some("decimal".into()));
-        put("scale", number("scale", "0").map(Into::into));
         let precision = number("connect.decimal.precision", DEFAULT_PRECISION);
         put("precision", precision.map(Into::into));
+        put("scale", number("scale", "0").map(Into::into));
     }
     let container = matches!(schema.r#type, Type::Array | Type::Map | Type::Struct);
-    if map.is_empty() && !container {
+    if map.len() == 1 && !container {
         return name.into();
     }
-    map.insert("type".into(), name.into());
     map.into()
 }
 

@@ -1,14 +1,15 @@
 use std::io::Write;
 
-use rivule_config::flag;
+use rivule_config::{any_case, flag};
 use rivule_core::{Form, Schema, Type};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
 
 use super::avro::Names;
+use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
 use super::proto::Root;
 use super::protobuf;
-use super::registry::{Registry, Role};
+use super::registry::{Apicurio, Registry, Role};
 use super::text;
 use super::{DECIMAL, Error};
 
@@ -25,6 +26,7 @@ pub enum Encoding {
     Binary,
     Avro,
     Protobuf,
+    CloudEvents,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,6 +38,26 @@ pub struct Settings {
     schemas: bool,
     #[serde(rename = ".schema.registry.url")]
     registry: Option<String>,
+    #[serde(rename = ".apicurio.registry.url")]
+    apicurio: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auto-register")]
+    auto_register: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.find-latest")]
+    find_latest: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.artifact.group-id")]
+    group: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.use-id")]
+    use_id: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.url")]
+    ce_apicurio: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auto-register")]
+    ce_auto_register: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.find-latest")]
+    ce_find_latest: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.artifact.group-id")]
+    ce_group: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.use-id")]
+    ce_use_id: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type")]
     delegate: Option<String>,
     #[serde(
@@ -44,6 +66,26 @@ pub struct Settings {
         deserialize_with = "flag"
     )]
     delegate_schemas: bool,
+    #[serde(rename = ".serializer.type", default, deserialize_with = "any_case_option")]
+    ce_serializer: Option<CloudSerializer>,
+    #[serde(rename = ".data.serializer.type", default, deserialize_with = "any_case_option")]
+    ce_data: Option<CloudSerializer>,
+    #[serde(rename = ".json.schemas.enable", default)]
+    ce_json_schemas: Option<Box<str>>,
+    #[serde(rename = ".avro.schema.registry.url", default)]
+    ce_registry: Option<Box<str>>,
+    #[serde(rename = ".extension.attributes.enable", default)]
+    ce_extensions: Option<Box<str>>,
+    #[serde(rename = ".opentelemetry.tracing.attributes.enable", default)]
+    ce_tracing: Option<Box<str>>,
+    #[serde(rename = ".schema.name.adjustment.mode", default)]
+    ce_adjustment: Option<Box<str>>,
+    #[serde(rename = ".schema.cloudevents.name", default)]
+    ce_name: Option<Box<str>>,
+    #[serde(rename = ".schema.data.name.source.header.enable", default)]
+    ce_header_name: Option<Box<str>>,
+    #[serde(rename = ".metadata.source", default)]
+    ce_metadata: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +100,8 @@ pub enum Format {
     Binary(Option<Plain>),
     Avro(Registry),
     Protobuf(Registry),
+    CloudEvents(Box<Cloud>),
+    Registered(Registry),
 }
 
 #[derive(Debug)]
@@ -68,13 +112,81 @@ pub enum Codec {
     Raw,
     Avro { id: u32, schema: Box<serde_avro_fast::Schema> },
     Protobuf { id: u32, root: Root },
+    Null,
+}
+
+fn any_case_option<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CloudSerializer>, D::Error> {
+    any_case(deserializer).map(Some)
 }
 
 const fn enabled() -> bool {
     true
 }
 
+fn apicurio(
+    url: Option<&str>,
+    [auto_register, find_latest, use_id]: [Option<&str>; 3],
+    group: Option<&str>,
+) -> Result<Option<Registry>, Error> {
+    let Some(url) = url else { return Ok(None) };
+    let flag = |value: Option<&str>, name: &'static str| match value
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(Error::Apicurio(name)),
+    };
+    let global_id = match use_id.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("contentid") => false,
+        Some("globalid") => true,
+        Some(_) => return Err(Error::Apicurio("use-id")),
+    };
+    let apicurio = Apicurio {
+        group: group.map(Into::into),
+        auto_register: flag(auto_register, "auto-register")?,
+        find_latest: flag(find_latest, "find-latest")?,
+        global_id,
+        known: std::sync::Mutex::default(),
+    };
+    Ok(Some(Registry::apicurio(url, apicurio)))
+}
+
 impl Settings {
+    fn apicurio(&self) -> Result<Option<Registry>, Error> {
+        let flags =
+            [self.auto_register.as_deref(), self.find_latest.as_deref(), self.use_id.as_deref()];
+        apicurio(self.apicurio.as_deref(), flags, self.group.as_deref())
+    }
+
+    fn cloud_apicurio(&self) -> Result<Option<Registry>, Error> {
+        let flags = [
+            self.ce_auto_register.as_deref(),
+            self.ce_find_latest.as_deref(),
+            self.ce_use_id.as_deref(),
+        ];
+        apicurio(self.ce_apicurio.as_deref(), flags, self.ce_group.as_deref())
+    }
+
+    fn cloud(&self) -> CloudSettings {
+        let text = |value: &Option<Box<str>>| value.as_deref().map(Into::into);
+        CloudSettings {
+            serializer: self.ce_serializer,
+            data: self.ce_data,
+            json_schemas: text(&self.ce_json_schemas),
+            registry: text(&self.ce_registry),
+            extensions: text(&self.ce_extensions),
+            tracing: text(&self.ce_tracing),
+            adjustment: text(&self.ce_adjustment),
+            name: text(&self.ce_name),
+            header_name: text(&self.ce_header_name),
+            metadata: text(&self.ce_metadata),
+            apicurio_url: text(&self.ce_apicurio),
+        }
+    }
+
     fn delegate(&self) -> Result<Option<Plain>, Error> {
         Ok(match self.delegate.as_deref() {
             None => None,
@@ -91,16 +203,28 @@ impl TryFrom<Settings> for Format {
     type Error = Error;
 
     fn try_from(settings: Settings) -> Result<Self, Error> {
+        let apicurio = settings.apicurio()?;
         let registry = |name| {
+            if let Some(apicurio) = apicurio {
+                return Ok(apicurio);
+            }
             let url = settings.registry.as_deref().ok_or(Error::NoRegistry(name))?;
             Ok::<_, Error>(Registry::new(url))
         };
         Ok(match settings.encoding {
+            Encoding::Json if settings.apicurio.is_some() => Self::Registered(registry("json")?),
             Encoding::Json => Self::Plain(Plain::Json { schemas: settings.schemas }),
             Encoding::SimpleString => Self::Plain(Plain::Text),
             Encoding::Binary => Self::Binary(settings.delegate()?),
             Encoding::Avro => Self::Avro(registry("avro")?),
-            Encoding::Protobuf => Self::Protobuf(registry("protobuf")?),
+            Encoding::Protobuf => {
+                let url = settings.registry.as_deref().ok_or(Error::NoRegistry("protobuf"))?;
+                Self::Protobuf(Registry::new(url))
+            }
+            Encoding::CloudEvents => {
+                let cloud = Cloud::new(settings.cloud(), settings.cloud_apicurio()?)?;
+                Self::CloudEvents(Box::new(cloud))
+            }
         })
     }
 }
@@ -126,7 +250,12 @@ impl Format {
 
     #[must_use]
     pub const fn writes_null(&self) -> bool {
-        matches!(self, Self::Plain(Plain::Json { .. }) | Self::Binary(Some(Plain::Json { .. })))
+        matches!(
+            self,
+            Self::Plain(Plain::Json { .. })
+                | Self::Binary(Some(Plain::Json { .. }))
+                | Self::Registered(_)
+        )
     }
 
     pub async fn codec(
@@ -143,23 +272,29 @@ impl Format {
                 Ok(Codec::Raw)
             }
             Self::Binary(delegate) => delegate.ok_or(Error::NoDelegate)?.codec(schema),
-            Self::Avro(registry) => {
-                let text = Names::default().convert(schema).to_string();
-                let id = registry.register(topic, role, "AVRO", &text).await?;
-                let physical = text.replace(DECIMAL_TAG, "");
-                Ok(Codec::Avro { id, schema: Box::new(physical.parse()?) })
-            }
+            Self::Avro(registry) => Ok(avro(registry, topic, role, schema).await?.0),
             Self::Protobuf(registry) => {
                 let root = Root::try_from(schema)?;
                 let text = root.to_string();
                 let id = registry.register(topic, role, "PROTOBUF", &text).await?;
                 Ok(Codec::Protobuf { id, root })
             }
+            Self::CloudEvents(_) => Ok(Codec::Null),
+            Self::Registered(registry) => {
+                let text = serde_json::to_string(schema)?;
+                let id = registry.register(topic, role, "KCONNECT", &text).await?;
+                Ok(Codec::JsonSchema(format!(r#"{{"schemaId":{id},"payload":"#).into()))
+            }
         }
     }
 }
 
 impl Codec {
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
     #[must_use]
     pub const fn writes_null(&self) -> bool {
         matches!(self, Self::Json | Self::JsonSchema(_))
@@ -173,7 +308,7 @@ impl Codec {
         let value = &view(match self {
             Self::Json | Self::JsonSchema(_) => Form::Text,
             Self::Text => Form::String,
-            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } => Form::Binary,
+            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Null => Form::Binary,
         });
         match self {
             Self::Json => serde_json::to_writer(out, value)?,
@@ -197,9 +332,22 @@ impl Codec {
                 frame(out, *id);
                 protobuf::encode(root, value, out)?;
             }
+            Self::Null => {}
         }
         Ok(())
     }
+}
+
+pub async fn avro(
+    registry: &Registry,
+    topic: &str,
+    role: Role,
+    schema: &Schema<'_>,
+) -> Result<(Codec, u32), Error> {
+    let text = Names::default().convert(schema).to_string();
+    let id = registry.register(topic, role, "AVRO", &text).await?;
+    let physical = text.replace(DECIMAL_TAG, "");
+    Ok((Codec::Avro { id, schema: Box::new(physical.parse()?) }, id))
 }
 
 fn frame(out: &mut Vec<u8>, id: u32) {

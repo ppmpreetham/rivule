@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use bumpalo::Bump;
 use rivule_config::{any_case, flag};
-use rivule_core::{Field as Column, Form, Node, Row, Scalar, Schema, Source, Type};
+use rivule_core::{
+    Adjustment, Field as Column, Form, NameKind, Namer, Node, Row, Scalar, Schema, Source, Type,
+};
 use rivule_format::Codec;
 use rivule_sink::Draft;
 use serde::ser::SerializeMap;
@@ -49,6 +51,8 @@ pub struct Settings {
     invalid: Invalid,
     #[serde(rename = "table.expand.json.payload", deserialize_with = "flag")]
     expand: bool,
+    #[serde(rename = "field.name.adjustment.mode", deserialize_with = "any_case")]
+    names: Adjustment,
     #[serde(rename = "table.json.payload.null.behavior", deserialize_with = "any_case")]
     nulls: Nulls,
     #[serde(rename = "table.json.payload.empty.array.behavior", deserialize_with = "any_case")]
@@ -102,6 +106,7 @@ impl Default for Settings {
             missing: Missing::default(),
             invalid: Invalid::default(),
             expand: false,
+            names: Adjustment::None,
             nulls: Nulls::default(),
             empty_arrays: EmptyArrays::default(),
             route: "aggregatetype".into(),
@@ -241,6 +246,8 @@ impl Outbox {
             expansion: settings.expand.then_some(Expansion {
                 nulls: settings.nulls,
                 empty_arrays: settings.empty_arrays,
+                names: (settings.names != Adjustment::None)
+                    .then_some(Namer { adjustment: settings.names, kind: NameKind::Field }),
             }),
             invalid: settings.invalid,
             tombstones: settings.tombstones,
@@ -365,7 +372,9 @@ impl Outbox {
         for (Field { name, at }, codec) in &self.headers {
             draft.header(name, |out| codec.encode(value(*at), out))?;
         }
-        if !event.dead || !event.tombstone && outlet.value.writes_null() {
+        if !outlet.value.is_null()
+            && (!event.dead || !event.tombstone && outlet.value.writes_null())
+        {
             let value = |form| Value { outbox: self, event, form };
             draft.value(|out| outlet.value.encode(value, out))?;
         }

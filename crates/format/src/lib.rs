@@ -1,10 +1,12 @@
 mod avro;
+mod cloud;
 mod codec;
 mod proto;
 mod protobuf;
 mod registry;
 mod text;
 
+pub use cloud::{Cloud, CloudCodec, Data as CloudData, Shape as CloudShape, extension_name};
 pub use codec::{Codec, Format, Plain, Settings};
 pub use registry::Role;
 pub use text::{encode as write_java, write_json};
@@ -31,4 +33,10 @@ pub enum Error {
     Registry(#[from] reqwest::Error),
     #[error("{0} needs the property schema.registry.url")]
     NoRegistry(&'static str),
+    #[error("{0}")]
+    CloudEvents(Box<str>),
+    #[error("Apicurio has no artifact {0} with this schema")]
+    NoArtifact(Box<str>),
+    #[error("apicurio.registry.{0} is not valid")]
+    Apicurio(&'static str),
 }

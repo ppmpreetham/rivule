@@ -99,5 +99,13 @@ pub async fn define(engine: &mut Engine, config: &Config) -> Result<Channel, Err
         .field("transaction", rivule_engine::transaction_schema())
         .field("message", block);
     let topic = &format!("{}.message", config.topic_prefix);
-    engine.define(Description { topic, table: None, key: Some(key), row: value }).await
+    engine
+        .define(Description {
+            topic,
+            database: Some(&config.database),
+            table: None,
+            key: Some(key),
+            row: value,
+        })
+        .await
 }

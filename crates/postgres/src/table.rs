@@ -40,6 +40,11 @@ impl Table {
 }
 
 impl Column {
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.name)
+    }
+
     pub fn is_optional(&self) -> bool {
         self.field.as_ref().is_none_or(|field| field.optional)
     }
@@ -48,6 +53,7 @@ impl Column {
 #[derive(Debug)]
 pub struct Column {
     pub name: Box<str>,
+    pub label: Option<Box<str>>,
     pub visible: bool,
     pub field: Option<Field>,
 }
@@ -156,7 +162,7 @@ impl Fields for Row<'_> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         let setup = Setup { config: self.config, form };
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(&column.name, &field.value(datum, setup))
+            map.serialize_entry(column.label(), &field.value(datum, setup))
         })
     }
 }
@@ -172,7 +178,7 @@ impl<'a> Record for Row<'a> {
         self.columns()
             .zip(old.columns())
             .filter(|((column, ..), _)| column.visible)
-            .map(|((column, _, new), (_, _, old))| (&column.name, new != old))
+            .map(|((column, _, new), (_, _, old))| (column.label(), new != old))
     }
 
     fn stored(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
@@ -184,7 +190,7 @@ impl<'a> Record for Row<'a> {
     fn write_stored<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         let setup = Setup { config: self.config, form };
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(&column.name, &field.stored(datum, setup))
+            map.serialize_entry(column.label(), &field.stored(datum, setup))
         })
     }
 
@@ -218,7 +224,7 @@ impl Fields for Key<'_> {
         let setup = Setup { config: self.0.config, form };
         self.data().try_for_each(|(column, datum)| {
             let Some(field) = &column.field else { return Ok(()) };
-            map.serialize_entry(&column.name, &field.value(datum, setup))
+            map.serialize_entry(column.label(), &field.value(datum, setup))
         })
     }
 }

@@ -172,8 +172,16 @@ impl Catalog<'_> {
         of: &[Definition<'_>],
     ) -> Result<Table, Error> {
         let visible = |column: &str| self.filters.column(schema, name, column);
-        let columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
+        let mut columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
         let keys = Definition::keys(of);
+        for (at, column) in columns.iter_mut().enumerate() {
+            if !column.visible && !keys.contains(&at) {
+                continue;
+            }
+            if let Cow::Owned(adjusted) = self.engine.field_name(&column.name)? {
+                column.label = Some(adjusted.into());
+            }
+        }
         let describe = |shape: Schema<'static>, at: usize, value: bool| match &columns[at].field {
             Some(field) => {
                 let column = field.schema(of[at].allowed, self.config)?;
@@ -183,7 +191,7 @@ impl Catalog<'_> {
                 } else {
                     column
                 };
-                Ok(shape.field(of[at].name.to_owned(), column))
+                Ok(shape.field(columns[at].label().to_owned(), column))
             }
             None => Ok::<_, Error>(shape),
         };
@@ -194,6 +202,7 @@ impl Catalog<'_> {
         let key = key.try_fold(Connect::Struct.into(), |shape, at| describe(shape, at, false))?;
         let description = Description {
             topic: &topic(&self.config.topic_prefix, schema, name),
+            database: Some(&self.config.database),
             table: Some(name),
             key: (!keys.is_empty()).then_some(key),
             row,
@@ -237,7 +246,7 @@ impl Definition<'_> {
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
-        Column { name: self.name.into(), visible: visible(self.name), field }
+        Column { name: self.name.into(), label: None, visible: visible(self.name), field }
     }
 
     fn unbounded(&self) -> bool {

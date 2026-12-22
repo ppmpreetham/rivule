@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use reqwest::Client;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::Error;
 
@@ -22,10 +25,20 @@ impl Role {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct Apicurio {
+    pub group: Option<Box<str>>,
+    pub auto_register: bool,
+    pub find_latest: bool,
+    pub global_id: bool,
+    pub known: Mutex<HashMap<Box<str>, u32>>,
+}
+
 #[derive(Debug)]
 pub struct Registry {
     client: Client,
     url: Box<str>,
+    apicurio: Option<Apicurio>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,9 +46,48 @@ struct Registered {
     id: u32,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Version {
+    global_id: u32,
+    content_id: u32,
+    #[serde(default)]
+    artifact_id: Option<String>,
+    #[serde(default, rename = "version")]
+    number: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Field,
+    Member,
+    Item,
+}
+
+struct Reference {
+    name: String,
+    artifact: String,
+    version: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Created {
+    version: Version,
+}
+
+#[derive(Debug, Deserialize)]
+struct Found {
+    #[serde(default)]
+    versions: Vec<Version>,
+}
+
 impl Registry {
     pub fn new(url: &str) -> Self {
-        Self { client: Client::new(), url: url.trim_end_matches('/').into() }
+        Self { client: Client::new(), url: url.trim_end_matches('/').into(), apicurio: None }
+    }
+
+    pub fn apicurio(url: &str, apicurio: Apicurio) -> Self {
+        Self { apicurio: Some(apicurio), ..Self::new(url) }
     }
 
     pub async fn register(
@@ -45,6 +97,18 @@ impl Registry {
         kind: &str,
         schema: &str,
     ) -> Result<u32, Error> {
+        if let Some(apicurio) = &self.apicurio {
+            let known = apicurio.known.lock().ok().and_then(|known| known.get(schema).copied());
+            if let Some(id) = known {
+                return Ok(id);
+            }
+            let artifact = format!("{topic}-{}", role.suffix());
+            let id = self.artifacts(apicurio, &artifact, kind, schema).await?;
+            if let Ok(mut known) = apicurio.known.lock() {
+                known.insert(schema.into(), id);
+            }
+            return Ok(id);
+        }
         let Registered { id } = self
             .client
             .post(format!("{}/subjects/{topic}-{}/versions", self.url, role.suffix()))
@@ -56,5 +120,158 @@ impl Registry {
             .json()
             .await?;
         Ok(id)
+    }
+
+    async fn artifacts(
+        &self,
+        apicurio: &Apicurio,
+        artifact: &str,
+        kind: &str,
+        schema: &str,
+    ) -> Result<u32, Error> {
+        if kind != "AVRO" {
+            let version = self.artifact(apicurio, artifact, kind, schema, &[]).await?;
+            return Ok(version.content_id);
+        }
+        if apicurio.find_latest && !apicurio.auto_register {
+            return Ok(self.artifact(apicurio, artifact, kind, schema, &[]).await?.id(apicurio));
+        }
+        let mut root: Value = serde_json::from_str(schema)?;
+        let namespace =
+            root.get("namespace").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let mut references = Vec::new();
+        if let Value::Object(object) = &mut root {
+            for kind in object.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten()
+            {
+                if let Some(kind) = kind.get_mut("type") {
+                    let found = self.split(apicurio, kind, &namespace, Place::Field);
+                    references.extend(Box::pin(found).await?);
+                }
+            }
+        }
+        let text = root.to_string();
+        Ok(self.artifact(apicurio, artifact, kind, &text, &references).await?.id(apicurio))
+    }
+
+    async fn split(
+        &self,
+        apicurio: &Apicurio,
+        node: &mut Value,
+        namespace: &str,
+        place: Place,
+    ) -> Result<Vec<Reference>, Error> {
+        let mut references = Vec::new();
+        match node {
+            Value::Array(members) if place == Place::Field => {
+                for member in members {
+                    let found = self.split(apicurio, member, namespace, Place::Member);
+                    references.extend(Box::pin(found).await?);
+                }
+            }
+            Value::Object(object)
+                if object.get("type").and_then(Value::as_str) == Some("record") =>
+            {
+                let own =
+                    object.get("namespace").and_then(Value::as_str).unwrap_or(namespace).to_owned();
+                let name =
+                    object.get("name").and_then(Value::as_str).unwrap_or_default().to_owned();
+                let mut nested = Vec::new();
+                for field in
+                    object.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten()
+                {
+                    if let Some(kind) = field.get_mut("type") {
+                        let found = self.split(apicurio, kind, &own, Place::Field);
+                        nested.extend(Box::pin(found).await?);
+                    }
+                }
+                let full = if own.is_empty() {
+                    String::from(name.as_str())
+                } else {
+                    format!("{own}.{name}")
+                };
+                if apicurio.auto_register {
+                    let text = node.to_string();
+                    let version = self.artifact(apicurio, &full, "AVRO", &text, &nested).await?;
+                    let artifact = version.artifact_id.ok_or(Error::Apicurio("artifactId"))?;
+                    let version = version.number.ok_or(Error::Apicurio("version"))?;
+                    references.push(Reference { name: full.as_str().into(), artifact, version });
+                }
+                *node = Value::String(if own == namespace { name } else { full });
+            }
+            Value::Object(object) if place != Place::Item => {
+                for key in ["items", "values"] {
+                    if let Some(inner) = object.get_mut(key) {
+                        let found = self.split(apicurio, inner, namespace, Place::Item);
+                        references.extend(Box::pin(found).await?);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(references)
+    }
+
+    async fn artifact(
+        &self,
+        apicurio: &Apicurio,
+        artifact: &str,
+        kind: &str,
+        schema: &str,
+        references: &[Reference],
+    ) -> Result<Version, Error> {
+        let group = apicurio.group.as_deref().unwrap_or("default");
+        let url = &self.url;
+        let version = if apicurio.auto_register {
+            let listed = !references.is_empty();
+            let references = references.iter().map(|reference| {
+                json!({
+                    "artifactId": reference.artifact,
+                    "groupId": group,
+                    "name": reference.name,
+                    "version": reference.version,
+                })
+            });
+            let mut content = json!({ "content": schema, "contentType": "application/json" });
+            if listed {
+                content["references"] = Value::Array(references.collect());
+            }
+            let body = json!({ "artifactId": artifact, "artifactType": kind, "firstVersion": { "content": content } });
+            let created = self
+                .client
+                .post(format!(
+                    "{url}/groups/{group}/artifacts?canonical=false&ifExists=FIND_OR_CREATE_VERSION"
+                ))
+                .header("content-type", "application/json")
+                .body(body.to_string());
+            created.send().await?.error_for_status()?.json::<Created>().await?.version
+        } else if apicurio.find_latest {
+            let latest = self
+                .client
+                .get(format!("{url}/groups/{group}/artifacts/{artifact}/versions/branch=latest"));
+            latest.send().await?.error_for_status()?.json::<Version>().await?
+        } else {
+            let query = [
+                ("artifactId", artifact),
+                ("artifactType", kind),
+                ("canonical", "false"),
+                ("groupId", group),
+                ("limit", "100"),
+                ("order", "desc"),
+                ("orderby", "globalId"),
+            ];
+            let query =
+                form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish();
+            let search = self.client.post(format!("{url}/search/versions?{query}"));
+            let search = search.header("content-type", "application/json").body(schema.to_owned());
+            let found = search.send().await?.error_for_status()?.json::<Found>().await?;
+            found.versions.into_iter().next().ok_or_else(|| Error::NoArtifact(artifact.into()))?
+        };
+        Ok(version)
+    }
+}
+
+impl Version {
+    const fn id(&self, apicurio: &Apicurio) -> u32 {
+        if apicurio.global_id { self.global_id } else { self.content_id }
     }
 }
