@@ -25,6 +25,7 @@ use super::pgoutput::Tuple;
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table};
+use super::validation::validate;
 
 const DEFERRABLE: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE";
 const UNLIMITED: &str = "SET LOCAL statement_timeout = 0";
@@ -163,6 +164,7 @@ impl<'c> Connector<'c, Connected> {
         mut self,
         last: &'c mut Option<Saved>,
     ) -> Result<Option<Connector<'c, Positioned<'c>>>, Error> {
+        validate(&self.client, self.config, &self.filters).await?;
         let Policy { reads, streams, recovers } = self.config.policy();
         let resumes = reads != Reads::Always;
         let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };

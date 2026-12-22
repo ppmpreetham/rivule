@@ -61,6 +61,17 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
     Ok(client)
 }
 
+pub async fn limit(client: &Client, config: &Config) -> Result<(), Error> {
+    let limit = config.query_timeout.min(i32::MAX.cast_unsigned());
+    Ok(client.batch_execute(&format!("SET statement_timeout = {limit}")).await?)
+}
+
+pub async fn reconnect(config: &Config) -> Result<Client, Error> {
+    let client = connect(config).await?;
+    limit(&client, config).await?;
+    Ok(client)
+}
+
 pub async fn captured_tables(client: &Client, filters: &Filters<'_>) -> Result<Vec<Row>, Error> {
     let mut tables = client.query(TABLES, &[]).await?;
     tables.retain(|row| filters.table(row.get(1), row.get(2)));

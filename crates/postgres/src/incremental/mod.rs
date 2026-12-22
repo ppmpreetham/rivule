@@ -2,6 +2,8 @@ mod chunk;
 mod queue;
 mod window;
 
+use std::time::Duration;
+
 use arrayvec::ArrayVec;
 use chrono::{SecondsFormat, Utc};
 use pg_walstream::{CancellationToken, Lsn};
@@ -10,12 +12,14 @@ use rivule_core::{Change, SnapshotRecord};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Action, Execute, Mark, Signal};
 use serde_json::json;
+use tokio::time::sleep;
+use tokio_postgres::Client;
 use uuid::Uuid;
 
 use self::chunk::{Chunk, Filled};
 use self::queue::{Edge, Position, Request};
 use self::window::Window;
-use super::catalog::{Catalog, captured_tables, current_lsn, qualified, table_name};
+use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect, table_name};
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
@@ -57,7 +61,7 @@ impl Watermark {
             id: escape_literal(&format!("{id}-open")),
             table: qualified(schema, name),
             strategy: config.watermarks,
-            opened: format!(r#""openWindowTimestamp": "{}""#, now()),
+            opened: String::new(),
             request: format!(
                 r#"{}"dataCollectionId": {}"#,
                 signal.unwrap_or_default(),
@@ -66,23 +70,72 @@ impl Watermark {
         })
     }
 
-    fn open(&self) -> String {
-        self.insert(&self.id, Mark::Open, &format!("{{{}, {}}}", self.opened, self.request))
-    }
-
-    fn close(&self, id: &str) -> String {
-        if self.strategy == Watermarks::InsertDelete {
-            return format!("DELETE FROM {} WHERE id = {}", self.table, self.id);
+    fn statement(&mut self, mark: Mark, id: &str) -> String {
+        let Self { table, request, .. } = self;
+        match mark {
+            Mark::Open => {
+                self.opened = format!(r#""openWindowTimestamp": "{}""#, now());
+                let data = format!("{{{}, {request}}}", self.opened);
+                self.insert(&self.id, mark, &data)
+            }
+            Mark::Close if self.strategy == Watermarks::InsertDelete => {
+                format!("DELETE FROM {table} WHERE id = {}", self.id)
+            }
+            Mark::Close => {
+                let opened = &self.opened;
+                let data =
+                    format!(r#"{{{opened}, "closeWindowTimestamp": "{}", {request}}}"#, now());
+                self.insert(&escape_literal(&format!("{id}-close")), mark, &data)
+            }
         }
-        let Self { opened, request, .. } = self;
-        let data = format!(r#"{{{opened}, "closeWindowTimestamp": "{}", {request}}}"#, now());
-        self.insert(&escape_literal(&format!("{id}-close")), Mark::Close, &data)
     }
 
     fn insert(&self, id: &str, mark: Mark, data: &str) -> String {
         let (kind, data) = (escape_literal(mark.name()), escape_literal(data));
         format!("INSERT INTO {} VALUES ({id}, {kind}, {data})", self.table)
     }
+}
+
+async fn emit(
+    client: &mut Client,
+    config: &Config,
+    watermark: &mut Watermark,
+    mark: Mark,
+    id: &str,
+) -> Result<(), Error> {
+    let retries = config.signals.emit_retries;
+    for attempt in 1.. {
+        let error = match write(client, config, &watermark.statement(mark, id)).await {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt > retries => return Err(Error::Watermark(mark, Box::new(error))),
+            Err(error) => error,
+        };
+        let cause: &dyn std::error::Error = &error;
+        tracing::info!(
+            error = cause,
+            attempt,
+            retries,
+            "a watermark was not written, reconnecting"
+        );
+        if let Err(error) = reconnect(config).await.map(|fresh| *client = fresh) {
+            let cause: &dyn std::error::Error = &error;
+            tracing::info!(error = cause, attempt, retries, "the reconnection failed");
+            sleep(Duration::from_millis(config.signals.emit_backoff.get())).await;
+        }
+    }
+    Ok(())
+}
+
+async fn heal(client: &mut Client, config: &Config, lost: bool) -> Result<(), Error> {
+    if lost || client.is_closed() {
+        *client = reconnect(config).await?;
+    }
+    Ok(())
+}
+
+async fn write(client: &mut Client, config: &Config, statement: &str) -> Result<(), Error> {
+    heal(client, config, false).await?;
+    Ok(client.batch_execute(statement).await?)
 }
 
 fn now() -> String {
@@ -266,32 +319,49 @@ impl Connector<'_, Positioned<'_>> {
         let scanned = &mut progress.incremental.scanned;
         let Some(request) = queue.first() else { return Ok(()) };
         let id = Uuid::now_v7().to_string();
-        let watermark = Watermark::new(config, &id, request);
+        let mut watermark = Watermark::new(config, &id, request);
         let read = async {
-            if let Some(watermark) = &watermark {
-                client.batch_execute(&watermark.open()).await?;
+            if let Some(watermark) = &mut watermark {
+                emit(client, config, watermark, Mark::Open, &id).await?;
             }
             let mut catalog = Catalog { client, config, filters, engine };
             let filled = read_next(&mut catalog, queue, scanned).await?;
-            let until = match &watermark {
+            let until = match &mut watermark {
                 Some(watermark) => {
-                    client.batch_execute(&watermark.close(&id)).await?;
+                    emit(client, config, watermark, Mark::Close, &id).await?;
                     None
                 }
                 None => Some(current_lsn(client).await?),
             };
-            Ok::<_, Error>(filled.map(|filled| Window::new(id, until, filled, config)))
+            Ok::<_, Error>(filled.map(|filled| (filled, until)))
         };
         let attendance = Attendance::new(config, link, confirmed, progress.stop);
         match attendance.unless_stopped(Box::pin(read)).await {
             Err(error) if error.skips_table() => {
-                skipped(&saved.queue.first().map(Request::name).unwrap_or_default(), &error);
-                if !saved.queue.tables.is_empty() {
+                let queue = &mut saved.queue;
+                skipped(&queue.first().map(Request::name).unwrap_or_default(), &error);
+                if !queue.tables.is_empty() {
                     let scanned = &mut progress.incremental.scanned;
-                    finish(engine, &mut saved.queue, scanned, Completion::failed(&error)).await?;
+                    finish(engine, queue, scanned, Completion::failed(&error)).await?;
+                }
+                if let Err(error) = heal(client, config, error.is_lost()).await {
+                    let cause: &dyn std::error::Error = &error;
+                    tracing::warn!(error = cause, "the catalog connection was not opened again");
+                }
+                if let (Error::Watermark(Mark::Close, _), Some(watermark)) =
+                    (&error, &mut watermark)
+                    && !queue.tables.is_empty()
+                    && let Err(error) = emit(client, config, watermark, Mark::Close, &id).await
+                {
+                    let cause: &dyn std::error::Error = &error;
+                    tracing::error!(error = cause, "the window was not closed after an error");
                 }
             }
-            window => progress.incremental.window = window?.flatten(),
+            read => {
+                let read = read?.flatten();
+                let window = read.map(|(filled, until)| Window::new(id, until, filled, config));
+                progress.incremental.window = window;
+            }
         }
         self.reach(progress, self.state.offset.processed).await
     }

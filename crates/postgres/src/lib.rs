@@ -16,6 +16,7 @@ mod source;
 mod stream;
 mod table;
 mod tls;
+mod validation;
 mod value;
 
 pub use config::Config;

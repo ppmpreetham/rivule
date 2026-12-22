@@ -1,5 +1,6 @@
 use pg_walstream::{Lsn, ReplicationError};
 use rivule_client::is_temporary_state;
+use rivule_signal::Mark;
 use tokio_postgres::error::SqlState;
 
 const AUTHORIZATION: &str = "28";
@@ -57,6 +58,10 @@ pub enum Error {
     Disconnected,
     #[error(transparent)]
     Signal(#[from] rivule_signal::Error),
+    #[error("{0}")]
+    SignalTable(Box<str>),
+    #[error("the {0:?} watermark cannot be written to the signal table")]
+    Watermark(Mark, #[source] Box<Self>),
     #[error("the table does not exist or is not captured")]
     NoTable,
     #[error("the table has no primary key, or the surrogate key is not one of its columns")]
@@ -100,12 +105,21 @@ impl Error {
     }
 
     pub(super) fn skips_table(&self) -> bool {
-        matches!(self, Self::NoTable | Self::NoKey)
+        matches!(self, Self::NoTable | Self::NoKey | Self::Watermark(..))
             || matches!(self, Self::Query(_))
                 && self.code().is_some_and(|code| {
                     let lost = LOST.iter().any(|class| code.code().starts_with(class));
                     code == SqlState::QUERY_CANCELED || !lost
                 })
+    }
+
+    pub(super) fn is_lost(&self) -> bool {
+        match self {
+            Self::Watermark(_, error) => error.is_lost(),
+            Self::Query(_) => !self.skips_table(),
+            Self::Disconnected => true,
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -121,5 +135,20 @@ impl Error {
                 !code.code().starts_with(AUTHORIZATION)
                     && code != SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_signal::Mark;
+
+    use super::Error;
+
+    #[test]
+    fn a_failed_watermark_gives_the_table_up() {
+        let lost = Error::Watermark(Mark::Open, Box::new(Error::Disconnected));
+        assert!(lost.skips_table() && lost.is_lost() && !lost.is_retriable());
+        let missing = Error::Watermark(Mark::Close, Box::new(Error::NoTable));
+        assert!(missing.skips_table() && !missing.is_lost());
     }
 }

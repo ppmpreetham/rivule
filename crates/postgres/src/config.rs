@@ -1,4 +1,5 @@
 use std::env::var;
+use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
@@ -92,6 +93,12 @@ pub struct Config {
     message_exclude: Option<String>,
     #[serde(rename = "signal.data.collection")]
     signal: Option<String>,
+    #[serde(
+        rename = "signal.data.collection.validation.enabled",
+        default,
+        deserialize_with = "flag"
+    )]
+    validates_signal: bool,
     #[serde(skip)]
     pub signals: Settings,
     #[serde(skip)]
@@ -378,6 +385,21 @@ fn identifier(text: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn split(text: &str) -> Option<(&str, Option<&str>)> {
+    let (name, tail) = identifier(text).filter(|(name, _)| !name.is_empty())?;
+    let rest = if tail.is_empty() { None } else { Some(tail.strip_prefix('.')?) };
+    Some((name, rest))
+}
+
+pub fn names(text: &str) -> impl Iterator<Item = Option<&str>> {
+    let mut rest = Some(text);
+    iter::from_fn(move || {
+        let parsed = split(rest.take()?);
+        rest = parsed.and_then(|(_, rest)| rest);
+        Some(parsed.map(|(name, _)| name))
+    })
+}
+
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED].concat();
@@ -432,9 +454,21 @@ impl Config {
 
     #[must_use]
     pub fn signal_table(&self) -> Option<(&str, &str)> {
-        let (schema, rest) = identifier(self.signal.as_deref()?.trim())?;
-        let (table, tail) = identifier(rest.strip_prefix('.')?)?;
-        tail.is_empty().then_some((schema, table))
+        let mut names = names(self.signal_collection()?);
+        let named = (names.next()??, names.next()??);
+        names.next().is_none().then_some(named)
+    }
+
+    #[must_use]
+    pub fn signal_collection(&self) -> Option<&str> {
+        self.signal.as_deref().map(str::trim).filter(|text| !text.is_empty())
+    }
+
+    #[must_use]
+    pub fn validates_signal_table(&self) -> bool {
+        self.validates_signal
+            && self.snapshot != SnapshotMode::InitialOnly
+            && self.signals.reads_source()
     }
 
     #[must_use]
@@ -746,7 +780,7 @@ pub fn sample(options: &str) -> Config {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Config, DecimalMode, Error, Properties};
+    use super::{Action, Config, DecimalMode, Error, Properties, names};
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
@@ -840,5 +874,42 @@ mod tests {
     #[test]
     fn options_that_are_not_ported_are_errors() {
         assert!(parse(&format!("{REQUIRED}xmin.fetch.interval.ms=5")).is_err());
+    }
+
+    #[test]
+    fn signal_collection_names_are_split_like_table_ids() {
+        let split = |text| names(text).collect::<Option<Vec<_>>>();
+        assert_eq!(split("sig"), Some(vec!["sig"]));
+        assert_eq!(split("db.public.sig"), Some(vec!["db", "public", "sig"]));
+        assert_eq!(split("\"a.b\".c"), Some(vec!["a.b", "c"]));
+        assert_eq!(split("public..sig"), None);
+        assert_eq!(split("public.sig."), None);
+    }
+
+    #[test]
+    fn signal_validation_needs_streaming_and_the_source_channel() {
+        let validates = |options: &str| {
+            let text =
+                format!("{REQUIRED}signal.data.collection.validation.enabled=true\n{options}");
+            parse(&text).expect("config").validates_signal_table()
+        };
+        assert!(validates(""));
+        assert!(validates("snapshot.mode=no_data"));
+        assert!(!validates("snapshot.mode=initial_only"));
+        assert!(!validates("signal.enabled.channels=file"));
+        assert!(!parse(REQUIRED).expect("config").validates_signal_table());
+    }
+
+    #[test]
+    fn signal_emit_failure_options_are_read() {
+        let config = parse(REQUIRED).expect("config");
+        assert_eq!((config.signals.emit_retries, config.signals.emit_backoff.get()), (0, 10_000));
+        let text = format!(
+            "{REQUIRED}signal.emit.failure.max.retries=3\nsignal.emit.failure.backoff.ms=5"
+        );
+        let config = parse(&text).expect("config");
+        assert_eq!((config.signals.emit_retries, config.signals.emit_backoff.get()), (3, 5));
+        assert!(parse(&format!("{REQUIRED}signal.emit.failure.max.retries=-1")).is_err());
+        assert!(parse(&format!("{REQUIRED}signal.emit.failure.backoff.ms=0")).is_err());
     }
 }

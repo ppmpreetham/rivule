@@ -11,7 +11,7 @@ use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{sleep, sleep_until, timeout};
 
-use super::catalog::{Catalog, has_messages};
+use super::catalog::{Catalog, has_messages, limit};
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
@@ -169,8 +169,7 @@ impl Connector<'_, Positioned<'_>> {
             ("messages", "true"),
         ];
         let options = &options[..if has_messages(&self.client).await? { 3 } else { 2 }];
-        let limit = self.config.query_timeout.min(i32::MAX.cast_unsigned());
-        self.client.batch_execute(&format!("SET statement_timeout = {limit}")).await?;
+        limit(&self.client, self.config).await?;
         let Positioned { link, offset, .. } = &mut self.state;
         let delay = Duration::from_millis(self.config.slot_delay);
         for tries in 1.. {

@@ -32,6 +32,10 @@ pub struct Settings {
     pub(super) group: String,
     #[serde(rename = "kafka.poll.timeout.ms")]
     pub(super) timeout: u64,
+    #[serde(rename = "emit.failure.max.retries")]
+    pub emit_retries: u32,
+    #[serde(rename = "emit.failure.backoff.ms")]
+    pub emit_backoff: NonZeroU64,
     #[serde(skip)]
     pub(super) consumer: Vec<(String, String)>,
 }
@@ -46,14 +50,17 @@ impl Default for Settings {
             servers: None,
             group: "kafka-signal".into(),
             timeout: 0,
+            emit_retries: 0,
+            emit_backoff: const { NonZeroU64::new(10_000).expect("not zero") },
             consumer: Vec::new(),
         }
     }
 }
 
 impl Settings {
-    pub const OPTIONS: [&'static str; 5] = [
+    pub const OPTIONS: [&'static str; 6] = [
         "signal.enabled.channels",
+        "signal.emit.failure",
         "signal.poll.interval.ms",
         "signal.file",
         "signal.kafka",
