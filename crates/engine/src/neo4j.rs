@@ -191,7 +191,8 @@ impl Cud {
         let mut grouped: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
         for (key, value) in &settings.rest {
             let Some(rest) = key.strip_prefix("table.") else {
-                return Err(Error::UnknownOption(key.as_str().into()));
+                tracing::warn!("Neo4jCudConverter ignores the unknown option {key}");
+                continue;
             };
             let Some((table, sub)) = rest.split_once('.') else { continue };
             match grouped.iter_mut().find(|(name, _)| *name == table) {

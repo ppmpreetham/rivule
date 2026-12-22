@@ -111,6 +111,38 @@ pub async fn ensure_publication(
     let statement = match (config.autocreate, exists) {
         (Autocreate::Filtered, _) => {
             let tables = captured_tables(client, filters).await?;
+            if exists && tables.is_empty() {
+                tracing::warn!("No table filters found for filtered publication {name}");
+                return Ok(());
+            }
+            if exists {
+                let query = "SELECT schemaname, tablename FROM pg_catalog.pg_publication_tables WHERE pubname = $1";
+                match client.query(query, &[&name]).await {
+                    Ok(current) => {
+                        let mut desired = tables
+                            .iter()
+                            .map(|row| (row.get::<_, &str>(1), row.get::<_, &str>(2)))
+                            .collect::<Vec<_>>();
+                        let mut current = current
+                            .iter()
+                            .map(|row| (row.get::<_, &str>(0), row.get::<_, &str>(1)))
+                            .collect::<Vec<_>>();
+                        desired.sort_unstable();
+                        desired.dedup();
+                        current.sort_unstable();
+                        if desired == current {
+                            tracing::info!(
+                                "Publication '{name}' is already up to date with desired tables"
+                            );
+                            return Ok(());
+                        }
+                    }
+                    Err(error) => tracing::info!(
+                        %error,
+                        "Unable to determine current publication tables for '{name}', will update publication to ensure synchronization"
+                    ),
+                }
+            }
             let tables = tables
                 .iter()
                 .map(|row| qualified(row.get(1), row.get(2)))

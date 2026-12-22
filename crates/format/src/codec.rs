@@ -131,17 +131,15 @@ fn apicurio(
     group: Option<&str>,
 ) -> Result<Option<Registry>, Error> {
     let Some(url) = url else { return Ok(None) };
-    let flag = |value: Option<&str>, name: &'static str| match value
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("false") => Ok(false),
-        Some("true") => Ok(true),
+    let flag = |value: Option<&str>, name: &'static str| match value.map(str::trim) {
+        None => Ok(false),
+        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
         Some(_) => Err(Error::Apicurio(name)),
     };
-    let global_id = match use_id.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("contentid") => false,
-        Some("globalid") => true,
+    let global_id = match use_id.map(str::trim) {
+        None | Some("contentId") => false,
+        Some("globalId") => true,
         Some(_) => return Err(Error::Apicurio("use-id")),
     };
     let apicurio = Apicurio {
@@ -199,6 +197,13 @@ impl Settings {
     }
 }
 
+impl Settings {
+    #[must_use]
+    pub fn without_apicurio(self) -> Self {
+        Self { apicurio: None, ..self }
+    }
+}
+
 impl TryFrom<Settings> for Format {
     type Error = Error;
 
@@ -235,7 +240,7 @@ impl Plain {
             Self::Text => Codec::Text,
             Self::Json { schemas: false } => Codec::Json,
             Self::Json { schemas: true } => {
-                let schema = serde_json::to_string(schema)?;
+                let schema = text::json_text(schema)?;
                 Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into())
             }
         })
@@ -281,7 +286,7 @@ impl Format {
             }
             Self::CloudEvents(_) => Ok(Codec::Null),
             Self::Registered(registry) => {
-                let text = serde_json::to_string(schema)?;
+                let text = text::json_text(schema)?;
                 let id = registry.register(topic, role, "KCONNECT", &text).await?;
                 Ok(Codec::JsonSchema(format!(r#"{{"schemaId":{id},"payload":"#).into()))
             }
@@ -311,10 +316,10 @@ impl Codec {
             Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Null => Form::Binary,
         });
         match self {
-            Self::Json => serde_json::to_writer(out, value)?,
+            Self::Json => text::write_json(value, out)?,
             Self::JsonSchema(prefix) => {
                 out.extend_from_slice(prefix.as_bytes());
-                serde_json::to_writer(&mut *out, value)?;
+                text::write_json(value, &mut *out)?;
                 out.push(b'}');
             }
             Self::Text => text::encode(value, out)?,

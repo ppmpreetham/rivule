@@ -186,7 +186,8 @@ pub struct Tombstone {
 }
 
 fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
-    Ok(properties.section::<Settings>(section)?.try_into()?)
+    let roles = [".key", ".value", ".header"];
+    Ok(properties.layered::<Settings>("debezium.format", section, &roles)?.try_into()?)
 }
 
 impl Layout {
@@ -197,7 +198,10 @@ impl Layout {
         names: Option<Namer>,
         server: &str,
     ) -> Result<Self, Error> {
-        let header = format(properties, "debezium.format.header")?;
+        let roles = [".key", ".value", ".header"];
+        let header =
+            properties.layered::<Settings>("debezium.format", "debezium.format.header", &roles)?;
+        let header = Format::try_from(header.without_apicurio())?;
         if !matches!(header, Format::Plain(_)) {
             return Err(Error::Header);
         }

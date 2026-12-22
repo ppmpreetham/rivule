@@ -13,6 +13,7 @@ const PREFIX: &str = "debezium.sink.redis.";
 const HEARTBEATS: &str = "debezium.source.topic.heartbeat.prefix";
 const BATCH: NonZeroUsize = NonZeroUsize::new(500).expect("not zero");
 const UNCHANGED: u32 = 3;
+const READINGS: &str = "debezium.sink.internal.redis.max.unchanged.memory.readings";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +36,8 @@ pub struct Settings {
     memory_limit: u64,
     #[serde(rename = "buffer.fill.rate", default = "default::rate")]
     rate: u64,
+    #[serde(rename = "retry.max.attempts", default)]
+    _attempts: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -81,6 +84,7 @@ struct Memory {
     used: u64,
     pending: u64,
     unchanged: u32,
+    readings: u32,
 }
 
 impl Memory {
@@ -98,7 +102,7 @@ impl Memory {
         let (before, batch) = (self.pending, record * records);
         if used != self.used {
             (self.used, self.pending, self.unchanged) = (used, batch, 0);
-        } else if self.unchanged < UNCHANGED {
+        } else if self.unchanged < self.readings {
             self.unchanged += 1;
             self.pending += batch;
         }
@@ -114,12 +118,23 @@ impl Redis {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
         let settings = properties.section_without::<Settings>(PREFIX, &RedisSettings::KEYS)?;
         Ok(Self {
-            client: properties.section::<RedisSettings>(PREFIX)?.connect().await?,
+            client: properties
+                .section::<RedisSettings>(PREFIX)?
+                .connect("debezium:redis:sink")
+                .await?,
             pipeline: Pipeline::new(),
             heartbeats: properties.get(HEARTBEATS).unwrap_or("__debezium-heartbeat").into(),
             memory: Memory {
                 limit: settings.memory_limit << 20,
                 rate: settings.rate,
+                readings: match properties.get(READINGS).map(str::trim) {
+                    Some(text) => text
+                        .parse()
+                        .ok()
+                        .filter(|&count| count >= 1)
+                        .ok_or(Error::Option(READINGS))?,
+                    None => UNCHANGED,
+                },
                 ..Memory::default()
             },
             settings,
@@ -225,7 +240,8 @@ mod tests {
     #[test]
     fn memory_is_estimated_like_debezium() {
         let info = |used, most| format!("# Memory\r\nused_memory:{used}\r\nmaxmemory:{most}\r\n");
-        let mut memory = Memory { limit: 1000, rate: 2, ..Memory::default() };
+        let mut memory =
+            Memory { limit: 1000, rate: 2, readings: super::UNCHANGED, ..Memory::default() };
         assert!(memory.fits(&info(5000, 0), 10, 10));
         assert!(memory.fits(&info(100, 900), 10, 10));
         assert_eq!((memory.used, memory.pending), (100, 100));

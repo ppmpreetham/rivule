@@ -161,7 +161,7 @@ impl RedisSettings {
         Duration::from_millis(self.socket_timeout + wait)
     }
 
-    async fn single(&self) -> RedisResult<Connection> {
+    async fn single(&self, name: &str) -> RedisResult<Connection> {
         let options = ConnectionManagerConfig::new()
             .set_connection_timeout(Some(Duration::from_millis(self.connection_timeout)))
             .set_response_timeout(Some(self.answer()));
@@ -175,7 +175,16 @@ impl RedisSettings {
         } else {
             Client::open(node)?
         };
-        let connection = client.get_connection_manager_with_config(options).await?;
+        let mut connection = client.get_connection_manager_with_config(options).await?;
+        let named: RedisResult<()> =
+            redis::cmd("CLIENT").arg("SETNAME").arg(name).query_async(&mut connection).await;
+        match named {
+            Err(error) if error.code().is_some() => {
+                tracing::warn!(%error, "Failed to set client name");
+            }
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
         Ok(Connection::Single(Box::new(connection)))
     }
 
@@ -194,20 +203,35 @@ impl RedisSettings {
         Ok(Connection::Cluster(builder.build()?.get_async_connection().await?))
     }
 
-    pub async fn connect_within(&self, attempts: u32) -> RedisResult<RedisClient> {
-        let delays =
-            (Duration::from_millis(self.initial_delay), Duration::from_millis(self.max_delay));
-        within(attempts, delays, async || self.connect().await).await
+    #[must_use]
+    pub const fn delay_error(&self) -> Option<&'static str> {
+        if self.initial_delay == 0 {
+            Some("Initial delay must be positive")
+        } else if self.initial_delay >= self.max_delay {
+            Some("Maximum delay must be greater than initial delay")
+        } else {
+            None
+        }
     }
 
-    pub async fn connect(&self) -> RedisResult<RedisClient> {
+    pub async fn connect_within(&self, name: &str, attempts: u32) -> RedisResult<RedisClient> {
+        let delays =
+            (Duration::from_millis(self.initial_delay), Duration::from_millis(self.max_delay));
+        within(attempts, delays, async || self.connect(name).await).await
+    }
+
+    pub async fn connect(&self, name: &str) -> RedisResult<RedisClient> {
         if self.wait && self.wait_timeout == 0 {
             return Err(invalid("wait.timeout.ms must be positive"));
         }
         let mut wait = Pipeline::with_capacity(1);
         wait.cmd("WAIT").arg(1).arg(self.wait_timeout);
         Ok(RedisClient {
-            connection: if self.cluster { self.cluster().await? } else { self.single().await? },
+            connection: if self.cluster {
+                self.cluster().await?
+            } else {
+                self.single(name).await?
+            },
             initial_delay: Duration::from_millis(self.initial_delay),
             max_delay: Duration::from_millis(self.max_delay),
             wait: (self.wait && !self.cluster).then_some(Wait {

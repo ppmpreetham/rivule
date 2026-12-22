@@ -26,7 +26,8 @@ pub struct Redis {
 impl Redis {
     pub async fn open(properties: &Properties) -> Result<Self, Error> {
         let Settings { key } = properties.section_without(PREFIX, &RedisSettings::KEYS)?;
-        let client = properties.section::<RedisSettings>(PREFIX)?.connect().await?;
+        let client =
+            properties.section::<RedisSettings>(PREFIX)?.connect("debezium:offsets").await?;
         Ok(Self { client, hash: key })
     }
 

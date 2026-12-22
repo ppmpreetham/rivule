@@ -66,6 +66,13 @@ fn whole(pattern: &str) -> Result<Regex, Error> {
     Ok(Regex::new(&format!("^(?:{pattern})$"))?)
 }
 
+impl Predicate {
+    pub fn check(properties: &Properties, name: &str) -> Result<(), Error> {
+        Self::try_from(properties.section::<Settings>(&format!("debezium.predicates.{name}."))?)
+            .map(drop)
+    }
+}
+
 impl TryFrom<Settings> for Predicate {
     type Error = Error;
 

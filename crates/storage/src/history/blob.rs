@@ -2,7 +2,7 @@ use std::future::ready;
 
 use bytes::Bytes;
 
-use super::{Error, Record, Store, each_line, unterminated};
+use super::{Error, NEWLINE, Record, Store, each_line, lines};
 
 pub trait Bucket: Sized {
     async fn container_exists(&self) -> Result<bool, Error>;
@@ -32,7 +32,7 @@ impl<B: Bucket> Blob<B> {
 
 impl<B: Bucket> Store for Blob<B> {
     async fn record(&mut self, record: &Record<'_>) -> Result<(), Error> {
-        self.text.push(b'\n');
+        self.text.extend_from_slice(NEWLINE);
         record.compact(&mut self.text);
         let content = Bytes::from(std::mem::take(&mut self.text));
         let written = self.bucket.write(&content).await;
@@ -48,7 +48,7 @@ impl<B: Bucket> Store for Blob<B> {
     }
 
     fn exists(&mut self) -> impl Future<Output = Result<bool, Error>> {
-        ready(Ok(self.text.split(|&byte| byte == b'\n').any(|line| !unterminated(line).is_empty())))
+        ready(Ok(lines(&self.text).next().is_some()))
     }
 
     async fn storage_exists(&mut self) -> Result<bool, Error> {

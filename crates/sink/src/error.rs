@@ -6,6 +6,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Config(#[from] rivule_config::Error),
+    #[error("{0} must be a whole number of at least 1")]
+    Option(&'static str),
     #[error("debezium.sink.type is {0:?}, which is not supported")]
     Unknown(Box<str>),
     #[error("the HTTP request failed")]

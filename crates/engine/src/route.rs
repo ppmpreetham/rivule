@@ -112,10 +112,7 @@ impl Pattern {
     }
 
     pub fn apply(&self, text: &str) -> Option<String> {
-        self.regex
-            .is_match(text)
-            .then(|| self.regex.replace(text, &*self.replacement).into_owned())
-            .filter(|renamed| !renamed.is_empty())
+        self.regex.is_match(text).then(|| self.regex.replace(text, &*self.replacement).into_owned())
     }
 }
 
@@ -149,12 +146,20 @@ impl Route {
     }
 
     pub fn renames(&self, topic: &str) -> bool {
-        self.topic.apply(topic).is_some_and(|renamed| renamed != topic)
+        self.topic
+            .apply(topic)
+            .is_some_and(|renamed| renamed != topic && !(self.logical && renamed.is_empty()))
     }
 
     pub fn apply(&self, from: Destination, envelope: bool) -> Destination {
         let renames = envelope && self.logical;
         let Some(topic) = self.topic.apply(&from.topic) else { return from };
+        if self.logical && topic.is_empty() {
+            tracing::warn!(
+                "Routing regex returned an empty topic name, propagating original record"
+            );
+            return from;
+        }
         let identity = self.identity.as_ref().map(|Identity { name, pattern }| {
             let value = pattern.as_ref().and_then(|pattern| pattern.apply(&from.topic));
             (name.as_ref().into(), value.as_deref().unwrap_or(&from.topic).into())

@@ -18,8 +18,12 @@ pub struct Properties(Vec<(String, String)>);
 impl Properties {
     pub fn parse(text: &str) -> Result<Self, Error> {
         let mut pairs = Vec::new();
-        PropertiesIter::new_with_encoding(text.as_bytes(), UTF_8)
-            .read_into(|key, value| pairs.push((key, value)))?;
+        PropertiesIter::new_with_encoding(text.as_bytes(), UTF_8).read_into(|key, value| {
+            match pairs.iter_mut().find(|(known, _): &&mut (String, String)| *known == key) {
+                Some((_, old)) => *old = value,
+                None => pairs.push((key, value)),
+            }
+        })?;
         Ok(Self(pairs))
     }
 
@@ -48,6 +52,28 @@ impl Properties {
             .filter(|(key, _)| !excluded.iter().any(|name| is_under(key, name)))
             .map(|(key, value)| (key.to_owned(), value.trim().to_owned()));
         envy::from_iter(pairs).map_err(|error| Error::Section(prefix.into(), error))
+    }
+}
+
+impl Properties {
+    pub fn layered<T: DeserializeOwned>(
+        &self,
+        shared: &str,
+        own: &str,
+        skipped: &[&str],
+    ) -> Result<T, Error> {
+        let mut pairs = Vec::new();
+        let shared =
+            self.pairs(shared).filter(|(key, _)| !skipped.iter().any(|name| is_under(key, name)));
+        for (key, value) in shared.chain(self.pairs(own)) {
+            let value = value.trim();
+            match pairs.iter_mut().find(|(known, _): &&mut (&str, &str)| *known == key) {
+                Some((_, old)) => *old = value,
+                None => pairs.push((key, value)),
+            }
+        }
+        let pairs = pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned()));
+        envy::from_iter(pairs).map_err(|error| Error::Section(own.into(), error))
     }
 }
 
@@ -100,6 +126,7 @@ mod tests {
     fn text_is_utf_8_and_the_last_value_wins() {
         let properties = Properties::parse("a=1\na=gr\u{f6}\u{df}e\n").expect("properties");
         assert_eq!(properties.get("a"), Some("gr\u{f6}\u{df}e"));
+        assert_eq!(properties.pairs("").count(), 1);
     }
 
     #[test]

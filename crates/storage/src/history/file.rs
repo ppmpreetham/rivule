@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tokio::fs::{File as Handle, OpenOptions, create_dir_all, metadata, try_exists};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use super::{Error, Record, Store, unterminated};
+use super::{Error, NEWLINE, Record, Store, each_line};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +44,7 @@ impl Store for File {
     async fn record(&mut self, record: &Record<'_>) -> Result<(), Error> {
         self.line.clear();
         record.compact(&mut self.line);
-        self.line.push(b'\n');
+        self.line.extend_from_slice(NEWLINE);
         let mut handle =
             OpenOptions::new().append(true).open(&self.path).await.map_err(failed(&self.path))?;
         handle.write_all(&self.line).await.map_err(failed(&self.path))?;
@@ -61,13 +61,7 @@ impl Store for File {
             self.line.clear();
             match reader.read_until(b'\n', &mut self.line).await {
                 Ok(0) => return Ok(()),
-                Ok(_) => {
-                    let text = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
-                    let text = unterminated(text);
-                    if !text.is_empty() {
-                        each(Record::parse(text).map_err(Error::from)?)?;
-                    }
-                }
+                Ok(_) => each_line(&self.line, each)?,
                 Err(error) => return Err(failed(&self.path)(error).into()),
             }
         }

@@ -1,6 +1,6 @@
 use std::future::ready;
 
-use super::{Error, Record, Store, each_line};
+use super::{Error, NEWLINE, Record, Store, each_line};
 
 #[derive(Default)]
 pub struct Memory {
@@ -10,7 +10,7 @@ pub struct Memory {
 impl Store for Memory {
     fn record(&mut self, record: &Record<'_>) -> impl Future<Output = Result<(), Error>> {
         record.compact(&mut self.text);
-        self.text.push(b'\n');
+        self.text.extend_from_slice(NEWLINE);
         ready(Ok(()))
     }
 

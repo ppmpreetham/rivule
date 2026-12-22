@@ -523,6 +523,10 @@ impl Action {
 
 impl Transforms {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
+        let predicates = properties.get("debezium.predicates").unwrap_or_default().split(',');
+        for name in predicates.map(str::trim).filter(|name| !name.is_empty()) {
+            Predicate::check(properties, name)?;
+        }
         let names = properties.get("debezium.transforms").unwrap_or_default().split(',');
         let names = names.map(str::trim).filter(|name| !name.is_empty());
         names.map(|name| Step::new(properties, name)).collect::<Result<_, _>>().map(Self)

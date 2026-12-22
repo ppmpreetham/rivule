@@ -69,7 +69,12 @@ async fn attempt(
     };
     match connector {
         Some(Some(connector)) => connector.stream(stop).await,
-        Some(None) => Ok(()),
+        Some(None) if config.exit_after_snapshot => Ok(()),
+        Some(None) => {
+            tracing::info!("Streaming is not enabled in current configuration");
+            stop.cancelled().await;
+            Ok(())
+        }
         None => {
             save(engine, last.as_ref()).await;
             Ok(())

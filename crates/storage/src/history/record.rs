@@ -126,7 +126,7 @@ fn squeeze(out: &mut Vec<u8>, start: usize) {
 }
 
 fn indent(out: &mut Vec<u8>, depth: usize) {
-    out.push(b'\n');
+    out.extend_from_slice(super::NEWLINE);
     (0..depth).for_each(|_| out.extend_from_slice(INDENT));
 }
 
@@ -211,7 +211,7 @@ mod tests {
         out.clear();
         record.pretty(&mut out, &mut scratch);
         let indented = "{\n  \"source\" : {\n    \"server\" : \"s\"\n  },\n  \"position\" : { },\n  \"ts_ms\" : 7,\n  \"databaseName\" : \"db\",\n  \"ddl\" : \"CREATE TABLE \\u0001t (a INT)\"\n}";
-        assert_eq!(String::from_utf8_lossy(&out), indented);
+        assert_eq!(String::from_utf8_lossy(&out), lines(indented));
     }
 
     #[test]
@@ -227,12 +227,16 @@ mod tests {
         Ok(())
     }
 
+    fn lines(text: &str) -> String {
+        text.replace('\n', str::from_utf8(super::super::NEWLINE).unwrap_or("\n"))
+    }
+
     #[test]
     fn arrays_stay_on_their_line_like_jackson() {
         let mut out = Vec::new();
         pretty(br#"{"a":[{"b":[1, 2],"c":[ ],"d":"x,\"y:{"}],"e":{ }}"#, &mut out);
         let expected = "{\n  \"a\" : [ {\n    \"b\" : [ 1, 2 ],\n    \"c\" : [ ],\n    \"d\" : \"x,\\\"y:{\"\n  } ],\n  \"e\" : { }\n}";
-        assert_eq!(String::from_utf8_lossy(&out), expected);
+        assert_eq!(String::from_utf8_lossy(&out), lines(expected));
     }
 
     #[test]
@@ -257,7 +261,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out), compact);
         out.clear();
         record.pretty(&mut out, &mut scratch);
-        assert_eq!(String::from_utf8_lossy(&out), indented);
+        assert_eq!(String::from_utf8_lossy(&out), lines(indented));
         Ok(())
     }
 }

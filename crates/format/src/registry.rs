@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -63,6 +64,8 @@ enum Place {
     Member,
     Item,
 }
+
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 struct Reference {
     name: String,
@@ -239,15 +242,18 @@ impl Registry {
             let created = self
                 .client
                 .post(format!(
-                    "{url}/groups/{group}/artifacts?canonical=false&ifExists=FIND_OR_CREATE_VERSION"
+                    "{url}/groups/{}/artifacts?canonical=false&ifExists=FIND_OR_CREATE_VERSION",
+                    utf8_percent_encode(group, SEGMENT)
                 ))
                 .header("content-type", "application/json")
                 .body(body.to_string());
             created.send().await?.error_for_status()?.json::<Created>().await?.version
         } else if apicurio.find_latest {
-            let latest = self
-                .client
-                .get(format!("{url}/groups/{group}/artifacts/{artifact}/versions/branch=latest"));
+            let latest = self.client.get(format!(
+                "{url}/groups/{}/artifacts/{}/versions/branch=latest",
+                utf8_percent_encode(group, SEGMENT),
+                utf8_percent_encode(artifact, SEGMENT)
+            ));
             latest.send().await?.error_for_status()?.json::<Version>().await?
         } else {
             let query = [

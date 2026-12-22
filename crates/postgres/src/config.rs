@@ -85,6 +85,8 @@ pub struct Config {
     signal: Option<String>,
     #[serde(skip)]
     pub signals: Settings,
+    #[serde(skip)]
+    pub exit_after_snapshot: bool,
     #[serde(rename = "read.only", default, deserialize_with = "flag")]
     pub read_only: bool,
     #[serde(rename = "incremental.snapshot.chunk.size", default = "default::chunk_size")]
@@ -325,11 +327,27 @@ impl TlsMode {
     }
 }
 
+fn identifier(text: &str) -> Option<(&str, &str)> {
+    match text.strip_prefix('"') {
+        Some(quoted) => quoted.find('"').map(|end| (&quoted[..end], &quoted[end + 1..])),
+        None => Some(text.split_at(text.find('.').unwrap_or(text.len()))),
+    }
+}
+
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let shared = [&Engine::SHARED[..], &Settings::OPTIONS].concat();
-        let config = properties.section_without("debezium.source.", &shared)?;
-        Ok(Self { signals: Settings::new(properties)?, ..config })
+        let config: Self = properties.section_without("debezium.source.", &shared)?;
+        let exit = properties.get("debezium.shutdown.after.snapshot").map(str::trim);
+        let exit_after_snapshot = exit.is_some_and(|text| {
+            ["true", "1", "yes", "y", "on", "ja", "j", "si", "sim", "oui"]
+                .iter()
+                .any(|word| text.eq_ignore_ascii_case(word))
+        });
+        if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
+            return Err(Error::AfterSnapshot);
+        }
+        Ok(Self { signals: Settings::new(properties)?, exit_after_snapshot, ..config })
     }
 
     #[must_use]
@@ -351,7 +369,9 @@ impl Config {
 
     #[must_use]
     pub fn signal_table(&self) -> Option<(&str, &str)> {
-        self.signal.as_ref()?.split_once('.')
+        let (schema, rest) = identifier(self.signal.as_deref()?.trim())?;
+        let (table, tail) = identifier(rest.strip_prefix('.')?)?;
+        tail.is_empty().then_some((schema, table))
     }
 
     #[must_use]
@@ -507,6 +527,18 @@ mod tests {
         assert_eq!((config.decimal, config.port), (DecimalMode::String, 5432));
         assert!(filters.table("public", "A") && filters.table("public", "b"));
         assert!(!filters.table("public", "ab"));
+    }
+
+    #[test]
+    fn signal_tables_may_be_quoted() {
+        let table = |name: &str| {
+            let config =
+                parse(&format!("{REQUIRED}signal.data.collection={name}")).expect("config");
+            config.signal_table().map(|(schema, table)| format!("{schema}|{table}"))
+        };
+        assert_eq!(table("public.sig").as_deref(), Some("public|sig"));
+        assert_eq!(table("\"my s\".\"a.b\"").as_deref(), Some("my s|a.b"));
+        assert_eq!(table("public").as_deref(), None);
     }
 
     #[test]

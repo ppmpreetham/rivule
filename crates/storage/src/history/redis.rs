@@ -65,14 +65,21 @@ fn after(id: &[u8]) -> Option<(u64, u64)> {
 impl Plan {
     pub fn new(properties: &Properties, prefix: &str) -> Result<Self, Error> {
         let own = properties.section_without(prefix, &RedisSettings::KEYS)?;
-        Ok(Self(properties.section(prefix)?, own))
+        let settings: RedisSettings = properties.section(prefix)?;
+        if let Some(error) = settings.delay_error() {
+            return Err(Error::Store(error.into()));
+        }
+        Ok(Self(settings, own))
     }
 }
 
 impl Redis {
     pub async fn start(Plan(settings, own): Plan) -> Result<Self, Error> {
         let Settings { key, attempts } = own;
-        let client = settings.connect_within(attempts).await.map_err(failed(attempts))?;
+        let client = settings
+            .connect_within("debezium:schema_history", attempts)
+            .await
+            .map_err(failed(attempts))?;
         Ok(Self { client, key, attempts, pipeline: Pipeline::with_capacity(1), line: Vec::new() })
     }
 }

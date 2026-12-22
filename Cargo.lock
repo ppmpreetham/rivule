@@ -6398,6 +6398,7 @@ dependencies = [
  "smallvec",
  "thiserror 2.0.21",
  "tracing",
+ "unicode-properties",
 ]
 
 [[package]]
@@ -6440,6 +6441,7 @@ dependencies = [
  "arrayvec",
  "base64 0.22.1",
  "form_urlencoded",
+ "percent-encoding",
  "reqwest 0.13.5",
  "rivule-config",
  "rivule-core",

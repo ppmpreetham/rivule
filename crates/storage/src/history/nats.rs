@@ -123,6 +123,37 @@ fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Nats(error.into())
 }
 
+struct Iso(Duration);
+
+impl std::fmt::Display for Iso {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let total = self.0.as_secs();
+        let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+        let nanos = self.0.subsec_nanos();
+        f.write_str("PT")?;
+        if hours > 0 {
+            write!(f, "{hours}H")?;
+        }
+        if minutes > 0 {
+            write!(f, "{minutes}M")?;
+        }
+        if seconds == 0 && nanos == 0 && total > 0 {
+            return Ok(());
+        }
+        write!(f, "{seconds}")?;
+        if nanos > 0 {
+            let mut fraction = nanos;
+            let mut width = 9;
+            while fraction.is_multiple_of(10) {
+                fraction /= 10;
+                width -= 1;
+            }
+            write!(f, ".{fraction:0width$}")?;
+        }
+        f.write_str("S")
+    }
+}
+
 const fn milliseconds(value: i64) -> Duration {
     Duration::from_millis(value.unsigned_abs())
 }
@@ -156,7 +187,7 @@ impl Nats {
     fn warn_about(&self, config: &stream::Config) {
         let mut limits = Vec::new();
         if config.max_age > Duration::ZERO {
-            limits.push(format!("'nats.max.age.ms' is {:?}", config.max_age));
+            limits.push(format!("'nats.max.age.ms' is {}", Iso(config.max_age)));
         }
         if config.max_bytes > 0 {
             limits.push(format!("'nats.max.bytes' is {} bytes", config.max_bytes));
@@ -173,8 +204,10 @@ impl Nats {
         let window = config.duplicate_window;
         if window > Duration::ZERO && window < retrying {
             tracing::warn!(
-                "NATS stream '{}' has a message ID duplicate window of {window:?} ('nats.duplicate.window.ms'), which is shorter than the {retrying:?} a publish can spend being retried, so a retry after a lost acknowledgement may be stored twice. Raise 'nats.duplicate.window.ms'.",
-                config.name
+                "NATS stream '{}' has a message ID duplicate window of {} ('nats.duplicate.window.ms'), which is shorter than the {} a publish can spend being retried, so a retry after a lost acknowledgement may be stored twice. Raise 'nats.duplicate.window.ms'.",
+                config.name,
+                Iso(window),
+                Iso(retrying)
             );
         }
     }
@@ -350,5 +383,19 @@ impl Store for Nats {
                 tracing::warn!(%error, stream = %self.settings.stream, "Failed to check the settings of stream");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn durations_print_like_java() {
+        use std::time::Duration;
+        let iso = |millis| super::Iso(Duration::from_millis(millis)).to_string();
+        assert_eq!(iso(0), "PT0S");
+        assert_eq!(iso(120_000), "PT2M");
+        assert_eq!(iso(3_723_500), "PT1H2M3.5S");
+        assert_eq!(iso(7_200_000), "PT2H");
+        assert_eq!(iso(250), "PT0.25S");
     }
 }

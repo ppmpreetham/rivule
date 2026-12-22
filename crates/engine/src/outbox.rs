@@ -51,8 +51,8 @@ pub struct Settings {
     invalid: Invalid,
     #[serde(rename = "table.expand.json.payload", deserialize_with = "flag")]
     expand: bool,
-    #[serde(rename = "field.name.adjustment.mode", deserialize_with = "any_case")]
-    names: Adjustment,
+    #[serde(rename = "field.name.adjustment.mode")]
+    names: Option<Box<str>>,
     #[serde(rename = "table.json.payload.null.behavior", deserialize_with = "any_case")]
     nulls: Nulls,
     #[serde(rename = "table.json.payload.empty.array.behavior", deserialize_with = "any_case")]
@@ -106,7 +106,7 @@ impl Default for Settings {
             missing: Missing::default(),
             invalid: Invalid::default(),
             expand: false,
-            names: Adjustment::None,
+            names: None,
             nulls: Nulls::default(),
             empty_arrays: EmptyArrays::default(),
             route: "aggregatetype".into(),
@@ -157,6 +157,16 @@ pub struct Outlet {
     pub headers: Box<[Constant]>,
     key: Codec,
     value: Codec,
+}
+
+fn names(mode: Option<&str>) -> Result<Option<Adjustment>, Error> {
+    let Some(mode) = mode else { return Ok(None) };
+    let mode = serde_json::Value::String(mode.trim().to_ascii_lowercase());
+    match serde_json::from_value::<Adjustment>(mode) {
+        Ok(Adjustment::None) => Ok(None),
+        Ok(adjustment) => Ok(Some(adjustment)),
+        Err(_) => Err(Error::Option("field.name.adjustment.mode")),
+    }
 }
 
 pub struct Event<'a, R> {
@@ -243,12 +253,16 @@ impl Outbox {
             partition,
             fields: fields.map(Into::into),
             headers: encoded.into(),
-            expansion: settings.expand.then_some(Expansion {
-                nulls: settings.nulls,
-                empty_arrays: settings.empty_arrays,
-                names: (settings.names != Adjustment::None)
-                    .then_some(Namer { adjustment: settings.names, kind: NameKind::Field }),
-            }),
+            expansion: if settings.expand {
+                Some(Expansion {
+                    nulls: settings.nulls,
+                    empty_arrays: settings.empty_arrays,
+                    names: names(settings.names.as_deref())?
+                        .map(|adjustment| Namer { adjustment, kind: NameKind::Field }),
+                })
+            } else {
+                None
+            },
             invalid: settings.invalid,
             tombstones: settings.tombstones,
             trace: Trace {

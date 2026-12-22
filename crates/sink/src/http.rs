@@ -97,8 +97,12 @@ impl Http {
             .timeout(Duration::from_millis(settings.timeout))
             .redirect(Policy::none())
             .build()?;
-        let avro = properties.get("debezium.format.value").is_some_and(|of| of.trim() == "avro");
-        let content_type = if avro { "avro/bytes" } else { "application/json" };
+        let format = properties.get("debezium.format.value").map(str::trim).unwrap_or_default();
+        let content_type = match format.to_ascii_lowercase().as_str() {
+            "avro" => "avro/bytes",
+            "cloudevents" => "application/cloudevents+json",
+            _ => "application/json",
+        };
         let auth = Auth::new(properties, &format!("{PREFIX}{AUTH}"))?;
         Ok(Self { client, settings, content_type, body: Vec::new(), auth })
     }

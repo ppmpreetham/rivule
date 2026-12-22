@@ -93,6 +93,12 @@ pub fn write_json(value: &impl Serialize, out: &mut impl Write) -> std::result::
     Ok(value.serialize(&mut Serializer::with_formatter(out, JavaNumbers))?)
 }
 
+pub fn json_text(value: &impl Serialize) -> std::result::Result<String, Error> {
+    let mut out = Vec::new();
+    write_json(value, &mut out)?;
+    String::from_utf8(out).map_err(|error| Error::Json(serde::ser::Error::custom(error)))
+}
+
 macro_rules! integers {
     ($($method:ident: $type:ty),+) => {
         $(fn $method<W: Write + ?Sized>(&mut self, writer: &mut W, value: $type) -> Result<()> {

@@ -36,9 +36,13 @@ use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
 
 const BATCH: NonZeroUsize = NonZeroUsize::new(2048).expect("not zero");
-const KNOWN: [&str; 7] =
-    ["source.", "sink.", "format.key", "format.value", "format.header", "transforms", "predicates"];
+const KNOWN: [&str; 6] =
+    ["source.", "sink.", "format.", "transforms", "predicates", "shutdown.after.snapshot"];
 const ROUTES: usize = 10_000;
+const AVRO_CONVERTERS: [&str; 2] = [
+    "io.confluent.connect.avro.AvroConverter",
+    "io.apicurio.registry.utils.converter.AvroConverter",
+];
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -54,6 +58,10 @@ struct Settings {
     batch: NonZeroUsize,
     #[serde(rename = "schema.name.adjustment.mode", default, deserialize_with = "any_case")]
     schema_names: Adjustment,
+    #[serde(rename = "key.converter", default)]
+    key_converter: Option<Box<str>>,
+    #[serde(rename = "value.converter", default)]
+    value_converter: Option<Box<str>>,
     #[serde(rename = "field.name.adjustment.mode", default, deserialize_with = "any_case")]
     field_names: Adjustment,
 }
@@ -151,7 +159,9 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 11] = [
+    pub const SHARED: [&'static str; 13] = [
+        "key.converter",
+        "value.converter",
         "offset.",
         "tombstones.on.delete",
         "max.batch.size",
@@ -179,7 +189,15 @@ impl Engine {
         let context = settings.context.then_some([&*settings.prefix, "0", connector, &run]);
         let demands = Demands::new(properties);
         let schema_names = Adjuster::new(settings.schema_names, NameKind::Schema);
-        let field_names = Adjuster::new(settings.field_names, NameKind::Field);
+        let avro = [&settings.key_converter, &settings.value_converter]
+            .into_iter()
+            .flatten()
+            .any(|class| AVRO_CONVERTERS.contains(&&**class));
+        let field_names = match settings.field_names {
+            Adjustment::None if avro => Adjustment::Avro,
+            names => names,
+        };
+        let field_names = Adjuster::new(field_names, NameKind::Field);
         let layout =
             Layout::new(properties, context, demands, schema_names.namer(), &settings.prefix)
                 .await?;

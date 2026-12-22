@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
 
 use serde::Deserialize;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +40,7 @@ pub struct Conflict {
 pub struct Adjuster {
     namer: Option<Namer>,
     replaced: HashMap<Box<str>, Box<str>>,
+    seen: HashSet<Box<str>>,
 }
 
 const fn letter(unit: u16) -> bool {
@@ -47,6 +49,11 @@ const fn letter(unit: u16) -> bool {
 
 const fn digit(unit: u16) -> bool {
     matches!(unit, 0x30..=0x39)
+}
+
+fn any_digit(unit: u16) -> Option<char> {
+    char::from_u32(u32::from(unit))
+        .filter(|char| char.general_category() == GeneralCategory::DecimalNumber)
 }
 
 impl Namer {
@@ -65,8 +72,8 @@ impl Namer {
     fn replace(self, unit: u16, first: bool, out: &mut impl Write) -> fmt::Result {
         if !self.unicode() {
             out.write_char('_')?;
-            if first && digit(unit) {
-                out.write_char(char::from_u32(u32::from(unit)).unwrap_or('_'))?;
+            if let Some(digit) = any_digit(unit).filter(|_| first) {
+                out.write_char(digit)?;
             }
             return Ok(());
         }
@@ -105,7 +112,7 @@ impl Adjuster {
     #[must_use]
     pub fn new(adjustment: Adjustment, kind: Kind) -> Self {
         let namer = (adjustment != Adjustment::None).then_some(Namer { adjustment, kind });
-        Self { namer, replaced: HashMap::new() }
+        Self { namer, replaced: HashMap::new(), seen: HashSet::new() }
     }
 
     #[must_use]
@@ -116,25 +123,24 @@ impl Adjuster {
     pub fn adjust<'a>(&mut self, name: &'a str) -> Result<Cow<'a, str>, Conflict> {
         let Some(namer) = self.namer else { return Ok(Cow::Borrowed(name)) };
         let adjusted = namer.adjust(name);
-        if let Cow::Owned(replacement) = &adjusted {
-            match self.replaced.get(replacement.as_str()) {
-                Some(original) if **original != *name => {
-                    return Err(Conflict {
-                        original: name.into(),
-                        replacement: replacement.as_str().into(),
-                        conflict: original.as_ref().into(),
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    tracing::warn!(
-                        "The Kafka Connect schema name '{name}' is not a valid Avro schema name, so replacing with '{replacement}'"
-                    );
-                    self.replaced.insert(replacement.as_str().into(), name.into());
-                }
+        let Cow::Owned(replacement) = &adjusted else { return Ok(adjusted) };
+        if self.seen.contains(name) {
+            return Ok(adjusted);
+        }
+        self.seen.insert(name.into());
+        match self.replaced.insert(replacement.as_str().into(), name.into()) {
+            Some(original) if *original != *name => Err(Conflict {
+                original: name.into(),
+                replacement: replacement.as_str().into(),
+                conflict: original,
+            }),
+            _ => {
+                tracing::warn!(
+                    "The Kafka Connect schema name '{name}' is not a valid Avro schema name, so replacing with '{replacement}'"
+                );
+                Ok(adjusted)
             }
         }
-        Ok(adjusted)
     }
 }
 
@@ -164,6 +170,8 @@ mod tests {
     fn field_names_also_replace_dots() {
         assert_eq!(adjust(Adjustment::Avro, Kind::Field, "a.b-c"), "a_b_c");
         assert_eq!(adjust(Adjustment::Avro, Kind::Field, "9lives"), "_9lives");
+        assert_eq!(adjust(Adjustment::Avro, Kind::Field, "\u{663}x"), "_\u{663}x");
+        assert_eq!(adjust(Adjustment::Avro, Kind::Field, "\u{2167}x"), "_x");
         assert_eq!(adjust(Adjustment::AvroUnicode, Kind::Field, "a.b_c"), "a_u002eb_u005fc");
     }
 
@@ -175,6 +183,8 @@ mod tests {
         assert_eq!(adjuster.adjust("a_b").expect("already valid"), "a_b");
         let conflict = adjuster.adjust("a.b").expect_err("conflict");
         assert_eq!(&*conflict.conflict, "a-b");
+        assert_eq!(adjuster.adjust("a.b").expect("reported once"), "a_b");
+        assert_eq!(&*adjuster.adjust("a b").expect_err("conflict").conflict, "a.b");
         let mut none = Adjuster::new(Adjustment::None, Kind::Schema);
         assert_eq!(none.adjust("a-b").expect("unchanged"), "a-b");
     }

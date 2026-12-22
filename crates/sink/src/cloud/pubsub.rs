@@ -131,6 +131,42 @@ impl Serialize for Attributes<'_> {
     }
 }
 
+fn default_project() -> Option<String> {
+    let from_env = |name| var(name).ok();
+    from_env("GOOGLE_CLOUD_PROJECT")
+        .or_else(|| from_env("GCLOUD_PROJECT"))
+        .or_else(|| {
+            let file = std::fs::read(var("GOOGLE_APPLICATION_CREDENTIALS").ok()?).ok()?;
+            let key: serde_json::Value = serde_json::from_slice(&file).ok()?;
+            key.get("project_id")?.as_str().map(ToOwned::to_owned)
+        })
+        .or_else(gcloud_project)
+}
+
+fn gcloud_project() -> Option<String> {
+    let home = var("CLOUDSDK_CONFIG").ok().map(std::path::PathBuf::from).or_else(|| {
+        if cfg!(windows) {
+            var("APPDATA").ok().map(|data| std::path::Path::new(&data).join("gcloud"))
+        } else {
+            var("HOME").ok().map(|home| std::path::Path::new(&home).join(".config/gcloud"))
+        }
+    })?;
+    let active = std::fs::read_to_string(home.join("active_config"));
+    let active = active.as_deref().map_or("default", |text| text.lines().next().unwrap_or(""));
+    let config = std::fs::read_to_string(home.join(format!("configurations/config_{active}")))
+        .or_else(|_| std::fs::read_to_string(home.join("properties")))
+        .ok()?;
+    let mut core = true;
+    config.lines().map(str::trim).find_map(|line| {
+        if line.starts_with('[') {
+            core = line == "[core]";
+            return None;
+        }
+        let (key, value) = line.split_once('=')?;
+        (core && key.trim() == "project").then(|| value.trim().to_owned())
+    })
+}
+
 pub struct PubSub {
     cloud: Cloud<Credential>,
     base: String,
@@ -143,8 +179,7 @@ impl PubSub {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let settings = properties.section::<Settings>(PREFIX)?;
         let project = settings.project.as_deref().map(ToOwned::to_owned);
-        let project = project.or_else(|| var("GOOGLE_CLOUD_PROJECT").ok());
-        let project = project.ok_or(Error::NoProject)?;
+        let project = project.or_else(default_project).ok_or(Error::NoProject)?;
         let server = match (&settings.address, &settings.region) {
             (Some(address), _) => format!("http://{address}"),
             (None, Some(region)) => format!("https://{region}-pubsub.googleapis.com"),

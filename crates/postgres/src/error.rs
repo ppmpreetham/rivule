@@ -17,6 +17,10 @@ pub enum Error {
     Tls(#[from] native_tls::Error),
     #[error("{0} is not a PEM file")]
     NotPem(Box<str>),
+    #[error(
+        "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only'"
+    )]
+    AfterSnapshot,
     #[error("database.sslcert and database.sslkey must be set together")]
     Identity,
     #[error("database.sslmode={0} needs database.sslrootcert")]

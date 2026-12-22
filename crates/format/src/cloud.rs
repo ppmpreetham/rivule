@@ -143,9 +143,11 @@ impl Cloud {
         let registry = match (apicurio, settings.registry) {
             (Some(registry), _) if avro => {
                 let url = settings.apicurio_url.unwrap_or_default();
-                Some((registry, url))
+                Some((registry, url.trim_end_matches(',').into()))
             }
-            (None, Some(url)) if avro => Some((Registry::new(&url), url)),
+            (None, Some(url)) if avro => {
+                Some((Registry::new(&url), url.trim_end_matches(',').into()))
+            }
             (None, None) if avro => {
                 return Err(Error::CloudEvents("Need URL(s) for schema registry instances for CloudEvents when using Apache Avro".into()));
             }
@@ -166,7 +168,12 @@ impl Cloud {
         Ok(Self {
             serializer,
             data,
-            json_schemas: flag(settings.json_schemas.as_deref(), true, "json.schemas.enable")?,
+            json_schemas: match data {
+                Serializer::Avro => true,
+                Serializer::Json => {
+                    flag(settings.json_schemas.as_deref(), true, "json.schemas.enable")?
+                }
+            },
             registry,
             extensions: flag(settings.extensions.as_deref(), true, "extension.attributes.enable")?,
             adjustment,
@@ -270,7 +277,7 @@ impl Cloud {
         let data_schema = Self::data_schema(shape);
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
-                let text = serde_json::to_string(&data_schema)?;
+                let text = super::text::json_text(&data_schema)?;
                 (Data::JsonSchema(RawValue::from_string(text)?), None)
             }
             (Serializer::Json, _) => (Data::Json, None),

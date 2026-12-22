@@ -206,16 +206,17 @@ macro_rules! dispatch {
     };
 }
 
-fn unterminated(text: &[u8]) -> &[u8] {
-    text.strip_suffix(b"\r").unwrap_or(text)
+const NEWLINE: &[u8] = if cfg!(windows) { b"\r\n" } else { b"\n" };
+
+fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split(|&byte| byte == b'\n' || byte == b'\r').filter(|line| !line.is_empty())
 }
 
 fn each_line<E: From<Error>>(
     text: &[u8],
     each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    for line in text.split(|&byte| byte == b'\n').map(unterminated).filter(|line| !line.is_empty())
-    {
+    for line in lines(text) {
         each(Record::parse(line).map_err(Error::from)?)?;
     }
     Ok(())
