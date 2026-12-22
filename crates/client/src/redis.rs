@@ -87,6 +87,7 @@ pub struct RedisClient {
 
 struct Wait {
     command: Pipeline,
+    timeout: u64,
     retry: bool,
 }
 
@@ -193,6 +194,12 @@ impl RedisSettings {
         Ok(Connection::Cluster(builder.build()?.get_async_connection().await?))
     }
 
+    pub async fn connect_within(&self, attempts: u32) -> RedisResult<RedisClient> {
+        let delays =
+            (Duration::from_millis(self.initial_delay), Duration::from_millis(self.max_delay));
+        within(attempts, delays, async || self.connect().await).await
+    }
+
     pub async fn connect(&self) -> RedisResult<RedisClient> {
         if self.wait && self.wait_timeout == 0 {
             return Err(invalid("wait.timeout.ms must be positive"));
@@ -203,8 +210,11 @@ impl RedisSettings {
             connection: if self.cluster { self.cluster().await? } else { self.single().await? },
             initial_delay: Duration::from_millis(self.initial_delay),
             max_delay: Duration::from_millis(self.max_delay),
-            wait: (self.wait && !self.cluster)
-                .then_some(Wait { command: wait, retry: self.wait_retry }),
+            wait: (self.wait && !self.cluster).then_some(Wait {
+                command: wait,
+                timeout: self.wait_timeout,
+                retry: self.wait_retry,
+            }),
             wait_delay: Duration::from_millis(self.wait_delay),
         })
     }
@@ -248,10 +258,45 @@ impl RedisClient {
         }
     }
 
+    pub async fn run_within<T: FromRedisValue>(
+        &mut self,
+        pipeline: &Pipeline,
+        attempts: u32,
+    ) -> RedisResult<T> {
+        let connection = &mut self.connection;
+        within(attempts, (self.initial_delay, self.max_delay), async || {
+            connection.query(pipeline).await
+        })
+        .await
+    }
+
+    pub async fn write_within(
+        &mut self,
+        pipeline: &mut Pipeline,
+        attempts: u32,
+    ) -> RedisResult<()> {
+        let Some((timeout, retry)) = self.wait.as_ref().map(|wait| (wait.timeout, wait.retry))
+        else {
+            return self.run_within(pipeline, attempts).await;
+        };
+        pipeline.cmd("WAIT").arg(1).arg(timeout);
+        loop {
+            let (replicas,): (i64,) = self.run_within(pipeline, attempts).await?;
+            if replicas > 0 {
+                return Ok(());
+            }
+            tracing::warn!("no Redis replica confirmed the last write");
+            if !retry {
+                return Ok(());
+            }
+            sleep(self.wait_delay).await;
+        }
+    }
+
     pub async fn write(&mut self, pipeline: &Pipeline) -> RedisResult<()> {
         loop {
             self.run::<()>(pipeline).await?;
-            let Some(Wait { command, retry }) = &self.wait else { return Ok(()) };
+            let Some(Wait { command, retry, .. }) = &self.wait else { return Ok(()) };
             let replicas = match self.connection.query::<(i64,)>(command).await {
                 Ok((replicas,)) => replicas,
                 Err(error) => {
@@ -280,6 +325,26 @@ impl RedisClient {
             delay = (delay * 2).min(self.max_delay);
         }
     }
+}
+
+async fn within<T>(
+    attempts: u32,
+    (mut delay, longest): (Duration, Duration),
+    mut work: impl AsyncFnMut() -> RedisResult<T>,
+) -> RedisResult<T> {
+    let mut failure = invalid("retry.max.attempts must be positive");
+    for attempt in 1..=attempts {
+        match work().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                tracing::warn!(%error, attempt, attempts, "the Redis command failed, trying again");
+                failure = error;
+            }
+        }
+        sleep(delay).await;
+        delay = (delay * 2).min(longest);
+    }
+    Err(failure)
 }
 
 fn is_transient(error: &RedisError) -> bool {

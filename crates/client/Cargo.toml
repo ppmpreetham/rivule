@@ -6,11 +6,19 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+sha1.workspace = true
+serde_json.workspace = true
+hmac.workspace = true
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
 jks.workspace = true
 p12-keystore.workspace = true
 pem.workspace = true
 rdkafka.workspace = true
 redis.workspace = true
+reqsign.workspace = true
+reqwest.workspace = true
 rivule-config.workspace = true
 rustls.workspace = true
 serde.workspace = true

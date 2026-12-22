@@ -1,0 +1,375 @@
+use std::time::Duration;
+
+use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
+use rdkafka::client::DefaultClientContext;
+use rdkafka::config::ClientConfig;
+use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::producer::BaseRecord;
+use rdkafka::{Message, Offset, TopicPartitionList};
+use rivule_client::KafkaProducer;
+use rivule_config::Properties;
+use serde::Deserialize;
+use tokio::task::{block_in_place, yield_now};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use super::{Error, PREFIX, Record, Store};
+
+const JAVA_ONLY: [&str; 4] =
+    ["key.serializer", "value.serializer", "key.deserializer", "value.deserializer"];
+const PARTITION: i32 = 0;
+const ANSWER: Duration = Duration::from_secs(60);
+const FIVE_YEARS: i64 = 5 * 365 * 24 * 60 * 60 * 1000;
+const MAX_RETENTION: &str = "9223372036854775807";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    topic: Box<str>,
+    #[serde(rename = "bootstrap.servers")]
+    servers: Box<str>,
+    #[serde(rename = "recovery.poll.interval.ms", default = "default_poll")]
+    poll: u64,
+    #[serde(rename = "recovery.attempts", default = "default_attempts")]
+    attempts: u32,
+    #[serde(rename = "query.timeout.ms", default = "default_query")]
+    query: u64,
+    #[serde(rename = "create.timeout.ms", default = "default_create")]
+    create: u64,
+    #[serde(rename = "buffer.batch.size", default = "default_batch")]
+    batch: usize,
+}
+
+const fn default_poll() -> u64 {
+    100
+}
+
+const fn default_attempts() -> u32 {
+    100
+}
+
+const fn default_query() -> u64 {
+    3000
+}
+
+const fn default_create() -> u64 {
+    30_000
+}
+
+const fn default_batch() -> usize {
+    1024
+}
+
+pub struct Plan {
+    settings: Settings,
+    name: Box<str>,
+    producer: Vec<(Box<str>, Box<str>)>,
+    consumer: Vec<(Box<str>, Box<str>)>,
+}
+
+fn options(properties: &Properties, section: &str) -> Vec<(Box<str>, Box<str>)> {
+    properties
+        .pairs(&format!("{PREFIX}{section}"))
+        .filter(|(key, _)| !JAVA_ONLY.contains(key))
+        .map(|(key, value)| (key.into(), value.trim().into()))
+        .collect()
+}
+
+impl Plan {
+    pub fn new(properties: &Properties, name: Option<&str>) -> Result<Self, Error> {
+        let name = name.map_or_else(|| Uuid::new_v4().to_string().into(), Into::into);
+        Ok(Self {
+            settings: properties.section(&format!("{PREFIX}kafka."))?,
+            name,
+            producer: options(properties, "producer."),
+            consumer: options(properties, "consumer."),
+        })
+    }
+}
+
+pub struct Kafka {
+    settings: Settings,
+    producer: KafkaProducer,
+    consumer: ClientConfig,
+    admin: ClientConfig,
+    checking: ClientConfig,
+    buffered: Option<usize>,
+    checked: bool,
+    line: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+fn config<'a>(
+    defaults: &[(&'a str, &'a str)],
+    own: &'a [(Box<str>, Box<str>)],
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    defaults.iter().copied().chain(own.iter().map(|(key, value)| (&**key, &**value)))
+}
+
+fn owned((key, value): (&str, &str)) -> (String, String) {
+    (key.into(), value.into())
+}
+
+impl Kafka {
+    pub fn start(plan: Plan) -> Result<Self, Error> {
+        let Plan { settings, name, producer, consumer } = plan;
+        let servers = &*settings.servers;
+        let produce = [
+            ("bootstrap.servers", servers),
+            ("client.id", &*name),
+            ("max.in.flight.requests.per.connection", "1"),
+            ("enable.idempotence", "false"),
+            ("batch.size", "32768"),
+            ("queue.buffering.max.kbytes", "1024"),
+        ];
+        let consume = [
+            ("bootstrap.servers", servers),
+            ("client.id", &*name),
+            ("group.id", &*name),
+            ("fetch.min.bytes", "1"),
+            ("enable.auto.commit", "false"),
+            ("session.timeout.ms", "10000"),
+            ("auto.offset.reset", "earliest"),
+        ];
+        let admin = config(&produce[..2], &producer).map(owned).collect();
+        let check = format!("{name}-topic-check");
+        let checking = config(&[produce[0], ("client.id", &check)], &producer).map(owned).collect();
+        let consumer = config(&consume, &consumer).map(owned).collect();
+        let producer = KafkaProducer::new(config(&produce, &producer), None)?;
+        Ok(Self {
+            settings,
+            producer,
+            consumer,
+            admin,
+            checking,
+            buffered: None,
+            checked: false,
+            line: Vec::new(),
+            scratch: Vec::new(),
+        })
+    }
+
+    fn consumer<C: rdkafka::config::FromClientConfig>(&self) -> Result<C, Error> {
+        Ok(self.consumer.create()?)
+    }
+
+    fn end(&self, consumer: &impl Consumer, previous: Option<i64>) -> Result<i64, Error> {
+        let topic = &*self.settings.topic;
+        let (_, end) = block_in_place(|| consumer.fetch_watermarks(topic, PARTITION, ANSWER))?;
+        if previous.is_some_and(|previous| previous != end) {
+            tracing::warn!(
+                previous,
+                end,
+                "the end offset of the schema history topic changed; make sure that the same history topic isn't shared by several connectors"
+            );
+        }
+        Ok(end)
+    }
+
+    async fn create(&self) -> Result<(), KafkaError> {
+        let admin = self.admin.create::<AdminClient<DefaultClientContext>>()?;
+        let topic = NewTopic::new(&self.settings.topic, 1, TopicReplication::Fixed(-1))
+            .set("cleanup.policy", "delete")
+            .set("retention.ms", MAX_RETENTION)
+            .set("retention.bytes", "-1");
+        let wait =
+            AdminOptions::new().request_timeout(Some(Duration::from_millis(self.settings.create)));
+        for created in admin.create_topics([&topic], &wait).await? {
+            match created {
+                Ok(_) => {
+                    tracing::info!(topic = %self.settings.topic, "the schema history topic was created");
+                }
+                Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {
+                    tracing::info!(topic = %self.settings.topic, "the schema history topic already exists");
+                }
+                Err((_, code)) => return Err(KafkaError::AdminOp(code)),
+            }
+        }
+        Ok(())
+    }
+
+    async fn settings_problem(&self) -> Result<Option<String>, Error> {
+        let topic = &*self.settings.topic;
+        let admin = self.checking.create::<AdminClient<DefaultClientContext>>()?;
+        let wait =
+            AdminOptions::new().request_timeout(Some(Duration::from_millis(self.settings.query)));
+        let described = admin.describe_configs([&ResourceSpecifier::Topic(topic)], &wait).await?;
+        let Some(Ok(resource)) = described.into_iter().next() else {
+            return Ok(Some("could not get the config of the topic".into()));
+        };
+        let value = |name: &str| resource.get(name).and_then(|entry| entry.value.as_deref());
+        let policy = value("cleanup.policy").unwrap_or_default();
+        if policy != "delete" {
+            return Ok(Some(format!(
+                "option 'cleanup.policy' should be 'delete' but is '{policy}'"
+            )));
+        }
+        if let Some(bytes) =
+            value("retention.bytes").filter(|bytes| bytes.parse::<i64>().ok() != Some(-1))
+        {
+            return Ok(Some(format!("option 'retention.bytes' should be '-1' but is '{bytes}'")));
+        }
+        let short = |ms: &str| ms.parse::<i64>().is_ok_and(|ms| ms != -1 && ms < FIVE_YEARS);
+        if let Some(ms) = value("retention.ms").filter(|ms| short(ms)) {
+            return Ok(Some(format!(
+                "option 'retention.ms' should be '-1' or greater than '{FIVE_YEARS}' (5 years) but is '{ms}'"
+            )));
+        }
+        let consumer = self.consumer::<BaseConsumer>()?;
+        let metadata = block_in_place(|| consumer.fetch_metadata(Some(topic), ANSWER))?;
+        let partitions = metadata.topics().first().map_or(0, |topic| topic.partitions().len());
+        if partitions != 1 {
+            return Ok(Some(format!("the topic should have one partition but has '{partitions}'")));
+        }
+        Ok(None)
+    }
+}
+
+impl Store for Kafka {
+    async fn record(&mut self, record: &Record<'_>) -> Result<(), Error> {
+        self.line.clear();
+        record.pretty(&mut self.line, &mut self.scratch);
+        let sent = BaseRecord::<[u8], [u8]>::to(&self.settings.topic)
+            .partition(PARTITION)
+            .payload(&self.line);
+        self.producer.send(sent).await?;
+        match &mut self.buffered {
+            Some(pending) if *pending + 1 < self.settings.batch => *pending += 1,
+            Some(pending) => {
+                *pending = 0;
+                self.producer.flush().await?;
+            }
+            None => self.producer.flush().await?,
+        }
+        Ok(())
+    }
+
+    async fn recover<E: From<Error>>(
+        &mut self,
+        each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let topic = &*self.settings.topic;
+        let consumer = self.consumer::<StreamConsumer>()?;
+        let mut assignment = TopicPartitionList::new();
+        assignment
+            .add_partition_offset(topic, PARTITION, Offset::Beginning)
+            .map_err(Error::from)?;
+        consumer.assign(&assignment).map_err(Error::from)?;
+        let poll = Duration::from_millis(self.settings.poll);
+        let (mut last, mut attempts) = (-1, 0);
+        let mut end = self.end(&consumer, None)?;
+        loop {
+            if attempts > self.settings.attempts {
+                return Err(Error::Store(
+                    "The database schema history couldn't be recovered. Consider to increase the value for schema.history.internal.kafka.recovery.poll.interval.ms".into(),
+                )
+                .into());
+            }
+            let received = match timeout(poll, consumer.recv()).await {
+                Ok(Err(fatal @ KafkaError::MessageConsumptionFatal(_))) => {
+                    return Err(Error::from(fatal).into());
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "the schema history topic could not be read, trying again");
+                    None
+                }
+                Ok(Ok(message)) => Some(message).filter(|message| message.offset() > last),
+                Err(_) => None,
+            };
+            match received {
+                None => {
+                    attempts += 1;
+                    end = self.end(&consumer, Some(end))?;
+                }
+                Some(message) => {
+                    attempts = 0;
+                    {
+                        let offset = message.offset();
+                        match message.payload().map(Record::parse) {
+                            None => tracing::warn!(
+                                topic,
+                                offset,
+                                "skipping a null schema history record"
+                            ),
+                            Some(Err(error)) => {
+                                tracing::error!(%error, topic, offset, "cannot read a schema history record, it is skipped");
+                            }
+                            Some(Ok(record)) if !record.is_valid() => {
+                                tracing::warn!(
+                                    topic,
+                                    offset,
+                                    "skipping an invalid schema history record"
+                                );
+                            }
+                            Some(Ok(record)) => each(record)?,
+                        }
+                        last = offset;
+                    }
+                }
+            }
+            if last >= end - 1 {
+                break;
+            }
+        }
+        self.end(&consumer, Some(end))?;
+        Ok(())
+    }
+
+    async fn exists(&mut self) -> Result<bool, Error> {
+        if !self.storage_exists().await? {
+            return Ok(false);
+        }
+        self.check_settings().await;
+        let consumer = self.consumer::<BaseConsumer>()?;
+        let topic = &*self.settings.topic;
+        let (start, end) = block_in_place(|| consumer.fetch_watermarks(topic, PARTITION, ANSWER))?;
+        Ok(end > start)
+    }
+
+    async fn storage_exists(&mut self) -> Result<bool, Error> {
+        let consumer = self.consumer::<BaseConsumer>()?;
+        let metadata = block_in_place(|| consumer.fetch_metadata(None, ANSWER))?;
+        yield_now().await;
+        Ok(metadata.topics().iter().any(|topic| topic.name() == &*self.settings.topic))
+    }
+
+    async fn initialize(&mut self) -> Result<(), Error> {
+        self.create().await.map_err(|error| {
+            Error::Store(format!("Creation of database schema history topic failed, please create the topic manually: {error}").into())
+        })
+    }
+
+    async fn stop(self) -> Result<(), Error> {
+        Ok(self.producer.flush().await?)
+    }
+
+    async fn start_buffering(&mut self) {
+        tracing::info!(batch = self.settings.batch, "starting buffered writes for schema history");
+        self.buffered = Some(0);
+    }
+
+    async fn stop_buffering(&mut self) -> Result<(), Error> {
+        tracing::info!(
+            pending = self.buffered.unwrap_or_default(),
+            "stopping buffered writes for schema history"
+        );
+        self.buffered = None;
+        Ok(self.producer.flush().await?)
+    }
+
+    async fn check_settings(&mut self) {
+        if std::mem::replace(&mut self.checked, true) {
+            return;
+        }
+        match self.settings_problem().await {
+            Ok(None) => {
+                tracing::info!(topic = %self.settings.topic, "the schema history topic has correct settings");
+            }
+            Ok(Some(problem)) => tracing::warn!(topic = %self.settings.topic, "{problem}"),
+            Err(error) => {
+                tracing::info!(%error, "could not check the settings of the schema history topic");
+            }
+        }
+    }
+}

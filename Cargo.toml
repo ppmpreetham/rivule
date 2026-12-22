@@ -35,10 +35,12 @@ fe2o3-amqp = { version = "0.18", features = ["rustls"] }
 fe2o3-amqp-management = "0.18"
 fluss-rs = { version = "1", default-features = false, features = ["storage-memory"] }
 form_urlencoded = "1"
+flate2 = "1"
 hifijson = "0.5"
 hmac = "0.13"
 http = "1"
 indexmap = "2"
+itoa = "1"
 iso8601-duration = "0.2"
 java-properties = "2"
 jks = { version = "0.3", default-features = false, features = ["rand"] }
@@ -65,7 +67,7 @@ redis = { version = "1", default-features = false, features = ["cluster-async", 
 regex = "1"
 pulsar = { version = "6", default-features = false, features = ["compression", "tokio-rustls-runtime"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
-reqsign = { version = "0.21", default-features = false, features = ["aws", "default-context", "default-crypto", "google"] }
+reqsign = { version = "0.21", default-features = false, features = ["aws", "azure", "default-context", "default-crypto", "google"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

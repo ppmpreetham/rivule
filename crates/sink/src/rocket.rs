@@ -1,16 +1,11 @@
 use std::collections::HashMap;
-use std::fmt::{Display, Formatter, Result as Formatted, Write};
+use std::fmt::{Display, Write};
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use chrono::Utc;
-use hmac::{Hmac, KeyInit, Mac};
+use rivule_client::rocket::{Answer, Field, Link, Login, Route, Value, route};
 use rivule_config::{Properties, flag};
-use serde::{Deserialize, Serialize, Serializer};
-use sha1::Sha1;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream};
-use tokio::net::TcpStream;
+use serde::Deserialize;
 use uuid::Uuid;
 
 use super::batch::{Batch, Message};
@@ -22,13 +17,9 @@ const PREFIX: &str = "debezium.sink.rocketmq.";
 const DEFAULT_TOPIC: &str = "TBW102";
 const DEFAULT_QUEUES: usize = 4;
 const RETRY: Retry = Retry::constant(3, Duration::from_millis(200));
-const VERSION: i32 = 455;
 const WRITABLE: u32 = 2;
 
 const SEND: i32 = 310;
-const SIGNATURE: usize = 28;
-const ROUTE: i32 = 105;
-const NO_TOPIC: i32 = 17;
 const STORED: [i32; 4] = [0, 10, 11, 12];
 
 #[derive(Deserialize)]
@@ -60,90 +51,6 @@ mod default {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Value<'a> {
-    Text(&'a str),
-    Number(i64),
-}
-
-impl Display for Value<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
-        match self {
-            Self::Text(text) => f.write_str(text),
-            Self::Number(number) => write!(f, "{number}"),
-        }
-    }
-}
-
-impl Serialize for Value<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-type Field<'a> = (&'static str, Value<'a>);
-
-struct Fields<'a> {
-    login: Option<[Field<'a>; 2]>,
-    own: &'a [Field<'a>],
-}
-
-impl Serialize for Fields<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.login.iter().flatten().chain(self.own).copied())
-    }
-}
-
-struct Signer(Hmac<Sha1>);
-
-impl Write for Signer {
-    fn write_str(&mut self, text: &str) -> Formatted {
-        self.0.update(text.as_bytes());
-        Ok(())
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Request<'a> {
-    code: i32,
-    language: &'static str,
-    version: i32,
-    opaque: i32,
-    flag: i32,
-    ext_fields: Fields<'a>,
-}
-
-#[derive(Deserialize)]
-struct Answer {
-    code: i32,
-    opaque: i32,
-    #[serde(default)]
-    remark: Option<Box<str>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Route {
-    broker_datas: Vec<Broker>,
-    queue_datas: Vec<Queues>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Broker {
-    broker_name: String,
-    broker_addrs: HashMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Queues {
-    broker_name: String,
-    write_queue_nums: usize,
-    perm: u32,
-}
-
 #[derive(Debug)]
 struct Queue {
     broker: Box<str>,
@@ -151,90 +58,27 @@ struct Queue {
     id: usize,
 }
 
-struct Link {
-    stream: BufStream<TcpStream>,
-    opaque: i32,
-    frame: Vec<u8>,
+struct Pending {
+    link: Link,
     waiting: HashMap<i32, usize>,
 }
 
 pub struct RocketMq {
     settings: Settings,
-    links: HashMap<Box<str>, Link>,
+    links: HashMap<Box<str>, Pending>,
     topics: HashMap<Box<str>, Box<[Queue]>>,
     properties: String,
 }
 
-impl Link {
-    async fn open(address: &str) -> Result<Self, Error> {
-        let stream = TcpStream::connect(address).await?;
-        stream.set_nodelay(true)?;
-        let stream = BufStream::new(stream);
-        Ok(Self { stream, opaque: 0, frame: Vec::new(), waiting: HashMap::new() })
-    }
-
-    async fn send(
-        &mut self,
-        settings: &Settings,
-        code: i32,
-        own: &[Field<'_>],
-        body: &[u8],
-    ) -> Result<i32, Error> {
-        let mut signature = [0; SIGNATURE];
-        let login = if settings.acl {
-            let secret = settings.secret_key.as_bytes();
-            let mut signer = Signer(Hmac::new_from_slice(secret).map_err(|_| Error::Secret)?);
-            let _ = write!(signer, "{}", settings.access_key);
-            own.iter().for_each(|(_, value)| {
-                let _ = write!(signer, "{value}");
-            });
-            signer.0.update(body);
-            let digest = signer.0.finalize().into_bytes();
-            STANDARD.encode_slice(digest, &mut signature).map_err(|_| Error::Secret)?;
-            Some([
-                ("AccessKey", Value::Text(&settings.access_key)),
-                ("Signature", Value::Text(str::from_utf8(&signature)?)),
-            ])
-        } else {
-            None
-        };
-        self.opaque += 1;
-        let request = Request {
-            code,
-            language: "JAVA",
-            version: VERSION,
-            opaque: self.opaque,
-            flag: 0,
-            ext_fields: Fields { login, own },
-        };
-        self.frame.clear();
-        serde_json::to_writer(&mut self.frame, &request)?;
-        let header = self.frame.len() as u32;
-        self.stream.write_u32(4 + header + body.len() as u32).await?;
-        self.stream.write_u32(header).await?;
-        self.stream.write_all(&self.frame).await?;
-        self.stream.write_all(body).await?;
-        Ok(self.opaque)
-    }
-
-    async fn receive(&mut self) -> Result<(Answer, &[u8]), Error> {
-        let size = self.stream.read_u32().await? as usize;
-        let header = (self.stream.read_u32().await? & 0x00FF_FFFF) as usize;
-        self.frame.clear();
-        self.frame.resize(size.saturating_sub(4), 0);
-        self.stream.read_exact(&mut self.frame).await?;
-        let (header, body) = self.frame.split_at(header.min(self.frame.len()));
-        Ok((serde_json::from_slice(header)?, body))
-    }
+fn refused(answer: &Answer<'_>) -> Error {
+    answer.refused().into()
 }
 
-impl Answer {
-    fn refused(self) -> Error {
-        Error::Rocket(self.code, self.remark.unwrap_or_default())
-    }
+trait Writable {
+    fn queues(&self, most: usize) -> Box<[Queue]>;
 }
 
-impl Route {
+impl Writable for Route {
     fn queues(&self, most: usize) -> Box<[Queue]> {
         let writable = self.queue_datas.iter().filter(|queues| queues.perm & WRITABLE != 0);
         let mut queues = writable
@@ -261,31 +105,16 @@ fn property(properties: &mut String, name: &str, value: impl Display) {
 }
 
 impl Settings {
+    fn login(&self) -> Option<Login<'_>> {
+        self.acl.then_some(Login { access_key: &self.access_key, secret_key: &self.secret_key })
+    }
+
     const fn limit(&self) -> Duration {
         Duration::from_millis(self.timeout)
     }
 
     async fn route(&self, topic: &str) -> Result<Option<Route>, Error> {
-        let find = async |server: &str| {
-            let mut link = Link::open(server).await?;
-            let fields =
-                [("acceptStandardJsonOnly", Value::Text("true")), ("topic", Value::Text(topic))];
-            link.send(self, ROUTE, &fields, &[]).await?;
-            link.stream.flush().await?;
-            match link.receive().await? {
-                (Answer { code: 0, .. }, body) => Ok(Some(serde_json::from_slice(body)?)),
-                (Answer { code: NO_TOPIC, .. }, _) => Ok(None),
-                (answer, _) => Err(answer.refused()),
-            }
-        };
-        let mut failure = Error::NoServer;
-        for server in self.servers.split(';').map(str::trim) {
-            match within(self.limit(), find(server)).await {
-                Err(error) => failure = error,
-                route => return route,
-            }
-        }
-        Err(failure)
+        Ok(route(&self.servers, self.login(), topic, self.limit()).await?)
     }
 
     async fn queues(&self, topic: &str) -> Result<Box<[Queue]>, Error> {
@@ -374,27 +203,32 @@ impl RocketMq {
             let hash = java_hash(message.key_text()?.ok_or(Error::NoKey)?);
             let queue = &queues[(hash % queues.len() as i32).unsigned_abs() as usize];
             if !links.contains_key(&queue.address) {
+                let link =
+                    within(limit, async { Ok::<_, Error>(Link::open(&queue.address).await?) })
+                        .await?;
                 links.insert(
                     queue.address.as_ref().into(),
-                    within(limit, Link::open(&queue.address)).await?,
+                    Pending { link, waiting: HashMap::new() },
                 );
             }
-            let Some(link) = links.get_mut(&queue.address) else { continue };
+            let Some(Pending { link, waiting }) = links.get_mut(&queue.address) else { continue };
             let fields = settings.fields(message, queue, properties)?;
             let body = message.value.unwrap_or_default();
-            let opaque = within(limit, link.send(settings, SEND, &fields, body)).await?;
-            link.waiting.insert(opaque, at);
+            let send =
+                async { Ok::<_, Error>(link.send(settings.login(), SEND, &fields, body).await?) };
+            waiting.insert(within(limit, send).await?, at);
         }
         let mut stored = vec![false; pending.len()];
         let mut failure = Error::NoServer;
-        for link in links.values_mut() {
-            within(limit, link.stream.flush()).await?;
-            while !link.waiting.is_empty() {
-                let (answer, _) = within(limit, link.receive()).await?;
-                let Some(at) = link.waiting.remove(&answer.opaque) else { continue };
+        for Pending { link, waiting } in links.values_mut() {
+            within(limit, async { Ok::<_, Error>(link.flush().await?) }).await?;
+            while !waiting.is_empty() {
+                let (answer, _) =
+                    within(limit, async { Ok::<_, Error>(link.receive().await?) }).await?;
+                let Some(at) = waiting.remove(&answer.opaque) else { continue };
                 stored[at] = STORED.contains(&answer.code);
                 if !stored[at] {
-                    failure = answer.refused();
+                    failure = refused(&answer);
                 }
             }
         }
@@ -409,6 +243,7 @@ mod tests {
     use std::error::Error as StdError;
 
     use serde_json::{Value as Json, from_slice, json, to_writer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufStream};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -423,18 +258,13 @@ mod tests {
         let mut seen = 0;
         for _ in 0..4 {
             let (stream, _) = listener.accept().await?;
-            let mut link = Link {
-                stream: BufStream::new(stream),
-                opaque: 0,
-                frame: Vec::new(),
-                waiting: HashMap::new(),
-            };
-            while let Ok(size) = link.stream.read_u32().await {
-                let header = link.stream.read_u32().await? as usize;
+            let mut stream = BufStream::new(stream);
+            while let Ok(size) = stream.read_u32().await {
+                let header = stream.read_u32().await? as usize;
                 let mut frame = vec![0; size as usize - 4];
-                link.stream.read_exact(&mut frame).await?;
+                stream.read_exact(&mut frame).await?;
                 let request = from_slice::<Json>(&frame[..header])?;
-                let is_route = request["code"] == ROUTE;
+                let is_route = request["code"] == rivule_client::rocket::ROUTE;
                 let code = if is_route {
                     0
                 } else {
@@ -447,11 +277,11 @@ mod tests {
                 let answer = json!({"code": code, "opaque": request["opaque"]}).to_string();
                 let body = if is_route { route.to_string() } else { String::new() };
                 let size = 4 + answer.len() + body.len();
-                link.stream.write_u32(size as u32).await?;
-                link.stream.write_u32(answer.len() as u32).await?;
-                link.stream.write_all(answer.as_bytes()).await?;
-                link.stream.write_all(body.as_bytes()).await?;
-                link.stream.flush().await?;
+                stream.write_u32(size as u32).await?;
+                stream.write_u32(answer.len() as u32).await?;
+                stream.write_all(answer.as_bytes()).await?;
+                stream.write_all(body.as_bytes()).await?;
+                stream.flush().await?;
             }
         }
         Ok(stored)

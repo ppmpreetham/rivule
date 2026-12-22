@@ -28,13 +28,32 @@ pub struct Jdbc {
     client: Option<Client>,
 }
 
-async fn connect(config: &Config, table: &str) -> Result<Client, Failure> {
+pub(crate) fn postgres(
+    url: &str,
+    user: Option<&str>,
+    password: Option<&str>,
+) -> Result<Config, Error> {
+    let address = url.strip_prefix(POSTGRES).ok_or_else(|| {
+        Error::Url(url.splitn(3, ':').take(2).collect::<Vec<_>>().join(":").into())
+    })?;
+    let mut config = format!("postgresql:{address}").parse::<Config>()?;
+    user.map(|user| config.user(user));
+    password.map(|password| config.password(password));
+    Ok(config)
+}
+
+pub(crate) async fn connect(config: &Config) -> Result<Client, Failure> {
     let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
-            tracing::error!(%error, "the offset store connection stopped");
+            tracing::error!(%error, "the storage connection stopped");
         }
     });
+    Ok(client)
+}
+
+async fn open(config: &Config, table: &str) -> Result<Client, Failure> {
+    let client = connect(config).await?;
     let create = format!(
         "CREATE TABLE IF NOT EXISTS {table} (id VARCHAR(36) NOT NULL, \
          offset_key VARCHAR(1255), offset_val VARCHAR(1255), \
@@ -48,19 +67,14 @@ async fn connect(config: &Config, table: &str) -> Result<Client, Failure> {
 impl Jdbc {
     pub fn open(settings: Settings) -> Result<Self, Error> {
         let Settings { url, user, password, table } = settings;
-        let address = url.strip_prefix(POSTGRES).ok_or_else(|| {
-            Error::Url(url.splitn(3, ':').take(2).collect::<Vec<_>>().join(":").into())
-        })?;
-        let mut config = format!("postgresql:{address}").parse::<Config>()?;
-        user.map(|user| config.user(user));
-        password.map(|password| config.password(password));
+        let config = postgres(&url, user.as_deref(), password.as_deref())?;
         Ok(Self { config, table: table.into(), client: None })
     }
 
     async fn client(&mut self) -> Result<&Client, Failure> {
         let client = match self.client.take().filter(|client| !client.is_closed()) {
             Some(client) => client,
-            None => connect(&self.config, &self.table).await?,
+            None => open(&self.config, &self.table).await?,
         };
         Ok(self.client.insert(client))
     }

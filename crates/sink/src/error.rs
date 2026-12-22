@@ -156,6 +156,31 @@ impl Error {
     }
 }
 
+impl From<rivule_client::cloud::CloudError> for Error {
+    fn from(error: rivule_client::cloud::CloudError) -> Self {
+        use rivule_client::cloud::CloudError;
+        match error {
+            CloudError::Http(error) => Self::Http(error),
+            CloudError::Sign(error) => Self::Sign(error),
+            CloudError::Request(error) => Self::Request(error),
+        }
+    }
+}
+
+impl From<rivule_client::rocket::RocketError> for Error {
+    fn from(error: rivule_client::rocket::RocketError) -> Self {
+        use rivule_client::rocket::RocketError;
+        match error {
+            RocketError::Io(error) => Self::Io(error),
+            RocketError::Json(error) => Self::Json(error),
+            RocketError::Secret => Self::Secret,
+            RocketError::Refused(code, remark) => Self::Rocket(code, remark),
+            RocketError::NoServer => Self::NoServer,
+            RocketError::TimedOut => Self::Timeout,
+        }
+    }
+}
+
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         Self::Http(error.without_url())

@@ -1,7 +1,8 @@
 mod file;
+pub mod history;
 mod jdbc;
 mod kafka;
-mod nats;
+pub(crate) mod nats;
 mod redis;
 
 use file::File;
@@ -70,8 +71,10 @@ impl OffsetStore {
                 Self::Jdbc(Box::new(Jdbc::open(settings)?))
             }
             "io.debezium.storage.nats.offset.NatsOffsetBackingStore" => {
-                let settings = properties.section("debezium.source.offset.storage.nats.")?;
-                Self::Nats(Box::new(Nats::open(settings).await?))
+                let prefix = "debezium.source.offset.storage.nats.";
+                let connection = properties.section_without(prefix, &nats::Settings::KEYS)?;
+                let settings = properties.section_without(prefix, &nats::Connection::KEYS)?;
+                Self::Nats(Box::new(Nats::open(connection, settings).await?))
             }
             "io.debezium.storage.redis.offset.RedisOffsetBackingStore" => {
                 Self::Redis(Redis::open(properties).await?)

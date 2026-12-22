@@ -751,6 +751,9 @@ name = "asyncband"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f8bb6c71aaeab1228c642815ce997b9a9a6ae8fe37f774afcf22361acbd349e"
+dependencies = [
+ "hashbrown 0.17.2",
+]
 
 [[package]]
 name = "atoi"
@@ -4754,6 +4757,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pem"
+version = "4.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
+dependencies = [
+ "base64 0.23.1",
+ "serde_core",
+]
+
+[[package]]
 name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5062,6 +5075,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3902ad2ac8331c9df9985aeeb2f8b194fbbdae9d9ad5f00c33e9cf6aa1536a08"
 dependencies = [
  "bytes 1.12.2",
+ "chrono",
  "fallible-iterator",
  "postgres-protocol",
 ]
@@ -6006,6 +6020,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "973cb8c06065ae231a314dc288cc0db85eed2bc7ae65b51c85b7548a709a279e"
 dependencies = [
  "reqsign-aws-v4",
+ "reqsign-azure-storage",
  "reqsign-command-execute-tokio",
  "reqsign-core",
  "reqsign-crypto-rustcrypto",
@@ -6049,6 +6064,26 @@ dependencies = [
  "reqsign-aws-core",
  "reqsign-core",
  "serde",
+]
+
+[[package]]
+name = "reqsign-azure-storage"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "517ebd7e7b1b2ecaa7fc082e8c6154aa61baafd1b1648964011a3c2557c7aa1a"
+dependencies = [
+ "anyhow",
+ "asyncband",
+ "base64 0.23.1",
+ "bytes 1.12.2",
+ "form_urlencoded",
+ "http 1.6.0",
+ "log",
+ "pem 4.0.1",
+ "percent-encoding",
+ "reqsign-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -6317,14 +6352,22 @@ dependencies = [
 name = "rivule-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bytes 1.12.2",
+ "hmac 0.13.0",
+ "http 1.6.0",
  "jks",
  "p12-keystore 0.4.3",
  "pem 3.0.6",
  "rdkafka",
  "redis",
+ "reqsign",
+ "reqwest 0.13.5",
  "rivule-config",
  "rustls 0.23.49",
  "serde",
+ "serde_json",
+ "sha1 0.11.0",
  "thiserror 2.0.21",
  "tokio 1.54.2",
  "tracing",
@@ -6499,20 +6542,32 @@ dependencies = [
 name = "rivule-storage"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "async-nats",
  "base64 0.22.1",
+ "bytes 1.12.2",
+ "chrono",
+ "flate2",
+ "futures-util",
  "hex",
+ "http 1.6.0",
+ "itoa",
+ "percent-encoding",
  "rdkafka",
  "redis",
+ "reqsign",
+ "reqwest 0.13.5",
  "rivule-client",
  "rivule-config",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "smallvec",
  "thiserror 2.0.21",
  "tokio 1.54.2",
  "tokio-postgres",
  "tracing",
+ "uuid 1.29.3",
 ]
 
 [[package]]

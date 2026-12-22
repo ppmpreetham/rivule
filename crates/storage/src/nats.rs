@@ -17,7 +17,7 @@ const READ: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Settings {
+pub struct Connection {
     url: String,
     #[serde(rename = "connection.timeout.ms")]
     timeout: u64,
@@ -28,6 +28,54 @@ pub struct Settings {
     user: String,
     password: String,
     token: String,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self {
+            url: "nats://localhost:4222".into(),
+            timeout: 5000,
+            reconnects: -1,
+            reconnect_wait: 2000,
+            user: String::new(),
+            password: String::new(),
+            token: String::new(),
+        }
+    }
+}
+
+impl Connection {
+    pub const KEYS: [&'static str; 7] = [
+        "url",
+        "connection.timeout.ms",
+        "max.reconnects",
+        "reconnect.wait.ms",
+        "user",
+        "password",
+        "token",
+    ];
+
+    pub async fn connect(self) -> Result<Context, Box<dyn std::error::Error + Send + Sync>> {
+        let wait = Duration::from_millis(self.reconnect_wait);
+        let servers = self.url.split(',').map(str::trim).collect::<Vec<_>>();
+        let most = usize::try_from(self.reconnects).ok();
+        let mut options = ConnectOptions::new()
+            .connection_timeout(Duration::from_millis(self.timeout))
+            .max_reconnects(most.map(|most| most.saturating_add(1).saturating_mul(servers.len())))
+            .reconnect_delay_callback(move |tries| if tries > 1 { wait } else { Duration::ZERO });
+        if !self.user.is_empty() {
+            options = options.user_and_password(self.user, self.password);
+        }
+        if !self.token.is_empty() {
+            options = options.token(self.token);
+        }
+        Ok(jetstream::new(options.connect(servers).await?))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
     #[serde(rename = "bucket.name")]
     bucket: String,
     #[serde(rename = "retry.enabled")]
@@ -40,20 +88,13 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            url: "nats://localhost:4222".into(),
-            timeout: 5000,
-            reconnects: -1,
-            reconnect_wait: 2000,
-            user: String::new(),
-            password: String::new(),
-            token: String::new(),
-            bucket: "debezium-offsets".into(),
-            retry: true,
-            delay: 1000,
-            retries: 3,
-        }
+        Self { bucket: "debezium-offsets".into(), retry: true, delay: 1000, retries: 3 }
     }
+}
+
+impl Settings {
+    pub const KEYS: [&'static str; 4] =
+        ["bucket.name", "retry.enabled", "retry.delay.ms", "max.retries"];
 }
 
 pub struct Nats {
@@ -96,21 +137,8 @@ impl From<&str> for Object {
 }
 
 impl Nats {
-    pub async fn open(settings: Settings) -> Result<Self, Error> {
-        let wait = Duration::from_millis(settings.reconnect_wait);
-        let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
-        let most = usize::try_from(settings.reconnects).ok();
-        let mut options = ConnectOptions::new()
-            .connection_timeout(Duration::from_millis(settings.timeout))
-            .max_reconnects(most.map(|most| most.saturating_add(1).saturating_mul(servers.len())))
-            .reconnect_delay_callback(move |tries| if tries > 1 { wait } else { Duration::ZERO });
-        if !settings.user.is_empty() {
-            options = options.user_and_password(settings.user, settings.password);
-        }
-        if !settings.token.is_empty() {
-            options = options.token(settings.token);
-        }
-        let context = jetstream::new(options.connect(servers).await.map_err(failed)?);
+    pub async fn open(connection: Connection, settings: Settings) -> Result<Self, Error> {
+        let context = connection.connect().await.map_err(Error::Nats)?;
         Ok(Self {
             bucket: bucket(&context, &settings.bucket).await?,
             context,

@@ -9,11 +9,12 @@ use std::time::Duration;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use http::Method;
 use http::header::CONTENT_TYPE;
 use reqsign::aws::{DefaultCredentialProvider, DefaultCredentialProviderBuilder, RequestSigner};
 use reqsign::{Signer, default_context};
 use reqwest::Client;
-use reqwest::redirect::Policy;
+use rivule_client::cloud::{exchange, http_client};
 use rivule_config::Properties;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -27,7 +28,6 @@ use super::error::Error;
 
 const FIFO: &str = ".fifo";
 
-const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
 
 type Aws = Cloud<reqsign::aws::Credential>;
@@ -54,8 +54,7 @@ impl Serialize for Encoded<'_> {
 }
 
 fn client(answer: Duration) -> Result<Client, Error> {
-    let client = Client::builder().redirect(Policy::none()).connect_timeout(CONNECT);
-    Ok(client.timeout(answer).build()?)
+    Ok(http_client(answer)?)
 }
 
 impl AwsSettings {
@@ -81,17 +80,9 @@ impl<K: reqsign::SigningCredential> Cloud<K> {
         headers: &[(&str, &str)],
         body: &Bytes,
     ) -> Result<Bytes, Error> {
-        let request = http::Request::post(url);
-        let request =
-            headers.iter().fold(request, |request, (name, value)| request.header(*name, *value));
-        let (mut parts, body) = request.body(body.slice(..))?.into_parts();
-        if let Some(signer) = &self.signer {
-            signer.sign(&mut parts, None).await?;
-        }
-        let request = http::Request::from_parts(parts, body).try_into()?;
-        let answer = self.client.execute(request).await?;
-        let status = answer.status();
-        let text = answer.bytes().await?;
+        let signer = self.signer.as_ref();
+        let (status, text) =
+            exchange(&self.client, signer, Method::POST, url, headers, body.slice(..)).await?;
         if status.is_success() {
             return Ok(text);
         }
