@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::io::Write;
 
 use arrayvec::ArrayVec;
-use rivule_core::{Form, Operation, Row, Schema, Source, Type};
+use rivule_core::{Form, Operation, Row, Schema, Source, Type, java_hash};
 use serde::ser::{Error as SerError, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -275,24 +275,6 @@ const fn float(value: f32) -> i32 {
     (if value.is_nan() { 0x7fc0_0000 } else { value.to_bits() }).cast_signed()
 }
 
-#[cfg(test)]
-fn java_text(text: &str) -> i32 {
-    let mut hash = JavaText(0);
-    let _ = std::fmt::Write::write_str(&mut hash, text);
-    hash.0
-}
-
-struct JavaText(i32);
-
-impl std::fmt::Write for JavaText {
-    fn write_str(&mut self, text: &str) -> Formatted {
-        for unit in text.encode_utf16() {
-            self.0 = self.0.wrapping_mul(31).wrapping_add(i32::from(unit));
-        }
-        Ok(())
-    }
-}
-
 pub struct Magnitude {
     pub negative: bool,
     pub limbs: [u32; LIMBS],
@@ -428,9 +410,7 @@ impl Serializer for Hasher {
                 write!(stream, "{value}").map_err(|_| Failed)?;
                 return Ok(Some(stream.finish()));
             }
-            let mut hash = JavaText(0);
-            std::fmt::Write::write_fmt(&mut hash, format_args!("{value}")).map_err(|_| Failed)?;
-            return Ok(Some(hash.0));
+            return Ok(Some(java_hash(value).map_err(|_| Failed)?));
         }
         let mut text = ArrayVec::<u8, TEXT>::new();
         write!(text, "{value}").map_err(|_| Failed)?;
@@ -630,11 +610,11 @@ const fn finish(mut value: u64) -> u64 {
 mod tests {
     use serde::Serialize;
 
-    use super::{Hasher, Kind, Leaf, Murmur, decimal, double, float, java_text, long};
+    use super::{Hasher, Kind, Leaf, Murmur, decimal, double, float, java_hash, long};
 
     #[test]
     fn hashes_match_java() {
-        assert_eq!(java_text("\u{e9}\u{1F600}"), 1_996_812);
+        assert_eq!(java_hash("\u{e9}\u{1F600}"), Ok(1_996_812));
         assert_eq!((long(-5), long(9_007_199_254_740_993)), (4, 2_097_153));
         assert_eq!(
             (double(1.5), double(f64::NAN), float(0.1)),

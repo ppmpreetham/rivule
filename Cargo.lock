@@ -6900,11 +6900,13 @@ dependencies = [
 name = "rivule-postgres"
 version = "0.1.0"
 dependencies = [
+ "arrayvec",
  "base64 0.22.1",
  "bytes 1.12.2",
  "chrono",
  "futures-util",
  "hashbrown 0.17.2",
+ "itoa",
  "native-tls",
  "pg_walstream",
  "postgres-native-tls",

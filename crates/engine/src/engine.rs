@@ -31,6 +31,7 @@ use super::heartbeat::Heartbeat;
 use super::neo4j::{CudValue, Verdict};
 use super::outbox::Value;
 use super::span::{Carried, Tracer};
+use super::transaction::{self, Block, Part, Position, Status};
 use super::transform::Input;
 use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
@@ -112,6 +113,7 @@ pub struct Engine {
     slots: Vec<Slot>,
     tombstones: bool,
     heartbeat: Option<Heartbeat>,
+    transactions: Option<Channel>,
     tracer: Option<Tracer>,
     schema_names: Adjuster,
     field_names: Adjuster,
@@ -167,7 +169,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 13] = [
+    pub const SHARED: [&'static str; 16] = [
         "key.converter",
         "value.converter",
         "offset.",
@@ -181,6 +183,9 @@ impl Engine {
         "topic.heartbeat.name",
         "schema.name.adjustment.mode",
         "field.name.adjustment.mode",
+        "provide.transaction.metadata",
+        "topic.transaction",
+        "transaction.metadata.factory",
     ];
 
     pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
@@ -223,11 +228,12 @@ impl Engine {
             saved: Instant::now(),
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
             heartbeat: Heartbeat::open(properties, &layout, 0).await?,
+            transactions: transaction::open(properties, &layout, 1).await?,
             layout,
             arena: Bump::new(),
             lookup: Vec::new(),
             topics: HashMap::new(),
-            slots: vec![Slot::default()],
+            slots: vec![Slot::default(), Slot::default()],
             tracer: Tracer::from_env()?,
             scratch: Vec::new(),
             schema_names,
@@ -321,44 +327,91 @@ impl Engine {
         self.layout.define(slot, table).await
     }
 
+    pub async fn started(&mut self, mut position: Position<'_>, id: &str) -> Result<bool, Error> {
+        self.begin_transaction(&mut position, id).await?;
+        self.flush_full().await
+    }
+
+    pub async fn committed(&mut self, mut position: Position<'_>) -> Result<bool, Error> {
+        if position.context.is_open() {
+            self.mark(&mut position, Status::End).await?;
+        }
+        position.context.end();
+        self.flush_full().await
+    }
+
+    pub async fn enter(&mut self, part: &mut Part<'_>) -> Result<Option<Block>, Error> {
+        if self.transactions.is_none() {
+            return Ok(None);
+        }
+        let Part { position, id, collection } = part;
+        if position.context.ends(*id) {
+            self.mark(position, Status::End).await?;
+            position.context.end();
+        }
+        let Some(id) = *id else { return Ok(None) };
+        self.begin_transaction(position, id).await?;
+        position.event(*collection).map(Some)
+    }
+
+    async fn begin_transaction(
+        &mut self,
+        position: &mut Position<'_>,
+        id: &str,
+    ) -> Result<(), Error> {
+        if self.transactions.is_some() && position.starts(id) {
+            self.mark(position, Status::Begin).await?;
+        }
+        Ok(())
+    }
+
+    async fn mark(&mut self, position: &mut Position<'_>, status: Status) -> Result<(), Error> {
+        let Self { layout, slots, batch, transactions: Some(channel), .. } = self else {
+            return Ok(());
+        };
+        let record = position.record(status)?;
+        announce(layout, slots, batch, channel, None, &record.key(), &record).await
+    }
+
     pub async fn emit<R: Row, S: Source>(
         &mut self,
         channel: &Channel,
         change: Change<R>,
         source: S,
+        mut part: Option<Part<'_>>,
     ) -> Result<bool, Error> {
         let event = |op, key, before, after| Event { op, key, moved: None, before, after };
         match change {
             Change::Read(row) => {
                 let event = event(Operation::Read, row.key(), None, Some(row));
-                self.record(channel, &event, source).await?;
+                self.record(channel, &event, source, part.as_mut()).await?;
             }
             Change::Create(row) => {
                 let event = event(Operation::Create, row.key(), None, Some(row));
-                self.record(channel, &event, source).await?;
+                self.record(channel, &event, source, part.as_mut()).await?;
             }
             Change::Update(Some(old), new) if old.key() != new.key() => {
                 let moved = |name, key: Option<R::Key>| key.map(|key| (name, key));
                 let delete = event(Operation::Delete, old.key(), Some(old), None);
                 let delete = Event { moved: moved(NEW_KEY, new.key()), ..delete };
-                self.record(channel, &delete, source).await?;
+                self.record(channel, &delete, source, part.as_mut()).await?;
                 self.bury(channel, &delete, source).await?;
                 let create = event(Operation::Create, new.key(), None, Some(new));
                 let create = Event { moved: moved(OLD_KEY, old.key()), ..create };
-                self.record(channel, &create, source).await?;
+                self.record(channel, &create, source, part.as_mut()).await?;
             }
             Change::Update(old, new) => {
                 let event = event(Operation::Update, new.key(), old, Some(new));
-                self.record(channel, &event, source).await?;
+                self.record(channel, &event, source, part.as_mut()).await?;
             }
             Change::Delete(row) => {
                 let event = event(Operation::Delete, row.key(), Some(row), None);
-                self.record(channel, &event, source).await?;
+                self.record(channel, &event, source, part.as_mut()).await?;
                 self.bury(channel, &event, source).await?;
             }
             Change::Truncate => {
                 let event = event(Operation::Truncate, None, None, None);
-                self.record::<R, S>(channel, &event, source).await?;
+                self.record::<R, S>(channel, &event, source, part.as_mut()).await?;
             }
         }
         self.flush_full().await
@@ -369,8 +422,13 @@ impl Engine {
         channel: &Channel,
         event: &Event<R>,
         source: S,
+        part: Option<&mut Part<'_>>,
     ) -> Result<(), Error> {
-        let stamp = &Stamp::now(source, event.op);
+        let transaction = match part {
+            Some(part) => self.enter(part).await?,
+            None => None,
+        };
+        let stamp = &Stamp { transaction, ..Stamp::now(source, event.op) };
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self { layout, slots, batch, arena, lookup, tracer, scratch, .. } = self;
         let paths = Slot::paths(slots, channel);
@@ -716,6 +774,7 @@ mod tests {
     use serde::ser::SerializeMap;
 
     use super::{Change, Channel, Description, Engine, Properties};
+    use crate::{Collection, Part, Position, Transaction};
 
     source! {
         #[derive(Clone, Copy)]
@@ -760,7 +819,7 @@ mod tests {
 
     fn emit(engine: &mut Engine, channel: &Channel, change: Change<Line>) -> u64 {
         let heap = measure(|| {
-            let emitted = pin!(engine.emit(channel, change, Origin { name: "n" }));
+            let emitted = pin!(engine.emit(channel, change, Origin { name: "n" }, None));
             let _ = emitted.poll(&mut Context::from_waker(Waker::noop()));
         });
         heap.count_total
@@ -788,7 +847,7 @@ mod tests {
         };
         let channel = engine.define(description).await?;
         let (old, new) = (Line("old"), Line("new \" text"));
-        engine.emit(&channel, Change::Update(Some(old), new), Origin { name: "n" }).await?;
+        engine.emit(&channel, Change::Update(Some(old), new), Origin { name: "n" }, None).await?;
         assert_eq!(engine.batch.len(), 3);
         engine.batch.seal();
         engine.batch.clear();
@@ -821,7 +880,7 @@ mod tests {
         };
         let channel = engine.define(description).await?;
         let row = Line("route");
-        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }).await?;
+        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None).await?;
         engine.batch.seal();
         let message = engine.batch.messages().next().ok_or("no message")?;
         assert_eq!((message.topic, message.partition), ("route", Some(108_704_329 % 3)));
@@ -851,7 +910,7 @@ mod tests {
         };
         let channel = engine.define(table).await?;
         let row = Line(r#"{"a":[1,null],"b":null}"#);
-        engine.emit(&channel, Change::Create(row), Origin { name: "n" }).await?;
+        engine.emit(&channel, Change::Create(row), Origin { name: "n" }, None).await?;
         engine.batch.seal();
         let message = engine.batch.messages().next().ok_or("no message")?;
         assert_eq!(message.topic, r#"outbox.event.{"a":[1,null],"b":null}"#);
@@ -860,9 +919,66 @@ mod tests {
         engine.batch.clear();
         let heap = emit(&mut engine, &channel, Change::Create(row));
         assert_eq!((engine.batch.len(), heap), (1, 0));
-        engine.emit(&channel, Change::Delete(row), Origin { name: "n" }).await?;
-        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }).await?;
+        engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await?;
+        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None).await?;
         assert_eq!(engine.batch.len(), 1);
+        Ok(())
+    }
+
+    fn part<'t>(context: &'t mut Transaction, id: Option<&'t str>) -> Part<'t> {
+        let position = Position { context, suffix: &":5", ts_ms: 3 };
+        Part { position, id, collection: Collection::Named("s.a") }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transactions_are_announced_around_their_events() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.provide.transaction.metadata=true\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+        };
+        let channel = engine.define(description).await?;
+        let (mut context, origin, row) = (Transaction::default(), Origin { name: "n" }, Line("r"));
+        let change = Change::Update(Some(row), row);
+        engine.started(Position { context: &mut context, suffix: &":1", ts_ms: 2 }, "7").await?;
+        for id in ["7", "8"] {
+            engine.emit(&channel, change, origin, Some(part(&mut context, Some(id)))).await?;
+        }
+        engine.enter(&mut part(&mut context, None)).await?;
+        engine.committed(Position { context: &mut context, suffix: &":9", ts_ms: 4 }).await?;
+        engine.batch.seal();
+        let values = engine.batch.messages().map(|message| {
+            let value = message.value.map(String::from_utf8_lossy).unwrap_or_default();
+            format!("{} {value}", message.topic)
+        });
+        let expected = [
+            r#"t.transaction {"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"status"},{"type":"string","optional":false,"field":"id"},{"type":"int64","optional":true,"field":"event_count"},{"type":"array","items":{"type":"struct","fields":[{"type":"string","optional":false,"field":"data_collection"},{"type":"int64","optional":false,"field":"event_count"}],"optional":true,"name":"event.collection","version":1},"optional":true,"field":"data_collections"},{"type":"int64","optional":false,"field":"ts_ms"}],"optional":false,"name":"io.debezium.connector.common.TransactionMetadataValue","version":1},"payload":{"status":"BEGIN","id":"7:1","event_count":null,"data_collections":null,"ts_ms":2}}"#,
+            r"t.a {",
+            r#""status":"END","id":"7:5","event_count":1,"data_collections":[{"data_collection":"s.a","event_count":1}],"ts_ms":3}}"#,
+            r#""status":"BEGIN","id":"8:5","event_count":null,"data_collections":null,"ts_ms":3}}"#,
+            r#""transaction":{"id":"8:5","total_order":1,"data_collection_order":1}"#,
+            r#""status":"END","id":"8:5","event_count":1,"data_collections":[{"data_collection":"s.a","event_count":1}],"ts_ms":3}}"#,
+        ];
+        let values = values.collect::<Vec<_>>();
+        assert_eq!(values.len(), expected.len());
+        for (value, expected) in values.iter().zip(expected) {
+            assert!(value.contains(expected), "{value}");
+        }
+        assert!(values[1].contains(r#""transaction":{"id":"7:5","total_order":1,"#));
+        engine.batch.clear();
+        engine.emit(&channel, change, origin, Some(part(&mut context, Some("9")))).await?;
+        let heap = measure(|| {
+            let part = Some(part(&mut context, Some("9")));
+            let emitted = pin!(engine.emit(&channel, change, origin, part));
+            let _ = emitted.poll(&mut Context::from_waker(Waker::noop()));
+        });
+        assert_eq!((engine.batch.len(), heap.count_total), (3, 0));
         Ok(())
     }
 }

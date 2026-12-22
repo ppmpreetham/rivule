@@ -2,6 +2,7 @@ use chrono::Utc;
 use rivule_core::{Operation, Schema, Source, Type};
 use serde::ser::SerializeMap;
 
+use super::transaction::{Block, FIELDS};
 use super::transform::{Place, Reference};
 
 #[derive(Debug, Clone, Copy)]
@@ -11,6 +12,7 @@ pub struct Stamp<S> {
     pub ts_ms: i64,
     pub ts_us: i64,
     pub ts_ns: Option<i64>,
+    pub transaction: Option<Block>,
 }
 
 impl<S: Source> Stamp<S> {
@@ -22,6 +24,7 @@ impl<S: Source> Stamp<S> {
             ts_ms: now.timestamp_millis(),
             ts_us: now.timestamp_micros(),
             ts_ns: now.timestamp_nanos_opt(),
+            transaction: None,
         }
     }
 
@@ -32,18 +35,21 @@ impl<S: Source> Stamp<S> {
             (Place::Envelope, "ts_us") => map.serialize_entry(&of.name, &self.ts_us),
             (Place::Envelope, _) => map.serialize_entry(&of.name, &self.ts_ns),
             (Place::Source, field) => self.source.write_field(field, &of.name, map),
-            (Place::Transaction, _) => map.serialize_entry(&of.name, &None::<()>),
+            (Place::Transaction, field) => {
+                Block::write(self.transaction.as_ref(), field, &of.name, map)
+            }
         }
     }
 }
 
 #[must_use]
 pub fn transaction_schema() -> Schema<'static> {
+    let [id, total, order] = FIELDS;
     Schema::logical(Type::Struct, "event.block")
         .optional()
-        .field("id", Schema::from(Type::String))
-        .field("total_order", Schema::from(Type::Int64))
-        .field("data_collection_order", Schema::from(Type::Int64))
+        .field(id, Schema::from(Type::String))
+        .field(total, Schema::from(Type::Int64))
+        .field(order, Schema::from(Type::Int64))
 }
 
 pub fn envelope_schema<'a, S: Source>(name: &'a str, row: &'a Schema<'a>) -> Schema<'a> {

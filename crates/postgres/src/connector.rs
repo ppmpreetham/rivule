@@ -1,5 +1,5 @@
 use pg_walstream::{Lsn, PgReplicationConnection};
-use rivule_engine::Engine;
+use rivule_engine::{Engine, Transaction};
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
@@ -32,8 +32,17 @@ impl Link {
 
 pub struct Positioned<'c> {
     pub(super) offset: Offset,
+    pub(super) transaction: Transaction,
     pub(super) saved: &'c mut Saved,
     pub(super) link: Link,
+}
+
+impl<'c> Positioned<'c> {
+    pub(super) fn new(saved: &'c mut Saved, link: Link) -> Self {
+        let mut transaction = Transaction::default();
+        transaction.assign(&saved.transaction);
+        Self { offset: saved.offset, transaction, saved, link }
+    }
 }
 
 impl<'c> Connector<'c, Connected> {

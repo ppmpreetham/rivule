@@ -11,9 +11,10 @@ use serde::ser::{Error as _, SerializeMap};
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use super::context::{Stamp, transaction_schema};
+use super::context::Stamp;
 use super::edit::Edited;
 use super::header::Plain;
+use super::transaction::FIELDS;
 use super::view::Extra;
 
 pub struct Extension {
@@ -25,7 +26,7 @@ pub struct Extension {
 pub struct Clouded {
     pub codec: CloudCodec,
     extensions: Option<Box<[Extension]>>,
-    transaction: Box<[Box<str>]>,
+    transaction: [Box<str>; 3],
 }
 
 impl Clouded {
@@ -47,8 +48,7 @@ impl Clouded {
                 })
                 .collect()
         });
-        let transaction = transaction_schema().fields.into_iter().flatten();
-        let transaction = transaction.map(|field| named(&format!("tx{}", field.name))).collect();
+        let transaction = FIELDS.map(|field| named(&format!("tx{field}")));
         Self { codec, extensions, transaction }
     }
 }
@@ -295,9 +295,11 @@ impl<R: Row, S: Source> Serialize for Event<'_, R, S> {
             for Extension { field, name, text } in extensions {
                 source.write_field(field, name, &mut Extended { map: &mut map, text: *text })?;
             }
-            for name in &self.cloud.transaction {
-                map.serialize_entry(&**name, &None::<()>)?;
-            }
+            let block = self.stamp.transaction.as_ref();
+            let [id, total, order] = &self.cloud.transaction;
+            map.serialize_entry(&**id, &block.map(|block| block.id.as_str()))?;
+            map.serialize_entry(&**total, &block.map(|block| Texted(block.total_order)))?;
+            map.serialize_entry(&**order, &block.map(|block| Texted(block.data_collection_order)))?;
         }
         let rows =
             Rows { before: self.before, after: self.after, form: self.form, extra: self.extra };

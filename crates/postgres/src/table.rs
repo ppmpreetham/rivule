@@ -15,8 +15,8 @@ use super::pgoutput::{Datum, Tuple};
 use super::value::{Setup, Value};
 
 pub struct Table {
-    pub schema: Box<str>,
-    pub name: Box<str>,
+    pub id: Box<str>,
+    pub dot: usize,
     pub columns: Box<[Column]>,
     pub keys: Box<[usize]>,
     pub signals: bool,
@@ -24,12 +24,13 @@ pub struct Table {
 }
 
 impl Table {
-    pub const fn names(&self) -> (&str, &str) {
-        (&self.schema, &self.name)
+    pub fn names(&self) -> (&str, &str) {
+        (&self.id[..self.dot], &self.id[self.dot + 1..])
     }
 
     pub fn qualified(&self) -> String {
-        qualified(&self.schema, &self.name)
+        let (schema, name) = self.names();
+        qualified(schema, name)
     }
 
     pub fn select(&self) -> String {

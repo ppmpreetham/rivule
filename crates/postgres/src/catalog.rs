@@ -241,7 +241,8 @@ impl Catalog<'_> {
         };
         let channel = self.engine.define(description).await?;
         let signals = self.config.signals.reads_source() && self.filters.is_signal(schema, name);
-        Ok(Table { schema: schema.into(), name: name.into(), columns, keys, signals, channel })
+        let id = format!("{schema}.{name}").into();
+        Ok(Table { id, dot: schema.len(), columns, keys, signals, channel })
     }
 }
 

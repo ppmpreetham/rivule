@@ -5,7 +5,7 @@ use base64::engine::general_purpose::STANDARD;
 use rivule_core::{
     Description, Fields, Form, JavaBuffer, Operation, RawBytes, Schema, Source as _, Type,
 };
-use rivule_engine::{Channel, Engine, Error};
+use rivule_engine::{Block as TransactionBlock, Channel, Engine, Error};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -26,6 +26,7 @@ pub struct Body<'a> {
     pub source: Source<'a>,
     pub binary: BinaryMode,
     pub ts_ms: i64,
+    pub transaction: Option<TransactionBlock>,
 }
 
 #[derive(Serialize)]
@@ -75,7 +76,7 @@ impl Fields for Body<'_> {
         map.serialize_entry("op", &Operation::Message)?;
         map.serialize_entry("ts_ms", &self.ts_ms)?;
         map.serialize_entry("source", &self.source)?;
-        map.serialize_entry("transaction", &None::<()>)?;
+        map.serialize_entry("transaction", &self.transaction)?;
         let content = Content { bytes, mode: self.binary, form };
         map.serialize_entry("message", &Block { prefix, content })
     }

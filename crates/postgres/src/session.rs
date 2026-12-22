@@ -68,7 +68,7 @@ async fn attempt(
         () = stop.cancelled() => None,
     };
     match connector {
-        Some(Some(connector)) => connector.stream(stop).await,
+        Some(Some(connector)) => Box::pin(connector.stream(stop)).await,
         Some(None) if config.exit_after_snapshot => Ok(()),
         Some(None) => {
             tracing::info!("Streaming is not enabled in current configuration");

@@ -155,7 +155,7 @@ impl<R: Row, S: Source> Serialize for Enveloped<'_, R, S> {
         map.serialize_entry("before", &self.before.map(edited(0)))?;
         map.serialize_entry("after", &self.after.map(edited(1)))?;
         map.serialize_entry("source", &Sourced { source: &self.stamp.source, edits })?;
-        map.serialize_entry("transaction", &None::<()>)?;
+        map.serialize_entry("transaction", &self.stamp.transaction)?;
         map.serialize_entry("op", &self.stamp.op)?;
         map.serialize_entry("ts_ms", &self.stamp.ts_ms)?;
         map.serialize_entry("ts_us", &self.stamp.ts_us)?;

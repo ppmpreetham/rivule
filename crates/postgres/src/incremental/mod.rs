@@ -204,7 +204,8 @@ impl Connector<'_, Positioned<'_>> {
             let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
             let source = progress.origin.mark(Source::new(config, window.table.names(), &offset));
             let source = Source { snapshot: SnapshotRecord::Incremental, ..source };
-            self.send(progress.stop, &window.table.channel, Change::Read(row), source).await?;
+            self.send(progress.stop, &window.table.channel, Change::Read(row), source, None)
+                .await?;
         }
         let queue = &mut self.state.saved.queue;
         if let Some(position) = &mut queue.position {

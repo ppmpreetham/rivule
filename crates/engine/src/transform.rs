@@ -18,11 +18,11 @@ use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
 use super::span::ActivateSettings;
+use super::transaction::FIELDS;
 use super::tree::{Question, Walk};
 use super::zone::Converter;
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
-const TRANSACTION: [&str; 3] = ["id", "total_order", "data_collection_order"];
 const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
 const SOURCE_IDENTIFIER: &str = "__dbz__sourceIdentifier";
 
@@ -315,7 +315,7 @@ impl Reference {
         let place = match parent {
             Some("transaction") => Place::Transaction,
             None if ENVELOPE.contains(&field) => Place::Envelope,
-            None if TRANSACTION.contains(&field) => Place::Transaction,
+            None if FIELDS.contains(&field) => Place::Transaction,
             _ => Place::Source,
         };
         let name = match (alias, parent) {

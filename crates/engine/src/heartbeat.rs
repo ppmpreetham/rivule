@@ -21,6 +21,14 @@ struct Settings {
     topic: String,
 }
 
+pub fn checked_topic(topic: String) -> Result<String, Error> {
+    if topic.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+        Ok(topic)
+    } else {
+        Err(Error::Topic(topic.into()))
+    }
+}
+
 fn default_prefix() -> String {
     "__debezium-heartbeat".into()
 }
@@ -58,14 +66,11 @@ impl Heartbeat {
         if settings.interval == 0 {
             return Ok(None);
         }
-        let topic = if settings.topic.is_empty() {
+        let topic = checked_topic(if settings.topic.is_empty() {
             format!("{}.{}", settings.prefix, settings.server)
         } else {
             settings.topic
-        };
-        if !topic.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
-            return Err(Error::Topic(topic.into()));
-        }
+        })?;
         let key = Schema::logical(Type::Struct, "io.debezium.connector.common.ServerNameKey")
             .field("serverName", Schema::from(Type::String));
         let row = Schema::logical(Type::Struct, "io.debezium.connector.common.Heartbeat")

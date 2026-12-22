@@ -11,7 +11,7 @@ mod text;
 pub use blob::{Blob, Bytes, Form, HexText, RawBytes, bits, unscaled};
 pub use event::{Change, Description, Fields, Operation, Row, Scalar, SnapshotRecord, Source};
 pub use geometry::{Circle, Geometry, Line, Point, Shape};
-pub use java::{JavaBuffer, JavaBytes, JavaDecimal};
+pub use java::{JavaBuffer, JavaBytes, JavaDecimal, JavaOrder, java_hash};
 pub use moment::{Iso, Span, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, Kind as NameKind, Namer};
 pub use schema::{Field, Node, Schema, Type};

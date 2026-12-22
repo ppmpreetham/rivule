@@ -7,7 +7,7 @@ use chrono::Utc;
 use futures_util::future::poll_immediate;
 use pg_walstream::{CancellationToken, Lsn, Result as Reply};
 use rivule_core::{Change, Operation};
-use rivule_engine::Channel;
+use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Inbox, Signal};
 use tokio::time::{sleep, sleep_until, timeout};
 use tokio_postgres::error::SqlState;
@@ -18,7 +18,7 @@ use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
 use super::incremental::{Incremental, signal};
 use super::message::{Body, Logical, Prefix, define};
-use super::offset::Resume;
+use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::source::Source;
 use super::table::{Row, Table};
@@ -26,6 +26,8 @@ use super::table::{Row, Table};
 type Received = Reply<Bytes>;
 
 const GRACE: Duration = Duration::from_secs(5);
+const MESSAGE_ID: &str =
+    "io.debezium.connector.postgresql.LogicalDecodingMessageMonitor$LogicalDecodingMessageId";
 const FATAL: [SqlState; 3] =
     [SqlState::ADMIN_SHUTDOWN, SqlState::CANNOT_CONNECT_NOW, SqlState::UNDEFINED_TABLE];
 
@@ -120,14 +122,15 @@ impl<'r> Attendance<'r> {
 impl Connector<'_, Positioned<'_>> {
     pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
         let result = self.run(stop).await;
-        let Self { engine, client, state: Positioned { offset, saved, link }, .. } = self;
+        let Self { engine, client, state: Positioned { offset, transaction, saved, link }, .. } =
+            self;
         drop((client, link));
         let result = match result {
             Err(error) if error.is_retriable() => {
                 tokio::select! {
                     flushed = engine.flush() => {
                         flushed?;
-                        saved.offset = offset;
+                        saved.settle(offset, &transaction);
                         Err(error)
                     }
                     () = expired(stop) => Err(Error::Stopped),
@@ -147,7 +150,16 @@ impl Connector<'_, Positioned<'_>> {
         state: &'r mut Positioned<'_>,
         stop: &'r CancellationToken,
     ) -> Attendance<'r> {
-        Attendance::new(config, &mut state.link, state.saved.offset.processed, stop)
+        Self::split(config, state, stop).2
+    }
+
+    const fn split<'r>(
+        config: &Config,
+        state: &'r mut Positioned<'_>,
+        stop: &'r CancellationToken,
+    ) -> (&'r Offset, &'r mut Transaction, Attendance<'r>) {
+        let Positioned { offset, transaction, saved, link } = state;
+        (offset, transaction, Attendance::new(config, link, saved.offset.processed, stop))
     }
 
     async fn begin(&mut self) -> Result<(), Error> {
@@ -316,6 +328,15 @@ impl Connector<'_, Positioned<'_>> {
                 progress.open = true;
                 progress.origin.name.clear();
                 progress.resume = self.state.offset.begin(commit, xid, micros);
+                if progress.resume == Resume::Transaction {
+                    return Ok(());
+                }
+                let Self { config, engine, state, .. } = self;
+                let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
+                let mark = Mark::new(offset, lsn);
+                if attendance.during(engine.started(mark.position(transaction), mark.id())).await? {
+                    self.checkpoint(progress.stop, false).await?;
+                }
                 Ok(())
             }
             Message::Commit if progress.resume == Resume::Transaction => {
@@ -325,6 +346,10 @@ impl Connector<'_, Positioned<'_>> {
             Message::Commit => {
                 progress.open = false;
                 self.state.offset.commit(lsn);
+                let Self { config, engine, state, .. } = self;
+                let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
+                let mark = Mark::new(offset, lsn);
+                attendance.during(engine.committed(mark.position(transaction))).await?;
                 self.reach(progress, lsn).await?;
                 self.checkpoint(progress.stop, false).await
             }
@@ -384,12 +409,23 @@ impl Connector<'_, Positioned<'_>> {
         };
         let Self { config, engine, state, .. } = self;
         let source = progress.origin.mark(Source::new(config, ("", ""), &state.offset));
-        let xid = source.xid.filter(|_| message.transactional);
+        let transactional = message.transactional;
+        let xid = source.xid.filter(|_| transactional);
         let (source, binary) = (Source { xid, ..source }, config.binary);
-        let body = Body { message, source, binary, ts_ms: Utc::now().timestamp_millis() };
-        let key = Prefix(message.prefix);
-        let sent = engine.notify(notice, &key, &body);
-        if Self::attend(config, state, progress.stop).during(sent).await? {
+        let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
+        let mark = Mark::new(offset, offset.lsn);
+        let mut part = mark.part(transaction, transactional, Collection::Unnamed(MESSAGE_ID));
+        let sent = async {
+            let transaction = engine.enter(&mut part).await?;
+            let ts_ms = Utc::now().timestamp_millis();
+            let body = Body { message, source, binary, ts_ms, transaction };
+            engine.notify(notice, &Prefix(message.prefix), &body).await
+        };
+        let full = attendance.during(sent).await?;
+        if !transactional {
+            state.transaction.end();
+        }
+        if full {
             self.checkpoint(progress.stop, false).await?;
         }
         Ok(())
@@ -458,7 +494,7 @@ impl Connector<'_, Positioned<'_>> {
             }
         }
         let source = origin.mark(Source::new(config, table.names(), &offset));
-        self.send(stop, &table.channel, emitted, source).await
+        self.send(stop, &table.channel, emitted, source, Some(&table.id)).await
     }
 
     pub(super) async fn send(
@@ -467,10 +503,13 @@ impl Connector<'_, Positioned<'_>> {
         channel: &Channel,
         change: Change<Row<'_>>,
         source: Source<'_>,
+        collection: Option<&str>,
     ) -> Result<(), Error> {
         let Self { config, engine, state, .. } = self;
-        let emitted = engine.emit(channel, change, source);
-        if Self::attend(config, state, stop).during(emitted).await? {
+        let (offset, transaction, attendance) = Self::split(config, state, stop);
+        let mark = Mark::new(offset, offset.lsn);
+        let part = collection.map(|name| mark.part(transaction, true, Collection::Named(name)));
+        if attendance.during(engine.emit(channel, change, source, part)).await? {
             self.checkpoint(stop, false).await?;
         }
         Ok(())
@@ -481,9 +520,9 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         let Self { config, engine, state, .. } = self;
-        let Positioned { offset, saved, link } = state;
+        let Positioned { offset, transaction, saved, link } = state;
         let attendance = Attendance::new(config, link, saved.offset.processed, stop);
-        saved.offset = *offset;
+        saved.settle(*offset, transaction);
         attendance.during(engine.commit(&**saved)).await?;
         saved.queue.changed = false;
         link.report(offset.processed).await

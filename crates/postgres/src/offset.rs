@@ -1,4 +1,8 @@
+use std::fmt::{Display, Formatter, Result as Formatted};
+
+use arrayvec::ArrayString;
 use pg_walstream::Lsn;
+use rivule_engine::{Collection, Part, Position, Transaction};
 use serde::{Deserialize, Serialize};
 
 use super::incremental::Queue;
@@ -24,6 +28,53 @@ pub struct Saved {
     pub offset: Offset,
     #[serde(rename = "incremental_snapshot", default, skip_serializing_if = "Queue::is_empty")]
     pub queue: Queue,
+    #[serde(flatten)]
+    pub transaction: Transaction,
+}
+
+impl Saved {
+    pub fn settle(&mut self, offset: Offset, transaction: &Transaction) {
+        self.offset = offset;
+        self.transaction.assign(transaction);
+    }
+}
+
+pub struct Mark {
+    id: ArrayString<10>,
+    lsn: Lsn,
+    micros: i64,
+}
+
+impl Display for Mark {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        write!(f, ":{}", self.lsn.0)
+    }
+}
+
+impl Mark {
+    pub fn new(offset: &Offset, lsn: Lsn) -> Self {
+        let mut id = ArrayString::new();
+        id.push_str(itoa::Buffer::new().format(offset.xid));
+        Self { id, lsn, micros: offset.micros }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn position<'t>(&'t self, context: &'t mut Transaction) -> Position<'t> {
+        Position { context, suffix: self, ts_ms: self.micros.div_euclid(1000) }
+    }
+
+    pub fn part<'t>(
+        &'t self,
+        context: &'t mut Transaction,
+        transactional: bool,
+        collection: Collection<'t>,
+    ) -> Part<'t> {
+        let id = transactional.then_some(self.id());
+        Part { position: self.position(context), id, collection }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,7 +138,7 @@ impl Resume {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lsn, Offset, Resume};
+    use super::{Lsn, Offset, Resume, Saved};
 
     const OFFSET: Offset = Offset {
         lsn: Lsn(50),
@@ -138,5 +189,17 @@ mod tests {
         assert_eq!(offset.events, 3);
         offset.advance(Lsn(51));
         assert_eq!(offset.events, 1);
+    }
+
+    #[test]
+    fn transaction_counters_are_saved_with_the_offset() -> Result<(), serde_json::Error> {
+        let java = r#"{"transaction_id":"776","lsn_proc":40,"messageType":"INSERT","transaction_data_collection_order_s1.a":5,"lsn_commit":40,"lsn":50,"txId":776,"ts_usec":0,"lsn_events_processed":1,"transaction_data_collection_order_s2.a":2}"#;
+        let saved = serde_json::from_str::<Saved>(java)?;
+        assert!(saved.transaction.is_open());
+        assert_eq!(
+            serde_json::to_string(&saved)?,
+            r#"{"lsn":50,"lsn_proc":40,"lsn_commit":40,"lsn_events_processed":1,"txId":776,"ts_usec":0,"transaction_id":"776","transaction_data_collection_order_s1.a":5,"transaction_data_collection_order_s2.a":2}"#
+        );
+        Ok(())
     }
 }

@@ -4,9 +4,10 @@ use std::iter::from_fn;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use rivule_core::serialize_text;
+use rivule_core::{JavaOrder, java_hash, serialize_text};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use smallvec::SmallVec;
 
 use super::kind::Kind;
 
@@ -90,7 +91,7 @@ pub fn elements(body: &str, delimiter: char) -> impl Iterator<Item = (&str, bool
 pub struct Hstore<'a>(pub &'a str);
 
 impl<'a> Hstore<'a> {
-    fn pairs(self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> {
+    fn pairs(self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone {
         let mut rest = self.0;
         from_fn(move || {
             let (key, after) = split_quoted(rest)?;
@@ -107,7 +108,7 @@ impl<'a> Hstore<'a> {
 impl Serialize for Hstore<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
         let mut map = serializer.serialize_map(Some(self.pairs().count()))?;
-        java_order(*self).try_for_each(|(key, value)| {
+        ordered(*self).try_for_each(|(key, value)| {
             map.serialize_entry(&Unescaped(key), &value.map(Unescaped))
         })?;
         map.end()
@@ -120,40 +121,18 @@ pub struct HstoreText<'a>(pub Hstore<'a>);
 #[derive(Debug, Clone, Copy)]
 pub struct JavaMap<'a>(pub Hstore<'a>);
 
-fn spread(key: &str) -> u32 {
-    let (mut chars, mut hash, mut units) = (key.chars(), 0_i32, [0; 2]);
-    while let Some(char) = chars.next() {
-        let char = if char == '\\' { chars.next().unwrap_or(char) } else { char };
-        for &unit in char.encode_utf16(&mut units).iter() {
-            hash = hash.wrapping_mul(31).wrapping_add(i32::from(unit));
-        }
-    }
-    let hash = hash.cast_unsigned();
-    hash ^ hash >> 16
-}
-
-fn java_order(hstore: Hstore<'_>) -> impl Iterator<Item = (&str, Option<&str>)> {
-    let mut buckets = 16_u32;
-    for (at, (key, _)) in hstore.pairs().enumerate() {
-        let (mask, own) = (buckets - 1, spread(key));
-        let earlier = hstore.pairs().take(at);
-        let bin = earlier.filter(|(other, _)| spread(other) & mask == own & mask).count();
-        if bin >= 8 && buckets < 64 {
-            buckets *= 2;
-        }
-        if (at + 1) * 4 > buckets as usize * 3 {
-            buckets *= 2;
-        }
-    }
-    let mask = buckets - 1;
-    (0..buckets)
-        .flat_map(move |bucket| hstore.pairs().filter(move |(key, _)| spread(key) & mask == bucket))
+fn ordered(hstore: Hstore<'_>) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let pairs = hstore.pairs().collect::<SmallVec<[_; 32]>>();
+    let mut order = JavaOrder::default();
+    order.sort(16, pairs.iter().map(|(key, _)| java_hash(Unescaped(key)).unwrap_or_default()));
+    let order = order.order().collect::<SmallVec<[usize; 32]>>();
+    order.into_iter().filter_map(move |at| pairs.get(at).copied())
 }
 
 impl Display for JavaMap<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_char('{')?;
-        for (at, (key, value)) in java_order(self.0).enumerate() {
+        for (at, (key, value)) in ordered(self.0).enumerate() {
             let value = value.map_or(Unescaped("null"), Unescaped);
             write!(f, "{}{}={value}", if at == 0 { "" } else { ", " }, Unescaped(key))?;
         }
@@ -183,7 +162,7 @@ impl Display for Quoted<'_> {
 impl Display for HstoreText<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_char('{')?;
-        java_order(self.0).enumerate().try_for_each(|(index, (key, value))| {
+        ordered(self.0).enumerate().try_for_each(|(index, (key, value))| {
             let comma = if index > 0 { "," } else { "" };
             write!(f, "{comma}{}:", Quoted(key))?;
             match value {

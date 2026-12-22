@@ -16,6 +16,7 @@ mod predicate;
 mod probe;
 mod route;
 mod span;
+mod transaction;
 mod transform;
 mod tree;
 mod view;
@@ -24,6 +25,7 @@ mod zone;
 pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
+pub use transaction::{Block, Collection, Part, Position, Transaction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -115,6 +117,10 @@ pub enum Error {
     Neo4j(Box<str>),
     #[error("an outbox row was updated")]
     OutboxUpdate,
+    #[error("transaction.metadata.factory {0} is not supported, only the default factory is")]
+    TransactionFactory(Box<str>),
+    #[error("the transaction id {0} is longer than 64 bytes")]
+    TransactionId(Box<str>),
 }
 
 impl Error {

@@ -71,7 +71,9 @@ impl<'c> Connector<'c, Connected> {
             }
             Some(error) => return Err(error),
         };
-        let queue = saved.and_then(|_| last.take().or(stored)).map(|saved| saved.queue);
+        let kept = saved.and_then(|_| last.take().or(stored));
+        let (queue, transaction) =
+            kept.map(|kept| (kept.queue, kept.transaction)).unwrap_or_default();
         let offset = match (saved, confirmed) {
             (Some(offset), _) => offset,
             (None, Some(start)) => self.first_offset(Slot { start, exported: None }).await?,
@@ -81,9 +83,9 @@ impl<'c> Connector<'c, Connected> {
             }
         };
         let Self { config, filters, client, engine, .. } = self;
-        let saved = last.insert(Saved { offset, queue: queue.unwrap_or_default() });
+        let saved = last.insert(Saved { offset, queue, transaction });
         let link = Link { connection: replication, reported: Instant::now() };
-        let state = Positioned { offset, saved, link };
+        let state = Positioned::new(saved, link);
         Ok(Some(Connector { config, filters, client, engine, state }))
     }
 
@@ -148,7 +150,7 @@ impl<'c> Connector<'c, Connected> {
             if let SimpleQueryMessage::Row(row) = &message {
                 let source = Source { snapshot: marker(place, &Place { first, last }), ..source };
                 let row = Row { table, config, tuple: Tuple::Row(row), old: None };
-                engine.emit(&table.channel, Change::Read(row), source).await?;
+                engine.emit(&table.channel, Change::Read(row), source, None).await?;
             }
             first = false;
         }
