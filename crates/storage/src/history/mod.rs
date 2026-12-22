@@ -1,5 +1,5 @@
 mod azure;
-mod blob;
+pub(crate) mod blob;
 mod file;
 mod jdbc;
 mod kafka;
@@ -8,7 +8,7 @@ mod nats;
 mod record;
 mod redis;
 mod rocket;
-mod s3;
+pub(crate) mod s3;
 
 use std::io;
 use std::path::Path;

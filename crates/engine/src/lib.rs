@@ -1,4 +1,5 @@
 mod channel;
+mod claim;
 mod cloud;
 mod context;
 mod document;
@@ -76,6 +77,12 @@ pub enum Error {
     RouteField(Box<str>),
     #[error("PartitionRouting needs a valid {0}")]
     Partition(&'static str),
+    #[error(
+        "Class {0} must implement io.debezium.spi.storage.OversizedRecordStorage; only io.debezium.storage.s3.S3OversizedRecordStorage is available"
+    )]
+    ClaimStorage(Box<str>),
+    #[error("{0}")]
+    Claim(Box<str>),
     #[error("StringifyFields cannot use the path {0}")]
     Stringify(Box<str>),
     #[error(

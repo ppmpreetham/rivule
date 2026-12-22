@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use super::Error;
 use super::blob::{Bucket, Retry};
 
-const RETRY: Retry = Retry { tries: 4, transient, delay };
+pub(crate) const RETRY: Retry = Retry { tries: 4, transient, delay };
 
 fn transient(status: StatusCode, body: &[u8]) -> bool {
     matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
@@ -29,7 +29,7 @@ fn delay(attempt: u32, status: Option<StatusCode>) -> Duration {
     base.saturating_mul(1 << attempt.saturating_sub(1).min(20)).min(Duration::from_secs(20))
 }
 const ANSWER: Duration = Duration::from_secs(60);
-const KEY: &AsciiSet =
+pub(crate) const KEY: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -65,52 +65,61 @@ fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Cloud(error.into())
 }
 
+pub(crate) fn signer(keys: Option<(&str, &str)>, region: &str) -> Signer<Credential> {
+    let (context, request) = (default_context(), RequestSigner::new("s3", region));
+    match keys {
+        None => {
+            tracing::info!("DefaultCredentialsProvider is used for authentication");
+            Signer::new(context, DefaultCredentialProvider::new(), request)
+        }
+        Some((id, secret)) => {
+            tracing::info!("StaticCredentialsProvider is used for authentication");
+            Signer::new(context, StaticCredentialProvider::new(id, secret), request)
+        }
+    }
+}
+
+pub(crate) fn service(region: &str, endpoint: Option<&str>) -> String {
+    let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+    endpoint.map_or_else(
+        || format!("https://s3.{region}.{domain}"),
+        |endpoint| endpoint.trim_end_matches('/').into(),
+    )
+}
+
+pub(crate) fn container(service: &str, bucket: &str, path_style: bool) -> String {
+    let (scheme, host) = service.split_once("://").unwrap_or(("https", service));
+    let hostable = bucket.bytes().all(|byte| {
+        byte.is_ascii_lowercase()
+            || byte.is_ascii_digit()
+            || byte == b'-'
+            || (byte == b'.' && scheme == "http")
+    });
+    if path_style || !hostable {
+        format!("{service}/{bucket}/")
+    } else {
+        format!("{scheme}://{bucket}.{host}/")
+    }
+}
+
 impl S3 {
     pub fn new(settings: Settings) -> Result<Self, Error> {
         let Settings { access_key, secret_key, region, bucket, object, endpoint, path_style } =
             settings;
-        let context = default_context();
         let signer = match (access_key, secret_key) {
-            (None, None) => {
-                tracing::info!("DefaultCredentialsProvider is used for authentication");
-                Signer::new(
-                    context,
-                    DefaultCredentialProvider::new(),
-                    RequestSigner::new("s3", &region),
-                )
-            }
-            (Some(id), Some(secret)) => {
-                tracing::info!("StaticCredentialsProvider is used for authentication");
-                let provider = StaticCredentialProvider::new(&id, &secret);
-                Signer::new(context, provider, RequestSigner::new("s3", &region))
-            }
+            (None, None) => signer(None, &region),
+            (Some(id), Some(secret)) => signer(Some((&id, &secret)), &region),
             _ => {
                 return Err(Error::Store(
                     "both s3.access.key.id and s3.secret.access.key must be set".into(),
                 ));
             }
         };
-        let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
-        let service = endpoint.map_or_else(
-            || format!("https://s3.{region}.{domain}"),
-            |endpoint| endpoint.trim_end_matches('/').into(),
-        );
-        let encoded = utf8_percent_encode(&object, KEY);
-        let (scheme, host) = service.split_once("://").unwrap_or(("https", &service));
-        let hostable = bucket.bytes().all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || byte == b'-'
-                || (byte == b'.' && scheme == "http")
-        });
-        let (container, url) = if path_style || !hostable {
-            (format!("{service}/{bucket}"), format!("{service}/{bucket}/{encoded}"))
-        } else {
-            (
-                format!("{scheme}://{bucket}.{host}/"),
-                format!("{scheme}://{bucket}.{host}/{encoded}"),
-            )
-        };
+        let service = service(&region, endpoint.as_deref());
+        let base = container(&service, &bucket, path_style);
+        let url = format!("{base}{}", utf8_percent_encode(&object, KEY));
+        let pathed = base.starts_with(&*service);
+        let container = if pathed { base.trim_end_matches('/') } else { &base };
         tracing::info!(%bucket, key = %object, %region, "Database history will be stored in S3");
         let location = (&*region != "us-east-1").then(|| {
             format!("<CreateBucketConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><LocationConstraint>{region}</LocationConstraint></CreateBucketConfiguration>").into()

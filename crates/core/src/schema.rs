@@ -19,6 +19,25 @@ pub enum Type {
     Struct,
 }
 
+impl Type {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Int16 => "INT16",
+            Self::Int32 => "INT32",
+            Self::Int64 => "INT64",
+            Self::Float => "FLOAT32",
+            Self::Double => "FLOAT64",
+            Self::Boolean => "BOOLEAN",
+            Self::String => "STRING",
+            Self::Bytes => "BYTES",
+            Self::Array => "ARRAY",
+            Self::Map => "MAP",
+            Self::Struct => "STRUCT",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Schema<'a> {
     pub r#type: Type,

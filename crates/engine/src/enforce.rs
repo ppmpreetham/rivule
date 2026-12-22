@@ -4,7 +4,10 @@ use arrayvec::ArrayString;
 use base64::display::Base64Display;
 use base64::engine::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use regex::Regex;
+use rivule_config::java_trim;
 use rivule_core::{Fields, Form, JavaBuffer, RawBytes, Schema, Type};
+use rivule_storage::{ClaimSettings, Claims};
 use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct, StdError};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -27,10 +30,8 @@ pub struct EnforceSettings {
     #[serde(rename = "min.field.size")]
     min: Option<String>,
     strategy: Option<String>,
-    #[serde(rename = "claim.check.storage.class")]
-    _class: Option<String>,
     #[serde(rename = "claim.check.columns.include.list")]
-    _columns: Option<String>,
+    pub columns: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +39,63 @@ pub struct Enforce {
     max: i64,
     ratio: f64,
     min: usize,
+    pub claim: bool,
+}
+
+const STORAGE: &str = "io.debezium.storage.s3.S3OversizedRecordStorage";
+
+pub struct Claim {
+    selectors: Box<[Regex]>,
+    pub store: Claims,
+}
+
+impl std::fmt::Debug for Claim {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        f.debug_struct("Claim").field("selectors", &self.selectors).finish_non_exhaustive()
+    }
+}
+
+impl Claim {
+    pub fn new(
+        settings: &EnforceSettings,
+        class: Option<&str>,
+        storage: &ClaimSettings,
+    ) -> Result<Self, Error> {
+        let class = match class.map(java_trim) {
+            None | Some("") => return Err(Error::Enforce("claim.check.storage.class")),
+            Some(class) => class,
+        };
+        let columns = settings.columns.as_deref().unwrap_or_default().split(',');
+        let columns = columns.map(java_trim).filter(|column| !column.is_empty());
+        let selectors = columns
+            .map(|column| Regex::new(&format!("(?i)^(?:{column})$")))
+            .collect::<Result<Box<_>, _>>()?;
+        if selectors.is_empty() {
+            return Err(Error::Enforce("claim.check.columns.include.list"));
+        }
+        if class != STORAGE {
+            return Err(Error::ClaimStorage(class.into()));
+        }
+        let store = Claims::new(storage).map_err(|error| Error::Claim(error.to_string().into()))?;
+        Ok(Self { selectors, store })
+    }
+
+    pub fn matches(&self, topic: &str, name: &str) -> bool {
+        let qualified = format!("{topic}.{name}");
+        self.selectors.iter().any(|selector| {
+            selector.is_match(name) || !java_trim(topic).is_empty() && selector.is_match(&qualified)
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct Claimable {
+    pub side: usize,
+    pub at: usize,
+    pub name: Box<str>,
+    pub kind: &'static str,
+    pub bytes: bool,
+    pub supported: bool,
 }
 
 #[derive(Debug)]
@@ -57,17 +115,21 @@ pub struct Enforcing {
     value: Shape,
     key: Option<Shape>,
     fixed: u64,
+    pub step: usize,
+    pub topic: Box<str>,
+    pub claimable: Box<[Claimable]>,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Cut {
+pub struct Cut<'a> {
     side: usize,
     at: usize,
     len: usize,
     bytes: bool,
+    marker: Option<&'a str>,
 }
 
-pub type Cuts = SmallVec<[Cut; 8]>;
+pub type Cuts<'a> = SmallVec<[Cut<'a>; 8]>;
 
 #[derive(Debug)]
 pub struct Failed;
@@ -86,9 +148,14 @@ impl SerError for Failed {
     }
 }
 
-impl Cut {
+impl<'a> Cut<'a> {
     pub const fn side(&self) -> usize {
         self.side
+    }
+
+    #[must_use]
+    pub const fn marker(side: usize, at: usize, bytes: bool, marker: &'a str) -> Self {
+        Self { side, at, len: 0, bytes, marker: Some(marker) }
     }
 }
 
@@ -102,10 +169,11 @@ impl Enforce {
         let ratio = settings.ratio.as_deref().map(str::trim).map(str::parse::<f64>);
         let ratio = ratio.transpose().map_err(|_| Error::Enforce("compression.ratio"))?;
         let min = number(settings.min.as_deref(), "min.field.size").transpose()?.unwrap_or(25_000);
-        match settings.strategy.as_deref().map_or("truncate", str::trim) {
-            "truncate" => {}
+        let claim = match settings.strategy.as_deref().map_or("truncate", str::trim) {
+            "truncate" => false,
+            "claim_check" => true,
             _ => return Err(Error::Enforce("strategy")),
-        }
+        };
         let ratio = ratio.unwrap_or(1.0);
         if max <= 0 {
             return Err(Error::Enforce("max.bytes"));
@@ -114,7 +182,7 @@ impl Enforce {
             return Err(Error::Enforce("compression.ratio"));
         }
         let min = usize::try_from(min).map_err(|_| Error::Enforce("min.field.size"))?;
-        Ok(Self { max: max.into(), ratio, min })
+        Ok(Self { max: max.into(), ratio, min, claim })
     }
 }
 
@@ -174,24 +242,43 @@ impl Enforcing {
         envelope: &Schema<'_>,
         key: Option<&Schema<'_>>,
         fixed: u64,
+        (step, topic, claimable): (usize, Box<str>, Box<[Claimable]>),
     ) -> Self {
-        Self { settings, value: Shape::of(envelope), key: key.map(Shape::of), fixed }
+        let (value, key) = (Shape::of(envelope), key.map(Shape::of));
+        Self { settings, value, key, fixed, step, topic, claimable }
     }
 
-    pub fn cuts<F: Fields>(
+    pub const fn max(&self) -> i64 {
+        self.settings.max
+    }
+
+    pub const fn claims(&self) -> bool {
+        self.settings.claim
+    }
+
+    pub fn excess(
+        &self,
+        headers: usize,
+        unset: u64,
+        key: Option<&(impl Serialize + ?Sized)>,
+        value: &(impl Serialize + ?Sized),
+    ) -> i64 {
+        let key = self.key.as_ref().zip(key).map_or(0, |(shape, key)| shape.size(key));
+        let size = (self.fixed + headers as u64 * 100 + key + self.value.size(value))
+            .saturating_sub(unset);
+        (size as f64 * self.settings.ratio).ceil() as i64 - self.settings.max
+    }
+
+    pub fn cuts<'c, F: Fields>(
         &self,
         headers: usize,
         unset: u64,
         key: Option<&(impl Serialize + ?Sized)>,
         value: &(impl Serialize + ?Sized),
         rows: &[Option<F>; 2],
-    ) -> Result<Cuts, Error> {
+    ) -> Result<Cuts<'c>, Error> {
         let mut cuts = Cuts::new();
-        let key = self.key.as_ref().zip(key).map_or(0, |(shape, key)| shape.size(key));
-        let size = (self.fixed + headers as u64 * 100 + key + self.value.size(value))
-            .saturating_sub(unset);
-        let current = (size as f64 * self.settings.ratio).ceil() as i64;
-        let excess = current - self.settings.max;
+        let excess = self.excess(headers, unset, key, value);
         if excess <= 0 {
             return Ok(cuts);
         }
@@ -238,16 +325,16 @@ impl Enforcing {
     }
 }
 
-struct Measure<'a> {
+struct Measure<'a, 'c> {
     shapes: &'a [(Box<str>, Shape)],
     at: usize,
     side: usize,
     min: usize,
-    cuts: &'a mut Cuts,
+    cuts: &'a mut Cuts<'c>,
     named: bool,
 }
 
-impl SerializeMap for Measure<'_> {
+impl SerializeMap for Measure<'_, '_> {
     type Ok = ();
     type Error = Failed;
 
@@ -269,7 +356,7 @@ impl SerializeMap for Measure<'_> {
         };
         let Some(len) = value.serialize(Units).ok().flatten() else { return Ok(()) };
         if len > self.min {
-            self.cuts.push(Cut { side: self.side, at, len, bytes });
+            self.cuts.push(Cut { side: self.side, at, len, bytes, marker: None });
         }
         Ok(())
     }
@@ -607,11 +694,11 @@ impl Serializer for Named<'_> {
 
 pub struct CutMap<'m, M> {
     pub map: &'m mut M,
-    pub cuts: &'m [Cut],
+    pub cuts: &'m [Cut<'m>],
     pub side: usize,
     pub form: Form,
     pub at: usize,
-    pub cut: Option<Cut>,
+    pub cut: Option<Cut<'m>>,
 }
 
 impl<M: SerializeMap> SerializeMap for CutMap<'_, M> {
@@ -626,9 +713,16 @@ impl<M: SerializeMap> SerializeMap for CutMap<'_, M> {
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
-        let Some(cut) = self.cut else { return self.map.serialize_value(value) };
-        let Cut { len, bytes, .. } = cut;
-        self.map.serialize_value(&Truncated { value, len, bytes, form: self.form })
+        match self.cut {
+            None => self.map.serialize_value(value),
+            Some(Cut { marker: Some(marker), bytes: true, .. }) => {
+                self.map.serialize_value(&RawBytes(marker.as_bytes(), self.form))
+            }
+            Some(Cut { marker: Some(marker), .. }) => self.map.serialize_value(marker),
+            Some(Cut { len, bytes, .. }) => {
+                self.map.serialize_value(&Truncated { value, len, bytes, form: self.form })
+            }
+        }
     }
 
     fn end(self) -> Result<(), M::Error> {

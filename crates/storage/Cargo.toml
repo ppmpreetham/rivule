@@ -6,6 +6,13 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+form_urlencoded.workspace = true
+oracle = { workspace = true, optional = true }
+sqlx.workspace = true
+tiberius.workspace = true
+tokio-util.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
 flate2.workspace = true
 itoa.workspace = true
 reqwest.workspace = true
@@ -35,3 +42,6 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+oracle = ["dep:oracle"]

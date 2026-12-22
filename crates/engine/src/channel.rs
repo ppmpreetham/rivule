@@ -11,7 +11,7 @@ use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
 use super::edit::{Edit, Edits};
-use super::enforce::Enforcing;
+use super::enforce::{Claimable, Enforcing};
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
@@ -191,6 +191,50 @@ fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
 }
 
 impl Layout {
+    fn enforcing<S: Source>(
+        &self,
+        plan: &Plan,
+        key: Option<&Schema<'_>>,
+        row: &Schema<'_>,
+    ) -> Option<Enforcing> {
+        let (step, topic) = plan.enforce.as_ref()?;
+        let settings = self.transforms.enforce(*step)?;
+        let envelope = envelope_schema::<S>(&plan.place.envelope_name, row);
+        let changed = plan.changed.iter().filter(|&&at| at < *step);
+        let changed = changed.filter_map(|&at| self.transforms.changed(at));
+        let lists =
+            changed.map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
+        let headers = self.context.len() + lists.sum::<usize>();
+        let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
+        let claimable = (*step, topic.as_ref().into(), self.claimable(*step, topic, row));
+        Some(Enforcing::new(settings, &envelope, key, fixed, claimable))
+    }
+
+    fn claimable(&self, step: usize, topic: &str, row: &Schema<'_>) -> Box<[Claimable]> {
+        let Some(claim) = self.transforms.claim(step) else { return Box::default() };
+        let fields = row.fields.iter().flatten().enumerate();
+        let matched = fields.filter(|(_, field)| claim.matches(topic, &field.name));
+        let sides = matched.flat_map(|(at, field)| {
+            let schema = field.schema.as_ref();
+            let bytes = schema.r#type == Type::Bytes;
+            let supported = schema.r#type == Type::String || bytes && schema.name.is_none();
+            let kind = schema.r#type.name();
+            [0, 1].map(|side| Claimable {
+                side,
+                at,
+                name: field.name.as_ref().into(),
+                kind,
+                bytes,
+                supported,
+            })
+        });
+        sides.collect()
+    }
+
+    pub fn context_text(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.context_text.iter().map(|(name, text)| (*name, &**text))
+    }
+
     pub async fn new(
         properties: &Properties,
         context: Option<[&str; 4]>,
@@ -514,17 +558,7 @@ impl Layout {
         let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
-        let enforce = plan.enforce.as_ref().and_then(|(step, topic)| {
-            let settings = self.transforms.enforce(*step)?;
-            let envelope = envelope_schema::<S>(&place.envelope_name, &row);
-            let changed = plan.changed.iter().filter(|&&at| at < *step);
-            let changed = changed.filter_map(|&at| self.transforms.changed(at));
-            let lists = changed
-                .map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
-            let headers = self.context.len() + lists.sum::<usize>();
-            let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
-            Some(Enforcing::new(settings, &envelope, key, fixed))
-        });
+        let enforce = self.enforcing::<S>(plan, key, &row);
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;

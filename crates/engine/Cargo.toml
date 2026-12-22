@@ -6,6 +6,8 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+hex.workspace = true
+sha2.workspace = true
 indexmap.workspace = true
 arrayvec.workspace = true
 base64.workspace = true
@@ -41,6 +43,7 @@ tokio.workspace = true
 fluss = ["rivule-sink/fluss"]
 pravega = ["rivule-sink/pravega"]
 pulsar = ["rivule-sink/pulsar"]
+oracle = ["rivule-storage/oracle"]
 
 [lints]
 workspace = true

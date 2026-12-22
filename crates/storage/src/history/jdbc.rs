@@ -1,4 +1,3 @@
-use std::fmt::Write;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use tokio_postgres::{Client, Config, Error as Failure};
 use uuid::Uuid;
 
 use super::{Error, Record, Store};
-use crate::jdbc::{connect, postgres};
+use crate::jdbc::{connect, numbered, postgres, statement};
 
 const CHUNK: usize = 65_000;
 const TYPES: [Type; 5] = [Type::TEXT, Type::TEXT, Type::INT4, Type::TIMESTAMP, Type::INT4];
@@ -92,43 +91,12 @@ fn default_insert() -> Box<str> {
         .into()
 }
 
-fn statement(template: &str, table: &str) -> Box<str> {
-    let mut out = String::with_capacity(template.len() + table.len());
-    let mut parts = template.split("%%").peekable();
-    while let Some(part) = parts.next() {
-        out.push_str(&part.replace("%s", table));
-        if parts.peek().is_some() {
-            out.push('%');
-        }
-    }
-    out.into_boxed_str()
-}
-
 fn table_name(name: &str) -> &str {
     let mut parts = name.trim_end_matches('.').split('.');
     match (parts.next(), parts.next(), parts.next()) {
         (Some(_), Some(table), None) => table,
         _ => name,
     }
-}
-
-fn numbered(statement: &str) -> Box<str> {
-    let mut out = String::with_capacity(statement.len() + 8);
-    let (mut quote, mut number) = (None, 0);
-    for char in statement.chars() {
-        match (quote, char) {
-            (None, '?') => {
-                number += 1;
-                let _ = write!(out, "${number}");
-                continue;
-            }
-            (None, '\'' | '"') => quote = Some(char),
-            (Some(open), _) if open == char => quote = None,
-            _ => {}
-        }
-        out.push(char);
-    }
-    out.into_boxed_str()
 }
 
 fn chunks(text: &str) -> impl Iterator<Item = &str> {
@@ -227,7 +195,7 @@ impl Jdbc {
             create: statement(&create, table),
             select: statement(&select, table),
             any: statement(&any, table),
-            insert: numbered(&statement(&insert, table)),
+            insert: numbered(&statement(&insert, table), Some("$")),
             table: table.into(),
             sequence: 0,
             line: Vec::new(),
@@ -360,8 +328,10 @@ mod tests {
 
     #[test]
     fn statements_name_the_table_and_number_their_parameters() {
-        let insert =
-            numbered(&statement("INSERT INTO \"%s\" VALUES ( ?, '?', \"a?\", ? ) -- 100%%s", "h"));
+        let insert = numbered(
+            &statement("INSERT INTO \"%s\" VALUES ( ?, '?', \"a?\", ? ) -- 100%%s", "h"),
+            Some("$"),
+        );
         assert_eq!(&*insert, "INSERT INTO \"h\" VALUES ( $1, '?', \"a?\", $2 ) -- 100%s");
     }
 

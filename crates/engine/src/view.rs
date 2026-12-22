@@ -141,7 +141,7 @@ pub struct Extra<'a> {
     pub skip: &'a [u64],
     pub edits: &'a Edits,
     pub lifts: &'a Lifts,
-    pub cuts: &'a [Cut],
+    pub cuts: &'a [Cut<'a>],
     pub stored: bool,
 }
 

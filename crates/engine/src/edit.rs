@@ -51,7 +51,7 @@ pub struct Edited<'a, R> {
     pub edits: &'a Edits,
     pub raw: bool,
     pub side: usize,
-    pub cuts: &'a [Cut],
+    pub cuts: &'a [Cut<'a>],
 }
 
 pub struct Sourced<'a, S> {

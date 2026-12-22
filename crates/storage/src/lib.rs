@@ -1,3 +1,5 @@
+mod claim;
+mod configmap;
 mod file;
 pub mod history;
 mod jdbc;
@@ -5,6 +7,8 @@ mod kafka;
 pub(crate) mod nats;
 mod redis;
 
+pub use claim::{ClaimSettings, Claims};
+use configmap::ConfigMap;
 use file::File;
 use jdbc::Jdbc;
 use kafka::Kafka;
@@ -27,8 +31,12 @@ pub enum Error {
     #[error("the offset table cannot be used")]
     Jdbc(#[from] tokio_postgres::Error),
     #[error("the offset table could not be used after {0} attempts")]
-    Exhausted(u32, #[source] tokio_postgres::Error),
-    #[error("only jdbc:postgresql URLs are supported, not {0}")]
+    Exhausted(u32, #[source] Box<jdbc::Failure>),
+    #[error("{0}")]
+    Claim(Box<str>),
+    #[error("the ConfigMap offset store cannot be used")]
+    ConfigMap(#[source] Box<kube::Error>),
+    #[error("the JDBC URL cannot be used: {0}")]
     Url(Box<str>),
     #[error("the offset topic cannot be used")]
     Kafka(#[from] rdkafka::error::KafkaError),
@@ -50,6 +58,7 @@ impl Error {
 
 pub enum OffsetStore {
     Memory,
+    ConfigMap(Box<ConfigMap>),
     File(File),
     Jdbc(Box<Jdbc>),
     Kafka(Kafka),
@@ -60,25 +69,29 @@ pub enum OffsetStore {
 impl OffsetStore {
     pub async fn open(properties: &Properties) -> Result<Self, Error> {
         Ok(match properties.get("debezium.source.offset.storage").unwrap_or(FILE) {
-            FILE => Self::File(File::new(properties.section(PREFIX)?)),
-            "org.apache.kafka.connect.storage.MemoryOffsetBackingStore" => Self::Memory,
-            "org.apache.kafka.connect.storage.KafkaOffsetBackingStore" => {
+            FILE | "file" => Self::File(File::new(properties.section(PREFIX)?)),
+            "org.apache.kafka.connect.storage.MemoryOffsetBackingStore" | "memory" => Self::Memory,
+            "io.debezium.storage.configmap.ConfigMapOffsetStore" | "configmap" => {
+                let settings = properties.section("debezium.source.offset.storage.configmap.")?;
+                Self::ConfigMap(Box::new(ConfigMap::open(settings).await?))
+            }
+            "org.apache.kafka.connect.storage.KafkaOffsetBackingStore" | "kafka" => {
                 let servers = properties.get("debezium.source.bootstrap.servers");
                 Self::Kafka(
                     Kafka::open(servers.unwrap_or_default(), properties.section(PREFIX)?).await?,
                 )
             }
-            "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" => {
+            "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" | "jdbc" => {
                 let settings = properties.section("debezium.source.offset.storage.jdbc.")?;
-                Self::Jdbc(Box::new(Jdbc::open(settings)?))
+                Self::Jdbc(Box::new(Jdbc::open(settings).await?))
             }
-            "io.debezium.storage.nats.offset.NatsOffsetBackingStore" => {
+            "io.debezium.storage.nats.offset.NatsOffsetBackingStore" | "nats" => {
                 let prefix = "debezium.source.offset.storage.nats.";
                 let connection = properties.section_without(prefix, &nats::Settings::KEYS)?;
                 let settings = properties.section_without(prefix, &nats::Connection::KEYS)?;
                 Self::Nats(Box::new(Nats::open(connection, settings).await?))
             }
-            "io.debezium.storage.redis.offset.RedisOffsetBackingStore" => {
+            "io.debezium.storage.redis.offset.RedisOffsetBackingStore" | "redis" => {
                 Self::Redis(Redis::open(properties).await?)
             }
             other => return Err(Error::Unknown(other.into())),
@@ -88,8 +101,9 @@ impl OffsetStore {
     pub async fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         match self {
             Self::Memory => Ok(None),
+            Self::ConfigMap(store) => store.load(key),
             Self::File(store) => store.load(key),
-            Self::Jdbc(store) => store.load(key).await,
+            Self::Jdbc(store) => Ok(store.load(key)),
             Self::Kafka(store) => store.load(key),
             Self::Nats(store) => store.load(key).await,
             Self::Redis(store) => store.load(key).await,
@@ -99,6 +113,7 @@ impl OffsetStore {
     pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
         match self {
             Self::Memory => Ok(()),
+            Self::ConfigMap(store) => store.save(key, value).await,
             Self::File(store) => store.save(key, value),
             Self::Jdbc(store) => store.save(key, value).await,
             Self::Kafka(store) => store.save(key, value).await,

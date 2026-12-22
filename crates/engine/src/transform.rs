@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::Error;
 use super::context::reference_schema;
 use super::edit::Stringify;
-use super::enforce::{Enforce, EnforceSettings};
+use super::enforce::{Claim, Enforce, EnforceSettings};
 use super::header::{NEW_KEY, OLD_KEY};
 use super::lift::{HeaderToValue, SchemaSettings};
 use super::neo4j::{Cud, CudSettings};
@@ -47,7 +47,7 @@ enum Action {
     Lift(HeaderToValue),
     Activate(ActivateSettings),
     Describe,
-    Enforce(Enforce),
+    Enforce(Enforce, Option<Box<Claim>>),
     Cud(Box<Cud>),
     Inert,
 }
@@ -499,7 +499,18 @@ impl Action {
                 Self::Cud(Box::new(Cud::new(&settings, properties.pairs(section))?))
             }
             "io.debezium.transforms.EnforceRecordSize" => {
-                Self::Enforce(Enforce::new(&read::<EnforceSettings>(properties, section)?)?)
+                let storage = format!("{section}claim.check.storage.");
+                let excluded = [&Condition::KEYS[..], &[storage.as_str()][..]].concat();
+                let settings: EnforceSettings = properties.section_without(section, &excluded)?;
+                let enforce = Enforce::new(&settings)?;
+                let claim = if enforce.claim {
+                    let class = properties.get(&format!("{storage}class"));
+                    let storage = properties.section_without(&storage, &["class"])?;
+                    Some(Box::new(Claim::new(&settings, class, &storage)?))
+                } else {
+                    None
+                };
+                Self::Enforce(enforce, claim)
             }
             "io.debezium.transforms.ExtractSchemaToNewRecord" => {
                 read::<SchemaSettings>(properties, section)?.check()?;
@@ -639,7 +650,7 @@ impl Transforms {
                     plan.cud = Some(at);
                     break;
                 }
-                (Action::Enforce(_), Value::Envelope) if plan.enforce.is_none() => {
+                (Action::Enforce(..), Value::Envelope) if plan.enforce.is_none() => {
                     plan.enforce = Some((at, plan.place.topic.as_str().into()));
                 }
                 (Action::Lift(_), Value::Envelope | Value::Flat) => {
@@ -655,7 +666,7 @@ impl Transforms {
                     | Action::Lift(_)
                     | Action::Activate(_)
                     | Action::Describe
-                    | Action::Enforce(_)
+                    | Action::Enforce(..)
                     | Action::Cud(_)
                     | Action::Inert,
                     _,
@@ -696,7 +707,14 @@ impl Transforms {
 
     pub fn enforce(&self, at: usize) -> Option<Enforce> {
         match &self.0.get(at)?.action {
-            Action::Enforce(enforce) => Some(*enforce),
+            Action::Enforce(enforce, _) => Some(*enforce),
+            _ => None,
+        }
+    }
+
+    pub fn claim(&self, at: usize) -> Option<&Claim> {
+        match &self.0.get(at)?.action {
+            Action::Enforce(_, claim) => claim.as_deref(),
             _ => None,
         }
     }

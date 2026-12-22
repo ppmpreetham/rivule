@@ -21,6 +21,7 @@ use super::Error;
 use super::channel::{
     Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone,
 };
+use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Clouded, Event as Cloud};
 use super::context::Stamp;
 use super::edit::Edited;
@@ -390,7 +391,32 @@ impl Engine {
                     layout.variant::<S>(table, channel).await?;
                 }
                 let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
-                return write(writing, table, channel, event, stamp);
+                let Some(mut request) = write(writing, table, channel, event, stamp, None)? else {
+                    return Ok(());
+                };
+                let claim =
+                    layout.transforms.claim(request.step).ok_or(Error::Enforce("strategy"))?;
+                let claimable =
+                    table.enforce.as_ref().map_or(&[][..], |enforce| &enforce.claimable[..]);
+                let payload = std::mem::take(&mut request.payload);
+                let size = payload.len();
+                let uri = claim.store.put(&request.key, payload).await.map_err(|error| {
+                    Error::Claim(
+                        format!(
+                            "Failed to store oversized record for topic {}: {error}",
+                            table.address.topic
+                        )
+                        .into(),
+                    )
+                })?;
+                let claimed = Claimed::new(&request, size, claimable, &uri)?;
+                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
+                return match write(writing, table, channel, event, stamp, Some(&claimed))? {
+                    None => Ok(()),
+                    Some(_) => {
+                        Err(Error::Claim("the claim-check replacement was not written".into()))
+                    }
+                };
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
@@ -518,50 +544,100 @@ struct Writing<'a> {
     tracer: Option<&'a Tracer>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the cuts stay inline so writing an event does not allocate"
+)]
+enum Enforced<'c> {
+    Write(Cuts<'c>),
+    Skip,
+    Claim(Request),
+}
+
+fn enforced<'c, R: Row, S: Source>(
+    layout: &Layout,
+    table: &Table,
+    event: &Event<R>,
+    stamp: &Stamp<S>,
+    claimed: Option<&'c Claimed>,
+) -> Result<Enforced<'c>, Error> {
+    let Some(enforce) = &table.enforce else { return Ok(Enforced::Write(Cuts::new())) };
+    let (edits, lifts) = (&table.edits, &table.lifts);
+    let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
+    let (offsets, unset) = stamp.source.sizing();
+    let headers = usize::from(event.moved.is_some()) + offsets;
+    let key = event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
+    let value = View::new(event, None, stamp, Form::Java, extra);
+    if let Some(claimed) = claimed {
+        let cuts = claimed.cuts();
+        let value = View::new(event, None, stamp, Form::Java, Extra { cuts: &cuts, ..extra });
+        let excess = enforce.excess(headers, unset, key.as_ref(), &value);
+        if excess > 0 {
+            let (topic, max) = (&enforce.topic, enforce.max());
+            let message = format!(
+                "Claim-check replacement for topic {topic} still exceeds max.bytes: {} > {max}",
+                excess + max
+            );
+            return Err(Error::Claim(message.into()));
+        }
+        return Ok(Enforced::Write(cuts));
+    }
+    if enforce.claims() {
+        if enforce.excess(headers, unset, key.as_ref(), &value) <= 0 {
+            return Ok(Enforced::Write(Cuts::new()));
+        }
+        let context = layout.context_text().collect::<smallvec::SmallVec<[_; 4]>>();
+        let oversized = Oversized {
+            topic: &enforce.topic,
+            step: enforce.step,
+            claimable: &enforce.claimable,
+            event,
+            stamp,
+            extra,
+            headers: &context,
+        };
+        return Ok(oversized.request()?.map_or(Enforced::Write(Cuts::new()), Enforced::Claim));
+    }
+    let edited = |side| move |row| Edited { row, edits, raw: true, side, cuts: &[] };
+    let rows = [event.before.map(edited(0)), event.after.map(edited(1))];
+    match enforce.cuts(headers, unset, key.as_ref(), &value, &rows) {
+        Err(Error::EnforceDecimal) => {
+            tracing::warn!(
+                topic = &*table.address.topic,
+                "EnforceRecordSize cannot truncate a decimal or bits column, the event is skipped"
+            );
+            Ok(Enforced::Skip)
+        }
+        cuts => Ok(Enforced::Write(cuts?)),
+    }
+}
+
 fn write<R: Row, S: Source>(
     writing: Writing<'_>,
     table: &Table,
     channel: &Channel,
     event: &Event<R>,
     stamp: &Stamp<S>,
-) -> Result<(), Error> {
+    claimed: Option<&Claimed>,
+) -> Result<Option<Request>, Error> {
     let Writing { layout, batch, scratch, tracer } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
-        return Ok(());
+        return Ok(None);
     }
     let cud = match table.cud.as_deref().map(|cud| (cud, cud.verdict(event))) {
         None => None,
-        Some((_, Ok(Verdict::Drop))) => return Ok(()),
+        Some((_, Ok(Verdict::Drop))) => return Ok(None),
         Some((cud, Ok(Verdict::Emit(row, delete)))) => Some(CudValue { table: cud, row, delete }),
         Some((_, Err(error))) => {
             tracing::error!(%error, "Neo4jCudConverter failed, the event is skipped");
-            return Ok(());
+            return Ok(None);
         }
     };
-    let cuts = match &table.enforce {
-        Some(enforce) => {
-            let (edits, lifts) = (&table.edits, &table.lifts);
-            let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
-            let (offsets, unset) = stamp.source.sizing();
-            let headers = usize::from(event.moved.is_some()) + offsets;
-            let key =
-                event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
-            let value = View::new(event, None, stamp, Form::Java, extra);
-            let edited = |side| move |row| Edited { row, edits, raw: true, side, cuts: &[] };
-            let rows = [event.before.map(edited(0)), event.after.map(edited(1))];
-            match enforce.cuts(headers, unset, key.as_ref(), &value, &rows) {
-                Err(Error::EnforceDecimal) => {
-                    tracing::warn!(
-                        topic = &*table.address.topic,
-                        "EnforceRecordSize cannot truncate a decimal or bits column, the event is skipped"
-                    );
-                    return Ok(());
-                }
-                cuts => cuts?,
-            }
-        }
-        None => Cuts::new(),
+    let cuts = match enforced(layout, table, event, stamp, claimed)? {
+        Enforced::Write(cuts) => cuts,
+        Enforced::Skip => return Ok(None),
+        Enforced::Claim(request) => return Ok(Some(request)),
     };
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
@@ -624,7 +700,7 @@ fn write<R: Row, S: Source>(
         }
     }
     draft.finish();
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
