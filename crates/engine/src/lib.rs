@@ -10,6 +10,7 @@ mod header;
 mod heartbeat;
 mod lift;
 mod neo4j;
+mod notification;
 mod outbox;
 mod partition;
 mod predicate;
@@ -25,6 +26,7 @@ mod zone;
 pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
+pub use notification::{Aggregate, Key, Notice, Status, Value};
 pub use transaction::{Block, Collection, Part, Position, Transaction};
 
 #[derive(Debug, thiserror::Error)]
@@ -119,6 +121,8 @@ pub enum Error {
     OutboxUpdate,
     #[error("transaction.metadata.factory {0} is not supported, only the default factory is")]
     TransactionFactory(Box<str>),
+    #[error("Notification topic name must be provided when kafka notification channel is enabled")]
+    NotificationTopic,
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
 }

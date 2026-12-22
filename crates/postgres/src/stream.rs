@@ -225,10 +225,7 @@ impl Connector<'_, Positioned<'_>> {
         loop {
             self.beat(stop).await?;
             self.collect(&mut progress).await?;
-            self.obey(&mut progress).await?;
-            if progress.incremental.is_ready(&self.state.saved.queue) {
-                self.read_chunk(&mut progress).await?;
-            }
+            self.advance(&mut progress).await?;
             if stop.is_cancelled() {
                 break;
             }

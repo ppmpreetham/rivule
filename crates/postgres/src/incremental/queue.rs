@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt::{self, Display, Formatter};
 
 use rivule_signal::Signal;
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,8 @@ pub struct Queue {
     pub(super) signals: VecDeque<Signal>,
     pub(super) tables: VecDeque<Request>,
     pub(super) position: Option<Position>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) correlation: Option<Box<str>>,
     #[serde(skip)]
     pub changed: bool,
 }
@@ -19,6 +22,8 @@ pub struct Position {
     pub keys: Box<[Box<str>]>,
     pub last: Option<Edge>,
     pub end: Edge,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,7 +37,13 @@ pub struct Request {
 
 impl Request {
     pub fn name(&self) -> String {
-        format!("{}.{}", self.schema, self.table)
+        self.to_string()
+    }
+}
+
+impl Display for Request {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.schema, self.table)
     }
 }
 
@@ -66,7 +77,7 @@ mod tests {
     use super::{Position, Queue, Request};
 
     fn queue(tables: &[&str]) -> Queue {
-        let position = Position { keys: [].into(), last: None, end: [None].into() };
+        let position = Position { keys: [].into(), last: None, end: [None].into(), rows: None };
         let mut queue = Queue { position: Some(position), ..Queue::default() };
         for &table in tables {
             let (schema, signal) = ("s".into(), "1".into());

@@ -7,6 +7,7 @@ mod kind;
 mod literal;
 mod mapping;
 mod message;
+mod notice;
 mod offset;
 mod pgoutput;
 mod session;

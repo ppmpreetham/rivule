@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::iter::repeat_with;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use super::enforce::Cuts;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
 use super::neo4j::{CudValue, Verdict};
+use super::notification::{Notice, Notifier};
 use super::outbox::Value;
 use super::span::{Carried, Tracer};
 use super::transaction::{self, Block, Part, Position, Status};
@@ -114,6 +116,7 @@ pub struct Engine {
     tombstones: bool,
     heartbeat: Option<Heartbeat>,
     transactions: Option<Channel>,
+    notifier: Option<Notifier>,
     tracer: Option<Tracer>,
     schema_names: Adjuster,
     field_names: Adjuster,
@@ -169,7 +172,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 16] = [
+    pub const SHARED: [&'static str; 18] = [
         "key.converter",
         "value.converter",
         "offset.",
@@ -186,6 +189,8 @@ impl Engine {
         "provide.transaction.metadata",
         "topic.transaction",
         "transaction.metadata.factory",
+        "notification.enabled.channels",
+        "notification.sink.topic.name",
     ];
 
     pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
@@ -229,11 +234,12 @@ impl Engine {
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
             heartbeat: Heartbeat::open(properties, &layout, 0).await?,
             transactions: transaction::open(properties, &layout, 1).await?,
+            notifier: Notifier::open(properties, &layout, 2).await?,
             layout,
             arena: Bump::new(),
             lookup: Vec::new(),
             topics: HashMap::new(),
-            slots: vec![Slot::default(), Slot::default()],
+            slots: repeat_with(Slot::default).take(3).collect(),
             tracer: Tracer::from_env()?,
             scratch: Vec::new(),
             schema_names,
@@ -281,6 +287,23 @@ impl Engine {
         let Self { layout, slots, batch, .. } = self;
         announce(layout, slots, batch, channel, None, key, value).await?;
         self.flush_full().await
+    }
+
+    #[must_use]
+    pub const fn notifies(&self) -> bool {
+        self.notifier.is_some()
+    }
+
+    pub async fn notice(&mut self, notice: Notice<'_>) -> Result<(), Error> {
+        let Self { layout, slots, batch, notifier: Some(notifier), .. } = &mut *self else {
+            return Ok(());
+        };
+        let note = notifier.note(&notice);
+        if let Some(channel) = &notifier.sink {
+            announce(layout, slots, batch, channel, None, &note.key(), &note).await?;
+        }
+        drop(note);
+        self.flush_full().await.map(drop)
     }
 
     async fn flush_full(&mut self) -> Result<bool, Error> {

@@ -2,22 +2,24 @@ mod chunk;
 mod queue;
 mod window;
 
+use arrayvec::ArrayVec;
 use chrono::{SecondsFormat, Utc};
 use pg_walstream::{CancellationToken, Lsn};
 use postgres_protocol::escape::escape_literal;
 use rivule_core::{Change, SnapshotRecord};
+use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Action, Execute, Mark, Signal};
 use serde_json::json;
-use tokio_postgres::Row;
 use uuid::Uuid;
 
 use self::chunk::{Chunk, Filled};
-use self::queue::{Position, Request};
+use self::queue::{Edge, Position, Request};
 use self::window::Window;
-use super::catalog::{Catalog, captured_tables, current_lsn, qualified};
+use super::catalog::{Catalog, captured_tables, current_lsn, qualified, table_name};
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
+use super::notice::{Completion, listed};
 use super::offset::Offset;
 use super::pgoutput::{Datum, Tuple};
 use super::source::Source;
@@ -29,6 +31,7 @@ pub use self::queue::Queue;
 pub struct Incremental {
     pub window: Option<Window>,
     paused: bool,
+    scanned: u64,
 }
 
 struct Watermark {
@@ -108,34 +111,145 @@ fn ignored(id: &str, kind: &str, error: &rivule_signal::Error) {
     tracing::warn!(error = cause, id, kind, "a signal was ignored");
 }
 
-async fn read_first(
-    catalog: &mut Catalog<'_>,
-    Queue { tables, position, changed, .. }: &mut Queue,
-) -> Result<Option<Filled>, Error> {
+async fn notify(
+    engine: &mut Engine,
+    queue: &Queue,
+    status: Status,
+    data: &[(Key, Value<'_>)],
+) -> Result<(), Error> {
+    let aggregate = Aggregate::Incremental(queue.correlation.as_deref());
+    Ok(engine.notice(Notice { aggregate, status, data }).await?)
+}
+
+async fn notify_listed(engine: &mut Engine, queue: &Queue, status: Status) -> Result<(), Error> {
+    if !engine.notifies() {
+        return Ok(());
+    }
+    let names = listed(&queue.tables);
+    notify(engine, queue, status, &[(Key::DataCollections, Value::Text(&names))]).await
+}
+
+fn keyed(edge: &Edge) -> String {
+    listed(edge.iter().map(|value| value.as_deref().unwrap_or("<null>")))
+}
+
+async fn notify_chunk(
+    engine: &mut Engine,
+    queue: &Queue,
+    filled: &Filled,
+    scanned: u64,
+    size: u64,
+) -> Result<(), Error> {
+    let (Some(request), Some(position)) = (queue.first(), &queue.position) else { return Ok(()) };
+    if !engine.notifies() {
+        return Ok(());
+    }
+    let (names, current) = (listed(&queue.tables), request.name());
+    let (maximum, last) = (keyed(&position.end), keyed(&filled.end));
+    let mut data = ArrayVec::<_, 7>::from_iter([
+        (Key::DataCollections, Value::Text(&names)),
+        (Key::CurrentCollectionInProgress, Value::Text(&current)),
+        (Key::MaximumKey, Value::Text(&maximum)),
+        (Key::LastProcessedKey, Value::Text(&last)),
+    ]);
+    if let Some(rows) = position.rows {
+        let chunks = rows.div_ceil(size);
+        data.extend([
+            (Key::TotalRows, Value::Count(rows)),
+            (Key::TotalChunks, Value::Count(chunks)),
+            (Key::ChunkIndex, Value::Count(scanned.div_ceil(size).min(chunks))),
+        ]);
+    }
+    notify(engine, queue, Status::InProgress, &data).await
+}
+
+async fn finish(
+    engine: &mut Engine,
+    queue: &mut Queue,
+    scanned: &mut u64,
+    completion: Completion,
+) -> Result<(), Error> {
+    if engine.notifies() {
+        let (names, current) = (listed(&queue.tables), queue.first().map(Request::name));
+        let succeeded = completion == Completion::Succeeded;
+        let rows = queue.position.as_ref().and_then(|position| position.rows).filter(|_| succeeded);
+        let mut data = ArrayVec::<_, 5>::from_iter([
+            (Key::DataCollections, Value::Text(&names)),
+            (Key::ScannedCollection, Value::Text(current.as_deref().unwrap_or_default())),
+            (Key::TotalRowsScanned, Value::Count(*scanned)),
+            (Key::Status, Value::Text(completion.name())),
+        ]);
+        data.extend(rows.map(|rows| (Key::TotalRows, Value::Count(rows))));
+        notify(engine, queue, Status::TableScanCompleted, &data).await?;
+    }
+    if completion == Completion::Succeeded {
+        *scanned = 0;
+    }
+    queue.skip();
+    if queue.tables.is_empty() {
+        notify(engine, queue, Status::Completed, &[]).await?;
+        queue.correlation = None;
+    }
+    Ok(())
+}
+
+async fn read_first(catalog: &mut Catalog<'_>, queue: &mut Queue) -> Result<Option<Filled>, Error> {
     let size = catalog.config.chunk_size;
+    let notifies = catalog.engine.notifies();
+    let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let chunk = Chunk::describe(catalog, request).await?;
     let keys = chunk.keys();
     if position.as_ref().is_none_or(|position| position.keys != keys) {
         let end = chunk.last_edge().await?;
-        (*position, *changed) = (end.map(|end| Position { keys, last: None, end }), true);
+        let rows = match &end {
+            Some(end) if notifies => chunk.total(end).await,
+            _ => None,
+        };
+        (*position, *changed) = (end.map(|end| Position { keys, last: None, end, rows }), true);
     }
-    match position {
-        Some(Position { last, end, .. }) => chunk.between(last.as_ref(), end).read(size).await,
-        None => Ok(None),
-    }
+    let Some(Position { last, end, .. }) = position else { return Ok(None) };
+    chunk.between(last.as_ref(), end).read(size).await
 }
 
-async fn read_next(catalog: &mut Catalog<'_>, queue: &mut Queue) -> Result<Option<Filled>, Error> {
+async fn read_next(
+    catalog: &mut Catalog<'_>,
+    queue: &mut Queue,
+    scanned: &mut u64,
+) -> Result<Option<Filled>, Error> {
     while let Some(table) = queue.first().map(Request::name) {
-        match read_first(catalog, queue).await {
-            Ok(None) => tracing::info!(table, "the incremental snapshot of a table is complete"),
-            Err(error) if error.skips_table() => skipped(&table, &error),
-            read => return read,
+        let completion = match read_first(catalog, queue).await {
+            Ok(Some(filled)) => {
+                *scanned += filled.rows.len() as u64;
+                let size = u64::from(catalog.config.chunk_size.get());
+                notify_chunk(catalog.engine, queue, &filled, *scanned, size).await?;
+                return Ok(Some(filled));
+            }
+            Ok(None) if queue.position.is_none() => Completion::Empty,
+            Ok(None) => Completion::Succeeded,
+            Err(error) if error.skips_table() => {
+                skipped(&table, &error);
+                Completion::failed(&error)
+            }
+            Err(error) => return Err(error),
+        };
+        if matches!(completion, Completion::Succeeded | Completion::Empty) {
+            tracing::info!(table, "the incremental snapshot of a table is complete");
         }
-        queue.skip();
+        finish(catalog.engine, queue, scanned, completion).await?;
     }
     Ok(None)
+}
+
+fn stopped(queue: &Queue, stops: impl Fn(&str) -> bool) -> String {
+    let current = queue.first().map(Request::name).filter(|name| stops(name));
+    let mut names = Vec::new();
+    for name in queue.tables.iter().skip(1).map(Request::name) {
+        if stops(&name) && Some(&name) != current.as_ref() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    listed(names.iter().chain(&current))
 }
 
 fn skipped(table: &str, error: &Error) {
@@ -149,6 +263,7 @@ impl Connector<'_, Positioned<'_>> {
         let Positioned { link, saved, .. } = state;
         let confirmed = saved.offset.processed;
         let queue = &mut saved.queue;
+        let scanned = &mut progress.incremental.scanned;
         let Some(request) = queue.first() else { return Ok(()) };
         let id = Uuid::now_v7().to_string();
         let watermark = Watermark::new(config, &id, request);
@@ -157,7 +272,7 @@ impl Connector<'_, Positioned<'_>> {
                 client.batch_execute(&watermark.open()).await?;
             }
             let mut catalog = Catalog { client, config, filters, engine };
-            let filled = read_next(&mut catalog, queue).await?;
+            let filled = read_next(&mut catalog, queue, scanned).await?;
             let until = match &watermark {
                 Some(watermark) => {
                     client.batch_execute(&watermark.close(&id)).await?;
@@ -171,7 +286,10 @@ impl Connector<'_, Positioned<'_>> {
         match attendance.unless_stopped(Box::pin(read)).await {
             Err(error) if error.skips_table() => {
                 skipped(&saved.queue.first().map(Request::name).unwrap_or_default(), &error);
-                saved.queue.skip();
+                if !saved.queue.tables.is_empty() {
+                    let scanned = &mut progress.incremental.scanned;
+                    finish(engine, &mut saved.queue, scanned, Completion::failed(&error)).await?;
+                }
             }
             window => progress.incremental.window = window?.flatten(),
         }
@@ -225,7 +343,11 @@ impl Connector<'_, Positioned<'_>> {
             Ok(Action::Window(Mark::Close)) => {
                 let window = progress.incremental.window.as_ref();
                 if window.is_some_and(|window| window.closes_with(&signal.id)) {
-                    return self.release(progress, offset).await;
+                    let released = self.release(progress, offset).await?;
+                    if released {
+                        self.advance(progress).await?;
+                    }
+                    return Ok(released);
                 }
             }
             Ok(Action::Window(Mark::Open)) => {}
@@ -234,10 +356,19 @@ impl Connector<'_, Positioned<'_>> {
                 let queue = &mut self.state.saved.queue;
                 queue.signals.push_back(signal);
                 queue.changed = true;
+                self.advance(progress).await?;
             }
             Err(error) => ignored(&signal.id, &signal.kind, &error),
         }
         Ok(true)
+    }
+
+    pub(super) async fn advance(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
+        self.obey(progress).await?;
+        if progress.incremental.is_ready(&self.state.saved.queue) {
+            self.read_chunk(progress).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn obey(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
@@ -248,19 +379,33 @@ impl Connector<'_, Positioned<'_>> {
             {
                 return Ok(());
             }
-            let queue = &mut self.state.saved.queue;
-            let Incremental { window, paused } = &mut progress.incremental;
+            let Self { engine, state, .. } = self;
+            let queue = &mut state.saved.queue;
+            let Incremental { window, paused, scanned } = &mut progress.incremental;
             match action {
                 Ok(Action::Stop(tables)) => {
                     let stops =
                         |name: &str| tables.as_ref().is_none_or(|tables| tables.matches(name));
+                    let stopped =
+                        if engine.notifies() { stopped(queue, stops) } else { String::new() };
                     if queue.remove(stops) {
-                        *window = None;
+                        (*window, *scanned) = (None, 0);
+                        if queue.tables.is_empty() {
+                            let data = [(Key::DataCollections, Value::Text(&stopped))];
+                            notify(engine, queue, Status::Aborted, &data).await?;
+                            queue.correlation = None;
+                        }
                     }
                     *paused &= !queue.tables.is_empty();
                 }
-                Ok(Action::Pause) => *paused = !queue.tables.is_empty(),
-                Ok(Action::Resume) => *paused = false,
+                Ok(Action::Pause) if !*paused && !queue.tables.is_empty() => {
+                    *paused = true;
+                    notify_listed(engine, queue, Status::Paused).await?;
+                }
+                Ok(Action::Resume) if *paused => {
+                    *paused = false;
+                    notify_listed(engine, queue, Status::Resumed).await?;
+                }
                 _ => {}
             }
             queue.signals.pop_front();
@@ -274,7 +419,7 @@ impl Connector<'_, Positioned<'_>> {
         stop: &CancellationToken,
         execute: &Execute,
     ) -> Result<bool, Error> {
-        let Self { config, filters, client, state, .. } = self;
+        let Self { config, filters, client, engine, state } = self;
         if !config.read_only && config.signal_table().is_none() {
             tracing::warn!("an incremental snapshot needs signal.data.collection");
             return Ok(true);
@@ -282,18 +427,23 @@ impl Connector<'_, Positioned<'_>> {
         let tables = captured_tables(client, filters);
         let tables = Self::attend(config, state, stop).unless_stopped(tables).await;
         let Some(tables) = tables? else { return Ok(false) };
-        let name = |row: &Row| format!("{}.{}", row.get::<_, &str>(1), row.get::<_, &str>(2));
         let queue = &mut state.saved.queue;
         let signal = queue.signals.front().map(|signal| &*signal.id).unwrap_or_default();
-        for at in execute.select(&tables, name) {
+        let started = queue.tables.is_empty();
+        queue.correlation = Some(signal.into());
+        for at in execute.select(&tables, table_name) {
             let row = &tables[at];
             queue.tables.push_back(Request {
                 schema: row.get::<_, &str>(1).into(),
                 table: row.get::<_, &str>(2).into(),
-                condition: execute.condition(&name(row)).map(Into::into),
+                condition: execute.condition(&table_name(row)).map(Into::into),
                 surrogate: execute.surrogate.as_deref().map(Into::into),
                 signal: signal.into(),
             });
+        }
+        if started {
+            notify_listed(engine, queue, Status::Started).await?;
+            notify_listed(engine, queue, Status::DataCollectionsResolved).await?;
         }
         Ok(true)
     }

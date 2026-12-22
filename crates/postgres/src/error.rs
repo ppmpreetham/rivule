@@ -21,6 +21,10 @@ pub enum Error {
         "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only'"
     )]
     AfterSnapshot,
+    #[error(
+        "'debezium.shutdown.after.snapshot' requires 'debezium.shutdown.on.completion=true', otherwise the process keeps running after the engine stops"
+    )]
+    AfterSnapshotCompletion,
     #[error("Failed to start replication stream at {0}")]
     NotStarted(Lsn, #[source] Box<Self>),
     #[error("database.sslcert and database.sslkey must be set together")]

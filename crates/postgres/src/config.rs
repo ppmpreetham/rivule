@@ -393,6 +393,9 @@ impl Config {
         if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
             return Err(Error::AfterSnapshot);
         }
+        if exit_after_snapshot && !shutdown_on_completion {
+            return Err(Error::AfterSnapshotCompletion);
+        }
         let signals = Settings::new(properties)?;
         let root_certificate = config.root_certificate.or_else(|| {
             let home = if cfg!(windows) { var("APPDATA") } else { var("HOME") }.ok()?;

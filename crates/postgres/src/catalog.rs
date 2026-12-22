@@ -161,6 +161,10 @@ pub async fn ensure_publication(
     Ok(client.batch_execute(&statement).await?)
 }
 
+pub fn table_name(row: &Row) -> String {
+    format!("{}.{}", row.get::<_, &str>(1), row.get::<_, &str>(2))
+}
+
 pub fn qualified(schema: &str, table: &str) -> String {
     format!("{}.{}", escape_identifier(schema), escape_identifier(table))
 }

@@ -8,6 +8,9 @@ use crate::catalog::{Catalog, relation};
 use crate::error::Error;
 use crate::table::{Column, Table};
 
+const ESTIMATE: &str = "SELECT c.reltuples::bigint FROM pg_class c \
+    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2";
+
 pub struct Described {
     relation: u32,
 }
@@ -66,6 +69,33 @@ impl<'q> Chunk<'q, Described> {
         );
         let rows = rows(self.client, &query).await?;
         Ok(rows.first().map(|row| edge(row, 0..self.keys.len())))
+    }
+
+    pub async fn total(&self, end: &Edge) -> Option<u64> {
+        let total = self.count(end).await;
+        let total = total.inspect_err(|error| {
+            let cause: &dyn std::error::Error = error;
+            tracing::warn!(error = cause, "the rows of a table cannot be counted");
+        });
+        total.ok().and_then(|total| u64::try_from(total).ok())
+    }
+
+    async fn count(&self, end: &Edge) -> Result<i64, Error> {
+        let Request { schema, table, condition, .. } = self.request;
+        if condition.is_none() {
+            let estimate = self.client.query_opt(ESTIMATE, &[&&**schema, &&**table]).await?;
+            if let Some(estimate) = estimate.map(|row| row.get(0)).filter(|&rows: &i64| rows > 0) {
+                return Ok(estimate);
+            }
+        }
+        let condition = condition.as_deref().map(|text| format!(" AND ({text})"));
+        let query = format!(
+            "SELECT COUNT(1) FROM {} WHERE {}{}",
+            self.table.qualified(),
+            bound(self.columns(), "<=", end),
+            condition.unwrap_or_default()
+        );
+        Ok(self.client.query_one(&query, &[]).await?.get(0))
     }
 
     pub fn keys(&self) -> Box<[Box<str>]> {
