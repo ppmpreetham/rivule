@@ -1,7 +1,7 @@
 use rivule_core::{Circle, Geometry, Line, Point, Schema, Type as Connect};
 use tokio_postgres::types::Type;
 
-use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
+use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, TimeMode};
 
 const ENUM: i8 = b'e'.cast_signed();
 const DEFAULT_PRECISION: usize = 6;
@@ -19,10 +19,10 @@ pub enum Kind {
     Bytes,
     Bit,
     Bits { length: i32 },
-    Date,
-    Time { millis: bool },
+    Date(Calendar),
+    Time(Clock),
     TimeTz,
-    Timestamp { millis: bool },
+    Timestamp(Clock),
     TimestampTz { width: Option<usize> },
     Interval,
     Point,
@@ -34,6 +34,27 @@ pub enum Kind {
     Line,
     Hstore,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Calendar {
+    Days,
+    Iso,
+    Connect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clock {
+    Epoch(Unit),
+    Iso,
+    Connect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    Millis,
+    Micros,
+    Nanos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +76,7 @@ pub enum Text {
 }
 
 impl Kind {
-    pub fn resolve(oid: u32, name: &str, class: i8, modifier: i32) -> Option<Self> {
+    pub fn resolve(oid: u32, name: &str, class: i8, modifier: i32, time: TimeMode) -> Option<Self> {
         let precision = usize::try_from(modifier).unwrap_or(DEFAULT_PRECISION);
         let Some(builtin) = Type::from_oid(oid) else {
             return match name {
@@ -85,10 +106,10 @@ impl Kind {
             Type::BIT | Type::VARBIT => {
                 Self::Bits { length: if modifier == -1 { i32::MAX } else { modifier } }
             }
-            Type::DATE => Self::Date,
-            Type::TIME => Self::Time { millis: precision <= 3 },
+            Type::DATE => Self::Date(time.date()),
+            Type::TIME => Self::Time(time.time(precision)),
             Type::TIMETZ => Self::TimeTz,
-            Type::TIMESTAMP => Self::Timestamp { millis: precision <= 3 },
+            Type::TIMESTAMP => Self::Timestamp(time.timestamp(precision)),
             Type::TIMESTAMPTZ => {
                 Self::TimestampTz { width: Some(precision).filter(|&width| width > 0) }
             }
@@ -123,8 +144,18 @@ impl Kind {
         })
     }
 
-    pub fn resolve_element(oid: u32, name: &str, class: i8, modifier: i32) -> Option<Self> {
-        if refused_element(oid, name) { None } else { Self::resolve(oid, name, class, modifier) }
+    pub fn resolve_element(
+        oid: u32,
+        name: &str,
+        class: i8,
+        modifier: i32,
+        time: TimeMode,
+    ) -> Option<Self> {
+        if refused_element(oid, name) {
+            None
+        } else {
+            Self::resolve(oid, name, class, modifier, time)
+        }
     }
 
     pub fn opaque(oid: u32, name: &str, array: bool) -> bool {
@@ -144,9 +175,9 @@ impl Kind {
             | Self::Bits { .. } => "0",
             Self::Text(_) | Self::Unstreamed | Self::Hstore | Self::Interval | Self::Unknown => "",
             Self::Bytes => "\\x",
-            Self::Date | Self::Timestamp { .. } => "1970-01-01",
+            Self::Date(_) | Self::Timestamp(_) => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
-            Self::Time { .. } | Self::TimeTz => "00:00:00",
+            Self::Time(_) | Self::TimeTz => "00:00:00",
             Self::Point => "(0,0)",
             Self::Box => "(0,0),(1,1)",
             Self::Segment | Self::Path => "[(0,0),(1,0)]",
@@ -191,13 +222,35 @@ impl Kind {
             Self::Bytes | Self::Unknown | Self::Unstreamed => Connect::String.into(),
             Self::Bits { length } => Schema::logical(Connect::Bytes, "io.debezium.data.Bits")
                 .parameter("length", length.to_string()),
-            Self::Date => time(Connect::Int32, "io.debezium.time.Date"),
-            Self::Time { millis: true } => time(Connect::Int32, "io.debezium.time.Time"),
-            Self::Time { millis: false } => time(Connect::Int64, "io.debezium.time.MicroTime"),
+            Self::Date(Calendar::Days) => time(Connect::Int32, "io.debezium.time.Date"),
+            Self::Date(Calendar::Iso) => time(Connect::String, "io.debezium.time.IsoDate"),
+            Self::Date(Calendar::Connect) => {
+                time(Connect::Int32, "org.apache.kafka.connect.data.Date")
+            }
+            Self::Time(Clock::Epoch(Unit::Millis)) => time(Connect::Int32, "io.debezium.time.Time"),
+            Self::Time(Clock::Epoch(Unit::Micros)) => {
+                time(Connect::Int64, "io.debezium.time.MicroTime")
+            }
+            Self::Time(Clock::Epoch(Unit::Nanos)) => {
+                time(Connect::Int64, "io.debezium.time.NanoTime")
+            }
+            Self::Time(Clock::Iso) => time(Connect::String, "io.debezium.time.IsoTime"),
+            Self::Time(Clock::Connect) => {
+                time(Connect::Int32, "org.apache.kafka.connect.data.Time")
+            }
             Self::TimeTz => time(Connect::String, "io.debezium.time.ZonedTime"),
-            Self::Timestamp { millis: true } => time(Connect::Int64, "io.debezium.time.Timestamp"),
-            Self::Timestamp { millis: false } => {
+            Self::Timestamp(Clock::Epoch(Unit::Millis)) => {
+                time(Connect::Int64, "io.debezium.time.Timestamp")
+            }
+            Self::Timestamp(Clock::Epoch(Unit::Micros)) => {
                 time(Connect::Int64, "io.debezium.time.MicroTimestamp")
+            }
+            Self::Timestamp(Clock::Epoch(Unit::Nanos)) => {
+                time(Connect::Int64, "io.debezium.time.NanoTimestamp")
+            }
+            Self::Timestamp(Clock::Iso) => time(Connect::String, "io.debezium.time.IsoTimestamp"),
+            Self::Timestamp(Clock::Connect) => {
+                time(Connect::Int64, "org.apache.kafka.connect.data.Timestamp")
             }
             Self::TimestampTz { .. } => time(Connect::String, "io.debezium.time.ZonedTimestamp"),
             Self::Interval => match config.interval {
@@ -228,6 +281,40 @@ impl Text {
             Self::TsVector => logical("io.debezium.data.Tsvector"),
             Self::Uuid => logical("io.debezium.data.Uuid"),
             Self::Xml => logical("io.debezium.data.Xml"),
+        }
+    }
+}
+
+impl TimeMode {
+    const fn date(self) -> Calendar {
+        match self {
+            Self::Isostring => Calendar::Iso,
+            Self::Connect => Calendar::Connect,
+            _ => Calendar::Days,
+        }
+    }
+
+    const fn time(self, precision: usize) -> Clock {
+        match self {
+            Self::AdaptiveTimeMicroseconds => Clock::Epoch(Unit::Micros),
+            _ => self.timestamp(precision),
+        }
+    }
+
+    const fn timestamp(self, precision: usize) -> Clock {
+        match self {
+            Self::Adaptive | Self::AdaptiveTimeMicroseconds if precision <= 3 => {
+                Clock::Epoch(Unit::Millis)
+            }
+            Self::Adaptive | Self::AdaptiveTimeMicroseconds if precision <= 6 => {
+                Clock::Epoch(Unit::Micros)
+            }
+            Self::Adaptive | Self::AdaptiveTimeMicroseconds | Self::Nanoseconds => {
+                Clock::Epoch(Unit::Nanos)
+            }
+            Self::Microseconds => Clock::Epoch(Unit::Micros),
+            Self::Isostring => Clock::Iso,
+            Self::Connect => Clock::Connect,
         }
     }
 }

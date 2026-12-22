@@ -6,6 +6,11 @@ use super::{DECIMAL, Error};
 
 const ENTRY: &str = "ConnectDefault1Entry";
 const WRAPPERS: &str = include_str!("wrappers.proto");
+const CONNECT_TEMPORAL: [&str; 3] = [
+    "org.apache.kafka.connect.data.Date",
+    "org.apache.kafka.connect.data.Time",
+    "org.apache.kafka.connect.data.Timestamp",
+];
 
 #[derive(Debug)]
 pub struct Message {
@@ -114,6 +119,9 @@ impl TryFrom<&Schema<'_>> for Kind {
     fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
         let number =
             |key| schema.parameters.get(key).and_then(|text| text.parse().ok()).unwrap_or(0);
+        if schema.name.as_deref().is_some_and(|name| CONNECT_TEMPORAL.contains(&name)) {
+            return Err(Error::ProtobufSchema("a Kafka Connect date, time or timestamp"));
+        }
         Ok(match schema.r#type {
             Type::Boolean => Self::Bool,
             Type::Int16 => Self::Int16,

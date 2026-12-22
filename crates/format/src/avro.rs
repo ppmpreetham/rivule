@@ -127,6 +127,13 @@ fn annotated<const N: usize>(name: &str, schema: &Schema<'_>, head: [(&str, Valu
         put("precision", precision.map(Into::into));
         put("scale", number("scale", "0").map(Into::into));
     }
+    let logical = match schema.name.as_deref() {
+        Some("org.apache.kafka.connect.data.Date") => Some("date"),
+        Some("org.apache.kafka.connect.data.Time") => Some("time-millis"),
+        Some("org.apache.kafka.connect.data.Timestamp") => Some("timestamp-millis"),
+        _ => None,
+    };
+    put("logicalType", logical.map(Into::into));
     let container = matches!(schema.r#type, Type::Array | Type::Map | Type::Struct);
     if map.len() == 1 && !container {
         return name.into();

@@ -229,7 +229,7 @@ mod tests {
         let small = r#""b"=>"2", "a"=>NULL"#;
         assert_eq!(super::JavaMap(super::Hstore(small)).to_string(), "{a=null, b=2}");
     }
-    use crate::kind::{Text, Width};
+    use crate::kind::{Calendar, Text, Width};
 
     const INT: Kind = Kind::Int(Width::Int);
     const TEXT: Kind = Kind::Text(Text::Plain);
@@ -243,7 +243,7 @@ mod tests {
             (TEXT, "'it''s'::text", Some("it's")),
             (TEXT, "''::text", Some("")),
             (TEXT, "NULL::character varying", None),
-            (Kind::Date, "CURRENT_DATE", Some("1970-01-01")),
+            (Kind::Date(Calendar::Days), "CURRENT_DATE", Some("1970-01-01")),
             (Kind::Point, "'(1,2)'::point", None),
         ] {
             assert_eq!(default_text(kind, false, expression).as_deref(), expected, "{expression}");

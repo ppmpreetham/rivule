@@ -4,6 +4,15 @@ use std::iter::repeat_n;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
+use super::{Form, serialize_text};
+
+const DAY_MILLIS: i64 = 86_400_000;
+const GREGORIAN_DAY: i64 = -141_427;
+const UNIX_JULIAN_DAY: i64 = 2_440_588;
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] =
+    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
 #[derive(Debug, Clone, Copy)]
 pub struct JavaBytes<'a>(pub &'a [u8]);
 
@@ -143,9 +152,95 @@ impl JavaOrder {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct JavaDate {
+    pub value: i64,
+    pub unit: i64,
+    pub form: Form,
+}
+
+impl JavaDate {
+    #[must_use]
+    pub const fn days(value: i64, form: Form) -> Self {
+        Self { value, unit: DAY_MILLIS, form }
+    }
+
+    #[must_use]
+    pub const fn millis(value: i64, form: Form) -> Self {
+        Self { value, unit: 1, form }
+    }
+}
+
+const fn calendar(day: i64) -> (i64, usize, i64) {
+    let julian = day + UNIX_JULIAN_DAY;
+    let (century, rest) = if day >= GREGORIAN_DAY {
+        let shifted = julian + 32_044;
+        let centuries = (4 * shifted + 3).div_euclid(146_097);
+        (100 * centuries, shifted - (146_097 * centuries).div_euclid(4))
+    } else {
+        (0, julian + 32_082)
+    };
+    let years = (4 * rest + 3).div_euclid(1461);
+    let days = rest - (1461 * years).div_euclid(4);
+    let month = (5 * days + 2).div_euclid(153);
+    let date = days - (153 * month + 2).div_euclid(5) + 1;
+    let year = century + years - 4800 + month / 10;
+    (year, (month + 2 - 12 * (month / 10)) as usize, date)
+}
+
+impl Display for JavaDate {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let millis = self.value.saturating_mul(self.unit);
+        let (day, seconds) = (millis.div_euclid(DAY_MILLIS), millis.rem_euclid(DAY_MILLIS) / 1000);
+        let (year, month, date) = calendar(day);
+        let weekday = WEEKDAYS[(day + 4).rem_euclid(7) as usize];
+        let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+        let year = if year > 0 { year } else { 1 - year };
+        write!(
+            f,
+            "{weekday} {} {date:02} {hours:02}:{minutes:02}:{seconds:02} UTC {year}",
+            MONTHS[month]
+        )
+    }
+}
+
+impl Serialize for JavaDate {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.form {
+            Form::String => serialize_text(self, serializer),
+            _ => serializer.serialize_i64(self.value),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{JavaBytes, JavaDecimal, JavaOrder, java_hash};
+    use super::{Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, java_hash};
+
+    #[test]
+    fn dates_print_like_java_util_date_in_utc() {
+        for (millis, java) in [
+            (0, "Thu Jan 01 00:00:00 UTC 1970"),
+            (45_296_789, "Thu Jan 01 12:34:56 UTC 1970"),
+            (9_223_372_036_825_200_000, "Sat Aug 16 23:00:00 UTC 292278994"),
+            (-9_223_372_036_832_400_000, "Sun Dec 02 23:00:00 UTC 292269055"),
+            (185_417_335_785_600_000, "Tue Jun 21 00:00:00 UTC 5877611"),
+            (-185_541_640_502_400_000, "Thu Mar 03 00:00:00 UTC 5877491"),
+            (-63_517_824_000_000, "Fri Mar 17 00:00:00 UTC 44"),
+            (-12_219_379_200_000, "Thu Oct 04 00:00:00 UTC 1582"),
+            (-12_219_292_800_000, "Fri Oct 15 00:00:00 UTC 1582"),
+            (-62_135_596_800_000, "Mon Jan 03 00:00:00 UTC 1"),
+            (-62_135_683_200_000, "Sun Jan 02 00:00:00 UTC 1"),
+            (327_403_382_400_000, "Mon Jan 01 00:00:00 UTC 12345"),
+        ] {
+            assert_eq!(JavaDate::millis(millis, Form::String).to_string(), java, "{millis}");
+        }
+        assert_eq!(JavaDate::days(1, Form::String).to_string(), "Fri Jan 02 00:00:00 UTC 1970");
+        assert_eq!(
+            serde_json::to_string(&JavaDate::days(1, Form::Text)).ok().as_deref(),
+            Some("1")
+        );
+    }
 
     #[test]
     fn decimals_print_like_big_decimal() {

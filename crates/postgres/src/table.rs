@@ -114,7 +114,7 @@ impl Field {
         let setup = Setup { config, form: Form::Text };
         let default = default
             .and_then(|expression| default_text(kind, array, expression))
-            .filter(|text| Value::new(kind, array, text, setup).is_some())
+            .filter(|text| Value::declared(kind, array, text, setup).is_some())
             .map(Into::into);
         Self { kind, array, optional, default }
     }
@@ -141,7 +141,7 @@ impl Field {
             None if self.array => (self.kind, "{}"),
             None => self.kind.zero(),
         };
-        Value::new(kind, self.array, text, setup).unwrap_or(Value::Null)
+        Value::declared(kind, self.array, text, setup).unwrap_or(Value::Null)
     }
 
     fn stored<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {

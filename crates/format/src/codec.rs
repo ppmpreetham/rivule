@@ -391,6 +391,13 @@ mod tests {
         raw: &'static [u8],
     }
 
+    #[derive(Serialize)]
+    struct Moments {
+        d: i64,
+        t: i64,
+        s: i64,
+    }
+
     const EVENT: Event = Event { id: 300, text: Some("abc"), tags: ["x", "y"], raw: &[1, 2] };
 
     fn schema() -> Schema<'static> {
@@ -424,6 +431,23 @@ mod tests {
     }
 
     #[test]
+    fn avro_marks_connect_temporal_types() -> Result<(), Box<dyn StdError>> {
+        let schema = Schema::from(Type::Struct)
+            .field("d", Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date"))
+            .field("t", Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Time"))
+            .field("s", Schema::logical(Type::Int64, "org.apache.kafka.connect.data.Timestamp"));
+        let text = Names::default().convert(&schema).to_string();
+        for logical in ["date", "time-millis", "timestamp-millis"] {
+            assert!(text.contains(&format!(r#""logicalType":"{logical}""#)), "{text}");
+        }
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let mut out = Vec::new();
+        codec.encode(|_| Moments { d: 1, t: 2, s: 3 }, &mut out)?;
+        assert_eq!(out, b"\0\0\0\0\x05\x02\x04\x06");
+        Ok(())
+    }
+
+    #[test]
     fn protobuf_wraps_bare_values() -> Result<(), Box<dyn StdError>> {
         let codec = Codec::Protobuf { id: 5, root: Root::try_from(&Schema::from(Type::String))? };
         let mut out = Vec::new();
@@ -431,6 +455,8 @@ mod tests {
         assert_eq!(out, b"\0\0\0\0\x05\x02\x0e\x0a\x02k1");
         let nested = Schema::array(Schema::array(Type::Int32.into()));
         assert!(Root::try_from(&Schema::from(Type::Struct).field("a", nested)).is_err());
+        let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
+        assert!(Root::try_from(&Schema::from(Type::Struct).field("d", date)).is_err());
         Ok(())
     }
 }

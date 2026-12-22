@@ -56,7 +56,7 @@ pub struct Iso {
 
 impl Display for Iso {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        let (mut fraction, mut width) = (self.time.nanosecond() / 1000, 6);
+        let (mut fraction, mut width) = (self.time.nanosecond() % 1_000_000_000, 9);
         while width > self.width.unwrap_or(0) && (self.width.is_some() || fraction % 10 == 0) {
             (fraction, width) = (fraction / 10, width - 1);
         }
@@ -73,6 +73,21 @@ impl Display for Iso {
 }
 
 impl Serialize for Iso {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serialize_text(self, serializer)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IsoDate(pub NaiveDate);
+
+impl Display for IsoDate {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "{:?}Z", self.0)
+    }
+}
+
+impl Serialize for IsoDate {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serialize_text(self, serializer)
     }

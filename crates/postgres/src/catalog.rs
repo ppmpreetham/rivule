@@ -286,7 +286,7 @@ impl Definition<'_> {
     }
 
     fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
-        let kind = self.kind(config.unknown_types);
+        let kind = self.kind(config);
         let field = kind.map(|kind| Field::new(kind, !self.required, self.default, config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
@@ -429,14 +429,14 @@ impl Definition<'_> {
         Self { modifier, streamed: true, ..self }
     }
 
-    fn kind(&self, unknown: bool) -> Option<(Kind, bool)> {
+    fn kind(&self, config: &Config) -> Option<(Kind, bool)> {
         if self.streamed && self.base.oid == Type::NAME.oid() {
             return Some((Kind::Unstreamed, false));
         }
         let (of, array) = self.element.as_ref().map_or((&self.base, false), |of| (of, true));
         let resolve = if array { Kind::resolve_element } else { Kind::resolve };
-        let opaque = || unknown && Kind::opaque(of.oid, of.name, array);
-        let kind = resolve(of.oid, of.name, of.class, self.modifier);
+        let opaque = || config.unknown_types && Kind::opaque(of.oid, of.name, array);
+        let kind = resolve(of.oid, of.name, of.class, self.modifier, config.time);
         kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
     }
 }

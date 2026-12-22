@@ -110,6 +110,7 @@ fn truncated<'a>(value: Value<'a>, limit: usize, config: &Config) -> Mapped<'a> 
         }
         Value::Money(_) if config.decimal != DecimalMode::String => Mapped::Plain(value),
         Value::Iso(_)
+        | Value::IsoDate(_)
         | Value::Span(_)
         | Value::Money(_)
         | Value::HstoreText(_)
@@ -150,6 +151,7 @@ impl Serialize for Mapped<'_> {
         let pair;
         let text: &dyn Display = match value {
             Value::Iso(iso) => iso,
+            Value::IsoDate(date) => date,
             Value::Span(span) => span,
             Value::Money(money) => money,
             Value::HstoreText(hstore) => hstore,

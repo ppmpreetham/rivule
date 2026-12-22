@@ -120,6 +120,8 @@ pub struct Config {
     pub binary: BinaryMode,
     #[serde(rename = "interval.handling.mode", default, deserialize_with = "any_case")]
     pub interval: IntervalMode,
+    #[serde(rename = "time.precision.mode", default, deserialize_with = "any_case")]
+    pub time: TimeMode,
     #[serde(rename = "hstore.handling.mode", default, deserialize_with = "any_case")]
     pub hstore: HstoreMode,
     #[serde(rename = "include.schema.comments", default, deserialize_with = "flag")]
@@ -313,6 +315,18 @@ pub enum IntervalMode {
     #[default]
     Numeric,
     String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeMode {
+    #[default]
+    Adaptive,
+    AdaptiveTimeMicroseconds,
+    Isostring,
+    Connect,
+    Microseconds,
+    Nanoseconds,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

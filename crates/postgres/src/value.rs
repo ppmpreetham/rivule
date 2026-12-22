@@ -5,20 +5,32 @@ use std::iter::from_fn;
 use arrayvec::ArrayVec;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
+use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use rivule_core::{
-    Blob, Circle, Form, Geometry, HexText, Iso, JavaBuffer, JavaDecimal, Line, Point, Shape, Span,
-    bits, parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
+    Blob, Circle, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal, Line,
+    Point, Shape, Span, bits, parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
-use super::kind::Kind;
+use super::kind::{Calendar, Clock, Kind, Unit};
 use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped, elements};
 
-const DAY_MICROS: i64 = 86_400_000_000;
+const DAY_NANOS: i64 = 86_400_000_000_000;
+const LAST_NANOS: i64 = DAY_NANOS - 1;
 const END_OF_DAY: &str = "24:00:00";
+const INFINITE_DAYS: [i64; 2] = [2_146_033_979, -2_147_472_691];
+const INFINITE_ISO_DATES: [&str; 2] = ["+5877611-06-21Z", "-5877611-06-22Z"];
+const INFINITE_MILLIS: [i64; 2] = [9_223_372_036_825_200_000, -9_223_372_036_832_400_000];
+const INFINITE_ISO_TIMESTAMPS: [&str; 2] =
+    ["+292278994-08-16T23:00:00Z", "-292275055-05-16T23:00:00Z"];
+const UNBOUNDED_DAYS: [i64; 2] = [169_560_311, -170_999_002];
+const UNBOUNDED_ISO_DATES: [&str; 2] = ["+999999999-12-31Z", "-999999999-01-01Z"];
+const UNBOUNDED_MICROS: [i64; 2] = [i64::MAX.wrapping_add(999_999), i64::MIN];
+const UNBOUNDED_ISO_TIMESTAMPS: [&str; 2] =
+    ["+999999999-12-31T23:59:59.999999999Z", "-999999999-01-01T00:00:00Z"];
 
 #[derive(Debug, Clone, Copy)]
 pub struct Setup<'a> {
@@ -41,6 +53,8 @@ pub enum Value<'a> {
     Hex(HexText<'a>),
     Decimal { scale: usize, value: Blob },
     Iso(Iso),
+    IsoDate(IsoDate),
+    JavaDate(JavaDate),
     Span(Span),
     Point(Point),
     Circle(Circle),
@@ -208,8 +222,8 @@ impl<'a> Value<'a> {
             },
             Kind::Bit => Self::Bool(text == "1"),
             Kind::Bits { .. } => Self::Blob(Blob { bytes: bits(text), form: setup.form }),
-            Kind::Date => Self::Int(days(text)?),
-            Kind::Time { millis } => Self::Int(time_of_day(text)? / if millis { 1000 } else { 1 }),
+            Kind::Date(calendar) => Self::date(text, calendar, setup.form)?,
+            Kind::Time(clock) => Self::time(time_of_day(text)?, clock, setup.form)?,
             Kind::TimeTz if text.starts_with(END_OF_DAY) => {
                 text.trim_start_matches(END_OF_DAY).eq("+00").then_some(Self::Text("24:00:00Z"))?
             }
@@ -217,7 +231,7 @@ impl<'a> Value<'a> {
                 let (time, offset) = parse_time(text)?;
                 Self::Iso(Iso { date: None, time: time - offset, width: None })
             }
-            Kind::Timestamp { millis } => Self::Int(timestamp(text, millis)?),
+            Kind::Timestamp(clock) => Self::timestamp(text, clock, setup.form)?,
             Kind::TimestampTz { .. } if text.ends_with("infinity") => Self::Text(text),
             Kind::TimestampTz { width } => {
                 let moment = parse_timestamp(text)?;
@@ -242,6 +256,27 @@ impl<'a> Value<'a> {
         })
     }
 
+    pub fn declared(kind: Kind, array: bool, text: &'a str, setup: Setup<'a>) -> Option<Self> {
+        let form = setup.form;
+        match (kind, infinity(text)) {
+            _ if array => Self::new(kind, array, text, setup),
+            (Kind::Date(Calendar::Days), Some(at)) => Some(Self::Int(UNBOUNDED_DAYS[at])),
+            (Kind::Date(Calendar::Iso), Some(at)) => Some(Self::Text(UNBOUNDED_ISO_DATES[at])),
+            (Kind::Date(Calendar::Connect), Some(at)) => {
+                Some(Self::JavaDate(JavaDate::days(UNBOUNDED_DAYS[at], form)))
+            }
+            (Kind::Timestamp(Clock::Epoch(Unit::Micros)), Some(at)) => {
+                Some(Self::Int(UNBOUNDED_MICROS[at]))
+            }
+            (Kind::Timestamp(Clock::Iso), Some(at)) => {
+                Some(Self::Text(UNBOUNDED_ISO_TIMESTAMPS[at]))
+            }
+            (Kind::Timestamp(_) | Kind::TimestampTz { .. }, Some(_)) => None,
+            (Kind::Time(clock), _) if text == END_OF_DAY => Self::time(LAST_NANOS, clock, form),
+            _ => Self::new(kind, array, text, setup),
+        }
+    }
+
     pub fn unchanged(kind: Kind, array: bool, setup: Setup<'a>) -> Self {
         let text = setup.config.placeholder.as_str();
         match (kind, array) {
@@ -254,7 +289,7 @@ impl<'a> Value<'a> {
             }
             (Kind::Text(_), false) => Self::Text(text),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
-            (Kind::Int(_) | Kind::Date, true) => Self::Codes(text.as_bytes()),
+            (Kind::Int(_) | Kind::Date(Calendar::Days), true) => Self::Codes(text.as_bytes()),
             (Kind::Hstore, false) => match setup.config.hstore {
                 HstoreMode::Json => Self::Single(Marker::Json(text)),
                 HstoreMode::Map => Self::Single(Marker::Map(text, setup.form)),
@@ -265,8 +300,55 @@ impl<'a> Value<'a> {
                 );
                 Self::Null
             }
+            (Kind::Date(_), true) => {
+                tracing::warn!(
+                    "An unchanged TOASTed date array cannot be written in this time.precision.mode, it is written as null"
+                );
+                Self::Null
+            }
             _ => Self::Null,
         }
+    }
+
+    fn date(text: &str, calendar: Calendar, form: Form) -> Option<Self> {
+        Some(match calendar {
+            Calendar::Days => Self::Int(days(text)?),
+            Calendar::Connect => Self::JavaDate(JavaDate::days(days(text)?, form)),
+            Calendar::Iso => match infinity(text) {
+                Some(at) => Self::Text(INFINITE_ISO_DATES[at]),
+                None => Self::IsoDate(IsoDate(parse_date(text)?)),
+            },
+        })
+    }
+
+    fn time(nanos: i64, clock: Clock, form: Form) -> Option<Self> {
+        Some(match clock {
+            Clock::Epoch(Unit::Millis) => Self::Int(nanos / 1_000_000),
+            Clock::Epoch(Unit::Micros) => Self::Int(nanos / 1000),
+            Clock::Epoch(Unit::Nanos) => Self::Int(nanos),
+            Clock::Connect => Self::JavaDate(JavaDate::millis(nanos / 1_000_000, form)),
+            Clock::Iso => {
+                let nanos = nanos % DAY_NANOS;
+                let seconds = u32::try_from(nanos / 1_000_000_000).ok()?;
+                let nanos = u32::try_from(nanos % 1_000_000_000).ok()?;
+                let time = NaiveTime::from_num_seconds_from_midnight_opt(seconds, nanos)?;
+                Self::Iso(Iso { date: None, time, width: None })
+            }
+        })
+    }
+
+    fn timestamp(text: &str, clock: Clock, form: Form) -> Option<Self> {
+        Some(match (clock, infinity(text)) {
+            (Clock::Iso, Some(at)) => Self::Text(INFINITE_ISO_TIMESTAMPS[at]),
+            (Clock::Iso, None) => {
+                let moment = parse_timestamp(text)?;
+                Self::Iso(Iso { date: Some(moment.date()), time: moment.time(), width: None })
+            }
+            (Clock::Connect, _) => {
+                Self::JavaDate(JavaDate::millis(epoch(text, Unit::Millis)?, form))
+            }
+            (Clock::Epoch(unit), _) => Self::Int(epoch(text, unit)?),
+        })
     }
 
     fn double(text: &'a str, form: Form) -> Option<Self> {
@@ -398,31 +480,149 @@ impl Serialize for Array<'_> {
     }
 }
 
+fn infinity(text: &str) -> Option<usize> {
+    ["infinity", "-infinity"].iter().position(|infinite| *infinite == text)
+}
+
 fn days(text: &str) -> Option<i64> {
-    match text {
-        "infinity" => Some(2_146_033_979),
-        "-infinity" => Some(-2_147_472_691),
-        _ => parse_date(text).map(|date| i64::from(date.to_epoch_days())),
+    match infinity(text) {
+        Some(at) => Some(INFINITE_DAYS[at]),
+        None => parse_date(text).map(|date| i64::from(date.to_epoch_days())),
     }
 }
 
 fn time_of_day(text: &str) -> Option<i64> {
     if text == END_OF_DAY {
-        return Some(DAY_MICROS);
+        return Some(DAY_NANOS);
     }
     let (time, _) = parse_time(text)?;
-    time.signed_duration_since(chrono::NaiveTime::MIN).num_microseconds()
+    time.signed_duration_since(NaiveTime::MIN).num_nanoseconds()
 }
 
-fn timestamp(text: &str, millis: bool) -> Option<i64> {
-    match (text, millis) {
-        ("infinity", true) => Some(9_223_372_036_825_200_000),
-        ("-infinity", true) => Some(-9_223_372_036_832_400_000),
-        ("infinity", false) => Some(i64::MAX),
-        ("-infinity", false) => Some(i64::MIN),
-        _ => {
-            let moment = parse_timestamp(text)?.and_utc();
-            Some(if millis { moment.timestamp_millis() } else { moment.timestamp_micros() })
+fn epoch(text: &str, unit: Unit) -> Option<i64> {
+    match (infinity(text), unit) {
+        (Some(at), Unit::Millis) => Some(INFINITE_MILLIS[at]),
+        (Some(at), _) => Some([i64::MAX, i64::MIN][at]),
+        (None, Unit::Millis) => Some(parse_timestamp(text)?.and_utc().timestamp_millis()),
+        (None, Unit::Micros) => Some(parse_timestamp(text)?.and_utc().timestamp_micros()),
+        (None, Unit::Nanos) => nanos(parse_timestamp(text)?),
+    }
+}
+
+fn nanos(moment: NaiveDateTime) -> Option<i64> {
+    let time = moment.time();
+    let clock = i64::from(time.num_seconds_from_midnight()) * 1_000_000_000;
+    let days = i64::from(moment.date().to_epoch_days()).checked_mul(DAY_NANOS)?;
+    days.checked_add(clock + i64::from(time.nanosecond()))
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_core::Form;
+    use serde_json::{Value as Json, json, to_value};
+    use tokio_postgres::types::Type;
+
+    use super::super::config::{TimeMode, sample};
+    use super::{Kind, Setup, Value};
+
+    fn converted(mode: &str, oid: u32, modifier: i32, text: &str, form: Form) -> Option<Json> {
+        let config = sample(&format!("debezium.source.time.precision.mode={mode}"));
+        let kind = Kind::resolve(oid, "", 0, modifier, config.time)?;
+        let value = Value::new(kind, false, text, Setup { config: &config, form })?;
+        to_value(value).ok()
+    }
+
+    fn named(mode: TimeMode, oid: u32, modifier: i32) -> Option<String> {
+        let config = sample("");
+        let schema = Kind::resolve(oid, "", 0, modifier, mode)?.schema(None, &config);
+        schema.name.map(Into::into)
+    }
+
+    #[test]
+    fn modes_pick_the_logical_types_of_java() {
+        let (date, time, stamp) = (Type::DATE.oid(), Type::TIME.oid(), Type::TIMESTAMP.oid());
+        for (mode, oid, modifier, name) in [
+            (TimeMode::Adaptive, time, 3, "io.debezium.time.Time"),
+            (TimeMode::AdaptiveTimeMicroseconds, time, 3, "io.debezium.time.MicroTime"),
+            (TimeMode::AdaptiveTimeMicroseconds, stamp, 3, "io.debezium.time.Timestamp"),
+            (TimeMode::Microseconds, stamp, 0, "io.debezium.time.MicroTimestamp"),
+            (TimeMode::Nanoseconds, time, -1, "io.debezium.time.NanoTime"),
+            (TimeMode::Nanoseconds, date, -1, "io.debezium.time.Date"),
+            (TimeMode::Isostring, date, -1, "io.debezium.time.IsoDate"),
+            (TimeMode::Isostring, time, 2, "io.debezium.time.IsoTime"),
+            (TimeMode::Isostring, stamp, 2, "io.debezium.time.IsoTimestamp"),
+            (TimeMode::Connect, date, -1, "org.apache.kafka.connect.data.Date"),
+            (TimeMode::Connect, time, -1, "org.apache.kafka.connect.data.Time"),
+            (TimeMode::Connect, stamp, -1, "org.apache.kafka.connect.data.Timestamp"),
+        ] {
+            assert_eq!(named(mode, oid, modifier).as_deref(), Some(name), "{mode:?} {oid}");
         }
+    }
+
+    #[test]
+    fn values_follow_the_mode() {
+        let (date, time, stamp) = (Type::DATE.oid(), Type::TIME.oid(), Type::TIMESTAMP.oid());
+        for (mode, oid, text, expected) in [
+            ("isostring", date, "2020-01-02", json!("2020-01-02Z")),
+            ("isostring", date, "0044-03-15 BC", json!("-0043-03-15Z")),
+            ("isostring", date, "infinity", json!("+5877611-06-21Z")),
+            ("isostring", time, "12:34:56.789000", json!("12:34:56.789Z")),
+            ("isostring", time, "24:00:00", json!("00:00:00Z")),
+            ("isostring", stamp, "2020-01-02 03:04:05", json!("2020-01-02T03:04:05Z")),
+            ("isostring", stamp, "-infinity", json!("-292275055-05-16T23:00:00Z")),
+            ("connect", date, "1970-01-02", json!(1)),
+            ("connect", time, "24:00:00", json!(86_400_000)),
+            ("connect", stamp, "1970-01-01 00:00:01.999999", json!(1999)),
+            ("connect", stamp, "infinity", json!(9_223_372_036_825_200_000_i64)),
+            ("nanoseconds", time, "00:00:01.5", json!(1_500_000_000)),
+            ("nanoseconds", stamp, "1970-01-01 00:00:00.000001", json!(1000)),
+            ("nanoseconds", stamp, "infinity", json!(i64::MAX)),
+            ("microseconds", stamp, "1970-01-01 00:00:00.001", json!(1000)),
+        ] {
+            assert_eq!(converted(mode, oid, -1, text, Form::Text), Some(expected), "{mode} {text}");
+        }
+    }
+
+    #[test]
+    fn defaults_follow_the_jdbc_driver() {
+        let config = sample("debezium.source.time.precision.mode=isostring");
+        let setup = Setup { config: &config, form: Form::Text };
+        let declared = |oid: u32, mode: TimeMode, text| {
+            let kind = Kind::resolve(oid, "", 0, -1, mode)?;
+            to_value(Value::declared(kind, false, text, setup)?).ok()
+        };
+        let (date, time, stamp) = (Type::DATE.oid(), Type::TIME.oid(), Type::TIMESTAMP.oid());
+        for (oid, mode, text, expected) in [
+            (date, TimeMode::Adaptive, "infinity", Some(json!(169_560_311))),
+            (date, TimeMode::Isostring, "-infinity", Some(json!("-999999999-01-01Z"))),
+            (time, TimeMode::Nanoseconds, "24:00:00", Some(json!(86_399_999_999_999_i64))),
+            (time, TimeMode::Isostring, "24:00:00", Some(json!("23:59:59.999999999Z"))),
+            (
+                stamp,
+                TimeMode::Microseconds,
+                "infinity",
+                Some(json!(-9_223_372_036_853_775_810_i64)),
+            ),
+            (stamp, TimeMode::Connect, "infinity", None),
+            (Type::TIMESTAMPTZ.oid(), TimeMode::Adaptive, "infinity", None),
+        ] {
+            assert_eq!(declared(oid, mode, text), expected, "{mode:?} {text}");
+        }
+    }
+
+    #[test]
+    fn nanoseconds_outside_the_long_range_fail() {
+        let stamp = Type::TIMESTAMP.oid();
+        assert_eq!(converted("nanoseconds", stamp, -1, "1677-09-21 00:12:44", Form::Text), None);
+        assert_eq!(converted("nanoseconds", stamp, -1, "2262-04-12 00:00:00", Form::Text), None);
+    }
+
+    #[test]
+    fn connect_values_print_as_java_dates_in_simple_strings() {
+        let date = Type::DATE.oid();
+        let text = converted("connect", date, -1, "1582-10-14", Form::String);
+        assert_eq!(text, Some(json!("Thu Oct 04 00:00:00 UTC 1582")));
+        let java = converted("connect", date, -1, "1582-10-14", Form::Java);
+        assert_eq!(java, Some(json!(-141_428)));
     }
 }
