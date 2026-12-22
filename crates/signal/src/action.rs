@@ -1,5 +1,5 @@
 use regex::{Regex, RegexBuilder};
-use rivule_config::any_case;
+use rivule_config::{any_case, java_trim};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -32,6 +32,7 @@ pub enum Mark {
 #[derive(Debug)]
 pub enum Action {
     Execute(Execute),
+    Block(Blocking),
     Stop(Option<Patterns>),
     Pause,
     Resume,
@@ -52,7 +53,7 @@ enum Kind {
 struct Request {
     #[serde(rename = "type", default, deserialize_with = "any_case")]
     kind: Kind,
-    data_collections: Option<Patterns>,
+    data_collections: Option<Vec<String>>,
     additional_conditions: Option<Vec<Condition>>,
     surrogate_key: Option<String>,
 }
@@ -60,22 +61,34 @@ struct Request {
 #[derive(Debug)]
 pub struct Execute {
     tables: Patterns,
-    conditions: Vec<Condition>,
+    conditions: Vec<(Pattern<true>, String)>,
     pub surrogate: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
+pub struct Blocking {
+    tables: Vec<String>,
+    conditions: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Select<'a> {
+    Columns,
+    Skipped,
+    Statement(&'a str),
+}
+
+#[derive(Debug)]
 pub struct Patterns(Vec<Pattern<false>>);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Condition {
-    data_collection: Pattern<true>,
+    data_collection: String,
     filter: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(try_from = "String")]
+#[derive(Debug)]
 struct Pattern<const ANY_CASE: bool>(Regex);
 
 #[derive(Debug, Deserialize)]
@@ -83,14 +96,65 @@ struct Message {
     message: String,
 }
 
-impl<const ANY_CASE: bool> TryFrom<String> for Pattern<ANY_CASE> {
+impl<const ANY_CASE: bool> TryFrom<&str> for Pattern<ANY_CASE> {
     type Error = regex::Error;
 
-    fn try_from(text: String) -> Result<Self, regex::Error> {
+    fn try_from(text: &str) -> Result<Self, regex::Error> {
         let text = text.trim();
         let pattern = format!("^(?:{text}|{})$", regex::escape(text));
         RegexBuilder::new(&pattern).case_insensitive(ANY_CASE).build().map(Self)
     }
+}
+
+impl TryFrom<Vec<String>> for Patterns {
+    type Error = regex::Error;
+
+    fn try_from(tables: Vec<String>) -> Result<Self, regex::Error> {
+        tables
+            .iter()
+            .map(|table| Pattern::try_from(table.as_str()))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parse {
+    Start,
+    Plain,
+    Ended,
+    Next,
+    Quoted(char),
+}
+
+fn table_id(text: &str) -> Option<String> {
+    let (mut parts, mut state, mut chars) =
+        (Vec::<String>::new(), Parse::Start, text.chars().peekable());
+    while let Some(char) = chars.next() {
+        state = match (state, char) {
+            (Parse::Plain, _) if char.is_whitespace() => Parse::Ended,
+            (Parse::Start | Parse::Next | Parse::Ended, _) if char.is_whitespace() => state,
+            (Parse::Plain | Parse::Ended, '.') => Parse::Next,
+            (Parse::Ended, _) | (Parse::Start | Parse::Next, '.') => return None,
+            (Parse::Start | Parse::Next, '"' | '\'' | '`') => {
+                parts.push(String::new());
+                Parse::Quoted(char)
+            }
+            (Parse::Start | Parse::Next, _) => {
+                parts.push(char.into());
+                Parse::Plain
+            }
+            (Parse::Quoted(quote), _) if char == quote && chars.next_if_eq(&quote).is_none() => {
+                Parse::Ended
+            }
+            (Parse::Plain | Parse::Quoted(_), _) => {
+                parts.last_mut().into_iter().for_each(|part| part.push(char));
+                state
+            }
+        };
+    }
+    let parts = &parts[..parts.len().min(3)];
+    matches!(state, Parse::Plain | Parse::Ended).then(|| parts.join("."))
 }
 
 impl Mark {
@@ -107,6 +171,21 @@ impl Patterns {
     #[must_use]
     pub fn matches(&self, table: &str) -> bool {
         self.0.iter().any(|pattern| pattern.0.is_match(table))
+    }
+}
+
+impl Blocking {
+    pub fn tables(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn select(&self, table: &str) -> Select<'_> {
+        let found = self.conditions.iter().find(|(id, _)| id == table);
+        found.map_or(Select::Columns, |(_, filter)| match java_trim(filter) {
+            "" => Select::Skipped,
+            _ => Select::Statement(filter),
+        })
     }
 }
 
@@ -132,8 +211,8 @@ impl Execute {
     #[must_use]
     pub fn condition(&self, table: &str) -> Option<&str> {
         let mut conditions = self.conditions.iter();
-        let found = conditions.find(|condition| condition.data_collection.0.is_match(table));
-        found.map(|condition| condition.filter.as_str()).filter(|filter| !filter.is_empty())
+        let found = conditions.find(|(pattern, _)| pattern.0.is_match(table));
+        found.map(|(_, filter)| filter.as_str()).filter(|filter| !filter.is_empty())
     }
 }
 
@@ -145,21 +224,17 @@ impl Signal {
 
     pub fn action(&self) -> Result<Action, Error> {
         let data = self.data.get();
-        let request = || match serde_json::from_str::<Request>(data)? {
-            Request { kind: Kind::Blocking, .. } => Err(Error::Blocking),
-            request => Ok(request),
-        };
-        let filled = |tables: &Patterns| !tables.0.is_empty();
+        let request = || serde_json::from_str::<Request>(data);
+        let filled = |tables: &Vec<String>| !tables.is_empty();
         Ok(match self.kind.as_str() {
-            "execute-snapshot" => {
-                let request = request()?;
-                Action::Execute(Execute {
-                    tables: request.data_collections.filter(filled).ok_or(Error::NoTables)?,
-                    conditions: request.additional_conditions.unwrap_or_default(),
-                    surrogate: request.surrogate_key.filter(|key| !key.trim().is_empty()),
-                })
-            }
-            "stop-snapshot" => Action::Stop(request()?.data_collections.filter(filled)),
+            "execute-snapshot" => request()?.action()?,
+            "stop-snapshot" => match request()? {
+                Request { kind: Kind::Blocking, .. } => return Err(Error::Unstoppable),
+                request => {
+                    let tables = request.data_collections.filter(filled);
+                    Action::Stop(tables.map(Patterns::try_from).transpose()?)
+                }
+            },
             "pause-snapshot" => Action::Pause,
             "resume-snapshot" => Action::Resume,
             "log" => Action::Log(serde_json::from_str::<Message>(data)?.message),
@@ -170,9 +245,39 @@ impl Signal {
     }
 }
 
+impl Request {
+    fn action(self) -> Result<Action, Error> {
+        let Self { kind, data_collections, additional_conditions, surrogate_key } = self;
+        let tables = data_collections.filter(|tables| !tables.is_empty()).ok_or(Error::NoTables)?;
+        let conditions = additional_conditions.unwrap_or_default().into_iter();
+        if kind == Kind::Incremental {
+            let conditions = conditions.map(|Condition { data_collection, filter }| {
+                Pattern::try_from(data_collection.as_str()).map(|pattern| (pattern, filter))
+            });
+            return Ok(Action::Execute(Execute {
+                tables: Patterns::try_from(tables)?,
+                conditions: conditions.collect::<Result<_, _>>()?,
+                surrogate: surrogate_key.filter(|key| !key.trim().is_empty()),
+            }));
+        }
+        let mut keyed = Vec::<(String, String)>::with_capacity(conditions.len());
+        for Condition { data_collection, filter } in conditions {
+            Pattern::<true>::try_from(data_collection.as_str())?;
+            let id =
+                table_id(&data_collection).ok_or_else(|| Error::TableId(data_collection.into()))?;
+            if keyed.iter().any(|(known, _)| *known == id) {
+                return Err(Error::DuplicateCondition(id.into()));
+            }
+            keyed.push((id, filter));
+        }
+        let tables = tables.iter().map(|table| java_trim(table).to_owned()).collect();
+        Ok(Action::Block(Blocking { tables, conditions: keyed }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Action, Error, Signal};
+    use super::{Action, Error, Select, Signal, table_id};
 
     fn act(kind: &str, data: &str) -> Result<Action, Error> {
         Signal::new("1", kind, data)?.action()
@@ -190,6 +295,30 @@ mod tests {
     }
 
     #[test]
+    fn a_blocking_request_keeps_its_names_and_selects() {
+        let data = r#"{"type":"Blocking","data-collections":[" s1.a ","s1.b,s1.c"],"surrogate-key":"k",
+            "additional-conditions":[{"data-collection":"s1.a","filter":"SELECT * FROM s1.a"},
+            {"data-collection":"\"s1\".\"b\"","filter":"  "}]}"#;
+        let Ok(Action::Block(blocking)) = act("execute-snapshot", data) else { unreachable!() };
+        assert!(blocking.tables().eq(["s1.a", "s1.b,s1.c"]));
+        let selects = ["s1.a", "s1.b", "s1.c"].map(|table| blocking.select(table));
+        assert_eq!(
+            selects,
+            [Select::Statement("SELECT * FROM s1.a"), Select::Skipped, Select::Columns]
+        );
+    }
+
+    #[test]
+    fn table_ids_follow_java_parsing() {
+        let ids = [" s1 . a ", r#""s.1"."a""b""#, "d.s.t.x", "a..b", r#""open"#, "s 1.a"];
+        let expected = [Some("s1.a"), Some(r#"s.1.a"b"#), Some("d.s.t"), None, None, None];
+        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
+        let ids = [r#"s"1.a"#, r#""".a"#, "`s`.'a'", "a."];
+        let expected = [Some(r#"s"1.a"#), Some(".a"), Some("s.a"), None];
+        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
+    }
+
+    #[test]
     fn a_stop_without_tables_stops_everything() {
         assert!(matches!(act("stop-snapshot", ""), Ok(Action::Stop(None))));
         let Ok(Action::Stop(Some(tables))) =
@@ -203,7 +332,12 @@ mod tests {
     #[test]
     fn requests_that_cannot_be_served_are_errors() {
         assert!(matches!(act("execute-snapshot", "{}"), Err(Error::NoTables)));
-        assert!(matches!(act("execute-snapshot", r#"{"type":"BLOCKING"}"#), Err(Error::Blocking)));
+        assert!(matches!(act("execute-snapshot", r#"{"type":"BLOCKING"}"#), Err(Error::NoTables)));
+        let twice = r#"{"type":"blocking","data-collections":["s.a"],"additional-conditions":[
+            {"data-collection":"s.a","filter":"x"},{"data-collection":"\"s\".a","filter":"y"}]}"#;
+        assert!(matches!(act("execute-snapshot", twice), Err(Error::DuplicateCondition(_))));
+        let stop = r#"{"type":"blocking","data-collections":["s.a"]}"#;
+        assert!(matches!(act("stop-snapshot", stop), Err(Error::Unstoppable)));
         assert!(matches!(act("schema-changes", ""), Err(Error::UnknownType(_))));
         assert!(matches!(act("log", "{}"), Err(Error::Data(_))));
     }

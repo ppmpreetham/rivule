@@ -351,6 +351,7 @@ impl Connector<'_, Positioned<'_>> {
                 }
             }
             Ok(Action::Window(Mark::Open)) => {}
+            Ok(Action::Block(blocking)) => progress.blocking.push(blocking),
             Ok(Action::Log(message)) => tracing::info!(?offset, "{message}"),
             Ok(_) => {
                 let queue = &mut self.state.saved.queue;

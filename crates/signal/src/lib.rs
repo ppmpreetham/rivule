@@ -2,7 +2,7 @@ mod action;
 mod inbox;
 mod settings;
 
-pub use action::{Action, Execute, Mark, Patterns, Signal};
+pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Signal};
 pub use inbox::Inbox;
 pub use settings::Settings;
 
@@ -18,8 +18,14 @@ pub enum Error {
     Data(#[from] serde_json::Error),
     #[error("the type {0} is not supported")]
     UnknownType(Box<str>),
-    #[error("blocking snapshots are not supported")]
-    Blocking,
+    #[error("a data collection is not a valid pattern")]
+    Pattern(#[from] regex::Error),
+    #[error("{0} is not a valid table name")]
+    TableId(Box<str>),
+    #[error("a blocking snapshot cannot be stopped")]
+    Unstoppable,
+    #[error("Duplicate key {0}")]
+    DuplicateCondition(Box<str>),
     #[error("data-collections is missing or empty")]
     NoTables,
 }

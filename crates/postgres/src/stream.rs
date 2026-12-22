@@ -8,11 +8,10 @@ use futures_util::future::poll_immediate;
 use pg_walstream::{CancellationToken, Lsn, Result as Reply};
 use rivule_core::{Change, Operation};
 use rivule_engine::{Channel, Collection, Transaction};
-use rivule_signal::{Inbox, Signal};
+use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{sleep, sleep_until, timeout};
-use tokio_postgres::error::SqlState;
 
-use super::catalog::has_messages;
+use super::catalog::{Catalog, has_messages};
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
@@ -28,8 +27,6 @@ type Received = Reply<Bytes>;
 const GRACE: Duration = Duration::from_secs(5);
 const MESSAGE_ID: &str =
     "io.debezium.connector.postgresql.LogicalDecodingMessageMonitor$LogicalDecodingMessageId";
-const FATAL: [SqlState; 3] =
-    [SqlState::ADMIN_SHUTDOWN, SqlState::CANNOT_CONNECT_NOW, SqlState::UNDEFINED_TABLE];
 
 #[derive(Default)]
 pub struct Origin {
@@ -47,6 +44,7 @@ pub struct Progress<'s> {
     pub stop: &'s CancellationToken,
     pub origin: Origin,
     pub incremental: Incremental,
+    pub blocking: Vec<Blocking>,
     inbox: Inbox<'s>,
     tables: HashMap<u32, Table>,
     resume: Resume,
@@ -122,8 +120,9 @@ impl<'r> Attendance<'r> {
 impl Connector<'_, Positioned<'_>> {
     pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
         let result = self.run(stop).await;
-        let Self { engine, client, state: Positioned { offset, transaction, saved, link }, .. } =
-            self;
+        let Self {
+            engine, client, state: Positioned { offset, transaction, saved, link, .. }, ..
+        } = self;
         drop((client, link));
         let result = match result {
             Err(error) if error.is_retriable() => {
@@ -158,7 +157,7 @@ impl Connector<'_, Positioned<'_>> {
         state: &'r mut Positioned<'_>,
         stop: &'r CancellationToken,
     ) -> (&'r Offset, &'r mut Transaction, Attendance<'r>) {
-        let Positioned { offset, transaction, saved, link } = state;
+        let Positioned { offset, transaction, saved, link, .. } = state;
         (offset, transaction, Attendance::new(config, link, saved.offset.processed, stop))
     }
 
@@ -216,6 +215,7 @@ impl Connector<'_, Positioned<'_>> {
             stop,
             origin: Origin::default(),
             incremental: Incremental::default(),
+            blocking: Vec::new(),
             inbox: Inbox::open(&self.config.signals, &self.config.topic_prefix)?,
             tables: HashMap::new(),
             resume: Resume::Live,
@@ -226,6 +226,7 @@ impl Connector<'_, Positioned<'_>> {
             self.beat(stop).await?;
             self.collect(&mut progress).await?;
             self.advance(&mut progress).await?;
+            self.block(&mut progress).await?;
             if stop.is_cancelled() {
                 break;
             }
@@ -282,20 +283,9 @@ impl Connector<'_, Positioned<'_>> {
         if self.engine.until_beat().is_none_or(|due| !due.is_zero()) {
             return Ok(());
         }
-        let Self { config, client, engine, state, .. } = self;
-        Self::attend(config, state, stop).during(engine.beat()).await?;
-        let Some(query) = &config.heartbeat_query else { return Ok(()) };
-        let beat = Self::attend(config, state, stop).unless_stopped(client.batch_execute(query));
-        let result = beat.await;
-        engine.rest();
-        match result {
-            Err(Error::Query(error)) if !error.code().is_some_and(|code| FATAL.contains(code)) => {
-                let cause: &dyn std::error::Error = &error;
-                tracing::error!(error = cause, "the heartbeat query failed");
-                Ok(())
-            }
-            result => result.map(drop),
-        }
+        let Self { config, filters, client, engine, state } = self;
+        let mut catalog = Catalog { client, config, filters, engine };
+        Self::attend(config, state, stop).during(catalog.beat()).await
     }
 
     async fn collect(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
@@ -512,12 +502,16 @@ impl Connector<'_, Positioned<'_>> {
         Ok(())
     }
 
-    async fn checkpoint(&mut self, stop: &CancellationToken, force: bool) -> Result<(), Error> {
+    pub(super) async fn checkpoint(
+        &mut self,
+        stop: &CancellationToken,
+        force: bool,
+    ) -> Result<(), Error> {
         if !force && !self.engine.until_due().is_zero() {
             return Ok(());
         }
         let Self { config, engine, state, .. } = self;
-        let Positioned { offset, transaction, saved, link } = state;
+        let Positioned { offset, transaction, saved, link, .. } = state;
         let attendance = Attendance::new(config, link, saved.offset.processed, stop);
         saved.settle(*offset, transaction);
         attendance.during(engine.commit(&**saved)).await?;

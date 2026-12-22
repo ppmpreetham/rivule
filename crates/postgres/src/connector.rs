@@ -35,13 +35,14 @@ pub struct Positioned<'c> {
     pub(super) transaction: Transaction,
     pub(super) saved: &'c mut Saved,
     pub(super) link: Link,
+    pub(super) isolated: bool,
 }
 
 impl<'c> Positioned<'c> {
-    pub(super) fn new(saved: &'c mut Saved, link: Link) -> Self {
+    pub(super) fn new(saved: &'c mut Saved, link: Link, isolated: bool) -> Self {
         let mut transaction = Transaction::default();
         transaction.assign(&saved.transaction);
-        Self { offset: saved.offset, transaction, saved, link }
+        Self { offset: saved.offset, transaction, saved, link, isolated }
     }
 }
 

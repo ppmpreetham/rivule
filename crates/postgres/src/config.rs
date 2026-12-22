@@ -670,10 +670,15 @@ impl Filter {
 }
 
 fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
-    let list = list.replace("\\,", "\0");
-    RegexSet::new(
-        list.split(',').map(|pattern| format!("^(?i:{})$", pattern.trim().replace('\0', ","))),
-    )
+    patterns_of([list])
+}
+
+pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<RegexSet, regex::Error> {
+    let lists = lists.into_iter().map(|list| list.replace("\\,", "\0"));
+    RegexSet::new(lists.flat_map(|list| {
+        let patterns = list.split(',').map(|pattern| pattern.trim().replace('\0', ","));
+        patterns.map(|pattern| format!("^(?i:{pattern})$")).collect::<Vec<_>>()
+    }))
 }
 
 impl<'c> Filters<'c> {

@@ -19,6 +19,7 @@ pub enum Datum<'a> {
 pub enum Tuple<'a> {
     Wire { count: u16, body: Reader<'a> },
     Row(&'a SimpleQueryRow),
+    Picked(&'a SimpleQueryRow, &'a [Option<usize>]),
 }
 
 impl<'a> Tuple<'a> {
@@ -26,10 +27,17 @@ impl<'a> Tuple<'a> {
         let (count, mut body) = match self {
             Self::Wire { count, body } => (usize::from(count), body),
             Self::Row(row) => (row.len(), Reader(&[])),
+            Self::Picked(_, at) => (at.len(), Reader(&[])),
         };
         (0..count).map(move |column| match self {
             Self::Wire { .. } => body.datum().unwrap_or(Datum::Null),
             Self::Row(row) => row.get(column).map_or(Datum::Null, Datum::Text),
+            Self::Picked(row, at) => at
+                .get(column)
+                .copied()
+                .flatten()
+                .and_then(|at| row.get(at))
+                .map_or(Datum::Null, Datum::Text),
         })
     }
 }

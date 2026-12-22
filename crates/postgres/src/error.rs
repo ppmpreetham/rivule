@@ -61,6 +61,8 @@ pub enum Error {
     NoTable,
     #[error("the table has no primary key, or the surrogate key is not one of its columns")]
     NoKey,
+    #[error("Column '{0}' not found in result set for table '{1}'")]
+    NoColumn(Box<str>, Box<str>),
     #[error("a replication message is malformed")]
     Malformed,
     #[error("publication {0} does not exist and its automatic creation is disabled")]
