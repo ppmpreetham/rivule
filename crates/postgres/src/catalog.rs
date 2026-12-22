@@ -7,14 +7,16 @@ use rivule_engine::Engine;
 use tokio_postgres::types::{Kind as TypeKind, Type};
 use tokio_postgres::{Client, Config as ClientConfig, Row};
 
-use super::config::{Autocreate, Config, Filters, SESSION_OPTIONS};
+use super::config::{Action, Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::kind::Kind;
+use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
 use super::tls;
 
 const BASE: i8 = b'b'.cast_signed();
+const ENUM: i8 = b'e'.cast_signed();
 const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
     JOIN pg_namespace n ON n.oid = c.relnamespace \
     WHERE c.relkind IN ('r', 'p') AND n.nspname !~ '^pg_' \
@@ -205,8 +207,19 @@ impl Catalog<'_> {
     ) -> Result<Table, Error> {
         let visible = |column: &str| self.filters.column(schema, name, column);
         let mut columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
-        let keys = Definition::keys(of);
+        let keys = self.filters.key_columns(schema, name, of.iter().map(|of| of.name));
+        let keys = if keys.is_empty() { Definition::keys(of) } else { keys };
+        if let Some(twice) = keys.iter().enumerate().find(|&(at, key)| keys[..at].contains(key)) {
+            return Err(Error::Duplicate(of[*twice.1].name.into()));
+        }
+        let actions = of
+            .iter()
+            .map(|of| self.filters.action(schema, name, of.name, of.type_name()))
+            .collect::<Box<[_]>>();
         for (at, column) in columns.iter_mut().enumerate() {
+            if let Some(action) = actions[at].filter(|_| column.visible) {
+                column.mapping = Mapping::new(action, of[at].is_string(), of[at].length())?;
+            }
             if !column.visible && !keys.contains(&at) {
                 continue;
             }
@@ -217,11 +230,9 @@ impl Catalog<'_> {
         let describe = |shape: Schema<'static>, at: usize, value: bool| match &columns[at].field {
             Some(field) => {
                 let column = field.schema(of[at].allowed, self.config)?;
-                let kind = of[at].type_name();
-                let column = if value && self.filters.propagates(schema, name, of[at].name, kind) {
-                    of[at].propagated(column, self.config.comments)
-                } else {
-                    column
+                let column = match actions[at].filter(|_| value) {
+                    Some(action) => of[at].altered(column, action, self.config.comments),
+                    None => column,
                 };
                 Ok(shape.field(columns[at].label().to_owned(), column))
             }
@@ -275,11 +286,35 @@ impl Definition<'_> {
     }
 
     fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
-        let field = self.kind().map(|kind| Field::new(kind, !self.required, self.default, config));
+        let kind = self.kind(config.unknown_types);
+        let field = kind.map(|kind| Field::new(kind, !self.required, self.default, config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
-        Column { name: self.name.into(), label: None, visible: visible(self.name), field }
+        let visible = visible(self.name);
+        Column { name: self.name.into(), label: None, visible, field, mapping: None }
+    }
+
+    fn is_string(&self) -> bool {
+        let strings = [Type::CHAR, Type::BPCHAR, Type::VARCHAR, Type::TEXT, Type::NAME];
+        self.element.is_none()
+            && (self.base.class == ENUM || strings.iter().any(|kind| kind.oid() == self.base.oid))
+    }
+
+    fn altered(
+        &self,
+        schema: Schema<'static>,
+        action: Action<'_>,
+        comments: bool,
+    ) -> Schema<'static> {
+        match action {
+            Action::Propagate => self.propagated(schema, comments),
+            Action::Truncate(limit) if truncates(limit, self.length()) => {
+                schema.parameter("truncateLength", limit.to_string())
+            }
+            Action::Truncate(_) => schema,
+            Action::Mask(_) | Action::Hash(_) => schema.parameter("masked", "true"),
+        }
     }
 
     fn unbounded(&self) -> bool {
@@ -296,9 +331,12 @@ impl Definition<'_> {
         }
     }
 
-    fn propagated(&self, schema: Schema<'static>, comments: bool) -> Schema<'static> {
-        let oid = self.element.as_ref().map_or(self.base.oid, |element| element.oid);
-        let modifier = self.modifier;
+    fn oid(&self) -> u32 {
+        self.element.as_ref().map_or(self.base.oid, |element| element.oid)
+    }
+
+    fn length(&self) -> i32 {
+        let (oid, modifier) = (self.oid(), self.modifier);
         let seconds = match modifier {
             -1 => 7,
             0 => 0,
@@ -306,7 +344,7 @@ impl Definition<'_> {
             digits => digits + 1,
         };
         let known = |kind: &Type| oid == kind.oid();
-        let length = match () {
+        match () {
             () if known(&Type::INT2) => 5,
             () if known(&Type::INT4) || known(&Type::OID) => 10,
             () if known(&Type::INT8) => 19,
@@ -333,8 +371,13 @@ impl Definition<'_> {
             () if known(&Type::TIMESTAMPTZ) => 28 + seconds,
             () if known(&Type::INTERVAL) => 49,
             () => i32::MAX,
-        };
-        let scale = match () {
+        }
+    }
+
+    fn scale(&self) -> i32 {
+        let (oid, modifier) = (self.oid(), self.modifier);
+        let known = |kind: &Type| oid == kind.oid();
+        match () {
             () if known(&Type::FLOAT4) => 8,
             () if known(&Type::FLOAT8) => 17,
             () if known(&Type::NUMERIC) && modifier == -1 && self.unbounded() => 0,
@@ -359,7 +402,11 @@ impl Definition<'_> {
                 }
             }
             () => 0,
-        };
+        }
+    }
+
+    fn propagated(&self, schema: Schema<'static>, comments: bool) -> Schema<'static> {
+        let (length, scale) = (self.length(), self.scale());
         let schema = schema
             .parameter("__debezium.source.column.type", self.type_name().to_uppercase())
             .parameter("__debezium.source.column.length", length.to_string());
@@ -382,13 +429,15 @@ impl Definition<'_> {
         Self { modifier, streamed: true, ..self }
     }
 
-    fn kind(&self) -> Option<(Kind, bool)> {
+    fn kind(&self, unknown: bool) -> Option<(Kind, bool)> {
         if self.streamed && self.base.oid == Type::NAME.oid() {
             return Some((Kind::Unstreamed, false));
         }
         let (of, array) = self.element.as_ref().map_or((&self.base, false), |of| (of, true));
         let resolve = if array { Kind::resolve_element } else { Kind::resolve };
-        resolve(of.oid, of.name, of.class, self.modifier).map(|kind| (kind, array))
+        let opaque = || unknown && Kind::opaque(of.oid, of.name, array);
+        let kind = resolve(of.oid, of.name, of.class, self.modifier);
+        kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
     }
 }
 

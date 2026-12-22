@@ -2,14 +2,17 @@ use std::env::var;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::Path;
 
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 use rivule_config::{Properties, any_case, flag, java_trim};
-use rivule_core::Operation;
+use rivule_core::{JavaOrder, Operation, java_hash};
 use rivule_engine::Engine;
 use rivule_signal::Settings;
 use serde::Deserialize;
 
 use super::error::Error;
+
+const SOURCE: &str = "debezium.source.";
+const MAPPED: [&str; 2] = ["column.mask.", "column.truncate."];
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
     -c bytea_output=hex -c lc_monetary=C";
@@ -141,6 +144,12 @@ pub struct Config {
     propagate_columns: Option<String>,
     #[serde(rename = "datatype.propagate.source.type")]
     propagate_types: Option<String>,
+    #[serde(rename = "message.key.columns")]
+    key_columns: Option<String>,
+    #[serde(rename = "include.unknown.datatypes", default, deserialize_with = "flag")]
+    pub unknown_types: bool,
+    #[serde(skip)]
+    mappers: Vec<Mapper>,
 }
 
 mod default {
@@ -357,8 +366,12 @@ fn identifier(text: &str) -> Option<(&str, &str)> {
 
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let shared = [&Engine::SHARED[..], &Settings::OPTIONS].concat();
-        let config: Self = properties.section_without("debezium.source.", &shared)?;
+        let shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED].concat();
+        let config: Self = properties.section_without(SOURCE, &shared)?;
+        if let Some(list) = &config.key_columns {
+            check_key_columns(list)?;
+        }
+        let mappers = mappers(properties)?;
         let flag =
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
@@ -378,6 +391,7 @@ impl Config {
             signals,
             exit_after_snapshot,
             shutdown_on_completion,
+            mappers,
             ..config
         })
     }
@@ -434,18 +448,8 @@ impl Config {
                 self.message_include.as_deref(),
                 self.message_exclude.as_deref(),
             )?,
-            propagated: [
-                Filter::new(
-                    "column.propagate.source.type",
-                    self.propagate_columns.as_deref(),
-                    None,
-                )?,
-                Filter::new(
-                    "datatype.propagate.source.type",
-                    self.propagate_types.as_deref(),
-                    None,
-                )?,
-            ],
+            mappers: self.rules()?,
+            keys: self.key_columns.as_deref().map_or(Ok(Vec::new()), key_patterns)?.into(),
         })
     }
 
@@ -453,6 +457,154 @@ impl Config {
     pub fn skips(&self, operation: Operation) -> bool {
         self.skipped.0.contains(&operation)
     }
+
+    fn rules(&self) -> Result<Box<[Rule<'_>]>, Error> {
+        let hashed = self.mappers.partition_point(|mapper| mapper.action.rank() < 2);
+        let (early, late) = self.mappers.split_at(hashed);
+        let propagated = [(&self.propagate_columns, false), (&self.propagate_types, true)];
+        let propagated = propagated.into_iter().filter_map(|(list, datatype)| {
+            let rule = |columns| Rule { columns, datatype, action: Action::Propagate };
+            Some(patterns(list.as_deref()?).map(rule))
+        });
+        let early = early.iter().map(Mapper::rule);
+        Ok(early
+            .chain(propagated)
+            .chain(late.iter().map(Mapper::rule))
+            .collect::<Result<_, _>>()?)
+    }
+}
+
+#[derive(Debug)]
+struct Mapper {
+    columns: String,
+    action: Masking,
+}
+
+impl Mapper {
+    fn rule(&self) -> Result<Rule<'_>, regex::Error> {
+        let action = self.action.borrowed();
+        patterns(&self.columns).map(|columns| Rule { columns, datatype: false, action })
+    }
+}
+
+#[derive(Debug)]
+enum Masking {
+    Truncate(usize),
+    Mask(usize),
+    Hash(Hashing),
+}
+
+#[derive(Debug)]
+pub struct Hashing {
+    pub algorithm: String,
+    pub salt: String,
+    pub v2: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Action<'c> {
+    Truncate(usize),
+    Mask(usize),
+    Hash(&'c Hashing),
+    Propagate,
+}
+
+impl Masking {
+    const fn borrowed(&self) -> Action<'_> {
+        match self {
+            Self::Truncate(length) => Action::Truncate(*length),
+            Self::Mask(length) => Action::Mask(*length),
+            Self::Hash(hashing) => Action::Hash(hashing),
+        }
+    }
+
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::Truncate(_) => 0,
+            Self::Mask(_) => 1,
+            Self::Hash(Hashing { v2: false, .. }) => 2,
+            Self::Hash(Hashing { v2: true, .. }) => 3,
+        }
+    }
+
+    fn parse(key: &str) -> Result<Option<Self>, Error> {
+        let sized = |prefix| digits(key, prefix).map(|digits| length(key, digits));
+        if let Some(length) = sized("column.truncate.to.") {
+            return Ok(length.map(Self::Truncate));
+        }
+        if let Some(length) = sized("column.mask.with.") {
+            return Ok(length.map(Self::Mask));
+        }
+        let hash = key.strip_prefix("column.mask.hash.");
+        let v1 = hash.and_then(|rest| Hashing::parse(rest, false));
+        let v2 = || Hashing::parse(hash?.strip_prefix("v2.")?, true);
+        let hashing = v1.or_else(v2).ok_or_else(|| Error::Option(key.into()))?;
+        Ok(Some(Self::Hash(hashing)))
+    }
+}
+
+impl Hashing {
+    fn parse(rest: &str, v2: bool) -> Option<Self> {
+        let (algorithm, salt) =
+            rest.split_once('.').filter(|(algorithm, _)| !algorithm.is_empty())?;
+        let salt = salt.strip_prefix("with.salt.").filter(|salt| !salt.is_empty())?;
+        Some(Self { algorithm: algorithm.to_owned(), salt: salt.to_owned(), v2 })
+    }
+}
+
+fn length(key: &str, digits: &str) -> Option<usize> {
+    let length = digits.parse::<i32>().ok().and_then(|length| usize::try_from(length).ok());
+    if length.is_none() {
+        tracing::error!(key, digits, "Unexpected value extracted from configuration field");
+    }
+    length
+}
+
+fn digits<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
+    let digits = key.strip_prefix(prefix)?.strip_suffix(".chars")?;
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
+}
+
+fn mappers(properties: &Properties) -> Result<Vec<Mapper>, Error> {
+    let pairs = properties.pairs(SOURCE).collect::<Vec<_>>();
+    let mut order = JavaOrder::default();
+    order.sort(16, pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
+    let mapped = order
+        .order()
+        .map(|at| pairs[at])
+        .filter(|(key, _)| MAPPED.iter().any(|prefix| key.starts_with(prefix)));
+    let mut mappers = mapped
+        .filter_map(|(key, value)| {
+            let action = Masking::parse(key).transpose()?;
+            Some(action.map(|action| Mapper { columns: java_trim(value).to_owned(), action }))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    mappers.sort_by_key(|mapper| mapper.action.rank());
+    Ok(mappers)
+}
+
+fn check_key_columns(list: &str) -> Result<(), Error> {
+    let pattern = Regex::new(KEY_COLUMNS)?;
+    let mut segments = segments(list);
+    let bad = list.is_empty().then_some(list);
+    let bad = bad.or_else(|| segments.find(|segment| !pattern.is_match(segment)));
+    bad.map_or(Ok(()), |segment| Err(Error::KeyColumns(segment.into())))
+}
+
+fn segments(list: &str) -> impl Iterator<Item = &str> {
+    let list = list.trim_end_matches(';');
+    list.split(';').filter(move |_| !list.is_empty())
+}
+
+const KEY_COLUMNS: &str = r"^[\t\n\x0B\x0C\r ]*([^:]+):([^:,]+(,[^:,]+)*)[\t\n\x0B\x0C\r ]*$";
+
+fn key_patterns(list: &str) -> Result<Vec<RegexSet>, Error> {
+    let tables = segments(list).filter_map(|segment| segment.split_once(':'));
+    let columns = tables.flat_map(|(table, columns)| {
+        let columns = columns.split(',');
+        columns.map(move |column| format!("{table}.{}", java_trim(column)))
+    });
+    Ok(columns.map(|pattern| patterns(&pattern)).collect::<Result<_, _>>()?)
 }
 
 #[derive(Debug)]
@@ -462,7 +614,15 @@ pub struct Filters<'c> {
     tables: Filter,
     columns: Filter,
     messages: Filter,
-    propagated: [Filter; 2],
+    mappers: Box<[Rule<'c>]>,
+    keys: Box<[RegexSet]>,
+}
+
+#[derive(Debug)]
+struct Rule<'c> {
+    columns: RegexSet,
+    datatype: bool,
+    action: Action<'c>,
 }
 
 #[derive(Debug)]
@@ -482,16 +642,7 @@ impl Filter {
         if include.is_some() && exclude.is_some() {
             return Err(Error::BothLists(name));
         }
-        let compile = |list: Option<&str>| {
-            list.map(|list| {
-                let list = list.replace("\\,", "\0");
-                RegexSet::new(
-                    list.split(',')
-                        .map(|pattern| format!("^(?i:{})$", pattern.trim().replace('\0', ","))),
-                )
-            })
-            .transpose()
-        };
+        let compile = |list: Option<&str>| list.map(patterns).transpose();
         Ok(Self { include: compile(include)?, exclude: compile(exclude)? })
     }
 
@@ -501,7 +652,14 @@ impl Filter {
     }
 }
 
-impl Filters<'_> {
+fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
+    let list = list.replace("\\,", "\0");
+    RegexSet::new(
+        list.split(',').map(|pattern| format!("^(?i:{})$", pattern.trim().replace('\0', ","))),
+    )
+}
+
+impl<'c> Filters<'c> {
     pub fn message(&self, prefix: &str) -> bool {
         self.messages.accepts(prefix)
     }
@@ -523,13 +681,32 @@ impl Filters<'_> {
         })
     }
 
-    pub fn propagates(&self, schema: &str, table: &str, column: &str, kind: &str) -> bool {
-        let [columns, kinds] = &self.propagated;
-        let matches = |filter: &Filter, name: String| {
-            filter.include.as_ref().is_some_and(|set| set.is_match(&name))
-        };
-        matches(columns, format!("{schema}.{table}.{column}"))
-            || matches(kinds, format!("{schema}.{table}.{kind}"))
+    pub fn action(
+        &self,
+        schema: &str,
+        table: &str,
+        column: &str,
+        kind: &str,
+    ) -> Option<Action<'c>> {
+        let named = format!("{schema}.{table}.{column}");
+        let typed = format!("{schema}.{table}.{kind}");
+        let rule = self
+            .mappers
+            .iter()
+            .find(|rule| rule.columns.is_match(if rule.datatype { &typed } else { &named }));
+        rule.map(|rule| rule.action)
+    }
+
+    pub fn key_columns<'n>(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: impl Iterator<Item = &'n str>,
+    ) -> Box<[usize]> {
+        let names = columns.map(|column| format!("{schema}.{table}.{column}"));
+        let names = &names.collect::<Vec<_>>();
+        let keys = self.keys.iter();
+        keys.flat_map(|set| (0..names.len()).filter(move |&at| set.is_match(&names[at]))).collect()
     }
 
     pub fn column(&self, schema: &str, table: &str, column: &str) -> bool {
@@ -538,8 +715,16 @@ impl Filters<'_> {
 }
 
 #[cfg(test)]
+pub fn sample(options: &str) -> Config {
+    let required =
+        ["topic.prefix=t", "database.hostname=h", "database.user=u", "database.dbname=d"];
+    let text = required.map(|option| format!("{SOURCE}{option}\n")).concat() + options;
+    Config::new(&Properties::parse(&text).expect("properties")).expect("config")
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{Config, DecimalMode, Error, Properties};
+    use super::{Action, Config, DecimalMode, Error, Properties};
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
@@ -585,6 +770,49 @@ mod tests {
     fn unknown_operation_codes_are_errors() {
         assert!(parse(&format!("{REQUIRED}skipped.operations=C, t")).is_ok());
         assert!(parse(&format!("{REQUIRED}skipped.operations=x")).is_err());
+    }
+
+    #[test]
+    fn the_first_matching_column_mapper_wins_in_java_order() {
+        let text = format!(
+            "{REQUIRED}column.mask.hash.v2.MD5.with.salt.a.b=public.t.c\n\
+            column.mask.with.3.chars=public.t.c\ncolumn.truncate.to.2.chars=public.t.d\n\
+            column.propagate.source.type=public.t.[ef]\n\
+            column.mask.hash.SHA-256.with.salt.x=public.t.[eg]"
+        );
+        let config = parse(&text).expect("config");
+        let filters = config.filters().expect("filters");
+        let action = |column| filters.action("public", "T", column, "text");
+        assert!(matches!(action("c"), Some(Action::Mask(3))));
+        assert!(matches!(action("d"), Some(Action::Truncate(2))));
+        assert!(matches!(action("e"), Some(Action::Propagate)));
+        let salted =
+            |salt: &str| matches!(action("g"), Some(Action::Hash(hash)) if hash.salt == salt);
+        assert!(salted("x") && action("h").is_none());
+    }
+
+    #[test]
+    fn column_mapper_keys_are_checked() {
+        assert!(parse(&format!("{REQUIRED}column.mask.with.x.chars=a")).is_err());
+        assert!(parse(&format!("{REQUIRED}column.mask.hash.MD5.with.salt.=a")).is_err());
+        let config = parse(&format!("{REQUIRED}column.truncate.to.99999999999.chars=.*"));
+        let filters = config.as_ref().map(Config::filters);
+        assert!(filters.is_ok_and(|filters| {
+            filters.is_ok_and(|filters| filters.action("s", "t", "c", "text").is_none())
+        }));
+    }
+
+    #[test]
+    fn message_keys_follow_the_listed_order() {
+        let text = format!("{REQUIRED}message.key.columns=public.t:b, a;public.(.*):c;x.y:a;");
+        let config = parse(&text).expect("config");
+        let filters = config.filters().expect("filters");
+        let keys = filters.key_columns("public", "t", ["a", "b", "c"].into_iter());
+        assert_eq!(&*keys, [1, 0, 2]);
+        assert!(filters.key_columns("other", "t", ["a"].into_iter()).is_empty());
+        for bad in ["public.t", "", "a:b;;c:d", "a:b,"] {
+            assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

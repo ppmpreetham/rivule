@@ -5,6 +5,7 @@ mod error;
 mod incremental;
 mod kind;
 mod literal;
+mod mapping;
 mod message;
 mod offset;
 mod pgoutput;

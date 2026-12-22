@@ -11,6 +11,7 @@ use super::config::Config;
 use super::error::Error;
 use super::kind::Kind;
 use super::literal::default_text;
+use super::mapping::{Mapped, Mapping};
 use super::pgoutput::{Datum, Tuple};
 use super::value::{Setup, Value};
 
@@ -49,6 +50,41 @@ impl Column {
     pub fn is_optional(&self) -> bool {
         self.field.as_ref().is_none_or(|field| field.optional)
     }
+
+    fn stored<'a>(&'a self, field: &'a Field, datum: Datum<'a>, setup: Setup<'a>) -> Mapped<'a> {
+        let value = field.stored(datum, setup);
+        match &self.mapping {
+            Some(mapping) => mapping.apply(value, setup.config),
+            None => Mapped::Plain(value),
+        }
+    }
+
+    fn value<'a>(&'a self, field: &'a Field, datum: Datum<'a>, setup: Setup<'a>) -> Mapped<'a> {
+        match self.mapping.as_ref().map(|_| self.stored(field, datum, setup)) {
+            Some(Mapped::Plain(Value::Null)) | None => Mapped::Plain(field.value(datum, setup)),
+            Some(mapped) => mapped,
+        }
+    }
+
+    fn changed<'a>(
+        &'a self,
+        field: &'a Field,
+        [new, old]: [Datum<'a>; 2],
+        setup: Setup<'a>,
+    ) -> bool {
+        let text = |datum| match self.value(field, datum, setup) {
+            Mapped::Plain(Value::Text(text)) => Some(text),
+            _ => None,
+        };
+        match &self.mapping {
+            Some(Mapping::Mask(_)) => false,
+            Some(Mapping::Truncate(_)) => match (text(new), text(old)) {
+                (Some(new), Some(old)) => new != old,
+                _ => new != old,
+            },
+            Some(Mapping::Hash(_)) | None => new != old,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -57,6 +93,7 @@ pub struct Column {
     pub label: Option<Box<str>>,
     pub visible: bool,
     pub field: Option<Field>,
+    pub mapping: Option<Mapping>,
 }
 
 #[derive(Debug)]
@@ -84,7 +121,11 @@ impl Field {
 
     pub fn schema(&self, allowed: Option<&str>, config: &Config) -> Result<Schema<'static>, Error> {
         let schema = self.kind.schema(allowed, config);
-        let schema = if self.array { Schema::array(schema.optional()) } else { schema };
+        let schema = match (self.array, self.kind) {
+            (true, Kind::Unknown) => Schema::array(schema),
+            (true, _) => Schema::array(schema.optional()),
+            (false, _) => schema,
+        };
         let default = self
             .default
             .as_ref()
@@ -152,10 +193,12 @@ impl<'a> Row<'a> {
         self.columns().filter(|(column, ..)| column.visible)
     }
 
-    fn at(self, at: usize, form: Form) -> Value<'a> {
+    fn at(self, at: usize, form: Form) -> Mapped<'a> {
         let setup = Setup { config: self.config, form };
         let shown = self.shown().nth(at);
-        shown.map_or(Value::Null, |(_, field, datum)| field.value(datum, setup))
+        shown.map_or(Mapped::Plain(Value::Null), |(column, field, datum)| {
+            column.value(field, datum, setup)
+        })
     }
 }
 
@@ -163,7 +206,7 @@ impl Fields for Row<'_> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         let setup = Setup { config: self.config, form };
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(column.label(), &field.value(datum, setup))
+            map.serialize_entry(column.label(), &column.value(field, datum, setup))
         })
     }
 }
@@ -176,37 +219,43 @@ impl<'a> Record for Row<'a> {
     }
 
     fn changes(self, old: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
-        self.columns()
-            .zip(old.columns())
-            .filter(|((column, ..), _)| column.visible)
-            .map(|((column, _, new), (_, _, old))| (column.label(), new != old))
+        let setup = Setup { config: self.config, form: Form::Text };
+        self.columns().zip(old.columns()).filter(|((column, ..), _)| column.visible).map(
+            move |((column, field, new), (_, _, old))| {
+                (column.label(), column.changed(field, [new, old], setup))
+            },
+        )
     }
 
     fn stored(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
-        let (_, field, datum) = self.shown().nth(at)?;
+        let (column, field, datum) = self.shown().nth(at)?;
         let setup = Setup { config: self.config, form };
-        Some(field.stored(datum, setup)).filter(|value| !matches!(value, Value::Null))
+        Some(column.stored(field, datum, setup)).filter(|value| !is_null(value))
     }
 
     fn write_stored<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         let setup = Setup { config: self.config, form };
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(column.label(), &field.stored(datum, setup))
+            map.serialize_entry(column.label(), &column.stored(field, datum, setup))
         })
     }
 
     fn value(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
-        Some(self.at(at, form)).filter(|value| !matches!(value, Value::Null))
+        Some(self.at(at, form)).filter(|value| !is_null(value))
     }
 
     fn scalar(&self, at: usize) -> Scalar<'_> {
         match self.at(at, Form::Text) {
-            Value::Null => Scalar::Null,
-            Value::Int(value) => Scalar::Int(value),
-            Value::Text(text) => Scalar::Text(text),
+            Mapped::Plain(Value::Null) => Scalar::Null,
+            Mapped::Plain(Value::Int(value)) => Scalar::Int(value),
+            Mapped::Plain(Value::Text(text)) => Scalar::Text(text),
             _ => Scalar::Other,
         }
     }
+}
+
+const fn is_null(value: &Mapped<'_>) -> bool {
+    matches!(value, Mapped::Plain(Value::Null))
 }
 
 #[derive(Clone, Copy)]

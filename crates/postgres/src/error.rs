@@ -63,6 +63,16 @@ pub enum Error {
     NoPublication(Box<str>),
     #[error("no table matches the filters for publication {0}")]
     NoTables(Box<str>),
+    #[error("unknown option {0}")]
+    Option(Box<str>),
+    #[error(
+        "message.key.columns: {0:?} has an invalid format (expecting '<table>:<column>,<column>;...')"
+    )]
+    KeyColumns(Box<str>),
+    #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
+    Algorithm(Box<str>),
+    #[error("Cannot create field because of field name duplication {0}")]
+    Duplicate(Box<str>),
 }
 
 impl Error {

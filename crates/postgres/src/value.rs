@@ -1,8 +1,13 @@
+use std::fmt::{self, Display, Formatter};
 use std::io::Write;
+use std::iter::from_fn;
 
+use arrayvec::ArrayVec;
+use base64::display::Base64Display;
+use base64::engine::general_purpose::STANDARD;
 use rivule_core::{
-    Blob, Circle, Form, Geometry, HexText, Iso, JavaDecimal, Line, Point, Shape, Span, bits,
-    parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
+    Blob, Circle, Form, Geometry, HexText, Iso, JavaBuffer, JavaDecimal, Line, Point, Shape, Span,
+    bits, parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -50,6 +55,79 @@ pub enum Value<'a> {
     Marker([Marker<'a>; 1]),
     Single(Marker<'a>),
     Codes(&'a [u8]),
+    Unknown(Unknown<'a>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Unknown<'a> {
+    bytes: &'a [u8],
+    escaped: bool,
+    limit: usize,
+    mode: BinaryMode,
+    form: Form,
+}
+
+impl<'a> Unknown<'a> {
+    const fn new(text: &'a str, escaped: bool, setup: Setup<'_>) -> Self {
+        let (mode, form) = (setup.config.binary, setup.form);
+        Self { bytes: text.as_bytes(), escaped, limit: usize::MAX, mode, form }
+    }
+
+    pub fn truncated(self, limit: usize) -> Option<Self> {
+        let limit = self.limit.min(limit);
+        (self.mode == BinaryMode::Bytes).then_some(Self { limit, ..self })
+    }
+
+    fn octets(&self) -> impl Iterator<Item = u8> + '_ {
+        let mut bytes = self.bytes.iter().copied();
+        let unescaped = from_fn(move || match bytes.next()? {
+            b'\\' if self.escaped => bytes.next(),
+            byte => Some(byte),
+        });
+        unescaped.take(self.limit)
+    }
+}
+
+impl Display for Unknown<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if self.mode == BinaryMode::Hex {
+            return self.octets().try_for_each(|byte| write!(f, "{byte:02x}"));
+        }
+        let mut chunk = ArrayVec::<u8, 48>::new();
+        for byte in self.octets() {
+            chunk.push(byte);
+            if chunk.is_full() {
+                Base64Display::new(&chunk, &STANDARD).fmt(f)?;
+                chunk.clear();
+            }
+        }
+        Base64Display::new(&chunk, &STANDARD).fmt(f)
+    }
+}
+
+impl Serialize for Unknown<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.mode, self.form) {
+            (BinaryMode::Bytes, Form::String) => {
+                serializer.collect_str(&JavaBuffer(self.octets().count()))
+            }
+            (BinaryMode::Bytes, Form::Binary | Form::Java) => {
+                let mut seq = serializer.serialize_seq(Some(self.octets().count()))?;
+                self.octets().try_for_each(|byte| seq.serialize_element(&byte))?;
+                seq.end()
+            }
+            _ => serialize_text(self, serializer),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JsonPair<'a>(pub &'a str);
+
+impl Display for JsonPair<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, r#"{{"{0}":"{0}"}}"#, self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,9 +164,7 @@ impl Serialize for Marker<'_> {
             Self::Bytes(text, form) => {
                 Blob { bytes: SmallVec::from_slice(text.as_bytes()), form }.serialize(serializer)
             }
-            Self::Json(text) => {
-                serialize_text(&format_args!(r#"{{"{text}":"{text}"}}"#), serializer)
-            }
+            Self::Json(text) => serialize_text(&JsonPair(text), serializer),
             Self::Map(text, Form::String) => {
                 serializer.collect_str(&format_args!("{{{text}={text}}}"))
             }
@@ -120,6 +196,7 @@ impl<'a> Value<'a> {
             }
             Kind::Money => Self::money(text, setup)?,
             Kind::Text(_) | Kind::Unstreamed => Self::Text(text),
+            Kind::Unknown => Self::Unknown(Unknown::new(text, false, setup)),
             Kind::Bytes => match setup.config.binary {
                 BinaryMode::Hex => Self::Text(text.strip_prefix("\\x")?),
                 BinaryMode::Bytes => {
@@ -169,16 +246,25 @@ impl<'a> Value<'a> {
         let text = setup.config.placeholder.as_str();
         match (kind, array) {
             (Kind::Text(_), true) => Self::Marker([Marker::Text(text)]),
-            (Kind::Bytes, false) if setup.config.binary == BinaryMode::Bytes => {
+            (Kind::Bytes | Kind::Unknown, false) if setup.config.binary == BinaryMode::Bytes => {
                 Self::Single(Marker::Bytes(text, setup.form))
             }
-            (Kind::Text(_) | Kind::Bytes, false) => Self::Text(text),
+            (Kind::Bytes | Kind::Unknown, false) if setup.config.binary == BinaryMode::Hex => {
+                Self::Text(text)
+            }
+            (Kind::Text(_), false) => Self::Text(text),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
             (Kind::Int(_) | Kind::Date, true) => Self::Codes(text.as_bytes()),
             (Kind::Hstore, false) => match setup.config.hstore {
                 HstoreMode::Json => Self::Single(Marker::Json(text)),
                 HstoreMode::Map => Self::Single(Marker::Map(text, setup.form)),
             },
+            (Kind::Bytes | Kind::Unknown, false) => {
+                tracing::warn!(
+                    "Unexpected JDBC BINARY value for an unchanged TOASTed column, it is written as null"
+                );
+                Self::Null
+            }
             _ => Self::Null,
         }
     }
@@ -282,13 +368,16 @@ impl<'a> Array<'a> {
     pub fn new(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         let text = if text.starts_with('[') { text.split_once('=')?.1 } else { text };
         let body = text.strip_prefix('{')?.strip_suffix('}')?;
-        (!body.starts_with('{')).then_some(Self { kind, body, setup })
+        let mut items = elements(body, ',');
+        let required = kind == Kind::Unknown && items.any(|item| item == ("NULL", false));
+        (!body.starts_with('{') && !required).then_some(Self { kind, body, setup })
     }
 
     fn element(&self, text: &'a str, quoted: bool) -> Value<'a> {
         match self.kind {
             _ if !quoted && text == "NULL" => Value::Null,
             Kind::Text(_) if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
+            Kind::Unknown => Value::Unknown(Unknown::new(text, quoted, self.setup)),
             Kind::Bytes => {
                 Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), self.setup)
                     .unwrap_or(Value::Null)

@@ -204,6 +204,7 @@ const fn supports_default(kind: Kind) -> bool {
         kind,
         Kind::Money
             | Kind::Bytes
+            | Kind::Unknown
             | Kind::TimeTz
             | Kind::Point
             | Kind::Box

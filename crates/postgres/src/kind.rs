@@ -33,6 +33,7 @@ pub enum Kind {
     Circle,
     Line,
     Hstore,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,19 +124,12 @@ impl Kind {
     }
 
     pub fn resolve_element(oid: u32, name: &str, class: i8, modifier: i32) -> Option<Self> {
-        match Type::from_oid(oid) {
-            None if name == "hstore" => None,
-            Some(
-                Type::MONEY
-                | Type::NAME
-                | Type::INTERVAL
-                | Type::BIT
-                | Type::VARBIT
-                | Type::XML
-                | Type::POINT,
-            ) => None,
-            _ => Self::resolve(oid, name, class, modifier),
-        }
+        if refused_element(oid, name) { None } else { Self::resolve(oid, name, class, modifier) }
+    }
+
+    pub fn opaque(oid: u32, name: &str, array: bool) -> bool {
+        let known = ["geometry", "geography", "vector", "halfvec", "sparsevec"];
+        !(known.contains(&name) || array && refused_element(oid, name))
     }
 
     pub const fn zero(self) -> (Self, &'static str) {
@@ -148,7 +142,7 @@ impl Kind {
             | Self::Money
             | Self::Bit
             | Self::Bits { .. } => "0",
-            Self::Text(_) | Self::Unstreamed | Self::Hstore | Self::Interval => "",
+            Self::Text(_) | Self::Unstreamed | Self::Hstore | Self::Interval | Self::Unknown => "",
             Self::Bytes => "\\x",
             Self::Date | Self::Timestamp { .. } => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
@@ -191,8 +185,10 @@ impl Kind {
                 DecimalMode::Precise => decimal(config.money_fraction_digits),
             },
             Self::Text(text) => text.schema(allowed),
-            Self::Bytes if config.binary == BinaryMode::Bytes => Connect::Bytes.into(),
-            Self::Bytes | Self::Unstreamed => Connect::String.into(),
+            Self::Bytes | Self::Unknown if config.binary == BinaryMode::Bytes => {
+                Connect::Bytes.into()
+            }
+            Self::Bytes | Self::Unknown | Self::Unstreamed => Connect::String.into(),
             Self::Bits { length } => Schema::logical(Connect::Bytes, "io.debezium.data.Bits")
                 .parameter("length", length.to_string()),
             Self::Date => time(Connect::Int32, "io.debezium.time.Date"),
@@ -234,6 +230,23 @@ impl Text {
             Self::Xml => logical("io.debezium.data.Xml"),
         }
     }
+}
+
+fn refused_element(oid: u32, name: &str) -> bool {
+    name == "hstore"
+        || matches!(
+            Type::from_oid(oid),
+            Some(
+                Type::MONEY
+                    | Type::NAME
+                    | Type::INTERVAL
+                    | Type::BIT
+                    | Type::VARBIT
+                    | Type::XML
+                    | Type::POINT
+                    | Type::REFCURSOR
+            )
+        )
 }
 
 fn decimal(scale: usize) -> Schema<'static> {
