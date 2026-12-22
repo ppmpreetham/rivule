@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use bumpalo::Bump;
 use rivule_config::{any_case, flag};
 use rivule_core::{
@@ -15,7 +13,7 @@ use super::channel::Layout;
 use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
 use super::header::{Constant, write_constants};
-use super::span::{Encoding, Tracer};
+use super::span::{Carried, Encoding, Tracer};
 use super::transform::Plan;
 use super::tree::Tree;
 
@@ -288,11 +286,11 @@ impl Outbox {
         tracer: &Tracer,
         row: &R,
         stamp: &Stamp<S>,
-    ) -> Result<HashMap<String, String>, Error> {
+    ) -> Result<Carried, Error> {
         let Trace { at, encoding, operation, required } = &self.trace;
         match at.map(|at| row.scalar(at)) {
             Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
-            _ if *required => Ok(HashMap::new()),
+            _ if *required => Ok(Carried::new()),
             _ => tracer.record(stamp, operation, None, *encoding),
         }
     }

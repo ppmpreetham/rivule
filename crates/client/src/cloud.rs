@@ -32,7 +32,7 @@ pub fn http_client(answer: Duration) -> reqwest::Result<Client> {
 pub async fn exchange<K: SigningCredential>(
     client: &Client,
     signer: Option<&Signer<K>>,
-    method: Method,
+    method: &Method,
     url: &str,
     headers: &[(&str, &str)],
     body: Bytes,

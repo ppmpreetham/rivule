@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Message, TopicPartitionList};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio::task::block_in_place;
 
 use super::{Error, Settings};
@@ -55,11 +57,34 @@ fn lines(path: &str) -> Vec<String> {
         Ok(text)
     });
     match taken {
-        Ok(text) => text.lines().filter(|line| !line.trim().is_empty()).map(Into::into).collect(),
+        Ok(text) => text.lines().filter(|line| complete(line)).map(Into::into).collect(),
         Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             tracing::warn!(%error, path, "the signal file cannot be read");
             Vec::new()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Fields<'a> {
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+}
+
+fn complete(line: &str) -> bool {
+    if line.trim().is_empty() {
+        return false;
+    }
+    match serde_json::from_str::<Fields<'_>>(line) {
+        Ok(Fields { id: Some(_), kind: Some(_), data: Some(_) }) | Err(_) => true,
+        Ok(_) => {
+            tracing::warn!(line, "Skipped signal due to a parse error");
+            false
         }
     }
 }
@@ -96,5 +121,19 @@ impl<'s> Kafka<'s> {
             }
             Some(str::from_utf8(message.payload()?).ok()?.into())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete;
+
+    #[test]
+    fn file_signals_need_an_id_a_type_and_data() {
+        assert!(complete(r#"{"id":"1","type":"log","data":{}}"#));
+        assert!(!complete(r#"{"type":"log","data":{}}"#));
+        assert!(!complete(r#"{"id":"1","data":{}}"#));
+        assert!(!complete("   "));
+        assert!(complete("not json"));
     }
 }

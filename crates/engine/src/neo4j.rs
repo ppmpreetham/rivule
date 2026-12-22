@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter, Result as Formatted, Write as _};
 use std::io::Write;
+
+use rivule_config::java_trim;
 
 use arrayvec::ArrayString;
 use num_bigint::BigInt;
@@ -35,9 +36,10 @@ pub struct CudSettings {
     tombstones: Option<String>,
     #[serde(rename = "field.missing.behavior")]
     missing: Option<String>,
-    #[serde(flatten)]
-    rest: BTreeMap<String, String>,
 }
+
+const TOP_KEYS: [&str; 6] =
+    ["type", "output.mode", "tombstones.enabled", "field.missing.behavior", "predicate", "negate"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Missing {
@@ -158,7 +160,10 @@ fn invalid(name: &str, value: Option<&str>, message: &str) -> Error {
 }
 
 impl Cud {
-    pub fn new(settings: &CudSettings) -> Result<Self, Error> {
+    pub fn new<'a>(
+        settings: &CudSettings,
+        options: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, Error> {
         let pick = |value: Option<&str>, name, choices: &[&'static str], listed: &str| match value
             .map(str::trim)
         {
@@ -189,9 +194,22 @@ impl Cud {
             .as_deref()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("false"));
         let mut grouped: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
-        for (key, value) in &settings.rest {
+        let raw = [
+            ".direction",
+            ".node.delete.detach",
+            ".target.id",
+            ".type",
+            ".target.label",
+            ".target.node.op",
+        ];
+        let kept = |key: &str, value| {
+            if raw.iter().any(|end| key.ends_with(end)) { value } else { java_trim(value) }
+        };
+        for (key, value) in options.map(|(key, value)| (key, kept(key, value))) {
             let Some(rest) = key.strip_prefix("table.") else {
-                tracing::warn!("Neo4jCudConverter ignores the unknown option {key}");
+                if !TOP_KEYS.contains(&key) {
+                    tracing::warn!("Neo4jCudConverter ignores the unknown option {key}");
+                }
                 continue;
             };
             let Some((table, sub)) = rest.split_once('.') else { continue };
@@ -332,7 +350,7 @@ impl Mapping {
             include: get("node.properties.include").map(list).unwrap_or_default(),
             exclude: get("node.properties.exclude").map(list).unwrap_or_default(),
             detach: get("node.delete.detach")
-                .is_none_or(|value| value.trim().eq_ignore_ascii_case("true")),
+                .is_none_or(|value| value.eq_ignore_ascii_case("true")),
             relations,
         };
         if !relationship && mapping.ids.is_empty() {
@@ -376,7 +394,7 @@ impl Relation {
         relationship: bool,
     ) -> Result<Self, Error> {
         let of = |key: &str| get(&format!("relationship.{fk}.{key}"));
-        let blank = |value: Option<&str>| value.is_none_or(|value| value.trim().is_empty());
+        let blank = |value: Option<&str>| value.is_none_or(|value| java_trim(value).is_empty());
         let key = |name: &str| format!("relationship.{fk}.{name}");
         if blank(of("type")) {
             return Err(invalid(&key("type"), None, "Required"));
@@ -384,7 +402,7 @@ impl Relation {
         if blank(of("target.label")) {
             return Err(invalid(&key("target.label"), None, "Required"));
         }
-        let direction = of("direction").map(str::trim).filter(|value| !value.is_empty());
+        let direction = of("direction").filter(|value| !java_trim(value).is_empty());
         let incoming = match direction {
             None if relationship => {
                 return Err(invalid(
@@ -422,7 +440,7 @@ impl Relation {
             kind: of("type").unwrap_or_default().into(),
             incoming,
             label: of("target.label").unwrap_or_default().into(),
-            target: of("target.id").filter(|id| !id.trim().is_empty()).unwrap_or(fk).into(),
+            target: of("target.id").unwrap_or(fk).into(),
             op,
             properties: of("properties").map(list).unwrap_or_default(),
         })

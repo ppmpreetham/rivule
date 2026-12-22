@@ -1,4 +1,7 @@
+use std::time::Duration;
+
 use serde::Deserialize;
+use tokio::time::sleep;
 use tokio_postgres::{Client, Config, Error as Failure, NoTls};
 
 use super::Error;
@@ -16,6 +19,26 @@ pub struct Settings {
     password: Option<String>,
     #[serde(rename = "table.name", alias = "offset.table.name", default = "default_table")]
     table: String,
+    #[serde(
+        rename = "connection.wait.retry.delay.ms",
+        alias = "wait.retry.delay.ms",
+        default = "default_delay"
+    )]
+    delay: u64,
+    #[serde(
+        rename = "connection.retry.max.attempts",
+        alias = "retry.max.attempts",
+        default = "default_attempts"
+    )]
+    attempts: u32,
+}
+
+const fn default_delay() -> u64 {
+    3000
+}
+
+const fn default_attempts() -> u32 {
+    5
 }
 
 fn default_table() -> String {
@@ -26,6 +49,8 @@ pub struct Jdbc {
     config: Config,
     table: Box<str>,
     client: Option<Client>,
+    delay: Duration,
+    attempts: u32,
 }
 
 pub(crate) fn postgres(
@@ -66,9 +91,34 @@ async fn open(config: &Config, table: &str) -> Result<Client, Failure> {
 
 impl Jdbc {
     pub fn open(settings: Settings) -> Result<Self, Error> {
-        let Settings { url, user, password, table } = settings;
+        let Settings { url, user, password, table, delay, attempts } = settings;
         let config = postgres(&url, user.as_deref(), password.as_deref())?;
-        Ok(Self { config, table: table.into(), client: None })
+        let delay = Duration::from_millis(delay);
+        Ok(Self { config, table: table.into(), client: None, delay, attempts })
+    }
+
+    async fn retried<T>(
+        &mut self,
+        mut work: impl AsyncFnMut(&Client) -> Result<T, Failure>,
+    ) -> Result<T, Error> {
+        let mut attempt = 1;
+        loop {
+            let done = match self.client().await {
+                Ok(client) => work(client).await,
+                Err(error) => Err(error),
+            };
+            let error = match done {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            };
+            self.client = None;
+            if attempt >= self.attempts {
+                return Err(Error::Exhausted(attempt, error));
+            }
+            tracing::warn!(%error, attempt, "the offset table cannot be used, trying again");
+            attempt += 1;
+            sleep(self.delay).await;
+        }
     }
 
     async fn client(&mut self) -> Result<&Client, Failure> {
@@ -85,7 +135,7 @@ impl Jdbc {
              ORDER BY record_insert_ts DESC, record_insert_seq DESC LIMIT 1",
             self.table
         );
-        let row = self.client().await?.query_opt(&query, &[&key]).await?;
+        let row = self.retried(async |client| client.query_opt(&query, &[&key]).await).await?;
         Ok(row.map(|row| row.get::<_, &str>(0).into()))
     }
 
@@ -95,7 +145,7 @@ impl Jdbc {
              INSERT INTO {0} VALUES (gen_random_uuid()::text, $1, $2, localtimestamp, 1)",
             self.table
         );
-        self.client().await?.execute(&statement, &[&key, &value]).await?;
+        self.retried(async |client| client.execute(&statement, &[&key, &value]).await).await?;
         Ok(())
     }
 }

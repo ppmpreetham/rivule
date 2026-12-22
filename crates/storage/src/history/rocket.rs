@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use flate2::read::ZlibDecoder;
-use rivule_client::rocket::{Answer, Field, Link, Login, RocketError, Route, Value, route};
+use rivule_client::rocket::{Answer, Field, Link, Login, RocketError, Route, Value, packed, route};
 use rivule_config::flag;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -107,6 +107,7 @@ pub struct RocketMq {
     writer: Option<(Queue, Link)>,
     properties: String,
     line: Vec<u8>,
+    packing: Vec<u8>,
     scratch: Vec<u8>,
 }
 
@@ -215,6 +216,7 @@ impl RocketMq {
             writer: None,
             properties: String::new(),
             line: Vec::new(),
+            packing: Vec::new(),
             scratch: Vec::new(),
         };
         if !store.has_group().await? {
@@ -356,7 +358,8 @@ impl RocketMq {
             let link = opened.map_err(|_| Error::Rocket(RocketError::TimedOut))??;
             self.writer = Some((queue, link));
         }
-        let Self { settings, group, writer, properties, line, .. } = self;
+        let Self { settings, group, writer, properties, line, packing, .. } = self;
+        let (line, flag) = packed(line, packing);
         let login = settings.login().filter(|_| settings.acl);
         let Some((queue, link)) = writer else { return Ok(()) };
         properties.clear();
@@ -368,7 +371,7 @@ impl RocketMq {
             ("c", Value::Text(DEFAULT_TOPIC)),
             ("d", Value::Number(4)),
             ("e", Value::Number(QUEUE)),
-            ("f", Value::Number(0)),
+            ("f", Value::Number(flag)),
             ("g", Value::Number(Utc::now().timestamp_millis())),
             ("h", Value::Number(0)),
             ("i", Value::Text(properties)),

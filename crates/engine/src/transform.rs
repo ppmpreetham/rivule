@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::slice::Iter;
 
-use rivule_config::{Properties, any_case, flag};
+use rivule_config::{Properties, any_case, flag, java_trim};
 use rivule_core::{Namer, Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -198,9 +198,9 @@ struct UnwrapSettings {
     #[serde(rename = "add.headers", default)]
     headers: String,
     #[serde(rename = "route.by.field", default)]
-    route: String,
+    _route: String,
     #[serde(rename = "drop.fields.header.name", default)]
-    drop: String,
+    _drop: String,
     #[serde(rename = "drop.fields.from.key", default, deserialize_with = "flag")]
     drop_key: bool,
     #[serde(
@@ -452,17 +452,17 @@ impl Action {
             }
             "io.debezium.transforms.ExtractNewRecordState" => {
                 let settings = read::<UnwrapSettings>(properties, section)?;
-                let filled = |text: String| {
-                    let text = text.trim();
-                    (!text.is_empty()).then(|| Box::<str>::from(text))
-                };
+                let raw = |key: &str| properties.get(&format!("{section}{key}"));
+                let route = raw("route.by.field").filter(|text| !text.is_empty());
+                let drop =
+                    raw("drop.fields.header.name").filter(|text| !java_trim(text).is_empty());
                 Self::Unwrap(Unwrap {
                     deletes: settings.deletes,
                     fields: Reference::list(&settings.field_prefix, &settings.fields),
                     headers: Reference::list(&settings.header_prefix, &settings.headers),
-                    route: filled(settings.route),
-                    drop: filled(settings.drop).map(|header| Drop {
-                        header,
+                    route: route.map(Into::into),
+                    drop: drop.map(|header| Drop {
+                        header: header.into(),
                         key: settings.drop_key,
                         compatible: settings.compatible,
                     }),
@@ -495,7 +495,8 @@ impl Action {
                 Self::Activate(read(properties, section)?)
             }
             "io.debezium.transforms.Neo4jCudConverter" => {
-                Self::Cud(Box::new(Cud::new(&read::<CudSettings>(properties, section)?)?))
+                let settings = read::<CudSettings>(properties, section)?;
+                Self::Cud(Box::new(Cud::new(&settings, properties.pairs(section))?))
             }
             "io.debezium.transforms.EnforceRecordSize" => {
                 Self::Enforce(Enforce::new(&read::<EnforceSettings>(properties, section)?)?)

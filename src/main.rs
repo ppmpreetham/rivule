@@ -30,5 +30,16 @@ async fn main() -> Result<()> {
         engine = Engine::open(&properties, NAME) => engine.into_diagnostic()?,
         () = signal.cancelled() => return Ok(()),
     };
-    run(&config, engine, &signal).await.into_diagnostic()
+    let finished = run(&config, engine, &signal).await;
+    if !config.shutdown_on_completion && !signal.is_cancelled() {
+        match &finished {
+            Ok(()) => tracing::info!("Debezium engine completed normally"),
+            Err(error) => tracing::error!(%error, "Debezium engine completed with a failure"),
+        }
+        tracing::warn!(
+            "'debezium.shutdown.on.completion' is disabled; the process stays alive after the engine stopped"
+        );
+        signal.cancelled().await;
+    }
+    finished.into_diagnostic()
 }

@@ -82,7 +82,7 @@ impl<K: reqsign::SigningCredential> Cloud<K> {
     ) -> Result<Bytes, Error> {
         let signer = self.signer.as_ref();
         let (status, text) =
-            exchange(&self.client, signer, Method::POST, url, headers, body.slice(..)).await?;
+            exchange(&self.client, signer, &Method::POST, url, headers, body.slice(..)).await?;
         if status.is_success() {
             return Ok(text);
         }

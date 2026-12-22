@@ -14,8 +14,20 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::Error;
-use super::blob::Bucket;
+use super::blob::{Bucket, Retry};
 
+const RETRY: Retry = Retry { tries: 4, transient, delay };
+
+fn transient(status: StatusCode, body: &[u8]) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+        || status == StatusCode::BAD_REQUEST && contains(body, "<Code>RequestTimeout</Code>")
+}
+
+fn delay(attempt: u32, status: Option<StatusCode>) -> Duration {
+    let throttled = status.is_some_and(|status| matches!(status.as_u16(), 429 | 503));
+    let base = Duration::from_millis(if throttled { 500 } else { 100 });
+    base.saturating_mul(1 << attempt.saturating_sub(1).min(20)).min(Duration::from_secs(20))
+}
 const ANSWER: Duration = Duration::from_secs(60);
 const KEY: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
@@ -121,7 +133,10 @@ impl S3 {
         headers: &[(&str, &str)],
         body: Bytes,
     ) -> Result<(StatusCode, Bytes), Error> {
-        exchange(&self.client, Some(&self.signer), method, url, headers, body).await.map_err(failed)
+        let call = async || {
+            exchange(&self.client, Some(&self.signer), &method, url, headers, body.slice(..)).await
+        };
+        RETRY.run(call).await.map_err(failed)
     }
 }
 

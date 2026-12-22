@@ -29,15 +29,22 @@ use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
 use super::neo4j::{CudValue, Verdict};
 use super::outbox::Value;
-use super::span::Tracer;
+use super::span::{Carried, Tracer};
 use super::transform::Input;
 use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
 
 const BATCH: NonZeroUsize = NonZeroUsize::new(2048).expect("not zero");
-const KNOWN: [&str; 6] =
-    ["source.", "sink.", "format.", "transforms", "predicates", "shutdown.after.snapshot"];
+const KNOWN: [&str; 7] = [
+    "source.",
+    "sink.",
+    "format.",
+    "transforms",
+    "predicates",
+    "shutdown.after.snapshot",
+    "shutdown.on.completion",
+];
 const ROUTES: usize = 10_000;
 const AVRO_CONVERTERS: [&str; 2] = [
     "io.confluent.connect.avro.AvroConverter",
@@ -582,7 +589,7 @@ fn write<R: Row, S: Source>(
     write_additions(layout, &mut draft, table, usize::MAX, event, stamp, Some(valued))?;
     write_constants(&table.echoes, &mut draft)?;
     if let Some(tracer) = tracer {
-        let mut carried = HashMap::new();
+        let mut carried = Carried::new();
         for trace in &table.traces {
             let Some(settings) = layout.transforms.activate(trace.step) else { continue };
             let text = event.after.as_ref().zip(trace.column).map(|(row, at)| row.scalar(at));

@@ -36,6 +36,10 @@ pub struct Settings {
     encoding: Encoding,
     #[serde(rename = ".schemas.enable", default = "enabled", deserialize_with = "flag")]
     schemas: bool,
+    #[serde(rename = ".schemas.cache.size", default)]
+    _cache: Option<u32>,
+    #[serde(rename = ".json.schemas.cache.size", default)]
+    _cloud_cache: Option<u32>,
     #[serde(rename = ".schema.registry.url")]
     registry: Option<String>,
     #[serde(rename = ".apicurio.registry.url")]
@@ -112,6 +116,7 @@ pub enum Codec {
     Raw,
     Avro { id: u32, schema: Box<serde_avro_fast::Schema> },
     Protobuf { id: u32, root: Root },
+    Bytes(Box<Self>),
     Null,
 }
 
@@ -276,6 +281,9 @@ impl Format {
             {
                 Ok(Codec::Raw)
             }
+            Self::Binary(delegate) if schema.r#type == Type::Bytes => {
+                Ok(Codec::Bytes(Box::new(delegate.ok_or(Error::NoDelegate)?.codec(schema)?)))
+            }
             Self::Binary(delegate) => delegate.ok_or(Error::NoDelegate)?.codec(schema),
             Self::Avro(registry) => Ok(avro(registry, topic, role, schema).await?.0),
             Self::Protobuf(registry) => {
@@ -310,10 +318,15 @@ impl Codec {
         view: impl FnOnce(Form) -> T,
         out: &mut Vec<u8>,
     ) -> Result<(), Error> {
+        if let Self::Bytes(inner) = self {
+            return inner.encode(view, out);
+        }
         let value = &view(match self {
             Self::Json | Self::JsonSchema(_) => Form::Text,
             Self::Text => Form::String,
-            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Null => Form::Binary,
+            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Bytes(_) | Self::Null => {
+                Form::Binary
+            }
         });
         match self {
             Self::Json => text::write_json(value, out)?,
@@ -337,7 +350,7 @@ impl Codec {
                 frame(out, *id);
                 protobuf::encode(root, value, out)?;
             }
-            Self::Null => {}
+            Self::Bytes(_) | Self::Null => {}
         }
         Ok(())
     }

@@ -192,7 +192,7 @@ impl Shape {
             | "io.debezium.data.geometry.Point" => DataTypes::bytes(),
             "io.debezium.time.Date" | "org.apache.kafka.connect.data.Date" => DataTypes::date(),
             "io.debezium.time.Time" | "org.apache.kafka.connect.data.Time" => {
-                DataTypes::time_with_precision(3)
+                DataTypes::time_with_precision(0)
             }
             "io.debezium.time.Timestamp"
             | "org.apache.kafka.connect.data.Timestamp"

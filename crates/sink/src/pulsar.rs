@@ -67,6 +67,8 @@ struct ProducerSettings {
     delay: u64,
     #[serde(rename = "compressiontype", default)]
     compression: Kind,
+    #[serde(rename = "producername")]
+    name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -224,6 +226,10 @@ impl Pulsar {
                         .producer()
                         .with_topic(format!("persistent://{tenant}/{namespace}/{topic}"))
                         .with_options(options.options(*value));
+                    let producer = match &options.name {
+                        Some(name) => producer.with_name(name.as_str()),
+                        None => producer,
+                    };
                     place.insert(Box::pin(producer.build()).await?)
                 }
             };

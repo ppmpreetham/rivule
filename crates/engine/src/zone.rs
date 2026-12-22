@@ -33,7 +33,7 @@ static LIST: LazyLock<Option<Regex>> = LazyLock::new(|| {
     Regex::new(&format!(r"^\[(source|topic|{name}):({name}(?::{name})?(?:,|\]$))+$")).ok()
 });
 static OFFSET: LazyLock<Option<Regex>> =
-    LazyLock::new(|| Regex::new(r"^[+-]\d{2}:\d{2}(:\d{2})?$").ok());
+    LazyLock::new(|| Regex::new(r"^[+-][0-9]{2}:[0-9]{2}(:[0-9]{2})?$").ok());
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +52,14 @@ pub struct Settings {
 pub enum Zone {
     Fixed(FixedOffset),
     Named(Tz),
+    Unusable,
 }
+
+const LEGACY: [&str; 28] = [
+    "ACT", "AET", "AGT", "ART", "AST", "BET", "BST", "CAT", "CNT", "CST", "CTT", "EAT", "ECT",
+    "EST", "HST", "IET", "IST", "JST", "MIT", "MST", "NET", "NST", "PLT", "PNT", "PRT", "PST",
+    "SST", "VST",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
@@ -141,15 +148,18 @@ impl Zone {
             let seconds = parts.next().unwrap_or(0);
             let total = hours * 3600 + minutes * 60 + seconds;
             if hours > 18 || minutes > 59 || seconds > 59 || total > 18 * 3600 {
-                return None;
+                return Some(Self::Unusable);
             }
             return FixedOffset::east_opt(sign * total).map(Self::Fixed);
+        }
+        if LEGACY.contains(&text) {
+            return Some(Self::Unusable);
         }
         Tz::from_str(text).ok().map(Self::Named)
     }
 
-    fn local(self, local: NaiveDateTime) -> i64 {
-        match self {
+    fn local(self, local: NaiveDateTime) -> Option<i64> {
+        Some(match self {
             Self::Fixed(offset) => offset.local_minus_utc().into(),
             Self::Named(zone) => match zone.offset_from_local_datetime(&local) {
                 LocalResult::Single(offset) | LocalResult::Ambiguous(offset, _) => {
@@ -161,14 +171,16 @@ impl Zone {
                     .local_minus_utc()
                     .into(),
             },
-        }
+            Self::Unusable => return None,
+        })
     }
 
-    fn instant(self, at: NaiveDateTime) -> i64 {
-        match self {
+    fn instant(self, at: NaiveDateTime) -> Option<i64> {
+        Some(match self {
             Self::Fixed(offset) => offset.local_minus_utc().into(),
             Self::Named(zone) => zone.offset_from_utc_datetime(&at).fix().local_minus_utc().into(),
-        }
+            Self::Unusable => return None,
+        })
     }
 }
 
@@ -493,7 +505,7 @@ impl Shift {
             (Unit::Zoned, Captured::Text(text)) => {
                 let text = str::from_utf8(&text).map_err(|_| failed())?;
                 let moment = DateTime::<FixedOffset>::from_str(text).map_err(|_| failed())?;
-                let seconds = self.zone.local(moment.naive_local());
+                let seconds = self.zone.local(moment.naive_local()).ok_or_else(failed)?;
                 let target = FixedOffset::east_opt(i32::try_from(seconds).map_err(|_| failed())?)
                     .ok_or_else(failed)?;
                 serializer.collect_str(&Moment(moment.with_timezone(&target)))
@@ -501,8 +513,8 @@ impl Shift {
             (Unit::ZonedTime, Captured::Text(text)) => {
                 let text = str::from_utf8(&text).map_err(|_| failed())?;
                 let (time, original) = parse_time(text).ok_or_else(failed)?;
-                let now = i32::try_from(self.zone.instant(Utc::now().naive_utc()))
-                    .map_err(|_| failed())?;
+                let now = self.zone.instant(Utc::now().naive_utc()).ok_or_else(failed)?;
+                let now = i32::try_from(now).map_err(|_| failed())?;
                 let shifted =
                     time.overflowing_add_signed(Duration::seconds(i64::from(now - original))).0;
                 serializer.collect_str(&Clock(shifted, now))
@@ -518,10 +530,11 @@ impl Shift {
                 let seconds = value.div_euclid(scale).clamp(*range.start(), *range.end());
                 let at = DateTime::from_timestamp(seconds, 0).ok_or_else(failed)?.naive_utc();
                 let shifted = match unit {
-                    Unit::EpochMilli | Unit::EpochMicro | Unit::EpochNano => {
-                        value.wrapping_add(self.zone.instant(at).wrapping_mul(scale))
-                    }
-                    _ => value.wrapping_sub(self.zone.local(at).wrapping_mul(scale)),
+                    Unit::EpochMilli | Unit::EpochMicro | Unit::EpochNano => value.wrapping_add(
+                        self.zone.instant(at).ok_or_else(failed)?.wrapping_mul(scale),
+                    ),
+                    _ => value
+                        .wrapping_sub(self.zone.local(at).ok_or_else(failed)?.wrapping_mul(scale)),
                 };
                 serializer.serialize_i64(shifted)
             }
@@ -543,4 +556,20 @@ fn parse_time(text: &str) -> Option<(NaiveTime, i32)> {
         (time, sign * seconds)
     };
     Some((NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()?, seconds))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Zone;
+
+    #[test]
+    fn zones_only_java_knows_fail_when_used() {
+        let at = chrono::NaiveDateTime::default();
+        assert_eq!(Zone::parse("PST"), Some(Zone::Unusable));
+        assert_eq!(Zone::parse("+19:00"), Some(Zone::Unusable));
+        assert_eq!(Zone::parse("PST").and_then(|zone| zone.local(at)), None);
+        assert_eq!(Zone::parse("+02:00").and_then(|zone| zone.local(at)), Some(7200));
+        assert_eq!(Zone::parse("EST"), Some(Zone::Unusable));
+        assert_eq!(Zone::parse("Nowhere/Else"), None);
+    }
 }

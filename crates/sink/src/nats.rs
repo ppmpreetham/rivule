@@ -115,6 +115,7 @@ mod default {
 pub struct Nats {
     context: Context,
     sync: Option<Retry>,
+    wait: Duration,
 }
 
 fn is_temporary(error: &PublishError) -> bool {
@@ -168,6 +169,7 @@ impl Nats {
         }
         Ok(Self {
             context,
+            wait: timeout,
             sync: (!settings.concurrent).then_some(Retry {
                 attempts: settings.retries,
                 delay: Duration::from_millis(settings.interval),
@@ -180,12 +182,12 @@ impl Nats {
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
         let messages = batch.messages().filter(|message| message.value.is_some());
         let Some(retry) = &self.sync else {
-            return iter(messages)
+            let published = iter(messages)
                 .then(|message| self.publish(message).map_err(Error::nats))
                 .map_ok(|acknowledged| acknowledged.into_future().map_err(Error::nats))
                 .try_buffered(IN_FLIGHT)
-                .try_for_each(|_| ready(Ok(())))
-                .await;
+                .try_for_each(|_| ready(Ok(())));
+            return tokio::time::timeout(self.wait, published).await?;
         };
         for message in messages {
             let publish = async || self.publish(message).await?.await;

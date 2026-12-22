@@ -3,8 +3,12 @@ use std::collections::HashMap;
 use std::fmt::{Display, Formatter, Result as Formatted, Write};
 use std::time::Duration;
 
+use std::io::Write as _;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -14,6 +18,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const VERSION: i32 = 455;
+const COMPRESS_OVER: usize = 4096;
+const ZLIB: i64 = 1 | 3 << 8;
 const SIGNATURE: usize = 28;
 
 #[derive(Debug, thiserror::Error)]
@@ -266,5 +272,39 @@ impl Link {
         self.flush().await?;
         while self.receive().await?.0.opaque != opaque {}
         self.answer()
+    }
+}
+
+pub fn packed<'a>(body: &'a [u8], buffer: &'a mut Vec<u8>) -> (&'a [u8], i64) {
+    if body.len() < COMPRESS_OVER {
+        return (body, 0);
+    }
+    buffer.clear();
+    let mut encoder = ZlibEncoder::new(&mut *buffer, Compression::new(5));
+    match encoder.write_all(body).and_then(|()| encoder.finish().map(drop)) {
+        Ok(()) => (buffer, ZLIB),
+        Err(error) => {
+            tracing::warn!(%error, "the message body was not compressed");
+            (body, 0)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::{ZLIB, packed};
+
+    #[test]
+    fn large_bodies_are_zlib_compressed_like_the_java_producer() {
+        let mut buffer = Vec::new();
+        assert_eq!(packed(b"small", &mut buffer), (&b"small"[..], 0));
+        let body = vec![b'x'; 5000];
+        let (sent, flag) = packed(&body, &mut buffer);
+        assert_eq!(flag, ZLIB);
+        let mut inflated = Vec::new();
+        flate2::read::ZlibDecoder::new(sent).read_to_end(&mut inflated).expect("zlib");
+        assert_eq!(inflated, body);
     }
 }

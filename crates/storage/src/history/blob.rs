@@ -1,6 +1,9 @@
 use std::future::ready;
+use std::time::Duration;
 
 use bytes::Bytes;
+use http::StatusCode;
+use tokio::time::sleep;
 
 use super::{Error, NEWLINE, Record, Store, each_line, lines};
 
@@ -12,6 +15,37 @@ pub trait Bucket: Sized {
     async fn read(&self) -> Result<Option<Bytes>, Error>;
 
     async fn write(&self, content: &Bytes) -> Result<(), Error>;
+}
+
+pub struct Retry {
+    pub tries: u32,
+    pub transient: fn(StatusCode, &[u8]) -> bool,
+    pub delay: fn(u32, Option<StatusCode>) -> Duration,
+}
+
+impl Retry {
+    pub async fn run<E: std::fmt::Display>(
+        &self,
+        mut call: impl AsyncFnMut() -> Result<(StatusCode, Bytes), E>,
+    ) -> Result<(StatusCode, Bytes), E> {
+        for attempt in 1..self.tries {
+            let status = match call().await {
+                Ok((status, body)) if !(self.transient)(status, &body) => {
+                    return Ok((status, body));
+                }
+                Ok((status, _)) => {
+                    tracing::warn!(%status, attempt, "the storage request failed, trying again");
+                    Some(status)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, attempt, "the storage request failed, trying again");
+                    None
+                }
+            };
+            sleep((self.delay)(attempt, status)).await;
+        }
+        call().await
+    }
 }
 
 pub struct Blob<B> {

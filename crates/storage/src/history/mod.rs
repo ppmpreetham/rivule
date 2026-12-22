@@ -216,10 +216,9 @@ fn each_line<E: From<Error>>(
     text: &[u8],
     each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    for line in lines(text) {
-        each(Record::parse(line).map_err(Error::from)?)?;
-    }
-    Ok(())
+    lines(text)
+        .map(String::from_utf8_lossy)
+        .try_for_each(|line| each(Record::parse(line.as_bytes()).map_err(Error::from)?))
 }
 
 impl Configured {

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::env::var;
 use std::time::{Duration, SystemTime};
 
-use opentelemetry::propagation::{TextMapCompositePropagator, TextMapPropagator};
+use indexmap::IndexMap;
+use opentelemetry::propagation::{Injector, TextMapCompositePropagator, TextMapPropagator};
 use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer as _, TracerProvider};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_otlp::{ExporterBuildError, SpanExporter};
@@ -19,6 +20,15 @@ use super::context::Stamp;
 const WRITE: &str = "db-log-write";
 
 type Carrier = HashMap<String, String>;
+pub type Carried = IndexMap<String, String>;
+
+struct Ordered<'a>(&'a mut Carried);
+
+impl Injector for Ordered<'_> {
+    fn set(&mut self, key: &str, value: String) {
+        self.0.insert(key.to_owned(), value);
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -128,7 +138,7 @@ impl Tracer {
         operation: &str,
         context: Option<&str>,
         encoding: Encoding,
-    ) -> Result<Carrier, Error> {
+    ) -> Result<Carried, Error> {
         let context = context.map(|text| encoding.parse(text)).transpose()?.unwrap_or_default();
         let parent = self.propagator.extract_with_context(&Context::new(), &context);
         let source = to_value(stamp.source)?;
@@ -146,8 +156,8 @@ impl Tracer {
         let time = KeyValue::new("ts_ms", stamp.ts_ms.to_string());
         let read = span(operation, &times).with_attributes([KeyValue::new("op", op), time]);
         drop(read.start_with_context(&self.tracer, &parent));
-        let mut headers = Carrier::new();
-        self.propagator.inject_context(&parent, &mut headers);
+        let mut headers = Carried::new();
+        self.propagator.inject_context(&parent, &mut Ordered(&mut headers));
         headers.retain(|_, value| !value.is_empty());
         Ok(headers)
     }

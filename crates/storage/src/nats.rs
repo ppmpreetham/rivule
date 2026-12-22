@@ -5,6 +5,8 @@ use async_nats::jetstream::object_store::{Config, GetErrorKind, ObjectStore};
 use async_nats::{ConnectOptions, jetstream};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use rivule_client::{Keystore, KeystoreError};
+use rivule_config::flag;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
@@ -28,6 +30,20 @@ pub struct Connection {
     user: String,
     password: String,
     token: String,
+    #[serde(rename = "tls.enabled", deserialize_with = "flag")]
+    tls: bool,
+    #[serde(rename = "tls.truststore.path")]
+    truststore: String,
+    #[serde(rename = "tls.truststore.password")]
+    truststore_password: String,
+    #[serde(rename = "tls.truststore.type")]
+    _truststore_type: String,
+    #[serde(rename = "tls.keystore.path")]
+    keystore: String,
+    #[serde(rename = "tls.keystore.password")]
+    keystore_password: String,
+    #[serde(rename = "tls.keystore.type")]
+    _keystore_type: String,
 }
 
 impl Default for Connection {
@@ -40,12 +56,19 @@ impl Default for Connection {
             user: String::new(),
             password: String::new(),
             token: String::new(),
+            tls: false,
+            truststore: String::new(),
+            truststore_password: String::new(),
+            _truststore_type: String::new(),
+            keystore: String::new(),
+            keystore_password: String::new(),
+            _keystore_type: String::new(),
         }
     }
 }
 
 impl Connection {
-    pub const KEYS: [&'static str; 7] = [
+    pub const KEYS: [&'static str; 14] = [
         "url",
         "connection.timeout.ms",
         "max.reconnects",
@@ -53,7 +76,33 @@ impl Connection {
         "user",
         "password",
         "token",
+        "tls.enabled",
+        "tls.truststore.path",
+        "tls.truststore.password",
+        "tls.truststore.type",
+        "tls.keystore.path",
+        "tls.keystore.password",
+        "tls.keystore.type",
     ];
+
+    fn secured(&self, options: ConnectOptions) -> Result<ConnectOptions, KeystoreError> {
+        if !self.tls {
+            return Ok(options);
+        }
+        let read = |path: &str, password: &str| {
+            let path = Some(path.trim()).filter(|path| !path.is_empty());
+            path.map(|path| Keystore::read(path, password, password)).transpose()
+        };
+        let trust = read(&self.truststore, &self.truststore_password)?;
+        let keys = read(&self.keystore, &self.keystore_password)?;
+        let options = options.require_tls(true);
+        if trust.is_none() && keys.is_none() {
+            return Ok(options);
+        }
+        let trusted = trust.map(|trust| trust.trusted).unwrap_or_default();
+        let store = Keystore { trusted, ..keys.unwrap_or_default() };
+        Ok(options.tls_client_config(store.tls_or_system_roots()?))
+    }
 
     pub async fn connect(self) -> Result<Context, Box<dyn std::error::Error + Send + Sync>> {
         let wait = Duration::from_millis(self.reconnect_wait);
@@ -63,13 +112,16 @@ impl Connection {
             .connection_timeout(Duration::from_millis(self.timeout))
             .max_reconnects(most.map(|most| most.saturating_add(1).saturating_mul(servers.len())))
             .reconnect_delay_callback(move |tries| if tries > 1 { wait } else { Duration::ZERO });
+        options = self.secured(options)?;
         if !self.user.is_empty() {
             options = options.user_and_password(self.user, self.password);
         }
         if !self.token.is_empty() {
             options = options.token(self.token);
         }
-        Ok(jetstream::new(options.connect(servers).await?))
+        let mut context = jetstream::new(options.connect(servers).await?);
+        context.set_timeout(Duration::from_millis(self.timeout));
+        Ok(context)
     }
 }
 

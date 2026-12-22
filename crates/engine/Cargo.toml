@@ -6,6 +6,7 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+indexmap.workspace = true
 arrayvec.workspace = true
 base64.workspace = true
 bumpalo.workspace = true

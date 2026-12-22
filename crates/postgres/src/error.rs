@@ -21,6 +21,8 @@ pub enum Error {
         "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only'"
     )]
     AfterSnapshot,
+    #[error("Failed to start replication stream at {0}")]
+    NotStarted(Lsn, #[source] Box<Self>),
     #[error("database.sslcert and database.sslkey must be set together")]
     Identity,
     #[error("database.sslmode={0} needs database.sslrootcert")]
@@ -64,7 +66,7 @@ pub enum Error {
 }
 
 impl Error {
-    fn code(&self) -> Option<SqlState> {
+    pub(super) fn code(&self) -> Option<SqlState> {
         match self {
             Self::Query(error) => error.code().map(|code| SqlState::from_code(code.code())),
             Self::Replication(error) => {

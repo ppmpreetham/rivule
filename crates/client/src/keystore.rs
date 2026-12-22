@@ -87,11 +87,28 @@ impl Keystore {
     }
 
     pub fn tls(&self) -> Result<ClientConfig, KeystoreError> {
+        self.config(false)
+    }
+
+    pub fn tls_or_system_roots(&self) -> Result<ClientConfig, KeystoreError> {
+        self.config(self.trusted.is_empty())
+    }
+
+    fn config(&self, system: bool) -> Result<ClientConfig, KeystoreError> {
         let certificates = |text: &str| {
             CertificateDer::pem_slice_iter(text.as_bytes()).collect::<Result<Vec<_>, _>>()
         };
         let mut roots = RootCertStore::empty();
         certificates(&self.trusted)?.into_iter().try_for_each(|root| roots.add(root))?;
+        if system {
+            let native = rustls_native_certs::load_native_certs();
+            native
+                .errors
+                .iter()
+                .for_each(|error| tracing::warn!(%error, "a system certificate cannot be read"));
+            roots.add_parsable_certificates(native.certs);
+        }
+
         let builder = ClientConfig::builder_with_provider(default_provider().into())
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots);

@@ -216,7 +216,12 @@ impl Jdbc {
             settings;
         let table = table_name(&table);
         let config = postgres(&url, user.as_deref(), password.as_deref())?;
-        let link = Link { config, client: None, attempts, delay: Duration::from_millis(delay) };
+        let client = connect(&config).await.map_err(|error| {
+            tracing::error!(%error, "Unable to create connection");
+            Error::Store("Database connection must be set before it is started".into())
+        })?;
+        let delay = Duration::from_millis(delay);
+        let link = Link { config, client: Some(client), attempts, delay };
         let mut jdbc = Self {
             link,
             create: statement(&create, table),

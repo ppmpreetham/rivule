@@ -6345,6 +6345,7 @@ dependencies = [
  "rivule-postgres",
  "rustls 0.23.49",
  "tokio 1.54.2",
+ "tracing",
  "tracing-subscriber 0.3.24",
 ]
 
@@ -6354,6 +6355,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes 1.12.2",
+ "flate2",
  "hmac 0.13.0",
  "http 1.6.0",
  "jks",
@@ -6365,6 +6367,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rivule-config",
  "rustls 0.23.49",
+ "rustls-native-certs 0.8.5",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -6413,6 +6416,7 @@ dependencies = [
  "chrono-tz",
  "hashbrown 0.17.2",
  "hifijson",
+ "indexmap 2.15.0",
  "num-bigint 0.4.8",
  "opentelemetry",
  "opentelemetry-otlp",

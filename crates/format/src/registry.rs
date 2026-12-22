@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -73,6 +74,14 @@ struct Reference {
     version: String,
 }
 
+fn merge(list: &mut Vec<usize>, found: Vec<usize>) {
+    for at in found {
+        if !list.contains(&at) {
+            list.push(at);
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct Created {
     version: Version,
@@ -133,27 +142,31 @@ impl Registry {
         schema: &str,
     ) -> Result<u32, Error> {
         if kind != "AVRO" {
-            let version = self.artifact(apicurio, artifact, kind, schema, &[]).await?;
+            let version = self.artifact(apicurio, artifact, kind, schema, (&[], &[])).await?;
             return Ok(version.content_id);
         }
         if apicurio.find_latest && !apicurio.auto_register {
-            return Ok(self.artifact(apicurio, artifact, kind, schema, &[]).await?.id(apicurio));
+            return Ok(self
+                .artifact(apicurio, artifact, kind, schema, (&[], &[]))
+                .await?
+                .id(apicurio));
         }
         let mut root: Value = serde_json::from_str(schema)?;
         let namespace =
             root.get("namespace").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let mut references = Vec::new();
+        let (mut references, mut known) = (Vec::new(), Vec::new());
         if let Value::Object(object) = &mut root {
             for kind in object.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten()
             {
                 if let Some(kind) = kind.get_mut("type") {
-                    let found = self.split(apicurio, kind, &namespace, Place::Field);
-                    references.extend(Box::pin(found).await?);
+                    let found = self.split(apicurio, kind, &namespace, Place::Field, &mut known);
+                    merge(&mut references, Box::pin(found).await?);
                 }
             }
         }
         let text = root.to_string();
-        Ok(self.artifact(apicurio, artifact, kind, &text, &references).await?.id(apicurio))
+        let version = self.artifact(apicurio, artifact, kind, &text, (&known, &references));
+        Ok(version.await?.id(apicurio))
     }
 
     async fn split(
@@ -162,13 +175,22 @@ impl Registry {
         node: &mut Value,
         namespace: &str,
         place: Place,
-    ) -> Result<Vec<Reference>, Error> {
+        known: &mut Vec<Reference>,
+    ) -> Result<Vec<usize>, Error> {
         let mut references = Vec::new();
         match node {
+            Value::String(name) => {
+                let full = if name.contains('.') || namespace.is_empty() {
+                    Cow::Borrowed(name.as_str())
+                } else {
+                    Cow::Owned(format!("{namespace}.{name}"))
+                };
+                references.extend(known.iter().position(|reference| reference.name == *full));
+            }
             Value::Array(members) if place == Place::Field => {
                 for member in members {
-                    let found = self.split(apicurio, member, namespace, Place::Member);
-                    references.extend(Box::pin(found).await?);
+                    let found = self.split(apicurio, member, namespace, Place::Member, known);
+                    merge(&mut references, Box::pin(found).await?);
                 }
             }
             Value::Object(object)
@@ -183,8 +205,8 @@ impl Registry {
                     object.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten()
                 {
                     if let Some(kind) = field.get_mut("type") {
-                        let found = self.split(apicurio, kind, &own, Place::Field);
-                        nested.extend(Box::pin(found).await?);
+                        let found = self.split(apicurio, kind, &own, Place::Field, known);
+                        merge(&mut nested, Box::pin(found).await?);
                     }
                 }
                 let full = if own.is_empty() {
@@ -194,18 +216,20 @@ impl Registry {
                 };
                 if apicurio.auto_register {
                     let text = node.to_string();
-                    let version = self.artifact(apicurio, &full, "AVRO", &text, &nested).await?;
+                    let version = self.artifact(apicurio, &full, "AVRO", &text, (known, &nested));
+                    let version = version.await?;
                     let artifact = version.artifact_id.ok_or(Error::Apicurio("artifactId"))?;
                     let version = version.number.ok_or(Error::Apicurio("version"))?;
-                    references.push(Reference { name: full.as_str().into(), artifact, version });
+                    references.push(known.len());
+                    known.push(Reference { name: full.as_str().into(), artifact, version });
                 }
                 *node = Value::String(if own == namespace { name } else { full });
             }
             Value::Object(object) if place != Place::Item => {
                 for key in ["items", "values"] {
                     if let Some(inner) = object.get_mut(key) {
-                        let found = self.split(apicurio, inner, namespace, Place::Item);
-                        references.extend(Box::pin(found).await?);
+                        let found = self.split(apicurio, inner, namespace, Place::Item, known);
+                        merge(&mut references, Box::pin(found).await?);
                     }
                 }
             }
@@ -220,13 +244,13 @@ impl Registry {
         artifact: &str,
         kind: &str,
         schema: &str,
-        references: &[Reference],
+        (known, references): (&[Reference], &[usize]),
     ) -> Result<Version, Error> {
         let group = apicurio.group.as_deref().unwrap_or("default");
         let url = &self.url;
         let version = if apicurio.auto_register {
             let listed = !references.is_empty();
-            let references = references.iter().map(|reference| {
+            let references = references.iter().filter_map(|&at| known.get(at)).map(|reference| {
                 json!({
                     "artifactId": reference.artifact,
                     "groupId": group,

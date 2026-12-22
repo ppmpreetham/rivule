@@ -199,19 +199,21 @@ impl Kafka {
             return Ok(Some("could not get the config of the topic".into()));
         };
         let value = |name: &str| resource.get(name).and_then(|entry| entry.value.as_deref());
-        let policy = value("cleanup.policy").unwrap_or_default();
+        let failed = || {
+            Error::Store("Attempted to validate database schema history topic but failed".into())
+        };
+        let policy = value("cleanup.policy").ok_or_else(failed)?;
         if policy != "delete" {
             return Ok(Some(format!(
                 "option 'cleanup.policy' should be 'delete' but is '{policy}'"
             )));
         }
-        if let Some(bytes) =
-            value("retention.bytes").filter(|bytes| bytes.parse::<i64>().ok() != Some(-1))
-        {
+        let number =
+            |name| value(name).map(|text| text.parse::<i64>().map_err(|_| failed())).transpose();
+        if let Some(bytes) = number("retention.bytes")?.filter(|&bytes| bytes != -1) {
             return Ok(Some(format!("option 'retention.bytes' should be '-1' but is '{bytes}'")));
         }
-        let short = |ms: &str| ms.parse::<i64>().is_ok_and(|ms| ms != -1 && ms < FIVE_YEARS);
-        if let Some(ms) = value("retention.ms").filter(|ms| short(ms)) {
+        if let Some(ms) = number("retention.ms")?.filter(|&ms| ms != -1 && ms < FIVE_YEARS) {
             return Ok(Some(format!(
                 "option 'retention.ms' should be '-1' or greater than '{FIVE_YEARS}' (5 years) but is '{ms}'"
             )));

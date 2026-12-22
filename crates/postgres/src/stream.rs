@@ -161,9 +161,33 @@ impl Connector<'_, Positioned<'_>> {
         let limit = self.config.query_timeout.min(i32::MAX.cast_unsigned());
         self.client.batch_execute(&format!("SET statement_timeout = {limit}")).await?;
         let Positioned { link, offset, .. } = &mut self.state;
-        link.connection
-            .start_replication_async(&self.config.slot, offset.processed.0, options)
-            .await?;
+        let delay = Duration::from_millis(self.config.slot_delay);
+        for tries in 1.. {
+            let started = link.connection.start_replication_async(
+                &self.config.slot,
+                offset.processed.0,
+                options,
+            );
+            let error = match started.await {
+                Ok(()) => break,
+                Err(error) => Error::from(error),
+            };
+            if !error.is_retriable() || error.code().is_none() {
+                return Err(error);
+            }
+            if tries > self.config.slot_retries {
+                return Err(Error::NotStarted(offset.processed, Box::new(error)));
+            }
+            tracing::warn!(
+                %error,
+                tries,
+                most = self.config.slot_retries,
+                "Failed to start replication stream at {}, waiting for {} ms and retrying",
+                offset.processed,
+                self.config.slot_delay
+            );
+            sleep(delay).await;
+        }
         self.engine.restart();
         Ok(())
     }

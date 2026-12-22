@@ -1,7 +1,9 @@
+use std::env::var;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::path::Path;
 
 use regex::RegexSet;
-use rivule_config::{Properties, any_case, flag};
+use rivule_config::{Properties, any_case, flag, java_trim};
 use rivule_core::Operation;
 use rivule_engine::Engine;
 use rivule_signal::Settings;
@@ -71,6 +73,10 @@ pub struct Config {
     _snapshot_on_schema_error: String,
     #[serde(rename = "errors.max.retries", default = "default::retries")]
     pub max_retries: i64,
+    #[serde(rename = "slot.max.retries", default = "default::slot_retries")]
+    pub slot_retries: u32,
+    #[serde(rename = "slot.retry.delay.ms", default = "default::slot_delay")]
+    pub slot_delay: u64,
     #[serde(rename = "retriable.restart.connector.wait.ms", default = "default::restart_wait")]
     pub restart_wait: NonZeroU64,
     #[serde(rename = "database.query.timeout.ms", default = "default::query_timeout")]
@@ -87,6 +93,8 @@ pub struct Config {
     pub signals: Settings,
     #[serde(skip)]
     pub exit_after_snapshot: bool,
+    #[serde(skip)]
+    pub shutdown_on_completion: bool,
     #[serde(rename = "read.only", default, deserialize_with = "flag")]
     pub read_only: bool,
     #[serde(rename = "incremental.snapshot.chunk.size", default = "default::chunk_size")]
@@ -144,6 +152,14 @@ mod default {
 
     pub const fn retries() -> i64 {
         -1
+    }
+
+    pub const fn slot_retries() -> u32 {
+        6
+    }
+
+    pub const fn slot_delay() -> u64 {
+        10_000
     }
 
     pub const fn restart_wait() -> NonZeroU64 {
@@ -327,6 +343,11 @@ impl TlsMode {
     }
 }
 
+fn server_flag(text: &str) -> bool {
+    let words = ["true", "1", "yes", "y", "on", "ja", "j", "si", "sim", "oui"];
+    words.iter().any(|word| text.trim().eq_ignore_ascii_case(word))
+}
+
 fn identifier(text: &str) -> Option<(&str, &str)> {
     match text.strip_prefix('"') {
         Some(quoted) => quoted.find('"').map(|end| (&quoted[..end], &quoted[end + 1..])),
@@ -338,16 +359,27 @@ impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let shared = [&Engine::SHARED[..], &Settings::OPTIONS].concat();
         let config: Self = properties.section_without("debezium.source.", &shared)?;
-        let exit = properties.get("debezium.shutdown.after.snapshot").map(str::trim);
-        let exit_after_snapshot = exit.is_some_and(|text| {
-            ["true", "1", "yes", "y", "on", "ja", "j", "si", "sim", "oui"]
-                .iter()
-                .any(|word| text.eq_ignore_ascii_case(word))
-        });
+        let flag =
+            |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
+        let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
+        let shutdown_on_completion = flag("debezium.shutdown.on.completion").unwrap_or(true);
         if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
             return Err(Error::AfterSnapshot);
         }
-        Ok(Self { signals: Settings::new(properties)?, exit_after_snapshot, ..config })
+        let signals = Settings::new(properties)?;
+        let root_certificate = config.root_certificate.or_else(|| {
+            let home = if cfg!(windows) { var("APPDATA") } else { var("HOME") }.ok()?;
+            let folder = if cfg!(windows) { "postgresql" } else { ".postgresql" };
+            let path = Path::new(&home).join(folder).join("root.crt");
+            config.tls.verifies().then(|| path.to_string_lossy().into_owned())
+        });
+        Ok(Self {
+            root_certificate,
+            signals,
+            exit_after_snapshot,
+            shutdown_on_completion,
+            ..config
+        })
     }
 
     #[must_use]

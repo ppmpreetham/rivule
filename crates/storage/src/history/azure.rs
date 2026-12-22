@@ -12,8 +12,18 @@ use rivule_client::cloud::{exchange, http_client};
 use serde::Deserialize;
 
 use super::Error;
-use super::blob::Bucket;
+use super::blob::{Bucket, Retry};
 
+const RETRY: Retry = Retry { tries: 4, transient, delay };
+
+const fn transient(status: StatusCode, _: &[u8]) -> bool {
+    matches!(status.as_u16(), 429 | 500 | 503)
+}
+
+fn delay(attempt: u32, _: Option<StatusCode>) -> Duration {
+    let factor = (1_u32 << attempt.min(20)) - 1;
+    Duration::from_secs(4).saturating_mul(factor).min(Duration::from_secs(120))
+}
 const ANSWER: Duration = Duration::from_secs(60);
 const VERSION: (&str, &str) = ("x-ms-version", "2021-08-06");
 const NAME: &AsciiSet =
@@ -158,7 +168,10 @@ impl Azure {
         headers: &[(&str, &str)],
         body: Bytes,
     ) -> Result<(StatusCode, Bytes), Error> {
-        exchange(&self.client, Some(&self.signer), method, url, headers, body).await.map_err(failed)
+        let call = async || {
+            exchange(&self.client, Some(&self.signer), &method, url, headers, body.slice(..)).await
+        };
+        RETRY.run(call).await.map_err(failed)
     }
 }
 

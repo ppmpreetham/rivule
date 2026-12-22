@@ -50,7 +50,7 @@ impl Properties {
         let pairs = self
             .pairs(prefix)
             .filter(|(key, _)| !excluded.iter().any(|name| is_under(key, name)))
-            .map(|(key, value)| (key.to_owned(), value.trim().to_owned()));
+            .map(|(key, value)| (key.to_owned(), java_trim(value).to_owned()));
         envy::from_iter(pairs).map_err(|error| Error::Section(prefix.into(), error))
     }
 }
@@ -66,7 +66,7 @@ impl Properties {
         let shared =
             self.pairs(shared).filter(|(key, _)| !skipped.iter().any(|name| is_under(key, name)));
         for (key, value) in shared.chain(self.pairs(own)) {
-            let value = value.trim();
+            let value = java_trim(value);
             match pairs.iter_mut().find(|(known, _): &&mut (&str, &str)| *known == key) {
                 Some((_, old)) => *old = value,
                 None => pairs.push((key, value)),
@@ -75,6 +75,11 @@ impl Properties {
         let pairs = pairs.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned()));
         envy::from_iter(pairs).map_err(|error| Error::Section(own.into(), error))
     }
+}
+
+#[must_use]
+pub fn java_trim(text: &str) -> &str {
+    text.trim_matches(|char| char <= ' ')
 }
 
 fn is_under(key: &str, name: &str) -> bool {
@@ -127,6 +132,11 @@ mod tests {
         let properties = Properties::parse("a=1\na=gr\u{f6}\u{df}e\n").expect("properties");
         assert_eq!(properties.get("a"), Some("gr\u{f6}\u{df}e"));
         assert_eq!(properties.pairs("").count(), 1);
+    }
+
+    #[test]
+    fn values_are_trimmed_like_java() {
+        assert_eq!(super::java_trim("\u{1} a\u{a0} \t"), "a\u{a0}");
     }
 
     #[test]

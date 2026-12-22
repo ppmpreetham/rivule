@@ -2,6 +2,7 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::io::Write;
 
 use arrayvec::ArrayVec;
+use rivule_config::java_trim;
 use rivule_core::{Fields, Form, Row, Schema, Source, Type};
 use rivule_format::{write_java, write_json};
 use serde::Deserialize;
@@ -80,15 +81,15 @@ struct Sink<'f, 'g>(&'f mut Formatter<'g>);
 
 impl Stringify {
     pub fn new(settings: &StringifySettings) -> Result<Self, Error> {
-        let items = settings.fields.split(',').filter(|item| !item.trim().is_empty());
-        let paths = items.map(|item| {
-            let segments = item.split('.').map(str::trim);
-            let segments = segments.map(|part| (!part.is_empty()).then(|| part.into()));
-            segments
-                .collect::<Option<Box<[_]>>>()
-                .ok_or_else(|| Error::Stringify(item.trim().into()))
-        });
-        Ok(Self { paths: paths.collect::<Result<_, _>>()? })
+        let items = || settings.fields.split(',').map(java_trim).filter(|item| !item.is_empty());
+        let blank = |item: &&str| item.split('.').any(|part| java_trim(part).is_empty());
+        let bad = items().filter(blank).collect::<Vec<_>>();
+        if !bad.is_empty() {
+            return Err(Error::Stringify(bad.join(", ").into()));
+        }
+        let paths =
+            items().map(|item| item.split('.').map(|part| java_trim(part).into()).collect());
+        Ok(Self { paths: paths.collect() })
     }
 
     pub fn targets(&self, row: &Schema<'_>, flat: bool) -> Result<Box<[usize]>, Error> {
@@ -363,5 +364,22 @@ impl std::error::Error for Unnamed {}
 impl serde::ser::Error for Unnamed {
     fn custom<T: Display>(_: T) -> Self {
         Self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Stringify, StringifySettings};
+    use crate::Error;
+
+    fn paths(fields: &str) -> Result<Stringify, Error> {
+        Stringify::new(&StringifySettings { _type: String::new(), fields: fields.into() })
+    }
+
+    #[test]
+    fn every_bad_path_is_reported_and_empty_lists_do_nothing() {
+        assert!(paths(",").is_ok_and(|stringify| stringify.paths.is_empty()));
+        let bad = paths("after..a, ok, before. ").err().map(|error| error.to_string());
+        assert_eq!(bad.as_deref(), Some("StringifyFields cannot use the path after..a, before."));
     }
 }

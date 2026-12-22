@@ -1,3 +1,4 @@
+use rivule_config::java_trim;
 use rivule_core::Adjustment;
 use rivule_core::{Row, Schema, Source, Type};
 use serde::ser::SerializeMap;
@@ -155,7 +156,7 @@ fn list<'a>(text: &'a str, name: &'static str) -> Result<Vec<&'a str>, Error> {
     while items.last().is_some_and(|item| item.is_empty()) {
         items.pop();
     }
-    let items = items.into_iter().map(str::trim).collect::<Vec<_>>();
+    let items = items.into_iter().map(java_trim).collect::<Vec<_>>();
     if items.is_empty() || items.iter().any(|item| item.is_empty() || item.contains(' ')) {
         return Err(Error::Lift(name));
     }

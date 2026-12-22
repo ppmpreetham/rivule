@@ -44,7 +44,7 @@ impl<'c> Connector<'c, Connected> {
         last: &'c mut Option<Saved>,
     ) -> Result<Option<Connector<'c, Positioned<'c>>>, Error> {
         let Policy { reads, streams, recovers } = self.config.policy();
-        let resumes = last.is_some() || reads != Reads::Always;
+        let resumes = reads != Reads::Always;
         let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {

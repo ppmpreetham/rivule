@@ -131,8 +131,10 @@ impl<'a> Parser<'a> {
     }
 
     fn node(self, next: u8, lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
-        let depth = self.depth.checked_sub(1).ok_or(Invalid::Syntax(Error::Depth))?;
-        let inner = Self { depth, ..self };
+        let inner = || {
+            let depth = self.depth.checked_sub(1).ok_or(Invalid::Syntax(Error::Depth))?;
+            Ok::<_, Invalid>(Self { depth, ..self })
+        };
         Ok(match next {
             b'a'..=b'z' => {
                 lexer.null_or_bool().ok_or(Expect::Value)?.map_or(Node::Null, Node::Bool)
@@ -140,6 +142,7 @@ impl<'a> Parser<'a> {
             b'0'..=b'9' | b'-' => Self::number(lexer)?,
             b'"' => Node::Text(self.text(lexer)?),
             b'[' => {
+                let inner = inner()?;
                 let mut items = Vec::new_in(self.arena);
                 lexer.discarded().seq(b']', Lex::ws_peek, |next, lexer| {
                     items.push(inner.node(next, lexer)?);
@@ -148,6 +151,7 @@ impl<'a> Parser<'a> {
                 Node::Array(items.into_bump_slice())
             }
             b'{' => {
+                let inner = inner()?;
                 let mut fields = Vec::<(&str, Node<'_>)>::new_in(self.arena);
                 lexer.discarded().seq(b'}', Lex::ws_peek, |next, lexer| {
                     if next != b'"' {
@@ -333,6 +337,17 @@ mod tests {
     fn expand(rules: Expansion, text: &str) -> Option<String> {
         let arena = Bump::new();
         rules.parse(text, &arena).ok().and_then(|of| serde_json::to_string(&of).ok())
+    }
+
+    #[test]
+    fn nesting_stops_after_128_containers() {
+        let nested = |depth: usize| format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+        let arena = Bump::new();
+        let text = nested(128);
+        let document = KEEP.parse(&text, &arena).expect("128 levels");
+        assert!(serde_json::to_string(&document).is_ok_and(|out| out == text));
+        assert!(document.shape.schema(None).fields.is_some());
+        assert!(KEEP.parse(&nested(129), &arena).is_err());
     }
 
     #[test]

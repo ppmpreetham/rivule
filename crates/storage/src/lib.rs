@@ -26,6 +26,8 @@ pub enum Error {
     Config(#[from] rivule_config::Error),
     #[error("the offset table cannot be used")]
     Jdbc(#[from] tokio_postgres::Error),
+    #[error("the offset table could not be used after {0} attempts")]
+    Exhausted(u32, #[source] tokio_postgres::Error),
     #[error("only jdbc:postgresql URLs are supported, not {0}")]
     Url(Box<str>),
     #[error("the offset topic cannot be used")]

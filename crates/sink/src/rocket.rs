@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::fmt::{Display, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use rivule_client::rocket::{Answer, Field, Link, Login, Route, Value, route};
+use rivule_client::rocket::{Answer, Field, Link, Login, Route, Value, packed, route};
 use rivule_config::{Properties, flag};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -18,6 +18,7 @@ const DEFAULT_TOPIC: &str = "TBW102";
 const DEFAULT_QUEUES: usize = 4;
 const RETRY: Retry = Retry::constant(3, Duration::from_millis(200));
 const WRITABLE: u32 = 2;
+const ROUTES: Duration = Duration::from_secs(30);
 
 const SEND: i32 = 310;
 const STORED: [i32; 4] = [0, 10, 11, 12];
@@ -68,6 +69,8 @@ pub struct RocketMq {
     links: HashMap<Box<str>, Pending>,
     topics: HashMap<Box<str>, Box<[Queue]>>,
     properties: String,
+    packing: Vec<u8>,
+    routed: Instant,
 }
 
 fn refused(answer: &Answer<'_>) -> Error {
@@ -133,6 +136,7 @@ impl Settings {
         message: &Message<'a>,
         queue: &'a Queue,
         properties: &'a mut String,
+        flag: i64,
     ) -> Result<[Field<'a>; 13], Error> {
         properties.clear();
         for (name, value) in message.unique_headers() {
@@ -147,7 +151,7 @@ impl Settings {
             ("c", Value::Text(DEFAULT_TOPIC)),
             ("d", Value::Number(DEFAULT_QUEUES as i64)),
             ("e", Value::Number(queue.id as i64)),
-            ("f", Value::Number(0)),
+            ("f", Value::Number(flag)),
             ("g", Value::Number(Utc::now().timestamp_millis())),
             ("h", Value::Number(0)),
             ("i", Value::Text(properties)),
@@ -170,6 +174,8 @@ impl RocketMq {
             links: HashMap::new(),
             topics: HashMap::new(),
             properties: String::new(),
+            packing: Vec::new(),
+            routed: Instant::now(),
         })
     }
 
@@ -184,6 +190,18 @@ impl RocketMq {
     }
 
     async fn deliver(&mut self, pending: &mut Vec<Message<'_>>) -> Result<(), Error> {
+        if self.routed.elapsed() >= ROUTES {
+            let Self { settings, topics, .. } = &mut *self;
+            for (topic, queues) in topics.iter_mut() {
+                match settings.queues(topic).await {
+                    Ok(fresh) => *queues = fresh,
+                    Err(error) => {
+                        tracing::warn!(%error, %topic, "the topic route was not refreshed");
+                    }
+                }
+            }
+            self.routed = Instant::now();
+        }
         let sent = self.send(pending).await;
         if sent.is_err() {
             self.links.clear();
@@ -193,7 +211,7 @@ impl RocketMq {
     }
 
     async fn send(&mut self, pending: &mut Vec<Message<'_>>) -> Result<(), Error> {
-        let Self { settings, links, topics, properties } = self;
+        let Self { settings, links, topics, properties, packing, .. } = self;
         let limit = settings.limit();
         for (at, message) in pending.iter().enumerate() {
             if !topics.contains_key(message.topic) {
@@ -212,8 +230,8 @@ impl RocketMq {
                 );
             }
             let Some(Pending { link, waiting }) = links.get_mut(&queue.address) else { continue };
-            let fields = settings.fields(message, queue, properties)?;
-            let body = message.value.unwrap_or_default();
+            let (body, flag) = packed(message.value.unwrap_or_default(), packing);
+            let fields = settings.fields(message, queue, properties, flag)?;
             let send =
                 async { Ok::<_, Error>(link.send(settings.login(), SEND, &fields, body).await?) };
             waiting.insert(within(limit, send).await?, at);
