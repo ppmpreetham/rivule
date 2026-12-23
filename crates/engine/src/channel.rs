@@ -2,7 +2,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use arrayvec::ArrayVec;
 use rivule_config::Properties;
-use rivule_core::{Description, Fields, Form, Namer, Operation, Row, Schema, Source, Type};
+use rivule_core::{Chunk, Description, Fields, Form, Namer, Operation, Row, Schema, Source, Type};
 use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
@@ -12,7 +12,7 @@ use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
 use super::edit::{Edit, Edits, Shaping};
 use super::enforce::{Claimable, Enforcing};
-use super::header::{CONTEXT, Constant, Plain as PlainFields};
+use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
@@ -49,6 +49,7 @@ pub struct Channel {
     pub key: Option<Schema<'static>>,
     pub row: Schema<'static>,
     pub key_header: Option<Codec>,
+    pub chunk: Option<Chunk>,
 }
 
 pub type Paths = Tree<Option<Plan>, Option<Path>, 3>;
@@ -88,6 +89,14 @@ pub struct Table {
     pub traces: Box<[Trace]>,
     pub enforce: Option<Enforcing>,
     pub cud: Option<Box<CudTable>>,
+    pub chunk: Option<Chunked>,
+    pub retabled: bool,
+    pub lost: bool,
+}
+
+pub struct Chunked {
+    pub step: usize,
+    pub headers: Box<[Constant]>,
 }
 
 pub struct Trace {
@@ -332,7 +341,7 @@ impl Layout {
     }
 
     pub async fn define(&self, slot: usize, table: Description<'_>) -> Result<Channel, Error> {
-        let Description { topic, database, table, key, row } = table;
+        let Description { topic, database, table, key, row, chunk } = table;
         let key = key.map(|key| Schema {
             name: key.name.or_else(|| Some(adjusted(self.names, format!("{topic}.Key")).into())),
             ..key
@@ -342,7 +351,7 @@ impl Layout {
             None => None,
         };
         let mut shape = DefaultHasher::new();
-        to_string(&(&key, &row))?.hash(&mut shape);
+        to_string(&(&key, &row, &chunk))?.hash(&mut shape);
         Ok(Channel {
             shape: shape.finish(),
             table: table.map(Into::into),
@@ -352,6 +361,7 @@ impl Layout {
             key,
             row,
             key_header,
+            chunk,
         })
     }
 
@@ -366,6 +376,7 @@ impl Layout {
             let headers = self.headers().collect::<Vec<_>>();
             let start = Start::new::<S>(&channel.topic, input, &headers)
                 .table(channel.table.as_deref())
+                .chunk(channel.chunk.as_ref())
                 .names(self.names);
             self.transforms.follow(start, answers)
         };
@@ -402,12 +413,7 @@ impl Layout {
             return Ok(Path::Outbox(outbox.into(), Routes::new()));
         }
         let partition = self.router::<S>(plan, channel);
-        Ok(Path::Table(Box::new(Table {
-            partition,
-            ..self
-                .table::<S>(plan, key, row, channel.table.as_deref(), channel.database.as_deref())
-                .await?
-        })))
+        Ok(Path::Table(Box::new(Table { partition, ..self.table::<S>(plan, channel).await? })))
     }
 
     pub async fn reroute<'t, R: Row, S: Source>(
@@ -446,8 +452,9 @@ impl Layout {
             let lists = base.changed.iter().filter_map(|&at| self.transforms.changed(at));
             let lists =
                 lists.flat_map(|of| [&of.different, &of.same]).flatten().map(String::as_str);
-            let headers =
-                self.headers().chain(lists).chain(added.map(|of| &*of.name)).collect::<Vec<_>>();
+            let chunked = chunk_headers(channel.chunk.as_ref().filter(|_| base.chunk.is_some()));
+            let headers = self.headers().chain(lists).chain(added.map(|of| &*of.name));
+            let headers = headers.chain(chunked.map(|(name, _)| name)).collect::<Vec<_>>();
             self.transforms.follow(Start::reroute::<S>(topic, input, base, &headers), answers)
         };
         let build = async |plan: &Option<Plan>| match plan {
@@ -543,14 +550,23 @@ impl Layout {
         })
     }
 
-    async fn table<S: Source>(
-        &self,
-        plan: &Plan,
-        key: Option<&Schema<'_>>,
-        row: &Schema<'static>,
-        table: Option<&str>,
-        database: Option<&str>,
-    ) -> Result<Table, Error> {
+    fn chunked(&self, plan: &Plan, chunk: Option<&Chunk>) -> Result<Option<Chunked>, Error> {
+        let Some(step) = plan.chunk else { return Ok(None) };
+        let mut headers = Vec::new();
+        for (name, value) in chunk_headers(chunk) {
+            let mut bytes = Vec::new();
+            self.text.encode(|_| value, &mut bytes)?;
+            headers.push((name.into(), bytes.into()));
+        }
+        Ok(Some(Chunked { step, headers: headers.into() }))
+    }
+
+    async fn table<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Table, Error> {
+        let key = channel.key.as_ref();
+        let row = &channel.row;
+        let table = channel.table.as_deref();
+        let database = channel.database.as_deref();
+        let chunk = channel.chunk.as_ref();
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
@@ -581,7 +597,7 @@ impl Layout {
             }
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
-                lifts = self.lifts::<S>(plan, &schema, original, table)?;
+                lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
                 if lifts.fields.iter().any(Lift::describes) {
                     let schema = envelope_schema::<S>(&place.envelope_name, &row);
                     let schema = lifted::<S>(schema, &lifts, true);
@@ -601,7 +617,7 @@ impl Layout {
                     null = Some(self.value.codec(&place.topic, Role::Value, &row).await?);
                 }
                 let schema = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
-                lifts = self.lifts::<S>(plan, &schema, original, table)?;
+                lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
                 let schema = lifted::<S>(schema, &lifts, false);
                 self.value.codec(&place.topic, Role::Value, &schema).await?
             }
@@ -637,6 +653,9 @@ impl Layout {
             traces,
             enforce,
             cud,
+            chunk: self.chunked(plan, chunk)?,
+            retabled: plan.retabled,
+            lost: plan.lost,
         })
     }
 
@@ -695,6 +714,7 @@ impl Layout {
         value: &Schema<'_>,
         original: &Schema<'_>,
         table: Option<&str>,
+        chunk: Option<&Chunk>,
     ) -> Result<Lifts, Error> {
         if plan.lifts.is_empty() {
             return Ok(Lifts::default());
@@ -740,7 +760,9 @@ impl Layout {
             });
             let lists = lists.collect::<Vec<_>>();
             let context = context.iter().filter(|(name, _)| !gone(name, None)).copied();
-            let context = context.collect::<Vec<_>>();
+            let earlier = chunk.filter(|_| plan.chunk.is_some_and(|step| step < at));
+            let chunked = chunk_headers(earlier).filter(|(name, _)| !gone(name, plan.chunk));
+            let context = context.chain(chunked).collect::<Vec<_>>();
             let available = Available { context: &context, references: &references, lists: &lists };
             let value = (stage == flat).then_some(value);
             lift.lift(&available, value, &mut fields, &mut moved, (at, stage))?;
@@ -950,4 +972,14 @@ impl Address {
         let identity = self.identity.as_ref();
         Ok(draft.key(|out| codec.encode(|form| Keyed { key, identity, form, skip }, out))?)
     }
+}
+
+pub fn chunk_headers(chunk: Option<&Chunk>) -> impl Iterator<Item = (&'static str, &str)> {
+    let parented = chunk.and_then(|chunk| Some((chunk, chunk.parent.as_ref()?)));
+    parented.into_iter().flat_map(|(chunk, parent)| {
+        let names = [&chunk.name, &parent.hypertable];
+        let values = names.into_iter().flat_map(|name| [&*name.table, &*name.schema]);
+        let count = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
+        CHUNK.into_iter().zip(values).take(count)
+    })
 }

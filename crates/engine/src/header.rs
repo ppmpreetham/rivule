@@ -9,6 +9,13 @@ use super::Error;
 pub const OLD_KEY: &str = "__debezium.oldkey";
 pub const NEW_KEY: &str = "__debezium.newkey";
 
+pub const CHUNK: [&str; 4] = [
+    "__debezium_timescaledb_chunk_table",
+    "__debezium_timescaledb_chunk_schema",
+    "__debezium_timescaledb_hypertable_table",
+    "__debezium_timescaledb_hypertable_schema",
+];
+
 pub const CONTEXT: [&str; 4] = [
     "__debezium.context.connectorLogicalName",
     "__debezium.context.taskId",

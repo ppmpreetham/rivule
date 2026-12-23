@@ -302,7 +302,14 @@ async fn sink(layout: &Layout, slot: usize, topic: Option<String>) -> Result<Cha
         .field("aggregate_type", text())
         .field("additional_data", Schema::string_map().optional())
         .field("timestamp", Schema::from(Type::Int64));
-    let table = Description { topic: &topic, database: None, table: None, key: Some(key), row };
+    let table = Description {
+        topic: &topic,
+        database: None,
+        table: None,
+        key: Some(key),
+        row,
+        chunk: None,
+    };
     layout.define(slot, table).await
 }
 

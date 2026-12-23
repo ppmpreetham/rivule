@@ -6,6 +6,7 @@ use tokio::time::{Instant, sleep};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
+use super::catalog::GENERAL;
 use super::error::Error;
 use super::offset::Offset;
 
@@ -149,8 +150,9 @@ async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<State>>
 async fn fallback(client: &Client, restart: Option<Lsn>) -> Result<Option<Lsn>, Error> {
     tracing::info!("Failed to obtain valid replication slot, confirmed flush lsn is null");
     let idle = "SELECT EXISTS (SELECT FROM pg_stat_activity \
-        WHERE state LIKE 'idle in transaction' AND pid <> pg_backend_pid())";
-    if client.query_one(idle, &[]).await?.get::<_, bool>(0) {
+        WHERE state LIKE 'idle in transaction' AND application_name <> $1 \
+        AND pid <> pg_backend_pid())";
+    if client.query_one(idle, &[&GENERAL]).await?.get::<_, bool>(0) {
         return Ok(None);
     }
     tracing::info!("Unable to find confirmed_flushed_lsn, falling back to restart_lsn");

@@ -2,13 +2,14 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::repeat_with;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use rivule_config::{Properties, any_case, flag};
 use rivule_core::{
-    Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Row, Scalar,
-    Source,
+    Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Parent, Row,
+    Scalar, Source,
 };
 use rivule_format::{Format, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
@@ -468,6 +469,15 @@ impl Engine {
         };
         let (outbox, routes, row) = match path {
             Some(Path::Table(table)) => {
+                let chunk = channel.chunk.as_ref();
+                if table.lost
+                    && let Some(chunk) = chunk
+                {
+                    tracing::warn!("Unable to find hypertable for chunk '{}'", chunk.name);
+                }
+                let parent = chunk.and_then(|chunk| chunk.parent.as_ref());
+                let target = parent.filter(|_| table.retabled).map(Parent::target);
+                let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
                 if let Some(dropping) = table.dropping.as_deref_mut()
                     && dropping.mark(event)
                     && !dropping.known()
@@ -584,15 +594,40 @@ fn write_additions<R: Row, S: Source>(
     stamp: &Stamp<S>,
     valued: Option<bool>,
 ) -> Result<(), Error> {
+    let Some(chunk) = table.chunk.as_ref().filter(|chunk| chunk.step < steps) else {
+        return write_added(layout, draft, table, 0..steps, event, stamp, valued);
+    };
+    write_added(layout, draft, table, 0..chunk.step, event, stamp, valued)?;
+    let kept =
+        chunk.headers.iter().filter(|(name, _)| !table.lifts.moves(name, Some(chunk.step), valued));
+    for (name, value) in kept {
+        draft.header(name, |out| {
+            out.extend_from_slice(value);
+            Ok::<_, Error>(())
+        })?;
+    }
+    write_added(layout, draft, table, chunk.step..steps, event, stamp, valued)
+}
+
+fn write_added<R: Row, S: Source>(
+    layout: &Layout,
+    draft: &mut Draft<'_>,
+    table: &Table,
+    steps: Range<usize>,
+    event: &Event<R>,
+    stamp: &Stamp<S>,
+    valued: Option<bool>,
+) -> Result<(), Error> {
     let kept = |name: &str, source| !table.lifts.moves(name, Some(source), valued);
     let rows = event.before.zip(event.after);
-    let lists = table.lists.iter().filter(|list| list.step < steps && kept(&list.name, list.step));
+    let lists =
+        table.lists.iter().filter(|list| steps.contains(&list.step) && kept(&list.name, list.step));
     for List { name, changed, codec, .. } in lists {
         draft.header(name, |out| codec.encode(|_| Changes { rows, changed: *changed }, out))?;
     }
     let headers = layout
         .transforms
-        .unwrap(table.unwrap.filter(|&step| step < steps))
+        .unwrap(table.unwrap.filter(|step| steps.contains(step)))
         .into_iter()
         .flat_map(|unwrap| &unwrap.headers);
     for (header, codec) in headers.zip(&table.reference_headers) {
@@ -795,8 +830,8 @@ mod tests {
 
     use allocation_counter::measure;
     use rivule_core::{
-        Blob, Ewkb, Fields, Form, Geometry, Iso, Reshape, Row, Scalar, Schema, Type, java_hash,
-        parse_timestamp, source, unscaled,
+        Blob, Chunk, Ewkb, Fields, Form, Geometry, Iso, Parent, Reshape, Row, Scalar, Schema,
+        TableName, Type, java_hash, parse_timestamp, source, unscaled,
     };
     use serde::ser::SerializeMap;
     use serde_json::{Value, json, to_value};
@@ -808,6 +843,14 @@ mod tests {
         #[derive(Clone, Copy)]
         pub struct Origin<'a>("test.Source") {
             name: &'a str => Schema::from(Type::String),
+        }
+    }
+
+    source! {
+        #[derive(Clone, Copy)]
+        pub struct Located<'a>("test.Located") {
+            schema: &'a str => Schema::from(Type::String),
+            table: &'a str => Schema::from(Type::String),
         }
     }
 
@@ -920,6 +963,7 @@ mod tests {
             table: Some("a"),
             key: None,
             row: row.optional(),
+            chunk: None,
         };
         let channel = engine.define(description).await?;
         engine.emit(&channel, Change::Create(Shapes), Origin { name: "n" }, None).await?;
@@ -932,6 +976,135 @@ mod tests {
         assert_eq!(fields[1], json);
         let after = json!({"g": {"wkb": "AQEAAAAAAAAAAAAAQAAAAAAAAPA/", "srid": 4326, "extensions": null}, "v": "vector"});
         assert_eq!(value["payload"]["after"], after);
+        Ok(())
+    }
+
+    const CHUNK_TOPIC: &str = "t._timescaledb_internal._hyper_1_2_chunk";
+
+    const CHUNKED: &str = "debezium.source.topic.prefix=t\n\
+        debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+        debezium.transforms=c,h\n\
+        debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+        debezium.transforms.c.header.changed.name=changed\n\
+        debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+        debezium.transforms.h.target.topic.prefix=ts\n\
+        debezium.transforms.h.database.hostname=db\n";
+
+    async fn chunked(
+        engine: &mut Engine,
+        parent: Option<Parent>,
+    ) -> Result<Vec<(String, Value, Vec<(String, Value)>)>, Box<dyn StdError>> {
+        let name = TableName::new("_timescaledb_internal", "_hyper_1_2_chunk");
+        let description = Description {
+            topic: "t._timescaledb_internal._hyper_1_2_chunk",
+            database: None,
+            table: Some("_hyper_1_2_chunk"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: Some(Chunk { name, parent }),
+        };
+        let channel = engine.define(description).await?;
+        let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
+        let line = Line("b");
+        engine.emit(&channel, Change::Update(Some(line), line), source, None).await?;
+        engine.emit(&channel, Change::Delete(line), source, None).await?;
+        engine.emit(&channel, Change::Update(Some(Line("a")), line), source, None).await?;
+        engine.batch.seal();
+        let mut lines = Vec::new();
+        for message in engine.batch.messages() {
+            let value = message.value.map(serde_json::from_slice::<Value>).transpose()?;
+            let mut headers = Vec::new();
+            for (name, bytes) in
+                message.headers().filter(|(name, _)| !name.starts_with("__debezium."))
+            {
+                headers.push((
+                    name.to_owned(),
+                    serde_json::from_slice::<Value>(bytes)?["payload"].take(),
+                ));
+            }
+            lines.push((message.topic.to_owned(), value.unwrap_or_default(), headers));
+        }
+        engine.batch.clear();
+        Ok(lines)
+    }
+
+    #[tokio::test]
+    async fn chunks_move_to_their_hypertable_or_aggregate() -> Result<(), Box<dyn StdError>> {
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let hypertable = TableName::new("public", "metrics");
+        let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate: None })).await?;
+        let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
+        assert_eq!(topics[..3], ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC]);
+        assert_eq!(topics[3..], ["ts.public.metrics", CHUNK_TOPIC, CHUNK_TOPIC]);
+        let (_, moved, headers) = &lines[5];
+        assert_eq!(moved["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        assert!(headers.iter().all(|(name, _)| name == "changed"));
+        let (_, value, headers) = &lines[0];
+        assert_eq!(value["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        assert_eq!(value["schema"]["name"], "t._timescaledb_internal._hyper_1_2_chunk.Envelope");
+        let chunk = [
+            ("__debezium_timescaledb_chunk_table".to_owned(), json!("_hyper_1_2_chunk")),
+            ("__debezium_timescaledb_chunk_schema".to_owned(), json!("_timescaledb_internal")),
+        ];
+        assert_eq!(headers[1..], chunk);
+        assert_eq!(headers[0], ("changed".to_owned(), json!([])));
+        assert_eq!(lines[2].1, Value::Null);
+        assert_eq!(lines[2].2[1..], chunk);
+        let hypertable = TableName::new("_timescaledb_internal", "_materialized_hypertable_3");
+        let aggregate = Some(TableName::new("public", "hourly"));
+        let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate })).await?;
+        let (topic, value, headers) = &lines[1];
+        assert_eq!(topic, "ts.public.hourly");
+        assert_eq!(value["payload"]["source"], json!({"schema": "public", "table": "hourly"}));
+        let names = headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            names[3..],
+            ["__debezium_timescaledb_hypertable_table", "__debezium_timescaledb_hypertable_schema"]
+        );
+        assert_eq!(headers[3].1, json!("_materialized_hypertable_3"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unknown_chunks_keep_their_topic_and_source() -> Result<(), Box<dyn StdError>> {
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let lines = chunked(&mut engine, None).await?;
+        let (topic, value, headers) = &lines[0];
+        assert_eq!(topic, "t._timescaledb_internal._hyper_1_2_chunk");
+        let source = json!({"schema": "_timescaledb_internal", "table": "_hyper_1_2_chunk"});
+        assert_eq!(value["payload"]["source"], source);
+        assert_eq!(headers.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chunk_events_use_no_heap_once_known() -> Result<(), Box<dyn StdError>> {
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let hypertable = TableName::new("public", "metrics");
+        let chunk = Some(Chunk {
+            name: TableName::new("_timescaledb_internal", "_hyper_1_2_chunk"),
+            parent: Some(Parent { hypertable, aggregate: None }),
+        });
+        let description = Description {
+            topic: "t._timescaledb_internal._hyper_1_2_chunk",
+            database: None,
+            table: Some("_hyper_1_2_chunk"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk,
+        };
+        let channel = engine.define(description).await?;
+        let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
+        let line = Line("b");
+        engine.emit(&channel, Change::Update(Some(line), line), source, None).await?;
+        engine.batch.seal();
+        engine.batch.clear();
+        let heap = measure(|| {
+            let emitted =
+                pin!(engine.emit(&channel, Change::Update(Some(line), line), source, None));
+            let _ = emitted.poll(&mut Context::from_waker(Waker::noop()));
+        });
+        assert_eq!((engine.batch.len(), heap.count_total), (1, 0));
         Ok(())
     }
 
@@ -962,6 +1135,7 @@ mod tests {
             table: Some("a"),
             key: Some(schema()),
             row: schema().optional(),
+            chunk: None,
         };
         let channel = engine.define(description).await?;
         let (old, new) = (Line("old"), Line("new \" text"));
@@ -995,6 +1169,7 @@ mod tests {
             table: Some("a"),
             key: Some(schema()),
             row: schema(),
+            chunk: None,
         };
         let channel = engine.define(description).await?;
         let row = Line("route");
@@ -1025,6 +1200,7 @@ mod tests {
             table: Some("a"),
             key: Some(schema()),
             row: schema(),
+            chunk: None,
         };
         let channel = engine.define(table).await?;
         let row = Line(r#"{"a":[1,null],"b":null}"#);
@@ -1060,6 +1236,7 @@ mod tests {
             table: Some("a"),
             key: Some(schema()),
             row: schema().optional(),
+            chunk: None,
         };
         let channel = engine.define(description).await?;
         let (mut context, origin, row) = (Transaction::default(), Origin { name: "n" }, Line("r"));

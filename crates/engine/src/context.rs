@@ -1,6 +1,9 @@
 use chrono::Utc;
 use rivule_core::{Operation, Schema, Source, Type};
 use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+
+use super::edit::Position;
 
 use super::transaction::{Block, FIELDS};
 use super::transform::{Place, Reference};
@@ -15,7 +18,89 @@ pub struct Stamp<S> {
     pub transaction: Option<Block>,
 }
 
+const RETABLED: [&str; 2] = ["schema", "table"];
+
+#[derive(Debug, Clone, Copy)]
+pub struct Retabled<'r, S> {
+    source: S,
+    names: Option<[&'r str; 2]>,
+}
+
+struct Renamed<'m, 'r, M> {
+    map: &'m mut M,
+    names: [&'r str; 2],
+    at: Option<usize>,
+}
+
+impl<S: Source> Serialize for Retabled<'_, S> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        if self.names.is_none() {
+            return self.source.serialize(serializer);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        self.write_all(&mut map)?;
+        map.end()
+    }
+}
+
+impl<S: Source> Source for Retabled<'_, S> {
+    const CLOUD_ID: &'static [&'static str] = S::CLOUD_ID;
+
+    fn schema() -> Schema<'static> {
+        S::schema()
+    }
+
+    fn write_field<M: SerializeMap>(
+        &self,
+        field: &str,
+        name: &str,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        match (self.names, RETABLED.iter().position(|known| *known == field)) {
+            (Some(names), Some(at)) => map.serialize_entry(name, names[at]),
+            _ => self.source.write_field(field, name, map),
+        }
+    }
+
+    fn write_all<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        match self.names {
+            Some(names) => self.source.write_all(&mut Renamed { map, names, at: None }),
+            None => self.source.write_all(map),
+        }
+    }
+
+    fn sizing(&self) -> (usize, u64) {
+        self.source.sizing()
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for Renamed<'_, '_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
+        self.at = key.serialize(Position(&RETABLED)).ok().flatten();
+        self.map.serialize_key(key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
+        match self.at {
+            Some(at) => self.map.serialize_value(self.names[at]),
+            None => self.map.serialize_value(value),
+        }
+    }
+
+    fn end(self) -> Result<(), M::Error> {
+        Ok(())
+    }
+}
+
 impl<S: Source> Stamp<S> {
+    pub const fn retabled(self, names: Option<[&str; 2]>) -> Stamp<Retabled<'_, S>> {
+        let Self { source, op, ts_ms, ts_us, ts_ns, transaction } = self;
+        Stamp { source: Retabled { source, names }, op, ts_ms, ts_us, ts_ns, transaction }
+    }
+
     pub fn now(source: S, op: Operation) -> Self {
         let now = Utc::now();
         Self {

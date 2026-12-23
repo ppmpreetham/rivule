@@ -11,9 +11,11 @@ use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
+use super::catalog::{Endpoint, Usage};
 use super::error::Error;
 use super::identity::Identities;
 use super::slot::{Flush, FlushTimeout, Mismatch};
+use super::timescale;
 use super::tls::{self, Raw, keys};
 
 const SOURCE: &str = "debezium.source.";
@@ -50,6 +52,8 @@ pub struct Config {
     pub database: String,
     #[serde(skip)]
     pub tls: tls::Settings,
+    #[serde(skip)]
+    pub timescale: Option<timescale::Settings>,
     #[serde(rename = "slot.name", default = "default::slot")]
     pub slot: String,
     #[serde(rename = "publication.name", default = "default::publication")]
@@ -634,9 +638,11 @@ impl Config {
         }
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
+        let timescale = timescale::Settings::new(properties)?;
         let overrides = overrides.unwrap_or_default();
         let config = Self {
             tls,
+            timescale,
             overrides,
             identities,
             flush,
@@ -650,6 +656,19 @@ impl Config {
         };
         config.fill_heartbeat(properties);
         Ok(config)
+    }
+
+    #[must_use]
+    pub fn endpoint(&self, usage: Usage) -> Endpoint<'_> {
+        Endpoint {
+            host: &self.host,
+            port: self.port,
+            user: &self.user,
+            password: Some(&self.password),
+            database: &self.database,
+            tls: &self.tls,
+            usage,
+        }
     }
 
     #[must_use]

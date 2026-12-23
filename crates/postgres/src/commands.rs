@@ -6,7 +6,7 @@ use tokio::time::{sleep, timeout};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
-use super::catalog;
+use super::catalog::{self, Usage};
 use super::config::Config;
 use super::error::Error;
 
@@ -80,7 +80,7 @@ fn slot_created(created: &PgResult) -> Result<(String, Option<String>), Error> {
 
 pub async fn remove(config: &Config) {
     let slot = config.slot.as_str();
-    let client = match catalog::connect(config).await {
+    let client = match catalog::connect(config, Usage::DropSlot).await {
         Ok((client, _)) => client,
         Err(error) => {
             let cause: &dyn std::error::Error = &error;

@@ -24,6 +24,7 @@ use super::search::Search;
 use super::slot::{advance, catalog_xmin, due};
 use super::source::Source;
 use super::table::Row;
+use super::timescale;
 
 type Received = Reply<Bytes>;
 
@@ -79,6 +80,17 @@ pub enum RowChange<'a> {
     Truncate,
 }
 
+impl RowChange<'_> {
+    const fn operation(&self) -> Operation {
+        match self {
+            Self::Insert(_) => Operation::Create,
+            Self::Update(..) => Operation::Update,
+            Self::Delete(_) => Operation::Delete,
+            Self::Truncate => Operation::Truncate,
+        }
+    }
+}
+
 async fn expired(stop: &CancellationToken) {
     stop.cancelled().await;
     sleep(GRACE).await;
@@ -132,7 +144,7 @@ impl<'r> Attendance<'r> {
 
 impl Connector<'_, Positioned<'_>> {
     pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
-        let result = self.run(stop).await;
+        let result = Box::pin(self.run(stop)).await;
         let Self {
             engine, client, state: Positioned { offset, transaction, saved, link, .. }, ..
         } = self;
@@ -366,8 +378,8 @@ impl Connector<'_, Positioned<'_>> {
         if self.engine.until_beat().is_none_or(|due| !due.is_zero()) {
             return Ok(());
         }
-        let Self { config, filters, client, engine, state } = self;
-        let mut catalog = Catalog { client, config, filters, engine };
+        let Self { config, filters, client, engine, hypertables, state } = self;
+        let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
         Self::attend(config, state, stop).during(catalog.beat()).await
     }
 
@@ -547,19 +559,22 @@ impl Connector<'_, Positioned<'_>> {
         }
         self.state.offset = offset;
         let Progress { tables, incremental, origin, stop, .. } = progress;
-        let Some(table) = tables.get(relation) else { return Ok(()) };
-        let row = |tuple, old| Row { table, config, tuple, old };
-        let (operation, emitted) = match change {
-            RowChange::Insert(new) => (Operation::Create, Change::Create(row(new, None))),
-            RowChange::Update(old, new) => {
-                (Operation::Update, Change::Update(old.map(|old| row(old, None)), row(new, old)))
-            }
-            RowChange::Delete(old) => (Operation::Delete, Change::Delete(row(old, None))),
-            RowChange::Truncate => (Operation::Truncate, Change::Truncate),
-        };
-        if config.skips(operation) {
+        let Some(table) = tables.get_mut(relation) else { return Ok(()) };
+        if config.skips(change.operation()) {
             return Ok(());
         }
+        let hypertables = self.hypertables.as_deref_mut();
+        timescale::refresh(hypertables, self.engine, &mut table.channel).await?;
+        let table = &*table;
+        let row = |tuple, old| Row { table, config, tuple, old };
+        let emitted = match change {
+            RowChange::Insert(new) => Change::Create(row(new, None)),
+            RowChange::Update(old, new) => {
+                Change::Update(old.map(|old| row(old, None)), row(new, old))
+            }
+            RowChange::Delete(old) => Change::Delete(row(old, None)),
+            RowChange::Truncate => Change::Truncate,
+        };
         if let Some(window) = &mut incremental.window {
             let (first, second) = match change {
                 RowChange::Insert(row) | RowChange::Delete(row) => (Some(row), None),

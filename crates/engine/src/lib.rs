@@ -28,6 +28,7 @@ pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 pub use notification::{Aggregate, Key, Notice, Status, Value};
 pub use transaction::{Block, Collection, Part, Position, Transaction};
+pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_section};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -127,6 +128,8 @@ pub enum Error {
     NotificationTopic,
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
+    #[error("only one TimescaleDb transform can be configured")]
+    Timescales,
 }
 
 impl Error {

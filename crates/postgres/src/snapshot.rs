@@ -30,6 +30,7 @@ use super::slot::{self, Positions, allows_failover};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table};
+use super::timescale;
 use super::validation::validate;
 
 const PAUSE: Duration = Duration::from_secs(5);
@@ -243,13 +244,14 @@ impl<'c> Connector<'c, Connected> {
         let default =
             created.and_then(|slot| slot.start).or_else(|| existed.map(|lsn| lsn.min(wal)));
         let positions = Positions { existed, default: default.unwrap_or(wal), wal };
-        let Self { config, filters, client, engine, state: Connected(shutdown) } = self;
+        let Self { config, filters, client, engine, hypertables, state: Connected(shutdown) } =
+            self;
         let stored = saved.is_some().then_some(&offset);
         let start = positions.start(&config.slot, stored, config.mismatch, config.flush);
         let saved = last.insert(Saved { offset, queue, transaction });
         let link = Link::new(replication, config.flush, start.from);
         let state = Positioned::new(saved, link, (existed.is_none(), start), shutdown);
-        Ok(Some(Connector { config, filters, client, engine, state }))
+        Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
     }
 
     async fn first_offset(&mut self, slot: &Slot) -> Result<Offset, Error> {
@@ -450,13 +452,13 @@ impl Catalog<'_> {
 
     async fn read(
         &mut self,
-        table: Table,
+        mut table: Table,
         select: Select<'_>,
         place: &Place,
         offset: &Offset,
         held: &mut Option<Held>,
     ) -> Result<u64, Error> {
-        let Self { config, client, engine, .. } = self;
+        let Self { config, client, engine, hypertables, .. } = self;
         let statement = match select {
             Select::Statement(statement) => Cow::Borrowed(statement),
             Select::Columns | Select::Skipped => Cow::Owned(table.select()),
@@ -494,6 +496,7 @@ impl Catalog<'_> {
                     return Err(Error::RowSize);
                 }
                 release(engine, config, offset, held.take()).await?;
+                timescale::refresh(hypertables.as_deref_mut(), engine, &mut table.channel).await?;
             }
             if last {
                 kept = Some((row, snapshot));
@@ -511,13 +514,13 @@ impl Catalog<'_> {
 impl Connector<'_, Positioned<'_>> {
     pub(super) async fn block(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         for blocking in take(&mut progress.blocking) {
-            let Self { config, filters, client, engine, state } = self;
+            let Self { config, filters, client, engine, hypertables, state } = self;
             let Positioned { offset, link, isolated, .. } = state;
             pause(config.snapshot_delay()).await;
             let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
-            let mut catalog = Catalog { client, config, filters, engine };
+            let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), &offset);
             let attendance = Attendance::new(config, link, progress.stop);
             match attendance.unless_stopped(Box::pin(read)).await {

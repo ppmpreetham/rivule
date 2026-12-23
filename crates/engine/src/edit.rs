@@ -87,6 +87,8 @@ struct ShiftMap<'m, M> {
 
 struct Named<'a>(&'a [(Box<str>, Chain)]);
 
+pub struct Position<'a>(pub &'a [&'a str]);
+
 struct EditMap<'m, M, R> {
     map: &'m mut M,
     row: &'m R,
@@ -449,8 +451,24 @@ impl<'a> Serializer for Named<'a> {
     }
 }
 
+impl Serializer for Position<'_> {
+    type Ok = Option<usize>;
+    type Error = Unnamed;
+
+    serializer_unsupported! {
+        err = (Unnamed);
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes none some unit unit_struct
+        unit_variant newtype_struct newtype_variant seq tuple tuple_struct tuple_variant map
+        struct struct_variant i128 u128
+    }
+
+    fn serialize_str(self, name: &str) -> Result<Option<usize>, Unnamed> {
+        Ok(self.0.iter().position(|known| *known == name))
+    }
+}
+
 #[derive(Debug)]
-struct Unnamed;
+pub struct Unnamed;
 
 impl Display for Unnamed {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {

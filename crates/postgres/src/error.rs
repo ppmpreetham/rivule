@@ -1,3 +1,7 @@
+use std::error::Error as _;
+use std::io::{self, ErrorKind};
+use std::iter::successors;
+
 use pg_walstream::{Lsn, ReplicationError};
 use rivule_client::is_temporary_state;
 use rivule_signal::Mark;
@@ -7,6 +11,18 @@ use super::tls::Error as TlsError;
 
 const AUTHORIZATION: &str = "28";
 const LOST: [&str; 2] = ["08", "57"];
+const LOST_IO: [ErrorKind; 10] = [
+    ErrorKind::ConnectionRefused,
+    ErrorKind::ConnectionReset,
+    ErrorKind::ConnectionAborted,
+    ErrorKind::NotConnected,
+    ErrorKind::BrokenPipe,
+    ErrorKind::UnexpectedEof,
+    ErrorKind::TimedOut,
+    ErrorKind::AddrNotAvailable,
+    ErrorKind::HostUnreachable,
+    ErrorKind::NetworkUnreachable,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -124,6 +140,18 @@ pub enum Error {
     PublicationTimeout(#[source] Box<Self>),
     #[error("the creation of replication slot '{0}' did not stop after it was cancelled")]
     SlotStuck(Box<str>),
+    #[error("{0}")]
+    Timescale(&'static str, #[source] Box<Self>),
+    #[error("TimescaleDB extension is not installed")]
+    NoTimescale,
+    #[error("Unable to parse TimescaleDB version '{0}'")]
+    TimescaleVersion(Box<str>),
+}
+
+fn lost(error: &tokio_postgres::Error) -> bool {
+    let causes = successors(error.source(), |&cause| cause.source());
+    let mut io = causes.filter_map(|cause| cause.downcast_ref::<io::Error>());
+    error.is_closed() || io.any(|cause| LOST_IO.contains(&cause.kind()))
 }
 
 impl Error {
@@ -174,6 +202,7 @@ impl Error {
             Self::Replication(error) => !matches!(error, ReplicationError::Config(_)),
             Self::Query(_) | Self::Disconnected | Self::SlotStuck(_) => true,
             Self::Engine(error) => error.is_temporary(),
+            Self::Timescale(_, error) => matches!(&**error, Self::Query(error) if lost(error)),
             _ => false,
         };
         database

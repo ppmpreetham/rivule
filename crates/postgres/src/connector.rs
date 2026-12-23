@@ -3,11 +3,12 @@ use rivule_engine::{Engine, Transaction};
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
-use super::catalog::{self, Catalog, Shutdown};
+use super::catalog::{self, Catalog, STREAMING, Shutdown, Usage};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::offset::{Offset, Saved};
 use super::slot::{Feedback, Flush, Start};
+use super::timescale::Hypertables;
 use super::tls::Files;
 
 pub struct Connector<'c, S> {
@@ -15,6 +16,7 @@ pub struct Connector<'c, S> {
     pub(super) filters: Filters<'c>,
     pub(super) client: Client,
     pub(super) engine: &'c mut Engine,
+    pub(super) hypertables: Option<Box<Hypertables>>,
     pub(super) state: S,
 }
 
@@ -64,8 +66,12 @@ impl<'c> Positioned<'c> {
 impl<'c> Connector<'c, Connected> {
     pub async fn connect(config: &'c Config, engine: &'c mut Engine) -> Result<Self, Error> {
         let filters = config.filters()?;
-        let (client, shutdown) = catalog::connect(config).await?;
-        Ok(Self { config, filters, client, engine, state: Connected(shutdown) })
+        let (client, shutdown) = catalog::connect(config, Usage::General).await?;
+        let hypertables = match &config.timescale {
+            Some(settings) => Some(Box::new(Hypertables::open(settings).await?)),
+            None => None,
+        };
+        Ok(Self { config, filters, client, engine, hypertables, state: Connected(shutdown) })
     }
 
     pub(super) async fn replicate(&self) -> Result<PgReplicationConnection, Error> {
@@ -85,13 +91,8 @@ impl<'c> Connector<'c, Connected> {
 }
 
 impl<S> Connector<'_, S> {
-    pub(super) const fn catalog(&mut self) -> Catalog<'_> {
-        Catalog {
-            client: &self.client,
-            config: self.config,
-            filters: &self.filters,
-            engine: self.engine,
-        }
+    pub(super) fn catalog(&mut self) -> Catalog<'_> {
+        Catalog::new(&self.client, self.config, &self.filters, self.engine, &mut self.hypertables)
     }
 }
 
@@ -99,7 +100,7 @@ fn conninfo(config: &Config, files: &Files) -> String {
     let quote = |value: &str| value.replace('\'', "''");
     let start = format!(
         "host='{}' port={} user='{}' password='{}' dbname='{}' sslmode={} \
-         replication=database options='{SESSION_OPTIONS}'",
+         replication=database application_name='{STREAMING}' options='{SESSION_OPTIONS}'",
         quote(&config.host),
         config.port,
         quote(&config.user),

@@ -329,6 +329,7 @@ mod tests {
             key: None,
             row: Type::Struct.into(),
             key_header: None,
+            chunk: None,
         };
         Table { id: "s.t".into(), dot: 1, columns, keys: Box::new([]), signals: false, channel }
     }

@@ -15,6 +15,8 @@ use super::kind::Kind;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
+use super::timescale::Hypertables;
+use super::tls;
 
 macro_rules! labels {
     () => {
@@ -79,26 +81,73 @@ impl Shutdown {
     }
 }
 
-pub async fn connect(config: &Config) -> Result<(Client, Shutdown), Error> {
-    let session = config.tls.load()?;
-    let (client, connection) = ClientConfig::new()
-        .host(&config.host)
-        .port(config.port)
-        .user(&config.user)
-        .password(&config.password)
-        .dbname(&config.database)
-        .options(SESSION_OPTIONS)
+pub const GENERAL: &str = "Debezium General";
+pub const STREAMING: &str = "Debezium Streaming";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    General,
+    DropSlot,
+    Timescale,
+}
+
+pub struct Endpoint<'a> {
+    pub host: &'a str,
+    pub port: u16,
+    pub user: &'a str,
+    pub password: Option<&'a str>,
+    pub database: &'a str,
+    pub tls: &'a tls::Settings,
+    pub usage: Usage,
+}
+
+impl Usage {
+    const fn application(self) -> &'static str {
+        match self {
+            Self::General => GENERAL,
+            Self::DropSlot => "Debezium Drop Slot",
+            Self::Timescale => "Debezium TimescaleDB metadata",
+        }
+    }
+
+    const fn stopped(self) -> &'static str {
+        match self {
+            Self::General | Self::DropSlot => "the catalog connection stopped",
+            Self::Timescale => "the TimescaleDB metadata connection stopped",
+        }
+    }
+}
+
+pub async fn connect(config: &Config, usage: Usage) -> Result<(Client, Shutdown), Error> {
+    open(&config.endpoint(usage)).await
+}
+
+pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
+    let session = to.tls.load()?;
+    let mut client = ClientConfig::new();
+    client
+        .host(to.host)
+        .port(to.port)
+        .user(to.user)
+        .dbname(to.database)
+        .application_name(to.usage.application())
         .ssl_mode(session.ssl_mode())
-        .ssl_negotiation(session.negotiation())
-        .connect(session.connector(&config.host)?)
-        .await?;
+        .ssl_negotiation(session.negotiation());
+    if let Some(password) = to.password {
+        client.password(password);
+    }
+    if to.usage != Usage::Timescale {
+        client.options(SESSION_OPTIONS);
+    }
+    let usage = to.usage;
+    let (client, connection) = client.connect(session.connector(to.host)?).await?;
     let (shut, shutdown) = oneshot::channel();
     tokio::spawn(async move {
         if let Err(error) = connection.await {
             if error.code() == Some(&SqlState::ADMIN_SHUTDOWN) {
                 shut.send(()).ok();
             }
-            tracing::error!(%error, "the catalog connection stopped");
+            tracing::error!(%error, "{}", usage.stopped());
         }
     });
     Ok((client, Shutdown(Some(shutdown))))
@@ -110,7 +159,7 @@ pub async fn limit(client: &Client, config: &Config) -> Result<(), Error> {
 }
 
 pub async fn reconnect(config: &Config) -> Result<Client, Error> {
-    let (client, _) = connect(config).await?;
+    let (client, _) = connect(config, Usage::General).await?;
     limit(&client, config).await?;
     Ok(client)
 }
@@ -244,6 +293,18 @@ pub fn table_name(row: &Row) -> String {
     format!("{}.{}", row.get::<_, &str>(1), row.get::<_, &str>(2))
 }
 
+impl<'c> Catalog<'c> {
+    pub fn new(
+        client: &'c Client,
+        config: &'c Config,
+        filters: &'c Filters<'c>,
+        engine: &'c mut Engine,
+        hypertables: &'c mut Option<Box<Hypertables>>,
+    ) -> Self {
+        Self { client, config, filters, engine, hypertables: hypertables.as_deref_mut() }
+    }
+}
+
 pub fn qualified(schema: &str, table: &str) -> String {
     format!("{}.{}", escape_identifier(schema), escape_identifier(table))
 }
@@ -258,6 +319,7 @@ pub struct Catalog<'c> {
     pub config: &'c Config,
     pub filters: &'c Filters<'c>,
     pub engine: &'c mut Engine,
+    pub hypertables: Option<&'c mut Hypertables>,
 }
 
 impl Catalog<'_> {
@@ -351,12 +413,19 @@ impl Catalog<'_> {
         let row = shown.try_fold(row, |shape, at| describe(shape, at, true))?;
         let mut key = keys.iter().copied();
         let key = key.try_fold(Connect::Struct.into(), |shape, at| describe(shape, at, false))?;
+        let chunk = match (&self.config.timescale, self.hypertables.as_deref()) {
+            (Some(settings), Some(hypertables)) if settings.holds(schema) => {
+                Some(hypertables.cached(schema, name))
+            }
+            _ => None,
+        };
         let description = Description {
             topic: &topic(&self.config.topic_prefix, schema, name),
             database: Some(&self.config.database),
             table: Some(name),
             key: (!keys.is_empty()).then_some(key),
             row,
+            chunk,
         };
         let channel = self.engine.define(description).await?;
         let signals = self.config.signals.reads_source() && self.filters.is_signal(schema, name);

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::slice::Iter;
 
 use rivule_config::{Properties, any_case, flag, java_trim};
-use rivule_core::{Namer, Operation, Source};
+use rivule_core::{Chunk, Namer, Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -10,7 +10,7 @@ use super::Error;
 use super::context::reference_schema;
 use super::edit::{Format, Shaping, Stringify};
 use super::enforce::{Claim, Enforce, EnforceSettings};
-use super::header::{NEW_KEY, OLD_KEY};
+use super::header::{CHUNK, NEW_KEY, OLD_KEY};
 use super::lift::{HeaderToValue, SchemaSettings};
 use super::neo4j::{Cud, CudSettings};
 use super::outbox::Settings as OutboxSettings;
@@ -26,6 +26,12 @@ const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const SRIDS: [i32; 3] = [4326, 3857, 4269];
 const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
 const SOURCE_IDENTIFIER: &str = "__dbz__sourceIdentifier";
+const TIMESCALE_OPTIONS: [&str; 3] = ["type", "schema.list", "target.topic.prefix"];
+const TIMESCALE_PREFIX: &str = "timescaledb";
+
+pub const TIMESCALE_SECTIONS: [&str; 2] = ["database.", "driver."];
+pub const TIMESCALE_CLASS: &str =
+    "io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb";
 
 #[derive(Debug, Default)]
 pub struct Transforms(Box<[Step]>);
@@ -51,6 +57,7 @@ enum Action {
     Enforce(Enforce, Option<Box<Claim>>),
     Cud(Box<Cud>),
     Shape(Shaping),
+    Chunk(Box<str>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -70,6 +77,9 @@ pub struct Plan {
     pub traces: Vec<usize>,
     pub enforce: Option<(usize, Box<str>)>,
     pub cud: Option<usize>,
+    pub chunk: Option<usize>,
+    pub retabled: bool,
+    pub lost: bool,
 }
 
 impl Plan {
@@ -90,7 +100,36 @@ impl Plan {
             traces: Vec::new(),
             enforce: None,
             cud: None,
+            chunk: None,
+            retabled: false,
+            lost: false,
         }
+    }
+
+    fn rechunk(
+        &mut self,
+        prefix: &str,
+        start: Start<'_, '_>,
+        at: usize,
+        answers: &mut Iter<'_, bool>,
+        headers: &mut Vec<&str>,
+    ) -> Option<()> {
+        let Some(chunk) = start.chunk else { return Some(()) };
+        let Some(parent) = &chunk.parent else {
+            self.lost = true;
+            return Some(());
+        };
+        if start.moved == Some(OLD_KEY) && *answers.next()? {
+            self.retabled = true;
+            return Some(());
+        }
+        let target = parent.target();
+        self.place = self.place.retopic(&format!("{prefix}{}.{}", target.schema, target.table));
+        self.chunk = Some(at);
+        self.retabled = true;
+        let added = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
+        headers.extend(&CHUNK[..added]);
+        Some(())
     }
 
     pub fn retopic(&self, topic: &str) -> Self {
@@ -109,6 +148,9 @@ impl Plan {
             traces: self.traces[..].into(),
             enforce: self.enforce.as_ref().map(|(at, topic)| (*at, topic.as_ref().into())),
             cud: self.cud,
+            chunk: self.chunk,
+            retabled: self.retabled,
+            lost: self.lost,
             edits: self
                 .edits
                 .iter()
@@ -152,6 +194,7 @@ impl Condition {
 pub struct Start<'a, 's> {
     pub topic: &'a str,
     pub table: Option<&'a str>,
+    pub chunk: Option<&'a Chunk>,
     pub names: Option<Namer>,
     pub headers: &'s [&'s str],
     from: usize,
@@ -230,6 +273,34 @@ fn shaping_option<'p>(
         .filter(|(key, _)| !known.contains(key) && !Condition::KEYS.contains(key))
         .for_each(|(key, _)| tracing::warn!("{class} ignores the unknown option {key}"));
     properties.get(&format!("{section}{option}"))
+}
+
+fn sections(properties: &Properties) -> impl Iterator<Item = String> {
+    let names = properties.get("debezium.transforms").unwrap_or_default().split(',');
+    let names = names.map(str::trim).filter(|name| !name.is_empty());
+    names.map(|name| format!("debezium.transforms.{name}."))
+}
+
+pub fn timescale_section(properties: &Properties) -> Result<Option<String>, Error> {
+    let is_timescale =
+        |section: &String| properties.get(&format!("{section}type")) == Some(TIMESCALE_CLASS);
+    let mut found = sections(properties).filter(is_timescale);
+    let section = found.next();
+    if found.next().is_some() {
+        return Err(Error::Timescales);
+    }
+    Ok(section)
+}
+
+#[must_use]
+pub fn timescale_option(key: &str) -> bool {
+    TIMESCALE_OPTIONS.contains(&key) || Condition::KEYS.contains(&key)
+}
+
+fn timescale(properties: &Properties, section: &str) -> Action {
+    let prefix = properties.get(&format!("{section}target.topic.prefix"));
+    let prefix = prefix.map(java_trim).filter(|prefix| !prefix.is_empty());
+    Action::Chunk(format!("{}.", prefix.unwrap_or(TIMESCALE_PREFIX)).into())
 }
 
 fn srids(text: &str) -> Result<Box<[i32]>, Error> {
@@ -330,6 +401,7 @@ impl<'a, 's> Start<'a, 's> {
         Self {
             topic,
             table: None,
+            chunk: None,
             names: None,
             headers: &[],
             from: 0,
@@ -346,6 +418,10 @@ impl<'a, 's> Start<'a, 's> {
 
     pub const fn table(self, table: Option<&'a str>) -> Self {
         Self { table, ..self }
+    }
+
+    pub const fn chunk(self, chunk: Option<&'a Chunk>) -> Self {
+        Self { chunk, ..self }
     }
 
     pub const fn names(self, names: Option<Namer>) -> Self {
@@ -412,11 +488,29 @@ impl Unwrap {
 }
 
 impl Step {
-    fn new(properties: &Properties, name: &str) -> Result<Self, Error> {
-        let section = &format!("debezium.transforms.{name}.");
+    fn enter(
+        &self,
+        plan: &mut Plan,
+        (start, value): (Start<'_, '_>, Value),
+        answers: &mut Iter<'_, bool>,
+        headers: &mut Vec<&str>,
+        at: usize,
+    ) -> Result<bool, Question> {
+        if let Some(condition) = &self.when
+            && !condition.applies(plan, value, start.moved, headers, answers, at)?
+        {
+            return Ok(false);
+        }
+        if let (Action::Chunk(prefix), Value::Envelope) = (&self.action, value) {
+            plan.rechunk(prefix, start, at, answers, headers).ok_or(Question::Moved)?;
+        }
+        Ok(true)
+    }
+
+    fn new(properties: &Properties, section: &str) -> Result<Self, Error> {
         let class = properties
             .get(&format!("{section}type"))
-            .ok_or_else(|| Error::NoType(section.as_str().into()))?;
+            .ok_or_else(|| Error::NoType(section.into()))?;
         Ok(Self {
             when: Condition::new(properties, section)?,
             action: Action::new(properties, section, class)?,
@@ -516,6 +610,7 @@ impl Action {
             "io.debezium.transforms.ExtractChangedRecordState" => {
                 Self::Changed(read(properties, section)?)
             }
+            TIMESCALE_CLASS => timescale(properties, section),
             other => return Err(Error::UnknownTransform(other.into())),
         })
     }
@@ -527,9 +622,9 @@ impl Transforms {
         for name in predicates.map(str::trim).filter(|name| !name.is_empty()) {
             Predicate::check(properties, name)?;
         }
-        let names = properties.get("debezium.transforms").unwrap_or_default().split(',');
-        let names = names.map(str::trim).filter(|name| !name.is_empty());
-        names.map(|name| Step::new(properties, name)).collect::<Result<_, _>>().map(Self)
+        timescale_section(properties)?;
+        let steps = sections(properties).map(|section| Step::new(properties, &section));
+        steps.collect::<Result<_, _>>().map(Self)
     }
 
     pub fn route<'a>(&self, outbox: usize, route: &'a str) -> Cow<'a, str> {
@@ -574,12 +669,10 @@ impl Transforms {
             None => Plan::start(start.topic, start.names, start.dead, self.0.len()),
         };
         for (at, step) in self.0.iter().enumerate().skip(from) {
-            if let Some(condition) = &step.when {
-                match condition.applies(&plan, value, start.moved, headers, answers, at) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(question) => return Ok(Walk::Ask(question)),
-                }
+            match step.enter(&mut plan, (start, value), answers, headers, at) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(question) => return Ok(Walk::Ask(question)),
             }
             match (&step.action, value) {
                 (Action::Route(route), _) if from > 0 && start.base.is_none() && route.logical => {
@@ -656,7 +749,8 @@ impl Transforms {
                     | Action::Describe
                     | Action::Enforce(..)
                     | Action::Cud(_)
-                    | Action::Shape(_),
+                    | Action::Shape(_)
+                    | Action::Chunk(_),
                     _,
                 )
                 | (_, Value::Flat) => {}

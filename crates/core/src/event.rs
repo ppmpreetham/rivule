@@ -1,3 +1,5 @@
+use std::fmt::{self, Display, Formatter};
+
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
@@ -125,4 +127,43 @@ pub struct Description<'a> {
     pub table: Option<&'a str>,
     pub key: Option<Schema<'static>>,
     pub row: Schema<'static>,
+    pub chunk: Option<Chunk>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct TableName {
+    pub schema: Box<str>,
+    pub table: Box<str>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Chunk {
+    pub name: TableName,
+    pub parent: Option<Parent>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Parent {
+    pub hypertable: TableName,
+    pub aggregate: Option<TableName>,
+}
+
+impl TableName {
+    #[must_use]
+    pub fn new(schema: &str, table: &str) -> Self {
+        Self { schema: schema.into(), table: table.into() }
+    }
+}
+
+impl Display for TableName {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}.{}", self.schema, self.table)
+    }
+}
+
+impl Parent {
+    #[must_use]
+    pub fn target(&self) -> &TableName {
+        self.aggregate.as_ref().unwrap_or(&self.hypertable)
+    }
 }

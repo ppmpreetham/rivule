@@ -29,6 +29,7 @@ use super::offset::Offset;
 use super::pgoutput::{Datum, Tuple};
 use super::source::Source;
 use super::stream::{Attendance, Progress, RowChange};
+use super::timescale;
 
 pub use self::queue::Queue;
 
@@ -319,7 +320,7 @@ fn skipped(table: &str, error: &Error) {
 
 impl Connector<'_, Positioned<'_>> {
     pub(super) async fn read_chunk(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
-        let Self { config, filters, client, engine, state } = self;
+        let Self { config, filters, client, engine, hypertables, state } = self;
         let Positioned { link, saved, .. } = state;
         let queue = &mut saved.queue;
         let (scanned, relations) = (&mut progress.incremental.scanned, &mut progress.tables);
@@ -330,7 +331,7 @@ impl Connector<'_, Positioned<'_>> {
             if let Some(watermark) = &mut watermark {
                 emit(client, config, watermark, Mark::Open, &id).await?;
             }
-            let mut catalog = Catalog { client, config, filters, engine };
+            let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let filled = read_next(&mut catalog, queue, scanned, relations).await?;
             let until = match &mut watermark {
                 Some(watermark) => {
@@ -389,8 +390,12 @@ impl Connector<'_, Positioned<'_>> {
         progress: &mut Progress<'_>,
         offset: &Offset,
     ) -> Result<bool, Error> {
-        let Some(window) = progress.incremental.window.take() else { return Ok(true) };
+        let Some(mut window) = progress.incremental.window.take() else { return Ok(true) };
         let config = self.config;
+        if window.rows(config).next().is_some() {
+            let hypertables = self.hypertables.as_deref_mut();
+            timescale::refresh(hypertables, self.engine, &mut window.table.channel).await?;
+        }
         for row in window.rows(config) {
             if progress.stop.is_cancelled() {
                 return Ok(false);
@@ -497,7 +502,7 @@ impl Connector<'_, Positioned<'_>> {
         stop: &CancellationToken,
         execute: &Execute,
     ) -> Result<bool, Error> {
-        let Self { config, filters, client, engine, state } = self;
+        let Self { config, filters, client, engine, state, .. } = self;
         if !config.read_only && config.signal_table().is_none() {
             tracing::warn!("an incremental snapshot needs signal.data.collection");
             return Ok(true);

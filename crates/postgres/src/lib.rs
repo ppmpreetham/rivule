@@ -22,6 +22,7 @@ mod source;
 mod stream;
 mod structured;
 mod table;
+mod timescale;
 mod tls;
 mod validation;
 mod value;

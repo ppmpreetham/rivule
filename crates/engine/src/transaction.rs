@@ -65,7 +65,14 @@ pub async fn open(
             .field("event_count", count().optional())
             .field("data_collections", Schema::array(collection).optional())
             .field("ts_ms", count());
-    let table = Description { topic: &topic, database: None, table: None, key: Some(key), row };
+    let table = Description {
+        topic: &topic,
+        database: None,
+        table: None,
+        key: Some(key),
+        row,
+        chunk: None,
+    };
     Ok(Some(layout.define(slot, table).await?))
 }
 

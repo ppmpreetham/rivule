@@ -107,6 +107,7 @@ pub async fn define(engine: &mut Engine, config: &Config) -> Result<Channel, Err
             table: None,
             key: Some(key),
             row: value,
+            chunk: None,
         })
         .await
 }

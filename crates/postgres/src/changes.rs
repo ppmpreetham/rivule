@@ -20,6 +20,10 @@ impl Relations {
         self.tables.get(&relation)
     }
 
+    pub fn get_mut(&mut self, relation: u32) -> Option<&mut Table> {
+        self.tables.get_mut(&relation)
+    }
+
     pub fn define(&mut self, relation: u32, table: Option<Table>) {
         self.listed.remove(&relation);
         match table {
