@@ -3,10 +3,11 @@ use rivule_engine::{Engine, Transaction};
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
-use super::catalog::{self, Catalog};
+use super::catalog::{self, Catalog, Shutdown};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::offset::{Offset, Saved};
+use super::slot::{Feedback, Flush, Start};
 use super::tls::Files;
 
 pub struct Connector<'c, S> {
@@ -17,17 +18,23 @@ pub struct Connector<'c, S> {
     pub(super) state: S,
 }
 
-pub struct Connected(pub(super) ());
+pub struct Connected(pub(super) Shutdown);
 
 pub struct Link {
     pub(super) connection: PgReplicationConnection,
     pub(super) reported: Instant,
+    pub(super) feedback: Feedback,
 }
 
 impl Link {
-    pub async fn report(&mut self, Lsn(lsn): Lsn) -> Result<(), Error> {
+    pub(super) fn new(connection: PgReplicationConnection, flush: Flush, start: Lsn) -> Self {
+        Self { connection, reported: Instant::now(), feedback: Feedback::new(flush, start) }
+    }
+
+    pub async fn report(&mut self) -> Result<(), Error> {
         self.reported = Instant::now();
-        Ok(self.connection.send_standby_status_update(lsn, lsn, lsn, false).await?)
+        let [received, flushed, applied] = self.feedback.status().map(|Lsn(lsn)| lsn);
+        Ok(self.connection.send_standby_status_update(received, flushed, applied, false).await?)
     }
 }
 
@@ -37,21 +44,28 @@ pub struct Positioned<'c> {
     pub(super) saved: &'c mut Saved,
     pub(super) link: Link,
     pub(super) isolated: bool,
+    pub(super) start: Start,
+    pub(super) shutdown: Shutdown,
 }
 
 impl<'c> Positioned<'c> {
-    pub(super) fn new(saved: &'c mut Saved, link: Link, isolated: bool) -> Self {
+    pub(super) fn new(
+        saved: &'c mut Saved,
+        link: Link,
+        (isolated, start): (bool, Start),
+        shutdown: Shutdown,
+    ) -> Self {
         let mut transaction = Transaction::default();
         transaction.assign(&saved.transaction);
-        Self { offset: saved.offset, transaction, saved, link, isolated }
+        Self { offset: saved.offset, transaction, saved, link, isolated, start, shutdown }
     }
 }
 
 impl<'c> Connector<'c, Connected> {
     pub async fn connect(config: &'c Config, engine: &'c mut Engine) -> Result<Self, Error> {
         let filters = config.filters()?;
-        let client = catalog::connect(config).await?;
-        Ok(Self { config, filters, client, engine, state: Connected(()) })
+        let (client, shutdown) = catalog::connect(config).await?;
+        Ok(Self { config, filters, client, engine, state: Connected(shutdown) })
     }
 
     pub(super) async fn replicate(&self) -> Result<PgReplicationConnection, Error> {

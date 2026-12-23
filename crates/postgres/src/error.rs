@@ -35,7 +35,7 @@ pub enum Error {
     #[error("a filter is not a valid pattern")]
     Filter(#[from] regex::Error),
     #[error(
-        "the slot is at {slot}, after the saved offset {offset}: changes between them are lost"
+        "the slot keeps changes only from {slot}, after the saved offset {offset}: changes between them are lost"
     )]
     SlotAhead { slot: Lsn, offset: Lsn },
     #[error(
@@ -90,6 +90,22 @@ pub enum Error {
     RowSize,
     #[error("{0} must be {1}")]
     Range(&'static str, &'static str),
+    #[error(
+        "Replication slot '{0}' has been invalidated by PostgreSQL and cannot be used for streaming. Drop the slot and run a new snapshot to resume."
+    )]
+    Invalidated(Box<str>),
+    #[error(
+        "Unable to obtain valid replication slot. Make sure there are no long-running transactions running in parallel as they may hinder the allocation of the replication slot when starting this connector"
+    )]
+    NoValidSlot,
+    #[error("{0} must not be empty")]
+    Empty(&'static str),
+    #[error("replica.identity.autoset.values: {0} has an invalid format (expecting '{1}')")]
+    IdentityValues(Box<str>, &'static str),
+    #[error(
+        "Cannot seek to the last known offset '{0}' on replication slot '{1}'. Error from server: {2}"
+    )]
+    Seek(Lsn, Box<str>, Box<str>),
     #[error("{0} in snapshot.select.statement.overrides is not a valid table name")]
     TableName(Box<str>),
 }

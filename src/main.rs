@@ -21,8 +21,8 @@ async fn main() -> Result<()> {
         .map_err(|_| miette!("TLS is already set up"))?;
     let path = args().nth(1).ok_or_else(|| miette!("usage: rivule <application.properties>"))?;
     let text = read_to_string(&path).into_diagnostic().wrap_err(path)?;
-    let properties = Properties::parse(&text).into_diagnostic()?;
-    let config = Config::new(&properties).into_diagnostic()?;
+    let mut properties = Properties::parse(&text).into_diagnostic()?;
+    let config = Config::new(&mut properties).into_diagnostic()?;
     let stop = CancellationToken::new();
     let signal = stop.child_token();
     ctrlc::set_handler(move || stop.cancel()).into_diagnostic()?;

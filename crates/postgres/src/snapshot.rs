@@ -16,8 +16,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
 use super::catalog::{
-    Catalog, captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows, qualified,
-    row_count, table_name,
+    Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
+    wal_end,
 };
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
@@ -25,6 +25,7 @@ use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{Offset, Saved};
 use super::pgoutput::Tuple;
+use super::slot::{self, Positions, allows_failover};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table};
@@ -208,18 +209,19 @@ impl<'c> Connector<'c, Connected> {
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
             if reads != Reads::Never && !(resumes && saved.is_some()) {
-                let fresh = confirmed_lsn(&self.client, &self.config.slot).await?.is_none();
-                self.first_offset(Slot { start: None, exported: None, fresh }).await?;
+                let fresh = slot::state(&self.client, &self.config.slot).await?.is_none();
+                self.first_offset(&Slot { start: None, exported: None, fresh }).await?;
             } else {
                 self.skipped().await?;
             }
             return Ok(None);
         }
         let mut replication = self.replicate().await?;
-        let confirmed = confirmed_lsn(&self.client, &self.config.slot).await?;
-        let lost = saved.and_then(|offset| match confirmed {
-            Some(slot) if slot <= offset.processed => None,
-            Some(slot) => Some(Error::SlotAhead { slot, offset: offset.processed }),
+        let found = slot::state(&self.client, &self.config.slot).await?;
+        let checks = !self.config.mismatch.seeks_offset();
+        let lost = saved.filter(|_| checks).and_then(|offset| match found {
+            Some(state) if state.restart <= offset.processed => None,
+            Some(state) => Some(Error::SlotAhead { slot: state.restart, offset: offset.processed }),
             None => Some(Error::NoSlot(self.config.slot.as_str().into())),
         });
         let saved = match lost {
@@ -235,27 +237,36 @@ impl<'c> Connector<'c, Connected> {
         let kept = saved.and_then(|_| last.take().or(stored));
         let (queue, transaction) =
             kept.map(|kept| (kept.queue, kept.transaction)).unwrap_or_default();
-        let offset = match (saved, confirmed) {
+        let created = match found {
+            Some(_) => None,
+            None => Some(self.create_slot(&mut replication).await.map_err(Error::setup)?),
+        };
+        let offset = match (saved, &created) {
             (Some(offset), _) => {
                 self.skipped().await?;
                 offset
             }
-            (None, Some(start)) => {
-                self.first_offset(Slot { start: Some(start), exported: None, fresh: false }).await?
-            }
+            (None, Some(slot)) => self.first_offset(slot).await?,
             (None, None) => {
-                let slot = self.create_slot(&mut replication).await.map_err(Error::setup)?;
-                self.first_offset(slot).await?
+                let start = found.map(|state| state.confirmed);
+                self.first_offset(&Slot { start, exported: None, fresh: false }).await?
             }
         };
-        let Self { config, filters, client, engine, .. } = self;
+        let wal = wal_end(&mut replication).await?;
+        let existed = found.map(|state| state.confirmed);
+        let default =
+            created.and_then(|slot| slot.start).or_else(|| existed.map(|lsn| lsn.min(wal)));
+        let positions = Positions { existed, default: default.unwrap_or(wal), wal };
+        let Self { config, filters, client, engine, state: Connected(shutdown) } = self;
+        let stored = saved.is_some().then_some(&offset);
+        let start = positions.start(&config.slot, stored, config.mismatch, config.flush);
         let saved = last.insert(Saved { offset, queue, transaction });
-        let link = Link { connection: replication, reported: Instant::now() };
-        let state = Positioned::new(saved, link, confirmed.is_none());
+        let link = Link::new(replication, config.flush, start.from);
+        let state = Positioned::new(saved, link, (existed.is_none(), start), shutdown);
         Ok(Some(Connector { config, filters, client, engine, state }))
     }
 
-    async fn first_offset(&mut self, slot: Slot) -> Result<Offset, Error> {
+    async fn first_offset(&mut self, slot: &Slot) -> Result<Offset, Error> {
         let reads = self.config.policy().reads != Reads::Never;
         if reads {
             pause(self.config.snapshot_delay()).await;
@@ -267,7 +278,7 @@ impl<'c> Connector<'c, Connected> {
         let xid = current_xid(&self.client).await?;
         let offset = Offset::starting(start, xid, Utc::now().timestamp_micros());
         if reads {
-            self.snapshot(&slot, &offset).await?;
+            self.snapshot(slot, &offset).await?;
         } else {
             self.skipped().await?;
         }
@@ -281,8 +292,9 @@ impl<'c> Connector<'c, Connected> {
     }
 
     async fn create_slot(&self, replication: &mut PgReplicationConnection) -> Result<Slot, Error> {
-        let options =
-            ReplicationSlotOptions { snapshot: Some("export".into()), ..Default::default() };
+        let failover = self.config.failover && allows_failover(&self.client).await?;
+        let snapshot = Some("export".into());
+        let options = ReplicationSlotOptions { snapshot, failover, ..Default::default() };
         let created = replication
             .create_replication_slot_with_options_async(
                 &self.config.slot,
@@ -522,14 +534,14 @@ impl Connector<'_, Positioned<'_>> {
     pub(super) async fn block(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         for blocking in take(&mut progress.blocking) {
             let Self { config, filters, client, engine, state } = self;
-            let Positioned { offset, link, saved, isolated, .. } = state;
+            let Positioned { offset, link, isolated, .. } = state;
             pause(config.snapshot_delay()).await;
             let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
             let mut catalog = Catalog { client, config, filters, engine };
             let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), &offset);
-            let attendance = Attendance::new(config, link, saved.offset.processed, progress.stop);
+            let attendance = Attendance::new(config, link, progress.stop);
             match attendance.unless_stopped(Box::pin(read)).await {
                 Ok(Some(())) => {}
                 Ok(None) => return Ok(()),

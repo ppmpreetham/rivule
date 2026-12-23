@@ -77,6 +77,8 @@ struct Settings {
     field_names: Adjustment,
 }
 
+const OFFSET_OWNED: [&str; 2] = ["storage", "mismatch.strategy"];
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OffsetSettings {
@@ -172,10 +174,11 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 18] = [
+    pub const SHARED: [&'static str; 19] = [
         "key.converter",
         "value.converter",
-        "offset.",
+        "offset.storage",
+        "offset.flush.interval.ms",
         "tombstones.on.delete",
         "max.batch.size",
         "name",
@@ -202,7 +205,7 @@ impl Engine {
         }
         let settings = properties.section::<Settings>("debezium.source.")?;
         let offsets = properties
-            .section_without::<OffsetSettings>("debezium.source.offset.", &["storage"])?;
+            .section_without::<OffsetSettings>("debezium.source.offset.", &OFFSET_OWNED)?;
         let run = Uuid::now_v7().to_string();
         let context = settings.context.then_some([&*settings.prefix, "0", connector, &run]);
         let demands = Demands::new(properties);

@@ -9,7 +9,7 @@ use pg_walstream::{CancellationToken, Lsn, Result as Reply};
 use rivule_core::{Change, Operation};
 use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Blocking, Inbox, Signal};
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::catalog::{Catalog, has_messages, limit};
 use super::config::Config;
@@ -19,6 +19,7 @@ use super::incremental::{Incremental, signal};
 use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
+use super::slot::{advance, catalog_xmin, due};
 use super::source::Source;
 use super::table::{Row, Table};
 
@@ -50,6 +51,21 @@ pub struct Progress<'s> {
     resume: Resume,
     open: bool,
     messages: Option<Channel>,
+    xmin: Option<Instant>,
+    drain: Option<Drain>,
+}
+
+#[derive(Clone, Copy)]
+struct Drain {
+    since: Instant,
+    active: Instant,
+}
+
+impl Drain {
+    fn wake(self, status: Duration, timeout: Duration) -> Duration {
+        let idle = status.saturating_sub(self.active.elapsed());
+        idle.min(timeout.saturating_sub(self.since.elapsed()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,20 +83,14 @@ async fn expired(stop: &CancellationToken) {
 
 pub struct Attendance<'r> {
     link: &'r mut Link,
-    confirmed: Lsn,
     interval: Duration,
     stop: &'r CancellationToken,
 }
 
 impl<'r> Attendance<'r> {
-    pub const fn new(
-        config: &Config,
-        link: &'r mut Link,
-        confirmed: Lsn,
-        stop: &'r CancellationToken,
-    ) -> Self {
+    pub const fn new(config: &Config, link: &'r mut Link, stop: &'r CancellationToken) -> Self {
         let interval = Duration::from_millis(config.status_interval);
-        Self { link, confirmed, interval, stop }
+        Self { link, interval, stop }
     }
 
     pub async fn unless_stopped<T>(
@@ -110,7 +120,7 @@ impl<'r> Attendance<'r> {
                 }
                 () = &mut stopped => return Err(Error::Stopped),
                 () = sleep_until(self.link.reported + self.interval), if lost.is_none() => {
-                    lost = self.link.report(self.confirmed).await.err();
+                    lost = self.link.report().await.err();
                 }
             }
         }
@@ -157,8 +167,8 @@ impl Connector<'_, Positioned<'_>> {
         state: &'r mut Positioned<'_>,
         stop: &'r CancellationToken,
     ) -> (&'r Offset, &'r mut Transaction, Attendance<'r>) {
-        let Positioned { offset, transaction, saved, link, .. } = state;
-        (offset, transaction, Attendance::new(config, link, saved.offset.processed, stop))
+        let Positioned { offset, transaction, link, .. } = state;
+        (offset, transaction, Attendance::new(config, link, stop))
     }
 
     async fn begin(&mut self) -> Result<(), Error> {
@@ -170,14 +180,17 @@ impl Connector<'_, Positioned<'_>> {
         ];
         let options = &options[..if has_messages(&self.client).await? { 3 } else { 2 }];
         limit(&self.client, self.config).await?;
-        let Positioned { link, offset, .. } = &mut self.state;
-        let delay = Duration::from_millis(self.config.slot_delay);
+        if let Some(identities) = &self.config.identities {
+            identities.apply(&self.client, &self.filters).await?;
+        }
+        let Self { config, client, state: Positioned { link, start, .. }, .. } = self;
+        if let Some(lsn) = start.seek {
+            advance(client, &config.slot, lsn).await?;
+        }
+        let delay = Duration::from_millis(config.slot_delay);
         for tries in 1.. {
-            let started = link.connection.start_replication_async(
-                &self.config.slot,
-                offset.processed.0,
-                options,
-            );
+            let started =
+                link.connection.start_replication_async(&config.slot, start.from.0, options);
             let error = match started.await {
                 Ok(()) => break,
                 Err(error) => Error::from(error),
@@ -185,16 +198,16 @@ impl Connector<'_, Positioned<'_>> {
             if !error.is_retriable() || error.code().is_none() {
                 return Err(error);
             }
-            if tries > self.config.slot_retries {
-                return Err(Error::NotStarted(offset.processed, Box::new(error)));
+            if tries > config.slot_retries {
+                return Err(Error::NotStarted(start.from, Box::new(error)));
             }
             tracing::warn!(
                 %error,
                 tries,
-                most = self.config.slot_retries,
+                most = config.slot_retries,
                 "Failed to start replication stream at {}, waiting for {} ms and retrying",
-                offset.processed,
-                self.config.slot_delay
+                start.from,
+                config.slot_delay
             );
             sleep(delay).await;
         }
@@ -220,16 +233,24 @@ impl Connector<'_, Positioned<'_>> {
             resume: Resume::Live,
             open: false,
             messages: None,
+            xmin: None,
+            drain: None,
         };
         loop {
-            self.beat(stop).await?;
-            self.collect(&mut progress).await?;
-            self.advance(&mut progress).await?;
-            self.block(&mut progress).await?;
+            if progress.drain.is_none() {
+                self.beat(stop).await?;
+                self.collect(&mut progress).await?;
+                self.advance(&mut progress).await?;
+                self.block(&mut progress).await?;
+            }
             if stop.is_cancelled() {
                 break;
             }
-            let Some(received) = self.receive(&progress).await? else {
+            let received = self.receive(&progress).await?;
+            if let Some(drain) = &mut progress.drain {
+                self.drained(drain, received.is_some(), stop).await?;
+            }
+            let Some(received) = received else {
                 self.checkpoint(stop, false).await?;
                 continue;
             };
@@ -239,15 +260,18 @@ impl Connector<'_, Positioned<'_>> {
                 Err(error) => return Err(error.into()),
             };
             match Frame::try_from(&*bytes)? {
-                Frame::Wal { lsn, message } => self.apply(&mut progress, lsn, message).await?,
+                Frame::Wal { lsn, message } => {
+                    self.state.link.feedback.receive(lsn);
+                    self.apply(&mut progress, lsn, message).await?;
+                }
                 Frame::Keepalive { end, reply } => {
+                    self.state.link.feedback.keepalive(end);
                     if !progress.open {
-                        self.state.offset.catch_up(end);
                         self.reach(&mut progress, end).await?;
                     }
                     self.checkpoint(stop, reply).await?;
-                    if self.client.is_closed() {
-                        return Err(Error::Disconnected);
+                    if self.client.is_closed() && progress.drain.is_none() {
+                        progress.drain = Some(self.drain().await?);
                     }
                 }
             }
@@ -269,6 +293,9 @@ impl Connector<'_, Positioned<'_>> {
             engine.until_beat(),
             progress.inbox.until_due(),
             progress.incremental.is_ready(&state.saved.queue).then_some(Duration::ZERO),
+            progress.drain.zip(config.drain).map(|(drain, timeout)| {
+                drain.wake(Duration::from_millis(config.status_interval), timeout)
+            }),
         ];
         let due = due.into_iter().flatten().min();
         let next = state.link.connection.get_copy_data_async(stop);
@@ -276,6 +303,47 @@ impl Connector<'_, Positioned<'_>> {
             Some(due) => Ok(timeout(due, next).await.ok()),
             None => Ok(Some(next.await)),
         }
+    }
+
+    async fn drain(&mut self) -> Result<Drain, Error> {
+        let Some(timeout) = self.config.drain else { return Err(Error::Disconnected) };
+        if !self.state.shutdown.happened().await {
+            return Err(Error::Disconnected);
+        }
+        tracing::warn!(
+            "The database server terminated the connector's regular connection (terminating connection due to administrator command). Continuing to read the replication stream for up to {} ms so that delivered changes can be confirmed before the server shuts down.",
+            timeout.as_millis()
+        );
+        let now = Instant::now();
+        Ok(Drain { since: now, active: now })
+    }
+
+    async fn drained(
+        &mut self,
+        drain: &mut Drain,
+        received: bool,
+        stop: &CancellationToken,
+    ) -> Result<(), Error> {
+        if received {
+            drain.active = Instant::now();
+        }
+        let timeout = self.config.drain.unwrap_or_default();
+        if drain.since.elapsed() >= timeout {
+            tracing::warn!(
+                "The replication stream drain did not complete within {} ms; stopping streaming",
+                timeout.as_millis()
+            );
+            return Err(Error::Disconnected);
+        }
+        if drain.active.elapsed() < Duration::from_millis(self.config.status_interval) {
+            return Ok(());
+        }
+        self.checkpoint(stop, true).await?;
+        tracing::info!(
+            "The replication stream is drained; confirming commit LSN '{}' to the server",
+            self.state.offset.flushed()
+        );
+        Err(Error::Disconnected)
     }
 
     async fn beat(&mut self, stop: &CancellationToken) -> Result<(), Error> {
@@ -308,6 +376,15 @@ impl Connector<'_, Positioned<'_>> {
         lsn: Lsn,
         message: Message<'_>,
     ) -> Result<(), Error> {
+        if message.is_positioned()
+            && due(
+                &mut progress.xmin,
+                self.config.xmin_interval(),
+                self.state.offset.xmin.is_some(),
+            )
+        {
+            self.state.offset.xmin = catalog_xmin(&self.client, &self.config.slot).await?;
+        }
         match message {
             Message::Begin { commit, micros, xid } => {
                 self.reach(progress, commit).await?;
@@ -511,10 +588,11 @@ impl Connector<'_, Positioned<'_>> {
         }
         let Self { config, engine, state, .. } = self;
         let Positioned { offset, transaction, saved, link, .. } = state;
-        let attendance = Attendance::new(config, link, saved.offset.processed, stop);
+        let attendance = Attendance::new(config, link, stop);
         saved.settle(*offset, transaction);
         attendance.during(engine.commit(&**saved)).await?;
         saved.queue.changed = false;
-        link.report(offset.processed).await
+        link.feedback.confirm(offset.flushed());
+        link.report().await
     }
 }

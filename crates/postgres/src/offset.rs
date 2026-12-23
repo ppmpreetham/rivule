@@ -18,6 +18,8 @@ pub struct Offset {
     pub events: u64,
     #[serde(rename = "txId")]
     pub xid: u32,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub xmin: Option<u32>,
     #[serde(rename = "ts_usec")]
     pub micros: i64,
 }
@@ -86,11 +88,11 @@ pub enum Resume {
 
 impl Offset {
     pub const fn starting(lsn: Lsn, xid: u32, micros: i64) -> Self {
-        Self { lsn, processed: lsn, commit: None, events: 0, xid, micros }
+        Self { lsn, processed: lsn, commit: None, events: 0, xid, xmin: None, micros }
     }
 
-    pub fn catch_up(&mut self, lsn: Lsn) {
-        self.processed = self.processed.max(lsn);
+    pub fn flushed(&self) -> Lsn {
+        self.commit.unwrap_or(self.processed)
     }
 
     pub fn begin(&mut self, commit: Lsn, xid: u32, micros: i64) -> Resume {
@@ -146,6 +148,7 @@ mod tests {
         commit: Some(Lsn(40)),
         events: 2,
         xid: 7,
+        xmin: None,
         micros: 0,
     };
 
@@ -165,14 +168,21 @@ mod tests {
     }
 
     #[test]
-    fn idle_progress_keeps_the_last_event() {
+    fn the_slot_is_confirmed_at_the_last_commit() {
         let mut offset = OFFSET;
-        offset.catch_up(Lsn(90));
-        offset.catch_up(Lsn(80));
-        assert_eq!(
-            (offset.processed, offset.lsn, offset.commit),
-            (Lsn(90), Lsn(50), Some(Lsn(40)))
-        );
+        assert_eq!(offset.flushed(), Lsn(40));
+        offset.pass(Lsn(80));
+        assert_eq!(offset.flushed(), Lsn(80));
+        assert_eq!(Offset::starting(Lsn(9), 1, 0).flushed(), Lsn(9));
+    }
+
+    #[test]
+    fn the_slot_xmin_is_saved_but_not_read_back() -> Result<(), serde_json::Error> {
+        let offset = Offset { xmin: Some(812), ..OFFSET };
+        let text = serde_json::to_string(&offset)?;
+        assert!(text.contains(r#""txId":7,"xmin":812,"#));
+        assert_eq!(serde_json::from_str::<Offset>(&text)?.xmin, None);
+        Ok(())
     }
 
     #[test]

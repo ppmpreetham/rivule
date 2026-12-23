@@ -1,5 +1,6 @@
 use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
@@ -7,9 +8,12 @@ use rivule_config::{Properties, any_case, flag, java_trim};
 use rivule_core::{JavaOrder, Operation, java_hash};
 use rivule_engine::Engine;
 use rivule_signal::{Selects, Settings, table_id};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 
 use super::error::Error;
+use super::identity::Identities;
+use super::slot::{Flush, Mismatch};
 use super::tls::{self, Raw, keys};
 
 const SOURCE: &str = "debezium.source.";
@@ -18,6 +22,8 @@ const DRIVER: &str = "debezium.source.driver.";
 const MAPPED: [&str; 2] = ["column.mask.", "column.truncate."];
 const OVERRIDES: &str = "snapshot.select.statement.overrides";
 const OVERRIDE: &str = "snapshot.select.statement.overrides.";
+const HEARTBEAT: &str = "debezium.source.heartbeat.interval.ms";
+const METADATA: &str = "debezium.source.provide.transaction.metadata";
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
     -c bytea_output=hex -c lc_monetary=C";
@@ -97,6 +103,34 @@ pub struct Config {
     row_order: RowOrder,
     #[serde(rename = "errors.max.retries", default = "default::retries")]
     pub max_retries: i64,
+    #[serde(rename = "slot.failover", default, deserialize_with = "flag")]
+    pub failover: bool,
+    #[serde(rename = "xmin.fetch.interval.ms", default)]
+    xmin_interval: i64,
+    #[serde(rename = "replica.identity.autoset.values")]
+    identity_values: Option<String>,
+    #[serde(skip)]
+    pub identities: Option<Identities>,
+    #[serde(rename = "lsn.flush.mode", default, deserialize_with = "some_case")]
+    flush_mode: Option<Flush>,
+    #[serde(rename = "flush.lsn.source", default, deserialize_with = "some_flag")]
+    flushes_source: Option<bool>,
+    #[serde(skip)]
+    pub flush: Flush,
+    #[serde(rename = "offset.mismatch.strategy", default, deserialize_with = "some_case")]
+    mismatch_strategy: Option<Mismatch>,
+    #[serde(
+        rename = "internal.slot.seek.to.known.offset.on.start",
+        default,
+        deserialize_with = "some_flag"
+    )]
+    seeks_offset: Option<bool>,
+    #[serde(skip)]
+    pub mismatch: Mismatch,
+    #[serde(rename = "database.shutdown.drain.timeout.ms", default)]
+    drain_timeout: i64,
+    #[serde(skip)]
+    pub drain: Option<Duration>,
     #[serde(rename = "slot.max.retries", default = "default::slot_retries")]
     pub slot_retries: u32,
     #[serde(rename = "slot.retry.delay.ms", default = "default::slot_delay")]
@@ -417,6 +451,49 @@ pub enum HstoreMode {
     Map,
 }
 
+fn some_case<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    any_case(deserializer).map(Some)
+}
+
+fn some_flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    flag(deserializer).map(Some)
+}
+
+fn deprecated<T>(chosen: Option<T>, old: Option<bool>, names: [&str; 2], map: fn(bool) -> T) -> T
+where
+    T: Default,
+{
+    let [old_name, name] = names;
+    chosen
+        .or_else(|| {
+            old.map(|value| {
+                tracing::warn!(
+                    "Property '{old_name}' is deprecated and replaced by '{name}' and will be removed in a future build."
+                );
+                map(value)
+            })
+        })
+        .unwrap_or_default()
+}
+
+fn drain(millis: i64, flush: Flush, status: u64) -> Option<Duration> {
+    let millis = u64::try_from(millis).ok().filter(|&millis| millis > 0)?;
+    if flush == Flush::Manual {
+        tracing::warn!(
+            "Ignoring 'database.shutdown.drain.timeout.ms' because 'lsn.flush.mode' is 'manual'; the connector does not confirm LSNs to the server in this mode"
+        );
+        return None;
+    }
+    if millis <= status {
+        tracing::warn!(
+            "'database.shutdown.drain.timeout.ms' ({millis} ms) is not greater than 'status.update.interval.ms' ({status} ms); the drain can end only by timeout, so it does not confirm the last processed commit LSN"
+        );
+    }
+    Some(Duration::from_millis(millis))
+}
+
 fn server_flag(text: &str) -> bool {
     let words = ["true", "1", "yes", "y", "on", "ja", "j", "si", "sim", "oui"];
     words.iter().any(|word| text.trim().eq_ignore_ascii_case(word))
@@ -445,7 +522,7 @@ pub fn names(text: &str) -> impl Iterator<Item = Option<&str>> {
 }
 
 impl Config {
-    pub fn new(properties: &Properties) -> Result<Self, Error> {
+    pub fn new(properties: &mut Properties) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
         let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE]].concat();
         shared.extend(tls_keys.iter().map(String::as_str));
@@ -469,6 +546,28 @@ impl Config {
         if config.max_threads < 1 {
             return Err(Error::Range("snapshot.max.threads", "a positive integer"));
         }
+        if config.xmin_interval < 0 {
+            return Err(Error::Range("xmin.fetch.interval.ms", "a non-negative long"));
+        }
+        let identities = config.identity_values.as_deref().map(Identities::new).transpose()?;
+        let flush = deprecated(
+            config.flush_mode,
+            config.flushes_source,
+            ["flush.lsn.source", "lsn.flush.mode"],
+            Flush::from_source,
+        );
+        flush.announce();
+        let mismatch = deprecated(
+            config.mismatch_strategy,
+            config.seeks_offset,
+            ["internal.slot.seek.to.known.offset.on.start", "offset.mismatch.strategy"],
+            Mismatch::from_seek,
+        );
+        mismatch.announce();
+        if config.drain_timeout < 0 {
+            return Err(Error::Range("database.shutdown.drain.timeout.ms", "a non-negative long"));
+        }
+        let drain = drain(config.drain_timeout, flush, config.status_interval);
         let mappers = mappers(properties)?;
         let flag =
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
@@ -483,15 +582,21 @@ impl Config {
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let overrides = overrides.unwrap_or_default();
-        Ok(Self {
+        let config = Self {
             tls,
             overrides,
+            identities,
+            flush,
+            mismatch,
+            drain,
             signals,
             exit_after_snapshot,
             shutdown_on_completion,
             mappers,
             ..config
-        })
+        };
+        config.fill_heartbeat(properties);
+        Ok(config)
     }
 
     #[must_use]
@@ -509,6 +614,24 @@ impl Config {
             ),
         };
         Policy { reads, streams, recovers }
+    }
+
+    #[must_use]
+    pub fn xmin_interval(&self) -> Option<Duration> {
+        let interval = u64::try_from(self.xmin_interval).ok().filter(|&millis| millis > 0);
+        interval.map(Duration::from_millis)
+    }
+
+    fn fill_heartbeat(&self, properties: &mut Properties) {
+        let set = |key| properties.get(key).map(java_trim).filter(|text| !text.is_empty());
+        let interval = set(HEARTBEAT).map_or(Some(0), |text| text.parse::<i64>().ok());
+        let metadata = set(METADATA).is_some_and(|text| text.eq_ignore_ascii_case("true"));
+        if self.flush == Flush::ConnectorAndDriver && interval == Some(0) && !metadata {
+            tracing::warn!(
+                "heartbeat.interval.ms was internally set to 600000 ms since lsn.flush.mode=CONNECTOR_AND_DRIVER requires periodic opportunities to propagate LSNs to Kafka. If this behavior is not desired, explicitly set heartbeat.interval.ms to more than 0 or enable provide.transaction.metadata."
+            );
+            properties.set(HEARTBEAT.into(), "600000".into());
+        }
     }
 
     #[must_use]
@@ -890,7 +1013,7 @@ pub fn sample(options: &str) -> Config {
     let required =
         ["topic.prefix=t", "database.hostname=h", "database.user=u", "database.dbname=d"];
     let text = required.map(|option| format!("{SOURCE}{option}\n")).concat() + options;
-    Config::new(&Properties::parse(&text).expect("properties")).expect("config")
+    Config::new(&mut Properties::parse(&text).expect("properties")).expect("config")
 }
 
 #[cfg(test)]
@@ -899,11 +1022,16 @@ mod tests {
 
     use rivule_signal::Select;
 
-    use super::{Action, Config, DecimalMode, Error, Isolation, Properties, RowOrder, names};
+    use std::time::Duration;
+
+    use super::{
+        Action, Config, DecimalMode, Error, Flush, HEARTBEAT, Isolation, METADATA, Mismatch,
+        Properties, RowOrder, names,
+    };
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
-        Config::new(&Properties::parse(&text)?)
+        Config::new(&mut Properties::parse(&text)?)
     }
 
     const REQUIRED: &str =
@@ -1097,7 +1225,53 @@ mod tests {
 
     #[test]
     fn options_that_are_not_ported_are_errors() {
-        assert!(parse(&format!("{REQUIRED}xmin.fetch.interval.ms=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}slot.drop.on.stop=true")).is_err());
+    }
+
+    #[test]
+    fn slot_options_are_read_with_their_deprecated_forms() {
+        let config = |options: &str| parse(&format!("{REQUIRED}{options}")).expect("config");
+        let defaults = config("");
+        assert_eq!((defaults.flush, defaults.mismatch), (Flush::Connector, Mismatch::NoValidation));
+        assert_eq!((defaults.xmin_interval(), defaults.failover), (None, false));
+        assert_eq!(config("flush.lsn.source=false").flush, Flush::Manual);
+        let both = config("flush.lsn.source=false\nlsn.flush.mode=Connector_And_Driver");
+        assert_eq!(both.flush, Flush::ConnectorAndDriver);
+        let seek = config("internal.slot.seek.to.known.offset.on.start=true");
+        assert_eq!(seek.mismatch, Mismatch::TrustOffset);
+        let greater = config("offset.mismatch.strategy=trust_greater_lsn\nslot.failover=true");
+        assert_eq!((greater.mismatch, greater.failover), (Mismatch::TrustGreaterLsn, true));
+        let drain = |options| config(options).drain;
+        assert_eq!(drain("database.shutdown.drain.timeout.ms=0"), None);
+        assert_eq!(drain("database.shutdown.drain.timeout.ms=9"), Some(Duration::from_millis(9)));
+        assert_eq!(drain("database.shutdown.drain.timeout.ms=9\nlsn.flush.mode=manual"), None);
+        let xmin = config("xmin.fetch.interval.ms=250").xmin_interval();
+        assert_eq!(xmin, Some(Duration::from_millis(250)));
+        for bad in
+            ["xmin.fetch.interval.ms=-1", "lsn.flush.mode=driver", "offset.mismatch.strategy=x"]
+        {
+            assert!(parse(&format!("{REQUIRED}{bad}")).is_err(), "{bad}");
+        }
+        assert!(parse(&format!("{REQUIRED}replica.identity.autoset.values=s.t:SOME")).is_err());
+    }
+
+    #[test]
+    fn the_driver_flush_mode_turns_heartbeats_on() {
+        let mut properties = Properties::parse(
+            "debezium.source.lsn.flush.mode=connector_and_driver\ndebezium.source.heartbeat.interval.ms=0",
+        )
+        .expect("properties");
+        let config =
+            parse(&format!("{REQUIRED}lsn.flush.mode=connector_and_driver")).expect("config");
+        config.fill_heartbeat(&mut properties);
+        assert_eq!(properties.get(HEARTBEAT), Some("600000"));
+        let mut set =
+            Properties::parse("debezium.source.heartbeat.interval.ms=5").expect("properties");
+        config.fill_heartbeat(&mut set);
+        assert_eq!(set.get(HEARTBEAT), Some("5"));
+        let mut metadata = Properties::parse(&format!("{METADATA}=true")).expect("properties");
+        config.fill_heartbeat(&mut metadata);
+        assert_eq!(metadata.get(HEARTBEAT), None);
     }
 
     #[test]

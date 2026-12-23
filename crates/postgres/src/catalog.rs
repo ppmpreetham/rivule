@@ -1,9 +1,11 @@
 use std::borrow::Cow;
 
-use pg_walstream::Lsn;
+use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{Description, Schema, Type as Connect};
 use rivule_engine::Engine;
+use tokio::sync::oneshot;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{Kind as TypeKind, Type};
 use tokio_postgres::{Client, Config as ClientConfig, Row};
 
@@ -41,7 +43,18 @@ const COLUMNS: &str = "WITH RECURSIVE base AS ( \
         WHERE i.indrelid = $1 AND i.indisunique AND i.indexprs IS NULL ORDER BY i.indisprimary DESC, c.relname LIMIT 1) k \
         ON true ORDER BY b.attnum";
 
-pub async fn connect(config: &Config) -> Result<Client, Error> {
+pub struct Shutdown(Option<oneshot::Receiver<()>>);
+
+impl Shutdown {
+    pub async fn happened(&mut self) -> bool {
+        match self.0.take() {
+            Some(told) => told.await.is_ok(),
+            None => false,
+        }
+    }
+}
+
+pub async fn connect(config: &Config) -> Result<(Client, Shutdown), Error> {
     let session = config.tls.load()?;
     let (client, connection) = ClientConfig::new()
         .host(&config.host)
@@ -54,12 +67,16 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         .ssl_negotiation(session.negotiation())
         .connect(session.connector(&config.host)?)
         .await?;
+    let (shut, shutdown) = oneshot::channel();
     tokio::spawn(async move {
         if let Err(error) = connection.await {
+            if error.code() == Some(&SqlState::ADMIN_SHUTDOWN) {
+                shut.send(()).ok();
+            }
             tracing::error!(%error, "the catalog connection stopped");
         }
     });
-    Ok(client)
+    Ok((client, Shutdown(Some(shutdown))))
 }
 
 pub async fn limit(client: &Client, config: &Config) -> Result<(), Error> {
@@ -68,7 +85,7 @@ pub async fn limit(client: &Client, config: &Config) -> Result<(), Error> {
 }
 
 pub async fn reconnect(config: &Config) -> Result<Client, Error> {
-    let client = connect(config).await?;
+    let (client, _) = connect(config).await?;
     limit(&client, config).await?;
     Ok(client)
 }
@@ -96,11 +113,9 @@ pub async fn row_count(client: &Client, schema: &str, table: &str) -> Result<i64
     Ok(client.query_one(&query, &[]).await?.get(0))
 }
 
-pub async fn confirmed_lsn(client: &Client, slot: &str) -> Result<Option<Lsn>, Error> {
-    let query = "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
-        WHERE slot_name = $1 AND database = current_database()";
-    let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(None) };
-    Ok(Some(row.get::<_, &str>(0).parse()?))
+pub async fn wal_end(replication: &mut PgReplicationConnection) -> Result<Lsn, Error> {
+    let system = replication.identify_system_async().await?;
+    Ok(system.get_value(0, 2).ok_or(Error::Malformed)?.parse()?)
 }
 
 pub async fn has_messages(client: &Client) -> Result<bool, Error> {

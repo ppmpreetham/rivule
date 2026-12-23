@@ -21,13 +21,13 @@ source! {
         table: &'a str => Schema::from(Type::String),
         xid as "txId": Option<u32> => Schema::from(Type::Int64).optional(),
         lsn: Lsn => Schema::from(Type::Int64).optional(),
-        xmin: Option<()> => Schema::from(Type::Int64).optional(),
+        xmin: Option<u32> => Schema::from(Type::Int64).optional(),
         origin: Option<&'a str> => Schema::from(Type::String).optional(),
         origin_lsn: Option<Lsn> => Schema::from(Type::Int64).optional(),
     }
     sizing |source| {
-        let commit = usize::from(source.sequence.commit.is_some());
-        if source.snapshot == SnapshotRecord::False { (commit + 6, 61) } else { (commit + 7, 0) }
+        let kept = usize::from(source.sequence.commit.is_some()) + usize::from(source.xmin.is_some());
+        if source.snapshot == SnapshotRecord::False { (kept + 6, 61) } else { (kept + 7, 0) }
     }
     cloud ["name", "lsn", "txId", "sequence"]
 }
@@ -68,7 +68,7 @@ impl<'a> Source<'a> {
             table,
             xid: Some(offset.xid),
             lsn: offset.lsn,
-            xmin: None,
+            xmin: offset.xmin,
             origin: None,
             origin_lsn: None,
         }

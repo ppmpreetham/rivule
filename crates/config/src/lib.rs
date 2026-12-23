@@ -38,6 +38,13 @@ impl Properties {
         self.0.iter().rfind(|(name, _)| name == key).map(|(_, value)| value.as_str())
     }
 
+    pub fn set(&mut self, key: String, value: String) {
+        match self.0.iter_mut().rfind(|(name, _)| *name == key) {
+            Some((_, old)) => *old = value,
+            None => self.0.push((key, value)),
+        }
+    }
+
     pub fn section<T: DeserializeOwned>(&self, prefix: &str) -> Result<T, Error> {
         self.section_without(prefix, &[])
     }

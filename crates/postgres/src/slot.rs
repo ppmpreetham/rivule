@@ -1,0 +1,371 @@
+use std::time::Duration;
+
+use pg_walstream::Lsn;
+use serde::Deserialize;
+use tokio::time::{Instant, sleep};
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
+
+use super::error::Error;
+use super::offset::Offset;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flush {
+    #[default]
+    Connector,
+    Manual,
+    ConnectorAndDriver,
+}
+
+impl Flush {
+    pub const fn from_source(flushes: bool) -> Self {
+        if flushes { Self::Connector } else { Self::Manual }
+    }
+
+    pub fn announce(self) {
+        match self {
+            Self::Connector => tracing::info!(
+                "Using LSN flush mode 'connector': Debezium will flush LSN on event processing. The pgjdbc driver keepalive flush is DISABLED; consider using heartbeat.action.query to prevent WAL growth on low-activity databases."
+            ),
+            Self::Manual => tracing::warn!(
+                "Using LSN flush mode 'manual': LSN will NOT be flushed to the database and WAL logs will NOT be cleared automatically. User is responsible for external LSN management."
+            ),
+            Self::ConnectorAndDriver => tracing::info!(
+                "Using LSN flush mode 'connector_and_driver': Debezium will flush LSN on event processing. The pgjdbc driver keepalive flush is ENABLED and will automatically flush unmonitored LSNs to prevent WAL growth on low-activity databases."
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mismatch {
+    #[default]
+    NoValidation,
+    TrustOffset,
+    TrustSlot,
+    TrustGreaterLsn,
+}
+
+impl Mismatch {
+    pub const fn from_seek(seeks: bool) -> Self {
+        if seeks { Self::TrustOffset } else { Self::NoValidation }
+    }
+
+    pub const fn seeks_slot(self) -> bool {
+        matches!(self, Self::TrustOffset | Self::TrustGreaterLsn)
+    }
+
+    pub const fn seeks_offset(self) -> bool {
+        matches!(self, Self::TrustSlot | Self::TrustGreaterLsn)
+    }
+
+    pub fn announce(self) {
+        match self {
+            Self::NoValidation => tracing::info!(
+                "Using offset mismatch strategy 'no_validation': Connector will not validate slot position and will attempt to stream from the stored offset. Slot recreation is not detected."
+            ),
+            Self::TrustOffset => tracing::info!(
+                "Using offset mismatch strategy 'trust_offset': Validates and advances slot to offset when offset is ahead. Fails when slot is ahead, detecting slot recreation and preventing silent data issues."
+            ),
+            Self::TrustSlot => tracing::info!(
+                "Using offset mismatch strategy 'trust_slot': Treats the replication slot as authoritative. Advances offset to slot when slot is ahead, trusting server-side tracking."
+            ),
+            Self::TrustGreaterLsn => tracing::info!(
+                "Using offset mismatch strategy 'trust_greater_lsn': Self-healing mode that synchronizes to max(offset_lsn, slot_lsn), providing automatic recovery in either direction."
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct State {
+    pub confirmed: Lsn,
+    pub restart: Lsn,
+}
+
+pub async fn state(client: &Client, slot: &str) -> Result<Option<State>, Error> {
+    for attempt in 1..=SLOT_ATTEMPTS {
+        if let Some(found) = read_state(client, slot).await? {
+            return Ok(found);
+        }
+        tracing::warn!(
+            "Cannot obtain valid replication slot '{slot}' for plugin 'pgoutput' and database [during attempt {attempt} out of {SLOT_ATTEMPTS}, concurrent tx probably blocks taking snapshot."
+        );
+        sleep(SLOT_PAUSE).await;
+    }
+    Err(Error::NoValidSlot)
+}
+
+async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<State>>, Error> {
+    let query = "SELECT confirmed_flush_lsn::text, restart_lsn::text, \
+        to_jsonb(s) ->> 'wal_status' = 'lost' OR to_jsonb(s) ->> 'invalidation_reason' IS NOT NULL \
+        FROM pg_replication_slots s WHERE slot_name = $1 AND database = current_database()";
+    let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(Some(None)) };
+    if row.get::<_, Option<bool>>(2).unwrap_or_default() {
+        return Err(Error::Invalidated(slot.into()));
+    }
+    let lsn = |at| row.get::<_, Option<&str>>(at).map(str::parse::<Lsn>).transpose();
+    let restart = lsn(1)?;
+    let confirmed = if let Some(confirmed) = lsn(0)? {
+        Some(confirmed)
+    } else {
+        fallback(client, restart).await?
+    };
+    Ok(confirmed.zip(restart).map(|(confirmed, restart)| Some(State { confirmed, restart })))
+}
+
+async fn fallback(client: &Client, restart: Option<Lsn>) -> Result<Option<Lsn>, Error> {
+    tracing::info!("Failed to obtain valid replication slot, confirmed flush lsn is null");
+    let idle = "SELECT EXISTS (SELECT FROM pg_stat_activity \
+        WHERE state LIKE 'idle in transaction' AND pid <> pg_backend_pid())";
+    if client.query_one(idle, &[]).await?.get::<_, bool>(0) {
+        return Ok(None);
+    }
+    tracing::info!("Unable to find confirmed_flushed_lsn, falling back to restart_lsn");
+    Ok(restart)
+}
+
+const SLOT_ATTEMPTS: u32 = 900;
+const SLOT_PAUSE: Duration = Duration::from_secs(2);
+
+pub async fn catalog_xmin(client: &Client, slot: &str) -> Result<Option<u32>, Error> {
+    let query = "SELECT catalog_xmin::text FROM pg_replication_slots \
+        WHERE slot_name = $1 AND database = current_database()";
+    let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(None) };
+    let xmin = row.get::<_, Option<&str>>(0).map(str::parse).transpose();
+    Ok(Some(xmin.map_err(|_| Error::Malformed)?.unwrap_or_default()))
+}
+
+pub async fn allows_failover(client: &Client) -> Result<bool, Error> {
+    let query = "SELECT current_setting('server_version_num')::int4 >= 170000";
+    if !client.query_one(query, &[]).await?.get::<_, bool>(0) {
+        tracing::debug!(
+            "Can't create a failover slot on Postgres before version 17. Continuing to create a non-failover slot"
+        );
+        return Ok(false);
+    }
+    let primary = !client.query_one("SELECT pg_is_in_recovery()", &[]).await?.get::<_, bool>(0);
+    if !primary {
+        tracing::debug!(
+            "Can't create a failover on a replica server. Continuing to create a non-failover slot"
+        );
+    }
+    Ok(primary)
+}
+
+pub fn due(next: &mut Option<Instant>, every: Option<Duration>, known: bool) -> bool {
+    let Some(every) = every else { return false };
+    let now = Instant::now();
+    let elapsed = next.is_none_or(|next| now >= next);
+    if elapsed {
+        *next = Some(now + every);
+    }
+    elapsed || !known
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    pub from: Lsn,
+    pub seek: Option<Lsn>,
+}
+
+pub struct Positions {
+    pub existed: Option<Lsn>,
+    pub default: Lsn,
+    pub wal: Lsn,
+}
+
+impl Positions {
+    pub fn start(
+        &self,
+        slot: &str,
+        offset: Option<&Offset>,
+        mismatch: Mismatch,
+        flush: Flush,
+    ) -> Start {
+        let Some(offset) = offset else { return Start { from: self.default, seek: None } };
+        let stored = offset.processed;
+        if let Some(confirmed) = self.existed
+            && confirmed > stored
+            && !mismatch.seeks_offset()
+            && flush != Flush::ConnectorAndDriver
+        {
+            tracing::warn!(
+                "The replication slot '{slot}' has confirmed flushed LSN '{confirmed}', which is past the stored offset LSN '{stored}'. Changes between these positions will not be streamed again, and the search for the WAL resume position may wait until the next transaction is written to the WAL. Review the 'offset.mismatch.strategy' setting if the slot should be trusted."
+            );
+        }
+        if stored > self.wal {
+            tracing::warn!(
+                "The stored offset LSN '{stored}' is past the current WAL position '{}' of the server. The database or the replication slot '{slot}' may have been restored or recreated. Streaming will not resume until the server's WAL position passes the stored offset LSN. Review the 'offset.mismatch.strategy' setting.",
+                self.wal
+            );
+        }
+        let from =
+            if stored < self.default && mismatch.seeks_offset() { self.default } else { stored };
+        let behind = mismatch.seeks_slot() && from > self.default && flush != Flush::Manual;
+        Start { from, seek: behind.then(|| offset.flushed()) }
+    }
+}
+
+pub async fn advance(client: &Client, slot: &str, lsn: Lsn) -> Result<(), Error> {
+    let command = format!("SELECT pg_replication_slot_advance('{slot}', '{lsn}')");
+    tracing::info!("Seeking to {lsn} on the replication slot with command {command}");
+    let query = "SELECT FROM pg_replication_slot_advance($1, $2::text::pg_lsn)";
+    let Err(error) = client.execute(query, &[&slot, &lsn.to_string()]).await else {
+        return Ok(());
+    };
+    match error.code() {
+        Some(&SqlState::UNDEFINED_FUNCTION) => tracing::info!(
+            "Postgres server doesn't support the command pg_replication_slot_advance(). Not seeking to last known offset."
+        ),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE) => {
+            let cause: &dyn std::error::Error = &error;
+            tracing::warn!(
+                error = cause,
+                "Unable to use pg_replication_slot_advance() function. The Postgres server is likely on an old RDS version or privileges are not correctly set"
+            );
+        }
+        Some(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE) => {
+            let message =
+                error.as_db_error().map_or_else(|| error.to_string(), |db| db.message().into());
+            return Err(Error::Seek(lsn, slot.into(), message.into()));
+        }
+        _ => return Err(Error::Query(error)),
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Feedback {
+    flush: Flush,
+    flushing: bool,
+    received: Lsn,
+    flushed: Lsn,
+    applied: Lsn,
+    sent: Lsn,
+    last: Lsn,
+}
+
+impl Feedback {
+    pub const fn new(flush: Flush, start: Lsn) -> Self {
+        let none = Lsn::ZERO;
+        Self {
+            flush,
+            flushing: false,
+            received: start,
+            flushed: none,
+            applied: none,
+            sent: none,
+            last: none,
+        }
+    }
+
+    pub const fn receive(&mut self, start: Lsn) {
+        (self.flushing, self.received, self.last) = (true, start, start);
+    }
+
+    pub fn keepalive(&mut self, end: Lsn) {
+        self.received = self.received.max(end);
+        let idle = self.sent >= self.last && end > self.sent && end > self.flushed;
+        if self.flush == Flush::ConnectorAndDriver && idle {
+            self.flushed = end;
+        }
+    }
+
+    pub fn confirm(&mut self, lsn: Lsn) {
+        if self.flushing && self.flush != Flush::Manual {
+            self.flushed = self.flushed.max(lsn);
+            self.applied = self.applied.max(lsn);
+        }
+    }
+
+    pub const fn status(&mut self) -> [Lsn; 3] {
+        self.sent = self.flushed;
+        [self.received, self.flushed, self.applied]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pg_walstream::Lsn;
+
+    use std::time::Duration;
+
+    use super::{Feedback, Flush, Mismatch, Positions, Start, due};
+    use crate::offset::Offset;
+
+    const STORED: Offset = Offset::starting(Lsn(500), 7, 0);
+
+    fn start(existed: u64, default: u64, mismatch: Mismatch, flush: Flush) -> Start {
+        let found = Positions { existed: Some(Lsn(existed)), default: Lsn(default), wal: Lsn(900) };
+        found.start("s", Some(&STORED), mismatch, flush)
+    }
+
+    #[test]
+    fn a_slot_ahead_of_the_offset_is_trusted_only_when_configured() {
+        let ahead = |mismatch| start(700, 700, mismatch, Flush::Connector);
+        assert_eq!(ahead(Mismatch::NoValidation), Start { from: Lsn(500), seek: None });
+        assert_eq!(ahead(Mismatch::TrustOffset), Start { from: Lsn(500), seek: None });
+        assert_eq!(ahead(Mismatch::TrustSlot), Start { from: Lsn(700), seek: None });
+        assert_eq!(ahead(Mismatch::TrustGreaterLsn), Start { from: Lsn(700), seek: None });
+    }
+
+    #[test]
+    fn without_a_saved_offset_streaming_starts_at_the_slot() {
+        let found = Positions { existed: Some(Lsn(950)), default: Lsn(900), wal: Lsn(900) };
+        let start = found.start("s", None, Mismatch::TrustOffset, Flush::Connector);
+        assert_eq!(start, Start { from: Lsn(900), seek: None });
+    }
+
+    #[test]
+    fn a_slot_behind_the_offset_is_advanced_unless_flushing_is_manual() {
+        let behind = |mismatch, flush| start(300, 300, mismatch, flush);
+        let seek = Start { from: Lsn(500), seek: Some(Lsn(500)) };
+        assert_eq!(behind(Mismatch::TrustOffset, Flush::Connector), seek);
+        assert_eq!(behind(Mismatch::TrustGreaterLsn, Flush::ConnectorAndDriver), seek);
+        assert_eq!(behind(Mismatch::TrustOffset, Flush::Manual).seek, None);
+        assert_eq!(behind(Mismatch::TrustSlot, Flush::Connector).seek, None);
+        assert_eq!(behind(Mismatch::NoValidation, Flush::Connector).seek, None);
+    }
+
+    #[test]
+    fn the_slot_xmin_is_fetched_once_per_interval_or_while_unknown() {
+        let mut next = None;
+        assert!(!due(&mut next, None, false));
+        let every = Some(Duration::from_secs(60));
+        assert!(due(&mut next, every, false));
+        assert!(!due(&mut next, every, true));
+        assert!(due(&mut next, every, false));
+    }
+
+    #[test]
+    fn the_driver_flushes_keepalives_only_when_nothing_is_pending() {
+        let mut feedback = Feedback::new(Flush::ConnectorAndDriver, Lsn(10));
+        feedback.keepalive(Lsn(20));
+        assert_eq!(feedback.status(), [Lsn(20), Lsn(20), Lsn(0)]);
+        feedback.receive(Lsn(30));
+        feedback.keepalive(Lsn(40));
+        assert_eq!(feedback.status(), [Lsn(40), Lsn(20), Lsn(0)]);
+        feedback.confirm(Lsn(35));
+        assert_eq!(feedback.status(), [Lsn(40), Lsn(35), Lsn(35)]);
+        feedback.keepalive(Lsn(50));
+        assert_eq!(feedback.status(), [Lsn(50), Lsn(50), Lsn(35)]);
+    }
+
+    #[test]
+    fn only_the_connector_confirms_and_only_after_a_message() {
+        let mut connector = Feedback::new(Flush::Connector, Lsn(10));
+        connector.confirm(Lsn(15));
+        connector.keepalive(Lsn(20));
+        assert_eq!(connector.status(), [Lsn(20), Lsn(0), Lsn(0)]);
+        connector.receive(Lsn(25));
+        connector.confirm(Lsn(30));
+        assert_eq!(connector.status(), [Lsn(25), Lsn(30), Lsn(30)]);
+        let mut manual = Feedback::new(Flush::Manual, Lsn(10));
+        manual.receive(Lsn(25));
+        manual.confirm(Lsn(30));
+        assert_eq!(manual.status(), [Lsn(25), Lsn(0), Lsn(0)]);
+    }
+}

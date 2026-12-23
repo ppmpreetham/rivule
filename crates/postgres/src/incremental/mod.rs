@@ -314,7 +314,6 @@ impl Connector<'_, Positioned<'_>> {
     pub(super) async fn read_chunk(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         let Self { config, filters, client, engine, state } = self;
         let Positioned { link, saved, .. } = state;
-        let confirmed = saved.offset.processed;
         let queue = &mut saved.queue;
         let scanned = &mut progress.incremental.scanned;
         let Some(request) = queue.first() else { return Ok(()) };
@@ -335,7 +334,7 @@ impl Connector<'_, Positioned<'_>> {
             };
             Ok::<_, Error>(filled.map(|filled| (filled, until)))
         };
-        let attendance = Attendance::new(config, link, confirmed, progress.stop);
+        let attendance = Attendance::new(config, link, progress.stop);
         match attendance.unless_stopped(Box::pin(read)).await {
             Err(error) if error.skips_table() => {
                 let queue = &mut saved.queue;

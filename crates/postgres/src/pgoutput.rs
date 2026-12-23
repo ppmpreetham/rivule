@@ -62,6 +62,12 @@ pub enum Message<'a> {
     Other,
 }
 
+impl Message<'_> {
+    pub const fn is_positioned(&self) -> bool {
+        !matches!(self, Self::Origin { .. } | Self::Relation(_) | Self::Other)
+    }
+}
+
 #[derive(Debug)]
 pub struct Relation<'a> {
     pub id: u32,
