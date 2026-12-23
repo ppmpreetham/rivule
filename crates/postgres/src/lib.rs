@@ -1,5 +1,6 @@
 mod array;
 mod catalog;
+mod changes;
 mod commands;
 mod config;
 mod connector;

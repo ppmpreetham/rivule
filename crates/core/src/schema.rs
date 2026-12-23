@@ -57,7 +57,7 @@ pub struct Schema<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub doc: Option<&'a str>,
+    pub doc: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Parameters::is_empty")]
     pub parameters: Parameters<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,8 +145,8 @@ impl<'a> Schema<'a> {
     }
 
     #[must_use]
-    pub fn doc(self, doc: &'a str) -> Self {
-        Self { doc: Some(doc), ..self }
+    pub fn doc(self, doc: impl Into<Cow<'a, str>>) -> Self {
+        Self { doc: Some(doc.into()), ..self }
     }
 
     #[must_use]

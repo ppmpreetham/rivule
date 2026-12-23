@@ -20,6 +20,7 @@ use self::chunk::{Chunk, Filled};
 use self::queue::{Edge, Position, Request};
 use self::window::Window;
 use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect, table_name};
+use super::changes::Relations;
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
@@ -246,7 +247,11 @@ async fn finish(
     Ok(())
 }
 
-async fn read_first(catalog: &mut Catalog<'_>, queue: &mut Queue) -> Result<Option<Filled>, Error> {
+async fn read_first(
+    catalog: &mut Catalog<'_>,
+    queue: &mut Queue,
+    relations: &mut Relations,
+) -> Result<Option<Filled>, Error> {
     let size = catalog.config.chunk_size;
     let notifies = catalog.engine.notifies();
     let Queue { tables, position, changed, .. } = queue;
@@ -254,6 +259,7 @@ async fn read_first(catalog: &mut Catalog<'_>, queue: &mut Queue) -> Result<Opti
     let chunk = Chunk::describe(catalog, request).await?;
     let keys = chunk.keys();
     if position.as_ref().is_none_or(|position| position.keys != keys) {
+        relations.restore(|table| table.names() == (&request.schema, &request.table));
         let end = chunk.last_edge().await?;
         let rows = match &end {
             Some(end) if notifies => chunk.total(end).await,
@@ -269,9 +275,10 @@ async fn read_next(
     catalog: &mut Catalog<'_>,
     queue: &mut Queue,
     scanned: &mut u64,
+    relations: &mut Relations,
 ) -> Result<Option<Filled>, Error> {
     while let Some(table) = queue.first().map(Request::name) {
-        let completion = match read_first(catalog, queue).await {
+        let completion = match read_first(catalog, queue, relations).await {
             Ok(Some(filled)) => {
                 *scanned += filled.rows.len() as u64;
                 let size = u64::from(catalog.config.chunk_size.get());
@@ -315,7 +322,7 @@ impl Connector<'_, Positioned<'_>> {
         let Self { config, filters, client, engine, state } = self;
         let Positioned { link, saved, .. } = state;
         let queue = &mut saved.queue;
-        let scanned = &mut progress.incremental.scanned;
+        let (scanned, relations) = (&mut progress.incremental.scanned, &mut progress.tables);
         let Some(request) = queue.first() else { return Ok(()) };
         let id = Uuid::now_v7().to_string();
         let mut watermark = Watermark::new(config, &id, request);
@@ -324,7 +331,7 @@ impl Connector<'_, Positioned<'_>> {
                 emit(client, config, watermark, Mark::Open, &id).await?;
             }
             let mut catalog = Catalog { client, config, filters, engine };
-            let filled = read_next(&mut catalog, queue, scanned).await?;
+            let filled = read_next(&mut catalog, queue, scanned, relations).await?;
             let until = match &mut watermark {
                 Some(watermark) => {
                     emit(client, config, watermark, Mark::Close, &id).await?;
@@ -422,6 +429,7 @@ impl Connector<'_, Positioned<'_>> {
             Ok(Action::Window(Mark::Open)) => {}
             Ok(Action::Block(blocking)) => progress.blocking.push(blocking),
             Ok(Action::Log(message)) => tracing::info!(?offset, "{message}"),
+            Ok(Action::Changes) => self.change_schema(progress, &signal).await?,
             Ok(_) => {
                 let queue = &mut self.state.saved.queue;
                 queue.signals.push_back(signal);

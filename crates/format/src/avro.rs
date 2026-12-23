@@ -147,7 +147,7 @@ fn annotated<const N: usize>(name: &str, schema: &Schema<'_>, head: [(&str, Valu
         _ => None,
     };
     put("connect.type", small.map(Into::into));
-    put("connect.doc", schema.doc.map(Into::into));
+    put("connect.doc", schema.doc.as_deref().map(Into::into));
     put("connect.version", schema.version.map(Into::into));
     put("connect.parameters", (!schema.parameters.is_empty()).then(|| json!(schema.parameters)));
     put("connect.default", default(schema));

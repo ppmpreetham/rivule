@@ -5,9 +5,9 @@ use std::time::Duration;
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
 use rivule_config::{Properties, any_case, flag, java_trim};
-use rivule_core::{JavaOrder, Operation, java_hash};
+use rivule_core::{JavaOrder, Operation, java_hash, table_id};
 use rivule_engine::Engine;
-use rivule_signal::{Selects, Settings, table_id};
+use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 

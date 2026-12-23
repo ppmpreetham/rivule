@@ -2,7 +2,7 @@ use std::borrow::Cow;
 
 use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
-use rivule_core::{Description, Schema, Type as Connect};
+use rivule_core::{ColumnDefinition, Description, Schema, TableDefinition, Type as Connect};
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
 use tokio_postgres::error::SqlState;
@@ -16,13 +16,29 @@ use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
 
+macro_rules! labels {
+    () => {
+        "(SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum \
+            WHERE enumtypid = COALESCE(e.oid, t.oid))"
+    };
+}
+
+macro_rules! element {
+    () => {
+        "LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A'"
+    };
+}
+
 const BASE: i8 = b'b'.cast_signed();
+const UNSET: i32 = -1;
+const VARIABLE_LENGTH: i32 = 131_089;
 const ENUM: i8 = b'e'.cast_signed();
 const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
     JOIN pg_namespace n ON n.oid = c.relnamespace \
     WHERE c.relkind IN ('r', 'p') AND n.nspname !~ '^pg_' \
     AND n.nspname <> 'information_schema' ORDER BY 2, 3";
-const COLUMNS: &str = "WITH RECURSIVE base AS ( \
+const COLUMNS: &str = concat!(
+    "WITH RECURSIVE base AS ( \
     SELECT a.attnum, a.attname, a.atttypid AS declared, a.atttypid AS oid, a.atttypmod AS modifier, \
         a.attnotnull AS required \
     FROM pg_attribute a WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
@@ -33,15 +49,24 @@ const COLUMNS: &str = "WITH RECURSIVE base AS ( \
     SELECT b.attname, b.declared, b.oid, b.modifier, b.required, t.typname, t.typtype, \
         e.oid, e.typname, e.typtype, pg_get_expr(d.adbin, d.adrelid), \
         array_position((k.indkey::int2[])[0:k.indnkeyatts - 1], b.attnum), \
-        (SELECT string_agg(enumlabel, ',' ORDER BY enumsortorder) FROM pg_enum \
-            WHERE enumtypid = COALESCE(e.oid, t.oid)), \
-        (SELECT typname FROM pg_type WHERE oid = b.declared), col_description($1, b.attnum) \
+        ",
+    labels!(),
+    ", (SELECT typname FROM pg_type WHERE oid = b.declared), col_description($1, b.attnum) \
     FROM base b JOIN pg_type t ON t.oid = b.oid AND t.typtype <> 'd' \
-    LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typcategory = 'A' \
-    LEFT JOIN pg_attrdef d ON d.adrelid = $1 AND d.adnum = b.attnum \
+    ",
+    element!(),
+    " LEFT JOIN pg_attrdef d ON d.adrelid = $1 AND d.adnum = b.attnum \
     LEFT JOIN (SELECT i.indkey, i.indnkeyatts FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
         WHERE i.indrelid = $1 AND i.indisunique AND i.indexprs IS NULL ORDER BY i.indisprimary DESC, c.relname LIMIT 1) k \
-        ON true ORDER BY b.attnum";
+        ON true ORDER BY b.attnum"
+);
+const TYPES: &str = concat!(
+    "SELECT t.oid, t.typname, t.typtype, e.oid, e.typname, e.typtype, ",
+    labels!(),
+    " FROM pg_type t ",
+    element!(),
+    " WHERE t.oid = ANY($1)"
+);
 
 pub struct Shutdown(Option<oneshot::Receiver<()>>);
 
@@ -238,7 +263,9 @@ pub struct Catalog<'c> {
 impl Catalog<'_> {
     pub async fn table(&mut self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
         let rows = self.client.query(COLUMNS, &[&id]).await?;
-        self.assemble(schema, name, &rows.iter().map(Definition::from).collect::<Vec<_>>()).await
+        let comments = self.config.comments;
+        let of = rows.iter().map(|row| Definition::from(row).noted(comments));
+        self.assemble(schema, name, &of.collect::<Vec<_>>()).await
     }
 
     pub async fn relation(&mut self, relation: &Relation<'_>) -> Result<Table, Error> {
@@ -247,15 +274,32 @@ impl Catalog<'_> {
         let columns = relation.columns().map(|column| {
             let column = column?;
             let row = rows.iter().find(|row| row.get::<_, &str>(0) == column.name);
+            let catalog = |row| Definition::from(row).noted(self.config.comments);
             Ok(match row {
                 Some(row) if row.get::<_, u32>(1) == column.oid => {
-                    Definition::from(row).streamed(column.modifier)
+                    catalog(row).streamed(column.modifier)
                 }
-                Some(row) => Definition::from(row).retyped(column),
+                Some(row) => catalog(row).retyped(column),
                 None => Definition::from(column),
             })
         });
         self.assemble(schema, name, &columns.collect::<Result<Vec<_>, Error>>()?).await
+    }
+
+    pub async fn listed(
+        &mut self,
+        schema: &str,
+        name: &str,
+        table: &TableDefinition<'_>,
+    ) -> Result<Table, Error> {
+        let columns = table.columns.iter();
+        let oids = columns.filter_map(|column| column.native_type?.try_into().ok());
+        let oids = oids.filter(|&oid| Type::from_oid(oid).is_none()).collect::<Vec<u32>>();
+        let types =
+            if oids.is_empty() { Vec::new() } else { self.client.query(TYPES, &[&oids]).await? };
+        let columns = table.columns.iter().enumerate();
+        let of = columns.map(|(at, column)| Definition::listed(column, table.key(at), &types));
+        self.assemble(schema, name, &of.collect::<Vec<_>>()).await
     }
 
     async fn assemble(
@@ -290,8 +334,13 @@ impl Catalog<'_> {
             Some(field) => {
                 let column = field.schema(of[at].allowed, self.config)?;
                 let column = match actions[at].filter(|_| value) {
-                    Some(action) => of[at].altered(column, action, self.config.comments),
+                    Some(action) => of[at].altered(column, action),
                     None => column,
+                };
+                let column = match (of[at].comment, &column.doc) {
+                    (Some(_), Some(_)) => return Err(Error::Documented(of[at].name.into())),
+                    (Some(comment), None) => column.doc(comment.to_owned()),
+                    (None, _) => column,
                 };
                 Ok(shape.field(columns[at].label().to_owned(), column))
             }
@@ -334,6 +383,7 @@ struct Definition<'a> {
     allowed: Option<&'a str>,
     declared: Cow<'a, str>,
     comment: Option<&'a str>,
+    measure: Option<(i32, i32)>,
 }
 
 impl Definition<'_> {
@@ -360,14 +410,9 @@ impl Definition<'_> {
             && (self.base.class == ENUM || strings.iter().any(|kind| kind.oid() == self.base.oid))
     }
 
-    fn altered(
-        &self,
-        schema: Schema<'static>,
-        action: Action<'_>,
-        comments: bool,
-    ) -> Schema<'static> {
+    fn altered(&self, schema: Schema<'static>, action: Action<'_>) -> Schema<'static> {
         match action {
-            Action::Propagate => self.propagated(schema, comments),
+            Action::Propagate => self.propagated(schema),
             Action::Truncate(limit) if truncates(limit, self.length()) => {
                 schema.parameter("truncateLength", limit.to_string())
             }
@@ -381,13 +426,7 @@ impl Definition<'_> {
     }
 
     fn type_name(&self) -> &str {
-        let serial = self.default.is_some_and(|default| default.contains("nextval("));
-        match &*self.declared {
-            "int2" if serial => "smallserial",
-            "int4" if serial => "serial",
-            "int8" if serial => "bigserial",
-            declared => declared,
-        }
+        &self.declared
     }
 
     fn oid(&self) -> u32 {
@@ -395,6 +434,9 @@ impl Definition<'_> {
     }
 
     fn length(&self) -> i32 {
+        if let Some((length, _)) = self.measure {
+            return length;
+        }
         let (oid, modifier) = (self.oid(), self.modifier);
         let seconds = match modifier {
             -1 => 7,
@@ -434,6 +476,9 @@ impl Definition<'_> {
     }
 
     fn scale(&self) -> i32 {
+        if let Some((_, scale)) = self.measure {
+            return scale;
+        }
         let (oid, modifier) = (self.oid(), self.modifier);
         let known = |kind: &Type| oid == kind.oid();
         match () {
@@ -464,23 +509,31 @@ impl Definition<'_> {
         }
     }
 
-    fn propagated(&self, schema: Schema<'static>, comments: bool) -> Schema<'static> {
+    fn propagated(&self, schema: Schema<'static>) -> Schema<'static> {
         let (length, scale) = (self.length(), self.scale());
-        let schema = schema
-            .parameter("__debezium.source.column.type", self.type_name().to_uppercase())
-            .parameter("__debezium.source.column.length", length.to_string());
+        let schema =
+            schema.parameter("__debezium.source.column.type", self.type_name().to_uppercase());
+        let schema = if length == UNSET {
+            schema
+        } else {
+            schema.parameter("__debezium.source.column.length", length.to_string())
+        };
         let schema = if scale < 0 {
             schema
         } else {
             schema.parameter("__debezium.source.column.scale", scale.to_string())
         };
-        let schema = match self.comment.filter(|comment| comments && !comment.is_empty()) {
+        let schema = match self.comment.filter(|comment| !comment.is_empty()) {
             Some(comment) => {
                 schema.parameter("__debezium.source.column.comment", comment.to_owned())
             }
             None => schema,
         };
         schema.parameter("__debezium.source.column.name", self.name.to_owned())
+    }
+
+    fn noted(self, comments: bool) -> Self {
+        Self { comment: self.comment.filter(|_| comments), ..self }
     }
 
     fn streamed(self, modifier: i32) -> Self {
@@ -503,7 +556,44 @@ impl Definition<'_> {
 impl<'a> Definition<'a> {
     fn retyped(self, column: RelationColumn<'a>) -> Self {
         let Self { required, default, key, comment, .. } = self;
-        Self { required, default, key, comment, ..Self::from(column) }
+        let streamed = Self::from(column);
+        let declared = serial(streamed.declared, default);
+        Self { required, default, key, declared, comment, ..streamed }
+    }
+
+    fn listed(column: &'a ColumnDefinition<'a>, key: Option<usize>, types: &'a [Row]) -> Self {
+        let oid = column.native_type.and_then(|oid| u32::try_from(oid).ok()).unwrap_or_default();
+        let builtin = Type::from_oid(oid);
+        let found = types.iter().find(|row| builtin.is_none() && row.get::<_, u32>(0) == oid);
+        let (base, element, allowed) = match (&builtin, found) {
+            (Some(builtin), _) => (TypeName { oid, name: "", class: BASE }, element(builtin), None),
+            (None, Some(row)) => (
+                TypeName { oid, name: row.get(1), class: row.get(2) },
+                row.get::<_, Option<u32>>(3).map(|oid| TypeName {
+                    oid,
+                    name: row.get(4),
+                    class: row.get(5),
+                }),
+                row.get(6),
+            ),
+            (None, None) => (TypeName { oid, name: "", class: BASE }, None, None),
+        };
+        let (length, scale) = (column.length.unwrap_or(UNSET), column.scale.unwrap_or(UNSET));
+        let measured = element.as_ref().map_or(oid, |element| element.oid);
+        Self {
+            name: &column.name,
+            base,
+            element,
+            modifier: modifier(measured, length, column.scale),
+            required: !column.optional,
+            default: column.default_value_expression.as_deref(),
+            key: key.and_then(|key| i32::try_from(key).ok()),
+            streamed: true,
+            allowed,
+            declared: Cow::Borrowed(column.type_name.as_deref().unwrap_or_default()),
+            comment: column.comment.as_deref(),
+            measure: Some((length, scale)),
+        }
     }
 }
 
@@ -523,22 +613,19 @@ impl<'a> From<&'a Row> for Definition<'a> {
             key: row.get(11),
             streamed: false,
             allowed: row.get(12),
-            declared: Cow::Borrowed(row.get(13)),
+            declared: serial(Cow::Borrowed(row.get(13)), row.get(10)),
             comment: row.get(14),
+            measure: None,
         }
     }
 }
 
 impl<'a> From<RelationColumn<'a>> for Definition<'a> {
     fn from(column: RelationColumn<'a>) -> Self {
-        let element = Type::from_oid(column.oid).and_then(|builtin| match builtin.kind() {
-            TypeKind::Array(element) => Some(element.oid()),
-            _ => None,
-        });
         Self {
             name: column.name,
             base: TypeName { oid: column.oid, name: "", class: BASE },
-            element: element.map(|oid| TypeName { oid, name: "", class: BASE }),
+            element: Type::from_oid(column.oid).as_ref().and_then(element),
             modifier: column.modifier,
             required: false,
             default: None,
@@ -546,8 +633,104 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
             streamed: true,
             allowed: None,
             comment: None,
+            measure: None,
             declared: Type::from_oid(column.oid)
                 .map_or(Cow::Borrowed(""), |builtin| builtin.name().to_owned().into()),
         }
+    }
+}
+
+fn element(builtin: &Type) -> Option<TypeName<'static>> {
+    match builtin.kind() {
+        TypeKind::Array(element) => Some(TypeName { oid: element.oid(), name: "", class: BASE }),
+        _ => None,
+    }
+}
+
+fn serial<'a>(declared: Cow<'a, str>, default: Option<&str>) -> Cow<'a, str> {
+    let serial = default.is_some_and(|default| default.contains("nextval("));
+    match &*declared {
+        "int2" if serial => Cow::Borrowed("smallserial"),
+        "int4" if serial => Cow::Borrowed("serial"),
+        "int8" if serial => Cow::Borrowed("bigserial"),
+        _ => declared,
+    }
+}
+
+fn modifier(oid: u32, length: i32, scale: Option<i32>) -> i32 {
+    let known = |kind: &Type| oid == kind.oid();
+    let variable = matches!(length, 0 | VARIABLE_LENGTH) && scale.unwrap_or_default() == 0;
+    match () {
+        () if known(&Type::NUMERIC) && variable => UNSET,
+        () if known(&Type::NUMERIC) => ((length.max(0) << 16) | scale.unwrap_or_default()) + 4,
+        () if known(&Type::BIT) => length.max(1),
+        () if known(&Type::VARBIT) => length,
+        () if known(&Type::INTERVAL) => scale.unwrap_or(UNSET),
+        () if known(&Type::TIME)
+            || known(&Type::TIMETZ)
+            || known(&Type::TIMESTAMP)
+            || known(&Type::TIMESTAMPTZ) =>
+        {
+            scale.unwrap_or_default()
+        }
+        () => UNSET,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_core::TableChange;
+    use tokio_postgres::types::Type;
+
+    use super::super::config::sample;
+    use super::super::kind::Kind;
+    use super::{BASE, Definition};
+
+    const WIDE: &str = include_str!("testdata/wide.json");
+
+    #[test]
+    fn listed_columns_resolve_like_catalog_columns() {
+        let changes =
+            serde_json::from_str::<Vec<&serde_json::value::RawValue>>(WIDE).expect("changes");
+        let change = TableChange::read(changes[0].get()).expect("a change");
+        let table = change.table.expect("a table");
+        let modifiers =
+            [-1, 655_366, -1, 24, 7, 3, -1, 0, -1, 4, 1, 7, -1, -1, -1, -1, -1, -1, -1, -1, -1];
+        for options in ["", "debezium.source.time.precision.mode=structured"] {
+            let config = sample(options);
+            for (at, column) in table.columns.iter().enumerate() {
+                let listed = Definition::listed(column, table.key(at), &[]);
+                let element = Type::from_oid(listed.oid()).map(|of| of.oid());
+                let (oid, array) = (listed.oid(), listed.element.is_some());
+                let resolve = if array { Kind::resolve_element } else { Kind::resolve };
+                let expected = element
+                    .and_then(|_| resolve(oid, "", BASE, modifiers[at], config.time))
+                    .map(|kind| (kind, array));
+                assert_eq!(listed.kind(&config), expected, "{}", column.name);
+            }
+        }
+        let listed = table
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(at, column)| Definition::listed(column, table.key(at), &[]));
+        let described = listed
+            .map(|of| (of.type_name().to_owned(), of.length(), of.scale(), of.required, of.key));
+        let described = described.collect::<Vec<_>>();
+        assert_eq!(described[0], ("serial".into(), 10, 0, true, Some(0)));
+        assert_eq!(described[2], ("numeric".into(), 0, -1, false, None));
+        assert_eq!(described[5], ("timestamp".into(), 26, 3, false, None));
+        assert_eq!(described[18], ("posint".into(), 10, 0, false, None));
+    }
+
+    #[test]
+    fn a_listed_name_column_is_not_streamed() {
+        let text = r#"{"type":"ALTER","id":"s.t","table":{"primaryKeyColumnNames":[],"columns":[
+            {"name":"n","jdbcType":12,"nativeType":19,"typeName":"name","length":64,"position":1,
+            "optional":true,"autoIncremented":false,"generated":false}]}}"#;
+        let table = TableChange::read(text).expect("a change").table.expect("a table");
+        let listed = Definition::listed(&table.columns[0], None, &[]);
+        assert_eq!(listed.kind(&sample("")), Some((Kind::Unstreamed, false)));
+        assert_eq!((listed.length(), listed.scale()), (64, -1));
     }
 }

@@ -9,6 +9,7 @@ license-file.workspace = true
 rdkafka.workspace = true
 regex.workspace = true
 rivule-config.workspace = true
+rivule-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

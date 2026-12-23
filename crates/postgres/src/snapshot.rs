@@ -8,7 +8,7 @@ use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
 use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions};
 use regex::RegexSet;
-use rivule_core::{Change, SnapshotRecord};
+use rivule_core::{Change, SnapshotRecord, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
 use tokio::time::{Instant, sleep};
@@ -111,26 +111,11 @@ fn tuple<'r>(row: &'r SimpleQueryRow, picks: &'r Picks) -> Tuple<'r> {
     picks.as_deref().map_or(Tuple::Row(row), |at| Tuple::Picked(row, at))
 }
 
-fn only(mut chars: impl Iterator<Item = char>, char: char) -> char {
-    match (chars.next(), chars.next()) {
-        (Some(only), None) => only,
-        _ => char,
-    }
-}
-
-fn fold(char: char) -> char {
-    let upper = only(char.to_uppercase(), char);
-    only(upper.to_lowercase(), upper)
-}
-
-fn same(left: &str, right: &str) -> bool {
-    left.chars().map(fold).eq(right.chars().map(fold))
-}
-
 fn pick<'n>(columns: &[Column], names: &[&'n str]) -> Result<Box<[Option<usize>]>, &'n str> {
     let mut picks = vec![None; columns.len()];
     for (at, name) in names.iter().enumerate() {
-        let owner = columns.iter().rposition(|column| same(&column.name, name)).ok_or(*name)?;
+        let owner =
+            columns.iter().rposition(|column| same_name(&column.name, name)).ok_or(*name)?;
         if let Some(pick) = picks.get_mut(owner) {
             *pick = Some(at);
         }
@@ -547,6 +532,7 @@ impl Connector<'_, Positioned<'_>> {
                     );
                 }
             }
+            progress.tables.restore(|_| true);
             self.checkpoint(progress.stop, true).await?;
         }
         Ok(())
@@ -557,7 +543,7 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_core::SnapshotRecord;
 
-    use super::{Column, Place, marker, pick, same, short};
+    use super::{Column, Place, marker, pick, short};
 
     fn column(name: &str) -> Column {
         Column { name: name.into(), label: None, visible: true, field: None, mapping: None }
@@ -571,7 +557,6 @@ mod tests {
         assert_eq!(picked.as_deref(), Ok(&[Some(1), Some(2), None][..]));
         let shadowed = pick(&["a", "A"].map(column), &["a"]);
         assert_eq!(shadowed.as_deref(), Ok(&[None, Some(0)][..]));
-        assert!(same("ID", "id") && !same("Straße", "STRASSE") && !same("ab", "a"));
     }
 
     #[test]

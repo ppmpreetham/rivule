@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -12,6 +11,7 @@ use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::catalog::{Catalog, has_messages, limit};
+use super::changes::Relations;
 use super::commands::stream_options;
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
@@ -23,7 +23,7 @@ use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
 use super::slot::{advance, catalog_xmin, due};
 use super::source::Source;
-use super::table::{Row, Table};
+use super::table::Row;
 
 type Received = Reply<Bytes>;
 
@@ -49,7 +49,7 @@ pub struct Progress<'s> {
     pub incremental: Incremental,
     pub blocking: Vec<Blocking>,
     inbox: Inbox<'s>,
-    tables: HashMap<u32, Table>,
+    pub(super) tables: Relations,
     resume: Resume,
     open: bool,
     messages: Option<Channel>,
@@ -233,7 +233,7 @@ impl Connector<'_, Positioned<'_>> {
             incremental: Incremental::default(),
             blocking: Vec::new(),
             inbox: Inbox::open(&self.config.signals, &self.config.topic_prefix)?,
-            tables: HashMap::new(),
+            tables: Relations::default(),
             resume: Resume::Live,
             open: false,
             messages: None,
@@ -517,12 +517,9 @@ impl Connector<'_, Positioned<'_>> {
         progress: &mut Progress<'_>,
         relation: &Relation<'_>,
     ) -> Result<(), Error> {
-        if self.filters.table(relation.schema, relation.name) {
-            let table = self.catalog().relation(relation).await?;
-            progress.tables.insert(relation.id, table);
-        } else {
-            progress.tables.remove(&relation.id);
-        }
+        let captured = self.filters.table(relation.schema, relation.name);
+        let table = if captured { Some(self.catalog().relation(relation).await?) } else { None };
+        progress.tables.define(relation.id, table);
         Ok(())
     }
 
@@ -533,7 +530,7 @@ impl Connector<'_, Positioned<'_>> {
         relation: u32,
         change: RowChange<'_>,
     ) -> Result<(), Error> {
-        let Some(signals) = progress.tables.get(&relation).map(|table| table.signals) else {
+        let Some(signals) = progress.tables.get(relation).map(|table| table.signals) else {
             return Ok(());
         };
         if !progress.resume.accepts(lsn) {
@@ -550,7 +547,7 @@ impl Connector<'_, Positioned<'_>> {
         }
         self.state.offset = offset;
         let Progress { tables, incremental, origin, stop, .. } = progress;
-        let Some(table) = tables.get(&relation) else { return Ok(()) };
+        let Some(table) = tables.get(relation) else { return Ok(()) };
         let row = |tuple, old| Row { table, config, tuple, old };
         let (operation, emitted) = match change {
             RowChange::Insert(new) => (Operation::Create, Change::Create(row(new, None))),

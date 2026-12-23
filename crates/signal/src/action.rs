@@ -1,5 +1,6 @@
 use regex::{Regex, RegexBuilder};
 use rivule_config::{any_case, java_trim};
+use rivule_core::{TableChange, table_id};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -38,6 +39,7 @@ pub enum Action {
     Resume,
     Window(Mark),
     Log(String),
+    Changes,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
@@ -99,6 +101,14 @@ struct Message {
     message: String,
 }
 
+#[derive(Deserialize)]
+struct Changes<'a> {
+    #[serde(borrow, default)]
+    changes: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    database: Option<&'a RawValue>,
+}
+
 impl<const ANY_CASE: bool> TryFrom<&str> for Pattern<ANY_CASE> {
     type Error = regex::Error;
 
@@ -119,46 +129,6 @@ impl TryFrom<Vec<String>> for Patterns {
             .collect::<Result<_, _>>()
             .map(Self)
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Parse {
-    Start,
-    Plain,
-    Ended,
-    Next,
-    Quoted(char),
-}
-
-#[must_use]
-pub fn table_id(text: &str) -> Option<String> {
-    let (mut parts, mut state, mut chars) =
-        (Vec::<String>::new(), Parse::Start, text.chars().peekable());
-    while let Some(char) = chars.next() {
-        state = match (state, char) {
-            (Parse::Plain, _) if char.is_whitespace() => Parse::Ended,
-            (Parse::Start | Parse::Next | Parse::Ended, _) if char.is_whitespace() => state,
-            (Parse::Plain | Parse::Ended, '.') => Parse::Next,
-            (Parse::Ended, _) | (Parse::Start | Parse::Next, '.') => return None,
-            (Parse::Start | Parse::Next, '"' | '\'' | '`') => {
-                parts.push(String::new());
-                Parse::Quoted(char)
-            }
-            (Parse::Start | Parse::Next, _) => {
-                parts.push(char.into());
-                Parse::Plain
-            }
-            (Parse::Quoted(quote), _) if char == quote && chars.next_if_eq(&quote).is_none() => {
-                Parse::Ended
-            }
-            (Parse::Plain | Parse::Quoted(_), _) => {
-                parts.last_mut().into_iter().for_each(|part| part.push(char));
-                state
-            }
-        };
-    }
-    let parts = &parts[..parts.len().min(3)];
-    matches!(state, Parse::Plain | Parse::Ended).then(|| parts.join("."))
 }
 
 impl Mark {
@@ -255,10 +225,27 @@ impl Signal {
             "pause-snapshot" => Action::Pause,
             "resume-snapshot" => Action::Resume,
             "log" => Action::Log(serde_json::from_str::<Message>(data)?.message),
+            "schema-changes" => Action::Changes,
             kind if kind == Mark::Open.name() => Action::Window(Mark::Open),
             kind if kind == Mark::Close.name() => Action::Window(Mark::Close),
             kind => return Err(Error::UnknownType(kind.into())),
         })
+    }
+}
+
+impl Signal {
+    pub fn changes(&self) -> Result<Vec<TableChange<'_>>, Error> {
+        let Changes { changes, database } = serde_json::from_str(self.data.get())?;
+        let listed =
+            changes.and_then(|changes| serde_json::from_str::<Vec<&RawValue>>(changes.get()).ok());
+        let listed = listed.filter(|listed| !listed.is_empty()).ok_or(Error::Missing("changes"))?;
+        let named =
+            |database: &&RawValue| database.get().starts_with('"') && database.get() != r#""""#;
+        database.filter(named).ok_or(Error::Missing("database"))?;
+        Ok(listed
+            .into_iter()
+            .map(|change| TableChange::read(change.get()))
+            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -294,7 +281,7 @@ impl Request {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action, Error, Select, Signal, table_id};
+    use super::{Action, Error, Select, Signal};
 
     fn act(kind: &str, data: &str) -> Result<Action, Error> {
         Signal::new("1", kind, data)?.action()
@@ -326,16 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn table_ids_follow_java_parsing() {
-        let ids = [" s1 . a ", r#""s.1"."a""b""#, "d.s.t.x", "a..b", r#""open"#, "s 1.a"];
-        let expected = [Some("s1.a"), Some(r#"s.1.a"b"#), Some("d.s.t"), None, None, None];
-        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
-        let ids = [r#"s"1.a"#, r#""".a"#, "`s`.'a'", "a."];
-        let expected = [Some(r#"s"1.a"#), Some(".a"), Some("s.a"), None];
-        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
-    }
-
-    #[test]
     fn a_stop_without_tables_stops_everything() {
         assert!(matches!(act("stop-snapshot", ""), Ok(Action::Stop(None))));
         let Ok(Action::Stop(Some(tables))) =
@@ -355,7 +332,7 @@ mod tests {
         assert!(matches!(act("execute-snapshot", twice), Err(Error::DuplicateCondition(_))));
         let stop = r#"{"type":"blocking","data-collections":["s.a"]}"#;
         assert!(matches!(act("stop-snapshot", stop), Err(Error::Unstoppable)));
-        assert!(matches!(act("schema-changes", ""), Err(Error::UnknownType(_))));
+        assert!(matches!(act("custom", ""), Err(Error::UnknownType(_))));
         assert!(matches!(act("log", "{}"), Err(Error::Data(_))));
     }
 
@@ -367,5 +344,29 @@ mod tests {
             assert_eq!(signal.id, expected);
             assert!(matches!(signal.action(), Ok(Action::Log(text)) if text == "hi"));
         }
+    }
+
+    #[test]
+    fn schema_changes_need_changes_and_a_database() {
+        let drop = r#"{"type":"DROP","id":"s.t"}"#;
+        let missing = [
+            ("{}", "changes"),
+            (r#"{"changes":[],"database":"d"}"#, "changes"),
+            (r#"{"changes":{},"database":"d"}"#, "changes"),
+            (&format!(r#"{{"changes":[{drop}]}}"#), "database"),
+            (&format!(r#"{{"changes":[{drop}],"database":""}}"#), "database"),
+            (&format!(r#"{{"changes":[{drop}],"database":7}}"#), "database"),
+        ];
+        for (data, field) in missing {
+            let signal = Signal::new("1", "schema-changes", data).expect("a signal");
+            assert!(matches!(signal.action(), Ok(Action::Changes)));
+            assert!(matches!(signal.changes(), Err(Error::Missing(missing)) if missing == field));
+        }
+        let data = format!(r#"{{"changes":[{drop},{drop}],"database":"\u0064"}}"#);
+        let signal = Signal::new("1", "schema-changes", &data).expect("a signal");
+        assert_eq!(signal.changes().expect("changes").len(), 2);
+        let data = format!(r#"{{"changes":[{drop},{{"type":"DROP"}}],"database":"d"}}"#);
+        let signal = Signal::new("1", "schema-changes", &data).expect("a signal");
+        assert!(matches!(signal.changes(), Err(Error::Data(_))));
     }
 }

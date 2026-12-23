@@ -76,6 +76,8 @@ pub enum Error {
     KeyColumns(Box<str>),
     #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
     Algorithm(Box<str>),
+    #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
+    Documented(Box<str>),
     #[error("Cannot create field because of field name duplication {0}")]
     Duplicate(Box<str>),
     #[error(

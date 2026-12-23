@@ -1,4 +1,5 @@
 use std::hash::{Hash, Hasher};
+use std::iter::repeat;
 
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{Fields, Form, Row as Record, Scalar, Schema};
@@ -178,7 +179,8 @@ pub struct Row<'a> {
 impl<'a> Row<'a> {
     fn data(self) -> impl Iterator<Item = Datum<'a>> {
         let mut old = self.old.map(Tuple::data);
-        self.tuple.data().map(move |datum| match (datum, old.as_mut().and_then(Iterator::next)) {
+        let data = self.tuple.data().chain(repeat(Datum::Null));
+        data.map(move |datum| match (datum, old.as_mut().and_then(Iterator::next)) {
             (Datum::Unchanged, Some(text @ Datum::Text(_))) => text,
             _ => datum,
         })
@@ -288,5 +290,57 @@ impl Hash for Key<'_> {
 impl PartialEq for Key<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.data().map(|(_, datum)| datum).eq(other.data().map(|(_, datum)| datum))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_core::{Row as Record, Scalar, Type};
+    use rivule_engine::Channel;
+
+    use super::super::config::sample;
+    use super::super::kind::{Kind, Width};
+    use super::super::pgoutput::{Frame, Message};
+    use super::{Column, Field, Row, Table};
+
+    #[test]
+    fn columns_missing_from_the_tuple_are_read_as_null() {
+        let config = sample("");
+        let column = |name: &str, optional| Column {
+            name: name.into(),
+            label: None,
+            visible: true,
+            field: Some(Field::new((Kind::Int(Width::Int), false), optional, None, &config)),
+            mapping: None,
+        };
+        let channel = Channel {
+            shape: 0,
+            table: None,
+            database: None,
+            slot: 0,
+            topic: "t".into(),
+            key: None,
+            row: Type::Struct.into(),
+            key_header: None,
+        };
+        let columns = [column("a", false), column("b", false), column("c", true)];
+        let table = Table {
+            id: "s.t".into(),
+            dot: 1,
+            columns: columns.into(),
+            keys: Box::new([]),
+            signals: false,
+            channel,
+        };
+        let bytes = [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"I\0\0\0\x09N\0\x01t\0\0\0\x015"];
+        let bytes = bytes.concat();
+        let Ok(Frame::Wal { message: Message::Insert { new, .. }, .. }) =
+            Frame::try_from(bytes.as_slice())
+        else {
+            unreachable!()
+        };
+        let row = Row { table: &table, config: &config, tuple: new, old: None };
+        let scalars = [0, 1, 2].map(|at| row.scalar(at));
+        assert_eq!(scalars, [Scalar::Int(5), Scalar::Int(0), Scalar::Null]);
     }
 }

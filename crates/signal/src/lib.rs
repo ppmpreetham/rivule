@@ -2,7 +2,7 @@ mod action;
 mod inbox;
 mod settings;
 
-pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Selects, Signal, table_id};
+pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Selects, Signal};
 pub use inbox::Inbox;
 pub use settings::Settings;
 
@@ -28,4 +28,6 @@ pub enum Error {
     DuplicateCondition(Box<str>),
     #[error("data-collections is missing or empty")]
     NoTables,
+    #[error("the requested field '{0}' is missing from data")]
+    Missing(&'static str),
 }
