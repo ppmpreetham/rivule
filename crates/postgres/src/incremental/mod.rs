@@ -10,7 +10,7 @@ use pg_walstream::{CancellationToken, Lsn};
 use postgres_protocol::escape::escape_literal;
 use rivule_core::{Change, SnapshotRecord};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
-use rivule_signal::{Action, Execute, Mark, Signal};
+use rivule_signal::{Action, Error as SignalError, Execute, Mark, Signal};
 use serde_json::json;
 use tokio::time::sleep;
 use tokio_postgres::Client;
@@ -161,9 +161,13 @@ pub fn signal(change: RowChange<'_>, config: &Config) -> Option<Signal> {
     Signal::new(id, kind, text).inspect_err(|error| ignored(id, kind, error)).ok()
 }
 
-fn ignored(id: &str, kind: &str, error: &rivule_signal::Error) {
-    let cause: &dyn std::error::Error = error;
-    tracing::warn!(error = cause, id, kind, "a signal was ignored");
+fn ignored(id: &str, kind: &str, error: &SignalError) {
+    if let SignalError::UnknownType(_) = error {
+        tracing::warn!("Signal '{id}' has been received but the type '{kind}' is not recognized");
+    } else {
+        let cause: &dyn std::error::Error = error;
+        tracing::warn!(error = cause, id, kind, "a signal was ignored");
+    }
 }
 
 async fn notify(

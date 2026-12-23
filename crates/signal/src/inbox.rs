@@ -10,11 +10,13 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::task::block_in_place;
 
-use super::{Error, Settings};
+use super::process::InProcess;
+use super::{Error, Settings, Signal};
 
 pub struct Inbox<'s> {
     file: Option<&'s str>,
     kafka: Option<Kafka<'s>>,
+    in_process: Option<&'s InProcess>,
     interval: Duration,
     last: Option<Instant>,
 }
@@ -29,23 +31,31 @@ impl<'s> Inbox<'s> {
     pub fn open(settings: &'s Settings, name: &'s str) -> Result<Self, Error> {
         let kafka = settings.reads_kafka().then(|| Kafka::open(settings, name)).transpose()?;
         let interval = Duration::from_millis(settings.interval.get());
-        Ok(Self { file: settings.file(), kafka, interval, last: None })
+        let in_process = settings.reads_in_process().then_some(&settings.in_process);
+        if in_process.is_some() {
+            tracing::info!("Reading signals from in-process channel");
+        }
+        Ok(Self { file: settings.file(), kafka, in_process, interval, last: None })
     }
 
     #[must_use]
     pub fn until_due(&self) -> Option<Duration> {
-        (self.file.is_some() || self.kafka.is_some()).then(|| {
+        (self.file.is_some() || self.kafka.is_some() || self.in_process.is_some()).then(|| {
             self.last.map_or(Duration::ZERO, |last| self.interval.saturating_sub(last.elapsed()))
         })
     }
 
     pub fn read(&mut self) -> Vec<String> {
         self.last = Some(Instant::now());
-        let mut signals = self.file.map(lines).unwrap_or_default();
-        if let Some(kafka) = &self.kafka {
-            signals.extend(block_in_place(|| kafka.read()));
-        }
+        let kafka = self.kafka.as_ref().map(|kafka| block_in_place(|| kafka.read().collect()));
+        let mut signals: Vec<String> = kafka.unwrap_or_default();
+        signals.extend(self.file.map(lines).unwrap_or_default());
         signals
+    }
+
+    #[must_use]
+    pub fn signal(&self) -> Option<Signal> {
+        self.in_process?.read()
     }
 }
 

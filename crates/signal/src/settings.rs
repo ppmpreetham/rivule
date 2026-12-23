@@ -3,7 +3,8 @@ use std::num::NonZeroU64;
 use rivule_config::Properties;
 use serde::Deserialize;
 
-use super::Error;
+use super::process::InProcess;
+use super::{Error, Signaler};
 
 const SECTION: &str = "debezium.source.signal.";
 
@@ -13,6 +14,8 @@ enum Channel {
     Source,
     File,
     Kafka,
+    #[serde(rename = "in-process")]
+    InProcess,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,6 +41,8 @@ pub struct Settings {
     pub emit_backoff: NonZeroU64,
     #[serde(skip)]
     pub(super) consumer: Vec<(String, String)>,
+    #[serde(skip)]
+    pub(super) in_process: InProcess,
 }
 
 impl Default for Settings {
@@ -53,6 +58,7 @@ impl Default for Settings {
             emit_retries: 0,
             emit_backoff: const { NonZeroU64::new(10_000).expect("not zero") },
             consumer: Vec::new(),
+            in_process: InProcess::default(),
         }
     }
 }
@@ -68,15 +74,30 @@ impl Settings {
     ];
 
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without(SECTION, &["data.collection", "consumer"])?;
+        let settings: Self =
+            properties.section_without(SECTION, &["data.collection", "consumer"])?;
         let consumer = properties.pairs("debezium.source.signal.consumer.");
         let consumer = consumer.map(|(key, value)| (key.into(), value.into())).collect();
-        Ok(Self { consumer, ..settings })
+        let in_process = InProcess::new(settings.reads_in_process());
+        Ok(Self { consumer, in_process, ..settings })
     }
 
     #[must_use]
     pub fn reads_source(&self) -> bool {
         self.channels.contains(&Channel::Source)
+    }
+
+    #[must_use]
+    pub const fn signaler(&self) -> &Signaler {
+        self.in_process.signaler()
+    }
+
+    pub fn close(&self) {
+        self.in_process.close();
+    }
+
+    pub(super) fn reads_in_process(&self) -> bool {
+        self.channels.contains(&Channel::InProcess)
     }
 
     pub(super) fn reads_kafka(&self) -> bool {

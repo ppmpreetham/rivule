@@ -1,9 +1,11 @@
 mod action;
 mod inbox;
+mod process;
 mod settings;
 
 pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Selects, Signal};
 pub use inbox::Inbox;
+pub use process::Signaler;
 pub use settings::Settings;
 
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +30,8 @@ pub enum Error {
     DuplicateCondition(Box<str>),
     #[error("data-collections is missing or empty")]
     NoTables,
+    #[error("Channel already closed")]
+    Closed,
     #[error("the requested field '{0}' is missing from data")]
     Missing(&'static str),
 }

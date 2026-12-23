@@ -1452,6 +1452,17 @@ mod tests {
     }
 
     #[test]
+    fn in_process_signals_need_the_in_process_channel() {
+        let sent = |options: &str| {
+            let config = parse(&format!("{REQUIRED}{options}")).expect("config");
+            config.signals.signaler().signal("1", "log", r#"{"message":"m"}"#).is_ok()
+        };
+        assert!(sent("signal.enabled.channels=source,in-process"));
+        assert!(!sent(""));
+        assert!(!sent("signal.enabled.channels=file"));
+    }
+
+    #[test]
     fn signal_emit_failure_options_are_read() {
         let config = parse(REQUIRED).expect("config");
         assert_eq!((config.signals.emit_retries, config.signals.emit_backoff.get()), (0, 10_000));

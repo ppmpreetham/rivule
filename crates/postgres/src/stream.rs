@@ -388,8 +388,11 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         let offset = self.state.offset;
-        for text in progress.inbox.read() {
-            match serde_json::from_str::<Signal>(&text) {
+        let texts = progress.inbox.read();
+        let in_process = progress.inbox.signal().map(Ok);
+        for read in texts.iter().map(|text| serde_json::from_str::<Signal>(text)).chain(in_process)
+        {
+            match read {
                 Ok(signal) => drop(self.signal(progress, &offset, signal).await?),
                 Err(error) => tracing::warn!(%error, "a signal cannot be read"),
             }

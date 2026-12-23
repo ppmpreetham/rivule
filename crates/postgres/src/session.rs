@@ -18,6 +18,7 @@ pub async fn run(
     stop: &CancellationToken,
 ) -> Result<(), Error> {
     let result = retry(config, &mut engine, stop).await;
+    config.signals.close();
     engine.close().await;
     if config.drop_slot && config.policy().streams {
         remove(config).await;
