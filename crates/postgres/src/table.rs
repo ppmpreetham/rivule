@@ -161,7 +161,8 @@ impl Field {
             Datum::Text(text) => {
                 Value::new(self.kind, self.array, text, setup).unwrap_or_else(|| {
                     tracing::warn!(kind = ?self.kind, "cannot convert a value");
-                    if self.optional { Value::Null } else { self.absent(setup) }
+                    let nullable = !self.array && self.kind.schema(None, setup.config).optional;
+                    if self.optional || nullable { Value::Null } else { self.absent(setup) }
                 })
             }
         }
@@ -312,7 +313,8 @@ mod tests {
 
     use super::super::config::sample;
     use super::super::kind::{Kind, Spatial, Vector, Width};
-    use super::super::pgoutput::{Frame, Message};
+    use super::super::pgoutput::{Datum, Frame, Message};
+    use super::super::value::Setup;
     use super::{Column, Field, Row, Table};
 
     fn column(name: &str, field: Field) -> Column {
@@ -374,6 +376,16 @@ mod tests {
         assert_eq!(shaped(2, Reshape::Json), Some(dense));
         let sparse = Json::from(r#"{ "dimensions": 5, "vector": { "1": 2.0, "3": 0.5 } }"#);
         assert_eq!(shaped(3, Reshape::Json), Some(sparse));
+    }
+
+    #[test]
+    fn unconvertible_values_of_optional_schemas_are_null_like_java() {
+        let config = sample("");
+        let setup = Setup { config: &config, form: Form::Text };
+        let required = |kind| Field::new((kind, false), false, None, &config);
+        let converted = |field: &Field| to_value(field.value(Datum::Text("zz"), setup)).ok();
+        assert_eq!(converted(&required(Kind::Spatial(Spatial::Geometry))), Some(Json::Null));
+        assert_eq!(converted(&required(Kind::Int(Width::Int))), Some(json!(0)));
     }
 
     #[test]

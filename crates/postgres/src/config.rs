@@ -1,11 +1,10 @@
-use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
 use rivule_config::{Properties, any_case, flag, java_trim};
-use rivule_core::{JavaOrder, Operation, java_hash, table_id};
+use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
 use rivule_engine::Engine;
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
@@ -27,6 +26,7 @@ const OVERRIDE: &str = "snapshot.select.statement.overrides.";
 const HEARTBEAT: &str = "debezium.source.heartbeat.interval.ms";
 const METADATA: &str = "debezium.source.provide.transaction.metadata";
 const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
+const SYSTEM_SCHEMAS: [&str; 2] = ["pg_catalog", "information_schema"];
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
     -c bytea_output=hex -c lc_monetary=C";
@@ -174,6 +174,8 @@ pub struct Config {
     message_exclude: Option<String>,
     #[serde(rename = "signal.data.collection")]
     signal: Option<String>,
+    #[serde(skip)]
+    signal_parts: Option<Vec<String>>,
     #[serde(
         rename = "signal.data.collection.validation.enabled",
         default,
@@ -238,6 +240,12 @@ pub struct Config {
     key_columns: Option<String>,
     #[serde(rename = "include.unknown.datatypes", default, deserialize_with = "flag")]
     pub unknown_types: bool,
+    #[serde(
+        rename = "table.ignore.builtin",
+        default = "default::enabled",
+        deserialize_with = "flag"
+    )]
+    ignore_builtin: bool,
     #[serde(skip)]
     mappers: Vec<Mapper>,
 }
@@ -303,6 +311,10 @@ mod default {
 
     pub fn publication() -> String {
         "dbz_publication".into()
+    }
+
+    pub const fn enabled() -> bool {
+        true
     }
 
     pub const fn money_fraction_digits() -> usize {
@@ -541,28 +553,6 @@ fn server_flag(text: &str) -> bool {
     words.iter().any(|word| text.trim().eq_ignore_ascii_case(word))
 }
 
-fn identifier(text: &str) -> Option<(&str, &str)> {
-    match text.strip_prefix('"') {
-        Some(quoted) => quoted.find('"').map(|end| (&quoted[..end], &quoted[end + 1..])),
-        None => Some(text.split_at(text.find('.').unwrap_or(text.len()))),
-    }
-}
-
-fn split(text: &str) -> Option<(&str, Option<&str>)> {
-    let (name, tail) = identifier(text).filter(|(name, _)| !name.is_empty())?;
-    let rest = if tail.is_empty() { None } else { Some(tail.strip_prefix('.')?) };
-    Some((name, rest))
-}
-
-pub fn names(text: &str) -> impl Iterator<Item = Option<&str>> {
-    let mut rest = Some(text);
-    iter::from_fn(move || {
-        let parsed = split(rest.take()?);
-        rest = parsed.and_then(|(_, rest)| rest);
-        Some(parsed.map(|(name, _)| name))
-    })
-}
-
 impl Config {
     pub fn new(properties: &mut Properties) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
@@ -572,11 +562,13 @@ impl Config {
         if let Some(list) = &config.key_columns {
             check_key_columns(list)?;
         }
-        match config.locking {
-            Locking::Custom if config.lock_name.is_empty() => return Err(Error::LockName),
-            Locking::Custom => return Err(Error::LockMode(config.lock_name.as_str().into())),
-            Locking::Shared | Locking::None => {}
-        }
+        let locking = match (config.locking, config.lock_name.as_str()) {
+            (Locking::Custom, "") => return Err(Error::LockName),
+            (Locking::Custom, "shared") => Locking::Shared,
+            (Locking::Custom, "none" | "no_locking_support") => Locking::None,
+            (Locking::Custom, name) => return Err(Error::LockMode(name.into())),
+            (locking, _) => locking,
+        };
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
         let overrides = overrides.transpose()?;
         if config.snapshot_delay < 0 {
@@ -625,7 +617,7 @@ impl Config {
             return Err(Error::Range("database.shutdown.drain.timeout.ms", "a non-negative long"));
         }
         let drain = drain(config.drain_timeout, flush, config.status_interval);
-        let mappers = mappers(properties)?;
+        let mappers = mappers(properties);
         let flag =
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
@@ -640,14 +632,17 @@ impl Config {
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let timescale = timescale::Settings::new(properties)?;
         let overrides = overrides.unwrap_or_default();
+        let signal_parts = config.signal_collection().and_then(identifier_parts);
         let config = Self {
             tls,
             timescale,
             overrides,
+            locking,
             identities,
             flush,
             mismatch,
             drain,
+            signal_parts,
             signals,
             exit_after_snapshot,
             shutdown_on_completion,
@@ -655,6 +650,7 @@ impl Config {
             ..config
         };
         config.fill_heartbeat(properties);
+        config.filters()?;
         Ok(config)
     }
 
@@ -723,9 +719,15 @@ impl Config {
 
     #[must_use]
     pub fn signal_table(&self) -> Option<(&str, &str)> {
-        let mut names = names(self.signal_collection()?);
-        let named = (names.next()??, names.next()??);
-        names.next().is_none().then_some(named)
+        match self.signal_parts()? {
+            [schema, table] => Some((schema, table)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn signal_parts(&self) -> Option<&[String]> {
+        self.signal_parts.as_deref()
     }
 
     #[must_use]
@@ -748,6 +750,7 @@ impl Config {
     pub fn filters(&self) -> Result<Filters<'_>, Error> {
         Ok(Filters {
             signal: self.signal_table(),
+            ignore_builtin: self.ignore_builtin,
             schemas: Filter::new(
                 "schema",
                 self.schema_include.as_deref(),
@@ -909,19 +912,22 @@ impl Masking {
         }
     }
 
-    fn parse(key: &str) -> Result<Option<Self>, Error> {
+    fn parse(key: &str) -> Option<Self> {
         let sized = |prefix| digits(key, prefix).map(|digits| length(key, digits));
         if let Some(length) = sized("column.truncate.to.") {
-            return Ok(length.map(Self::Truncate));
+            return length.map(Self::Truncate);
         }
         if let Some(length) = sized("column.mask.with.") {
-            return Ok(length.map(Self::Mask));
+            return length.map(Self::Mask);
         }
         let hash = key.strip_prefix("column.mask.hash.");
         let v1 = hash.and_then(|rest| Hashing::parse(rest, false));
         let v2 = || Hashing::parse(hash?.strip_prefix("v2.")?, true);
-        let hashing = v1.or_else(v2).ok_or_else(|| Error::Option(key.into()))?;
-        Ok(Some(Self::Hash(hashing)))
+        let hashing = v1.or_else(v2);
+        if hashing.is_none() {
+            tracing::warn!(key, "the option fits no column mapper and is ignored");
+        }
+        hashing.map(Self::Hash)
     }
 }
 
@@ -947,7 +953,7 @@ fn digits<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
     (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
 }
 
-fn mappers(properties: &Properties) -> Result<Vec<Mapper>, Error> {
+fn mappers(properties: &Properties) -> Vec<Mapper> {
     let pairs = properties.pairs(SOURCE).collect::<Vec<_>>();
     let mut order = JavaOrder::default();
     order.sort(16, pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
@@ -957,12 +963,12 @@ fn mappers(properties: &Properties) -> Result<Vec<Mapper>, Error> {
         .filter(|(key, _)| MAPPED.iter().any(|prefix| key.starts_with(prefix)));
     let mut mappers = mapped
         .filter_map(|(key, value)| {
-            let action = Masking::parse(key).transpose()?;
-            Some(action.map(|action| Mapper { columns: java_trim(value).to_owned(), action }))
+            let action = Masking::parse(key)?;
+            Some(Mapper { columns: java_trim(value).to_owned(), action })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Vec<_>>();
     mappers.sort_by_key(|mapper| mapper.action.rank());
-    Ok(mappers)
+    mappers
 }
 
 fn check_key_columns(list: &str) -> Result<(), Error> {
@@ -992,6 +998,7 @@ fn key_patterns(list: &str) -> Result<Vec<RegexSet>, Error> {
 #[derive(Debug)]
 pub struct Filters<'c> {
     signal: Option<(&'c str, &'c str)>,
+    ignore_builtin: bool,
     schemas: Filter,
     tables: Filter,
     columns: Filter,
@@ -1058,7 +1065,10 @@ impl<'c> Filters<'c> {
     }
 
     pub fn table(&self, schema: &str, table: &str) -> bool {
-        let system = SYSTEM_TABLES.iter().any(|system| system.eq_ignore_ascii_case(table));
+        let system = self.ignore_builtin
+            && (SYSTEM_TABLES.iter().any(|system| system.eq_ignore_ascii_case(table))
+                || SYSTEM_SCHEMAS.iter().any(|system| system.eq_ignore_ascii_case(schema))
+                || schema.starts_with("pg_temp"));
         self.is_signal(schema, table)
             || !system
                 && self.schemas.accepts(schema)
@@ -1073,10 +1083,10 @@ impl<'c> Filters<'c> {
         self.signal == Some((schema, table))
     }
 
-    pub fn rank(&self, schema: &str, table: &str) -> usize {
+    pub fn rank(&self, name: &str) -> usize {
         let include = self.tables.include.as_ref();
         include.map_or(0, |include| {
-            let matches = include.matches(&format!("{schema}.{table}"));
+            let matches = include.matches(name);
             matches.iter().next().unwrap_or(usize::MAX)
         })
     }
@@ -1132,7 +1142,7 @@ mod tests {
 
     use super::{
         Action, Config, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation, METADATA,
-        Mismatch, Operation, Properties, RowOrder, names,
+        Mismatch, Operation, Properties, RowOrder, TimeMode,
     };
 
     fn parse(text: &str) -> Result<Config, Error> {
@@ -1181,6 +1191,12 @@ mod tests {
             !filters.table("public", "spatial_ref_sys") && !filters.table("gis", "SPATIAL_REF_SYS")
         );
         assert!(filters.table("public", "spatial_ref"));
+        assert!(!filters.table("INFORMATION_SCHEMA", "t") && !filters.table("pg_temp_3", "t"));
+        let config = parse(&format!("{REQUIRED}table.ignore.builtin=false")).expect("config");
+        let filters = config.filters().expect("filters");
+        assert!(
+            filters.table("public", "spatial_ref_sys") && filters.table("INFORMATION_SCHEMA", "t")
+        );
     }
 
     #[test]
@@ -1230,8 +1246,14 @@ mod tests {
 
     #[test]
     fn column_mapper_keys_are_checked() {
-        assert!(parse(&format!("{REQUIRED}column.mask.with.x.chars=a")).is_err());
-        assert!(parse(&format!("{REQUIRED}column.mask.hash.MD5.with.salt.=a")).is_err());
+        for ignored in
+            ["column.mask.with.x.chars", "column.mask.hash.MD5.with.salt.", "column.mask.x"]
+        {
+            let config = parse(&format!("{REQUIRED}{ignored}=public.t.c")).expect("config");
+            assert!(
+                config.filters().expect("filters").action("public", "t", "c", "text").is_none()
+            );
+        }
         let config = parse(&format!("{REQUIRED}column.truncate.to.99999999999.chars=.*"));
         let filters = config.as_ref().map(Config::filters);
         assert!(filters.is_ok_and(|filters| {
@@ -1288,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_lock_mode_cannot_be_loaded() {
+    fn custom_lock_modes_find_the_built_in_locks_only() {
         let custom = |name: &str| {
             let text = format!("{REQUIRED}snapshot.locking.mode=custom\n{name}");
             parse(&text).err().map(|error| error.to_string())
@@ -1298,6 +1320,14 @@ mod tests {
         let missing = "Unable to find mine snapshot lock mode. Please check your configuration.";
         assert_eq!(custom("snapshot.locking.mode.custom.name=mine").as_deref(), Some(missing));
         assert!(parse(&format!("{REQUIRED}snapshot.locking.mode.custom.name=mine")).is_ok());
+        let locks = |name: &str| {
+            let text = format!(
+                "{REQUIRED}snapshot.locking.mode=custom\nsnapshot.locking.mode.custom.name={name}"
+            );
+            parse(&text).expect("config").locks()
+        };
+        assert!(locks("shared") && !locks("none") && !locks("no_locking_support"));
+        assert!(custom("snapshot.locking.mode.custom.name=Shared").is_some());
     }
 
     #[test]
@@ -1332,16 +1362,15 @@ mod tests {
         let filters = config.filters().expect("filters");
         assert!(filters.snapshots("public", "A") && filters.snapshots("s", "b"));
         assert!(!filters.snapshots("public", "b") && !filters.snapshots("s", "a"));
-        let bad =
-            parse(&format!("{REQUIRED}snapshot.include.collection.list=public.(")).expect("config");
-        assert!(bad.filters().is_err());
+        assert!(parse(&format!("{REQUIRED}snapshot.include.collection.list=public.(")).is_err());
+        assert!(parse(&format!("{REQUIRED}table.include.list=public.(")).is_err());
         let all = parse(&format!("{REQUIRED}snapshot.include.collection.list= ")).expect("config");
         assert!(all.filters().expect("filters").snapshots("x", "y"));
     }
 
     #[test]
     fn options_that_are_not_ported_are_errors() {
-        assert!(parse(&format!("{REQUIRED}table.ignore.builtin=true")).is_err());
+        assert!(parse(&format!("{REQUIRED}plugin.name=decoderbufs")).is_err());
     }
 
     #[test]
@@ -1429,10 +1458,16 @@ mod tests {
 
     #[test]
     fn signal_collection_names_are_split_like_table_ids() {
-        let split = |text| names(text).collect::<Option<Vec<_>>>();
-        assert_eq!(split("sig"), Some(vec!["sig"]));
-        assert_eq!(split("db.public.sig"), Some(vec!["db", "public", "sig"]));
-        assert_eq!(split("\"a.b\".c"), Some(vec!["a.b", "c"]));
+        let split = |text: &str| {
+            let config =
+                parse(&format!("{REQUIRED}signal.data.collection={text}")).expect("config");
+            config.signal_parts().map(|parts| parts.join("|"))
+        };
+        assert_eq!(split("sig").as_deref(), Some("sig"));
+        assert_eq!(split("db.public.sig").as_deref(), Some("db|public|sig"));
+        assert_eq!(split("\"a.b\".c").as_deref(), Some("a.b|c"));
+        assert_eq!(split("\"a\"\"b\".`c`").as_deref(), Some("a\"b|c"));
+        assert_eq!(split("public . 'sig'").as_deref(), Some("public|sig"));
         assert_eq!(split("public..sig"), None);
         assert_eq!(split("public.sig."), None);
     }
@@ -1458,8 +1493,18 @@ mod tests {
             config.signals.signaler().signal("1", "log", r#"{"message":"m"}"#).is_ok()
         };
         assert!(sent("signal.enabled.channels=source,in-process"));
+        assert!(sent("signal.enabled.channels= source , in-process"));
         assert!(!sent(""));
         assert!(!sent("signal.enabled.channels=file"));
+    }
+
+    #[test]
+    fn enum_options_are_trimmed_like_java() {
+        let text = format!(
+            "{REQUIRED}decimal.handling.mode=string \t\ntime.precision.mode=Connect \nsnapshot.mode=initial"
+        );
+        let config = parse(&text).expect("config");
+        assert_eq!((config.time, config.decimal), (TimeMode::Connect, DecimalMode::String));
     }
 
     #[test]
@@ -1472,6 +1517,7 @@ mod tests {
         let config = parse(&text).expect("config");
         assert_eq!((config.signals.emit_retries, config.signals.emit_backoff.get()), (3, 5));
         assert!(parse(&format!("{REQUIRED}signal.emit.failure.max.retries=-1")).is_err());
+        assert!(parse(&format!("{REQUIRED}signal.emit.failure.max.retries=2147483648")).is_err());
         assert!(parse(&format!("{REQUIRED}signal.emit.failure.backoff.ms=0")).is_err());
     }
 }

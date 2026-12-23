@@ -6855,6 +6855,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hashbrown 0.17.2",
+ "idna",
  "itoa",
  "md-5 0.11.0",
  "md2",

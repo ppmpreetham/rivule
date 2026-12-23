@@ -13,7 +13,7 @@ pub struct Dense<'a> {
 
 impl<'a> Dense<'a> {
     pub fn parse(text: &'a str, single: bool) -> Option<Self> {
-        let body = text.trim().strip_prefix('[')?.strip_suffix(']')?;
+        let body = text.trim().strip_prefix('[')?.strip_suffix(']')?.trim_end_matches(',');
         let dense = Self { body, single };
         dense
             .parts()
@@ -54,9 +54,9 @@ pub struct Sparse<'a> {
 
 impl<'a> Sparse<'a> {
     pub fn parse(text: &'a str, form: Form) -> Option<Self> {
-        let (vector, dimensions) = text.trim().split_once('/')?;
+        let (vector, dimensions) = text.trim().trim_end_matches('/').split_once('/')?;
         let dimensions = dimensions.trim().parse().ok().filter(|_| !dimensions.contains('/'))?;
-        let body = vector.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+        let body = vector.trim().strip_prefix('{')?.strip_suffix('}')?.trim().trim_end_matches(',');
         let sparse = Self { body, dimensions, form };
         sparse.entries().all(|entry| entry.is_some()).then_some(sparse)
     }
@@ -64,6 +64,7 @@ impl<'a> Sparse<'a> {
     fn entries(self) -> impl Iterator<Item = Option<(i16, f64)>> + 'a {
         let parts = (!self.body.is_empty()).then(|| self.body.split(','));
         parts.into_iter().flatten().map(|part| {
+            let part = part.trim_end_matches(':');
             let (index, value) = part.split_once(':').filter(|(_, value)| !value.contains(':'))?;
             Some((index.trim().parse().ok()?, value.trim().parse().ok()?))
         })
@@ -179,7 +180,8 @@ mod tests {
         assert_eq!(dense("[1,2.5,-3e-5]", false), Some(json!([1.0, 2.5, -3e-5])));
         assert_eq!(dense(" [ 0.1 , 2 ] ", true), Some(json!([0.1_f32, 2.0_f32])));
         assert_eq!(dense("[]", false), Some(json!([])));
-        for broken in ["1,2", "[1,x]", "[1,,2]", "{1}"] {
+        assert_eq!(dense("[1,2,,]", false), Some(json!([1.0, 2.0])));
+        for broken in ["1,2", "[1,x]", "[1,,2]", "{1}", "[1, ]"] {
             assert_eq!(dense(broken, false), None, "{broken}");
         }
     }
@@ -194,7 +196,11 @@ mod tests {
         assert_eq!(sparse("{2:0.5}/3", Form::Binary), Some(entries));
         let text = json!({"dimensions": 5, "vector": "{1=1.0, 5=3.0E-5, 3=2.0}"});
         assert_eq!(sparse("{1:1,3:2,5:0.00003}/5", Form::String), Some(text));
-        for broken in ["{1:1}", "{1:1}/5/6", "{1:1}/40000", "{1-1}/5", "{1:1:2}/5", "[1:1]/5"] {
+        let trailing = json!({"dimensions": 5, "vector": [[1, 1.0], [3, 2.0]]});
+        assert_eq!(sparse("{1:1::,3:2,,}/5//", Form::Text), Some(trailing));
+        let broken =
+            ["{1:1}", "{1:1}/5/6", "{1:1}/40000", "{1-1}/5", "{1:1:2}/5", "[1:1]/5", "{1:}/5"];
+        for broken in broken {
             assert_eq!(sparse(broken, Form::Text), None, "{broken}");
         }
     }

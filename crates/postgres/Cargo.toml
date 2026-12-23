@@ -12,6 +12,7 @@ bytes.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
 hashbrown.workspace = true
+idna.workspace = true
 itoa.workspace = true
 md-5.workspace = true
 md2.workspace = true

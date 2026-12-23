@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Message, TopicPartitionList};
-use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 use tokio::task::block_in_place;
 
 use super::process::InProcess;
@@ -77,21 +77,25 @@ fn lines(path: &str) -> Vec<String> {
 }
 
 #[derive(Deserialize)]
-struct Fields<'a> {
-    #[serde(borrow)]
-    id: Option<&'a RawValue>,
-    #[serde(rename = "type", borrow)]
-    kind: Option<&'a RawValue>,
-    #[serde(borrow)]
-    data: Option<&'a RawValue>,
+struct Fields {
+    #[serde(default, deserialize_with = "present")]
+    id: bool,
+    #[serde(rename = "type", default, deserialize_with = "present")]
+    kind: bool,
+    #[serde(default, deserialize_with = "present")]
+    data: bool,
+}
+
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 fn complete(line: &str) -> bool {
     if line.trim().is_empty() {
         return false;
     }
-    match serde_json::from_str::<Fields<'_>>(line) {
-        Ok(Fields { id: Some(_), kind: Some(_), data: Some(_) }) | Err(_) => true,
+    match serde_json::from_str::<Fields>(line) {
+        Ok(Fields { id: true, kind: true, data: true }) | Err(_) => true,
         Ok(_) => {
             tracing::warn!(line, "Skipped signal due to a parse error");
             false
@@ -143,6 +147,7 @@ mod tests {
         assert!(complete(r#"{"id":"1","type":"log","data":{}}"#));
         assert!(!complete(r#"{"type":"log","data":{}}"#));
         assert!(!complete(r#"{"id":"1","data":{}}"#));
+        assert!(complete(r#"{"id":null,"type":null,"data":null}"#));
         assert!(!complete("   "));
         assert!(complete("not json"));
     }

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt::{Debug, Display, Formatter, Result, UpperExp, Write};
 use std::iter::repeat_n;
 use std::ops::Range;
@@ -139,6 +140,34 @@ pub fn java_hash(text: impl Display) -> std::result::Result<i32, std::fmt::Error
     write!(hash, "{text}").map(|()| hash.0)
 }
 
+#[must_use]
+pub fn java_compare(left: &str, right: &str) -> Ordering {
+    left.encode_utf16().cmp(right.encode_utf16())
+}
+
+#[derive(Debug)]
+pub struct JavaText<T>(pub T);
+
+impl<T: AsRef<str>> Ord for JavaText<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        java_compare(self.0.as_ref(), other.0.as_ref())
+    }
+}
+
+impl<T: AsRef<str>> PartialOrd for JavaText<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T: AsRef<str>> PartialEq for JavaText<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl<T: AsRef<str>> Eq for JavaText<T> {}
+
 const fn spread(hash: i32) -> u32 {
     let hash = hash.cast_unsigned();
     hash ^ hash >> 16
@@ -261,7 +290,16 @@ impl Serialize for JavaDate {
 
 #[cfg(test)]
 mod tests {
-    use super::{Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, java_hash};
+    use std::cmp::Ordering;
+
+    use super::{Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, java_compare, java_hash};
+
+    #[test]
+    fn strings_compare_by_utf_16_units_like_java() {
+        assert_eq!("\u{ffff}".cmp("\u{10000}"), Ordering::Less);
+        assert_eq!(java_compare("\u{ffff}", "\u{10000}"), Ordering::Greater);
+        assert_eq!(java_compare("s.a", "s.b"), Ordering::Less);
+    }
 
     #[test]
     fn dates_print_like_java_util_date_in_utc() {

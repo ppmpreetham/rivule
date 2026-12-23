@@ -96,6 +96,7 @@ pub enum Width {
     Short,
     Int,
     Long,
+    Oid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +141,8 @@ impl Kind {
             Type::BOOL => Self::Bool,
             Type::INT2 => Self::Int(Width::Short),
             Type::INT4 => Self::Int(Width::Int),
-            Type::INT8 | Type::OID => Self::Int(Width::Long),
+            Type::INT8 => Self::Int(Width::Long),
+            Type::OID => Self::Int(Width::Oid),
             Type::FLOAT4 => Self::Real,
             Type::FLOAT8 => Self::Double,
             Type::NUMERIC => {
@@ -291,7 +293,7 @@ impl Kind {
             Self::Bool | Self::Bit => Connect::Boolean.into(),
             Self::Int(Width::Short) => Connect::Int16.into(),
             Self::Int(Width::Int) => Connect::Int32.into(),
-            Self::Int(Width::Long) => Connect::Int64.into(),
+            Self::Int(Width::Long | Width::Oid) => Connect::Int64.into(),
             Self::Real => Connect::Float.into(),
             Self::Double => Connect::Double.into(),
             Self::Numeric { precision, scale } => match (config.decimal, scale) {

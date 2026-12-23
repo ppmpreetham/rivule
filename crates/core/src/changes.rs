@@ -167,13 +167,29 @@ fn present<'de: 'a, 'a, D: Deserializer<'de>>(
 }
 
 #[must_use]
+pub const fn java_whitespace(char: char) -> bool {
+    matches!(
+        char,
+        '\t'..='\r'
+            | '\u{1c}'..='\u{20}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{2006}'
+            | '\u{2008}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+#[must_use]
 pub fn identifier_parts(text: &str) -> Option<Vec<String>> {
     let (mut parts, mut state, mut chars) =
         (Vec::<String>::new(), Parse::Start, text.chars().peekable());
     while let Some(char) = chars.next() {
         state = match (state, char) {
-            (Parse::Plain, _) if char.is_whitespace() => Parse::Ended,
-            (Parse::Start | Parse::Next | Parse::Ended, _) if char.is_whitespace() => state,
+            (Parse::Plain, _) if java_whitespace(char) => Parse::Ended,
+            (Parse::Start | Parse::Next | Parse::Ended, _) if java_whitespace(char) => state,
             (Parse::Plain | Parse::Ended, '.') => Parse::Next,
             (Parse::Ended, _) | (Parse::Start | Parse::Next, '.') => return None,
             (Parse::Start | Parse::Next, '"' | '\'' | '`') => {
@@ -317,7 +333,14 @@ impl<'a> From<RawTable<'a>> for TableDefinition<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChangeKind, TableChange, TableId, same_name, table_id};
+    use super::{ChangeKind, TableChange, TableId, identifier_parts, same_name, table_id};
+
+    #[test]
+    fn identifiers_skip_java_whitespace_only() {
+        assert_eq!(identifier_parts("s .\u{1f}t\u{3000}"), Some(vec!["s".into(), "t".into()]));
+        assert_eq!(identifier_parts("s.\u{a0}t"), Some(vec!["s".into(), "\u{a0}t".into()]));
+        assert_eq!(identifier_parts("s.t\u{85}"), Some(vec!["s".into(), "t\u{85}".into()]));
+    }
 
     const ALTER: &str = r#"{
       "type" : "ALTER",

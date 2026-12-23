@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use arrayvec::ArrayVec;
 use chrono::Utc;
-use rivule_config::{Properties, flag};
+use rivule_config::{Properties, flag, items, java_int};
 use rivule_core::{Description, Fields, Form, JavaOrder, Schema, Type, java_hash};
 use rivule_sink::{Hook, Target};
 use serde::ser::SerializeMap;
@@ -30,7 +30,7 @@ enum Kind {
 struct Settings {
     #[serde(rename = "topic.prefix")]
     connector: String,
-    #[serde(rename = "notification.enabled.channels", default)]
+    #[serde(rename = "notification.enabled.channels", default, deserialize_with = "items")]
     channels: Vec<Kind>,
     #[serde(rename = "notification.sink.topic.name", default)]
     topic: Option<String>,
@@ -310,17 +310,19 @@ impl Notifier {
         slot: usize,
     ) -> Result<Option<Self>, Error> {
         let settings = properties.section::<Settings>("debezium.source.")?;
-        let timeout = whole(settings.timeout.as_deref(), TIMEOUT)
+        let timeout = settings
+            .timeout
+            .as_deref()
+            .map_or(Some(TIMEOUT), java_int)
             .filter(|&timeout| timeout > 0)
             .map(Duration::from_millis)
             .ok_or(Error::InvalidValue(
                 "notification.http.timeout.ms",
                 "A positive, non-zero integer value is expected",
             ))?;
-        let retries = whole(settings.retries.as_deref(), RETRIES).ok_or(Error::InvalidValue(
-            "notification.http.retries",
-            "An non-negative integer is expected",
-        ))?;
+        let retries = settings.retries.as_deref().map_or(Some(RETRIES), java_int).ok_or(
+            Error::InvalidValue("notification.http.retries", "An non-negative integer is expected"),
+        )?;
         if settings.channels.is_empty() {
             return Ok(None);
         }
@@ -363,10 +365,6 @@ impl Notifier {
             http.close().await;
         }
     }
-}
-
-fn whole<T: TryFrom<i32>>(text: Option<&str>, default: T) -> Option<T> {
-    text.map_or(Some(default), |text| T::try_from(text.parse::<i32>().ok()?).ok())
 }
 
 async fn sink(layout: &Layout, slot: usize, topic: Option<String>) -> Result<Channel, Error> {
@@ -569,7 +567,7 @@ mod tests {
                 Some(message)
             );
         }
-        let options = "debezium.source.notification.enabled.channels=http\n\
+        let options = "debezium.source.notification.enabled.channels= log , http\n\
             debezium.source.notification.http.url=http://127.0.0.1:1/x\n\
             debezium.source.notification.http.allow.private.networks=TRUE\n";
         assert!(opened(options).await?.is_none());

@@ -22,7 +22,8 @@ struct Settings {
 }
 
 pub fn checked_topic(topic: String) -> Result<String, Error> {
-    if topic.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+    if !topic.is_empty() && topic.bytes().all(allowed) {
         Ok(topic)
     } else {
         Err(Error::Topic(topic.into()))

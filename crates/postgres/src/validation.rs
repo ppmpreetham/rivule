@@ -1,7 +1,7 @@
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::{Client, Row};
 
-use super::config::{Config, Filters, Watermarks, names};
+use super::config::{Config, Filters, Watermarks};
 use super::error::Error;
 
 const PREFIX: &str = "[signal.data.collection.validation]";
@@ -47,11 +47,11 @@ pub async fn validate(
     let Some(raw) = config.signal_collection().filter(|_| config.validates_signal_table()) else {
         return Ok(());
     };
-    let Some(parts) = names(raw).collect::<Option<Vec<_>>>() else {
+    let Some(parts) = config.signal_parts() else {
         tracing::warn!("{PREFIX} Could not validate signal data collection '{raw}'");
         return Ok(());
     };
-    match check(client, config, filters, raw, &parts).await {
+    match check(client, config, filters, raw, parts).await {
         Ok(None) => Ok(()),
         Ok(Some(error)) => Err(Error::SignalTable(error.into())),
         Err(error) => {
@@ -70,12 +70,12 @@ async fn check(
     config: &Config,
     filters: &Filters<'_>,
     raw: &str,
-    parts: &[&str],
+    parts: &[String],
 ) -> Result<Option<String>, Error> {
     let (catalog, schema, table) = match parts {
-        [table] => (None, None, *table),
-        [schema, table] => (None, Some(*schema), *table),
-        [catalog, schema, table, ..] => (Some(*catalog), Some(*schema), *table),
+        [table] => (None, None, table),
+        [schema, table] => (None, Some(schema), table),
+        [catalog, schema, table, ..] => (Some(catalog), Some(schema), table),
         [] => return Ok(None),
     };
     let expected = parts[..parts.len().min(3)].join(".");

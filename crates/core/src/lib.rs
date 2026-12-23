@@ -21,7 +21,10 @@ pub use event::{
     SnapshotRecord, Source, TableName,
 };
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
-pub use java::{JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, java_hash};
+pub use java::{
+    JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, java_compare,
+    java_hash,
+};
 pub use moment::{Iso, IsoDate, Span, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, Kind as NameKind, Namer};
 pub use schema::{DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Type};

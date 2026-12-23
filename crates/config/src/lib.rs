@@ -109,11 +109,34 @@ where
     T::deserialize(text)
 }
 
+pub fn items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let text = String::deserialize(deserializer)?;
+    text.split(',')
+        .map(java_trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| T::deserialize(item.into_deserializer()))
+        .collect()
+}
+
+pub fn int<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    java_int(&text).ok_or_else(|| serde::de::Error::custom("An non-negative integer is expected"))
+}
+
+#[must_use]
+pub fn java_int<T: TryFrom<i32>>(text: &str) -> Option<T> {
+    T::try_from(text.parse::<i32>().ok()?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
-    use super::{Properties, flag};
+    use super::{Properties, flag, int, items};
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -122,6 +145,31 @@ mod tests {
         port: u16,
         #[serde(rename = "a.b", default, deserialize_with = "flag")]
         flag: bool,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Item {
+        Sink,
+        Log,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct Lists {
+        #[serde(default, deserialize_with = "items")]
+        channels: Vec<Item>,
+        #[serde(default, deserialize_with = "int")]
+        retries: u32,
+    }
+
+    #[test]
+    fn list_items_are_trimmed_and_ints_stop_at_java_int() {
+        let read = |text: &str| Properties::parse(text).expect("properties").section::<Lists>("x.");
+        let lists = read("x.channels= sink , log,,\n").expect("lists");
+        assert_eq!(lists.channels, [Item::Sink, Item::Log]);
+        assert_eq!(read("x.retries=2147483647").expect("lists").retries, 2_147_483_647);
+        assert!(read("x.retries=2147483648").is_err());
+        assert!(read("x.retries=-1").is_err());
     }
 
     const TEXT: &str = "x.port=5\nx.a.b=TRUE\nx.more.c=1\n";

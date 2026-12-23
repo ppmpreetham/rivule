@@ -8,7 +8,7 @@ use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
 use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions};
 use regex::RegexSet;
-use rivule_core::{Change, SnapshotRecord, same_name};
+use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
 use tokio::time::{Instant, sleep};
@@ -17,7 +17,7 @@ use tokio_postgres::{Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQuery
 
 use super::catalog::{
     Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
-    wal_end,
+    transaction_micros, wal_end,
 };
 use super::commands::create;
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
@@ -326,10 +326,22 @@ impl Catalog<'_> {
             Ok(()) if self.engine.until_beat().is_some() => self.beat().await,
             read => read,
         };
+        if let Err(error) = &read {
+            let cause: &dyn std::error::Error = error;
+            tracing::error!(error = cause, "Error during snapshot");
+        }
+        tracing::info!("Snapshot - Final stage");
         let status = if read.is_ok() {
+            tracing::info!("Snapshot completed");
             snapshot.completed();
             Status::Completed
         } else {
+            match scope {
+                Scope::Requested(..) => tracing::warn!("Snapshot was not completed successfully"),
+                Scope::Captured(..) => tracing::warn!(
+                    "Snapshot was not completed successfully , it will be re-executed upon connector restart"
+                ),
+            }
             snapshot.aborted();
             Status::Aborted
         };
@@ -353,6 +365,7 @@ impl Catalog<'_> {
     ) -> Result<(), Error> {
         let requested = scope.patterns()?;
         self.client.batch_execute(begin).await?;
+        let offset = &Offset { micros: transaction_micros(self.client).await?, ..*offset };
         let mut tables = captured_tables(self.client, self.filters).await?;
         tables.retain(|row| {
             let (schema, table) = (row.get(1), row.get(2));
@@ -368,7 +381,7 @@ impl Catalog<'_> {
         snapshot.determined(&names);
         let captured = if notifies { listed(&names) } else { String::new() };
         if notifies {
-            names.sort_unstable();
+            names.sort_unstable_by(|left, right| java_compare(left, right));
             let resolved = listed(&names);
             let data = [(Key::DataCollections, Value::Text(&resolved))];
             initial(self.engine, Status::DataCollectionsResolved, &data).await?;
@@ -537,11 +550,10 @@ impl Connector<'_, Positioned<'_>> {
             let Self { config, filters, client, engine, hypertables, state } = self;
             let Positioned { offset, link, isolated, .. } = state;
             pause(config.snapshot_delay()).await;
-            let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-            let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), &offset);
+            let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset);
             let attendance = Attendance::new(config, link, progress.stop);
             match attendance.unless_stopped(Box::pin(read)).await {
                 Ok(Some(())) => {}

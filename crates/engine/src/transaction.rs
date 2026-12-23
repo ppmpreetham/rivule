@@ -46,10 +46,11 @@ pub async fn open(
     if let Some(factory) = settings.factory.filter(|factory| factory != FACTORY) {
         return Err(Error::TransactionFactory(factory.into()));
     }
+    let topic = checked_topic(settings.topic)?;
     if !settings.provide {
         return Ok(None);
     }
-    let topic = checked_topic(format!("{}.{}", settings.prefix, settings.topic))?;
+    let topic = format!("{}.{topic}", settings.prefix);
     let text = || Schema::from(Type::String);
     let count = || Schema::from(Type::Int64);
     let key = Schema::logical(Type::Struct, "io.debezium.connector.common.TransactionMetadataKey")
@@ -446,14 +447,37 @@ impl Fields for Record<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as StdError;
+
+    use rivule_config::Properties;
     use rivule_core::Form;
     use serde::Serialize;
     use serde_json::{Value, json};
 
+    use super::super::Error;
+    use super::super::engine::Engine;
     use super::super::header::Plain;
+    use super::super::metrics::leaked;
     use super::{Block, Collection, Position, Status, Transaction};
 
     const MESSAGE: &str = "pkg.Message";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_topic_option_is_checked_on_every_start() -> Result<(), Box<dyn StdError>> {
+        let opened = async |options: &str| -> Result<Option<Error>, Box<dyn StdError>> {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n{options}"
+            );
+            Ok(Engine::open(&Properties::parse(&text)?, "test", leaked()).await.err())
+        };
+        for topic in ["", "a b"] {
+            let error = opened(&format!("debezium.source.topic.transaction={topic}\n")).await?;
+            assert!(matches!(error, Some(Error::Topic(name)) if *name == *topic));
+        }
+        assert!(opened("debezium.source.topic.transaction=tx-1\n").await?.is_none());
+        Ok(())
+    }
 
     fn event(context: &mut Transaction, lsn: u64, collection: Collection<'_>) -> Block {
         let mut position = Position { context, suffix: &format_args!(":{lsn}"), ts_ms: 9 };

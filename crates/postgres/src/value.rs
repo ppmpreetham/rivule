@@ -558,6 +558,23 @@ mod tests {
     }
 
     #[test]
+    fn only_int_and_bigint_arrays_get_the_toast_code_list() {
+        let config = sample("");
+        let setup = Setup { config: &config, form: Form::Text };
+        let unchanged = |oid: u32| {
+            let kind = Kind::resolve(oid, "", 0, -1, config.time).expect("a kind");
+            to_value(Value::unchanged(kind, true, setup)).expect("json")
+        };
+        let codes = json!([
+            95, 95, 100, 101, 98, 101, 122, 105, 117, 109, 95, 117, 110, 97, 118, 97, 105, 108, 97,
+            98, 108, 101, 95, 118, 97, 108, 117, 101
+        ]);
+        assert_eq!(unchanged(Type::INT8.oid()), codes);
+        assert_eq!(unchanged(Type::INT4.oid()), codes);
+        assert_eq!(unchanged(Type::OID.oid()), Json::Null);
+    }
+
+    #[test]
     fn modes_pick_the_logical_types_of_java() {
         let (date, time, stamp) = (Type::DATE.oid(), Type::TIME.oid(), Type::TIMESTAMP.oid());
         for (mode, oid, modifier, name) in [

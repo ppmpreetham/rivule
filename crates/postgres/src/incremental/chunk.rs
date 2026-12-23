@@ -75,7 +75,11 @@ impl<'q> Chunk<'q, Described> {
         let total = self.count(end).await;
         let total = total.inspect_err(|error| {
             let cause: &dyn std::error::Error = error;
-            tracing::warn!(error = cause, "the rows of a table cannot be counted");
+            let (schema, table) = (&self.request.schema, &self.request.table);
+            tracing::warn!(
+                error = cause,
+                "Failed to count rows for table '{schema}.{table}' during incremental snapshot; total row count will be omitted"
+            );
         });
         total.ok().and_then(|total| u64::try_from(total).ok())
     }
@@ -83,18 +87,24 @@ impl<'q> Chunk<'q, Described> {
     async fn count(&self, end: &Edge) -> Result<i64, Error> {
         let Request { schema, table, condition, .. } = self.request;
         if condition.is_none() {
-            let estimate = self.client.query_opt(ESTIMATE, &[&&**schema, &&**table]).await?;
-            if let Some(estimate) = estimate.map(|row| row.get(0)).filter(|&rows: &i64| rows > 0) {
-                return Ok(estimate);
+            match self.client.query_opt(ESTIMATE, &[&&**schema, &&**table]).await {
+                Ok(estimate) => {
+                    let estimate = estimate.map(|row| row.get(0)).filter(|&rows: &i64| rows > 0);
+                    if let Some(estimate) = estimate {
+                        return Ok(estimate);
+                    }
+                }
+                Err(error) => {
+                    let cause: &dyn std::error::Error = &error;
+                    tracing::warn!(
+                        error = cause,
+                        "Unable to read row count estimate for table '{schema}.{table}' from pg_class; incremental snapshot will fall back to an exact count"
+                    );
+                }
             }
         }
-        let condition = condition.as_deref().map(|text| format!(" AND ({text})"));
-        let query = format!(
-            "SELECT COUNT(1) FROM {} WHERE {}{}",
-            self.table.qualified(),
-            bound(self.columns(), "<=", end),
-            condition.unwrap_or_default()
-        );
+        let until = bound(self.columns(), "<=", end);
+        let query = count_query(&self.table.qualified(), &until, condition.as_deref());
         Ok(self.client.query_one(&query, &[]).await?.get(0))
     }
 
@@ -144,6 +154,11 @@ async fn rows(client: &Client, query: &str) -> Result<Vec<SimpleQueryRow>, Error
     Ok(rows.collect())
 }
 
+fn count_query(table: &str, until: &str, condition: Option<&str>) -> String {
+    let condition = condition.map(|text| format!(" AND {text}"));
+    format!("SELECT COUNT(1) FROM {table} WHERE {until}{}", condition.unwrap_or_default())
+}
+
 fn edge(row: &SimpleQueryRow, columns: impl Iterator<Item = usize>) -> Edge {
     columns.map(|at| row.get(at).map(Into::into)).collect()
 }
@@ -165,7 +180,17 @@ fn bound<'c>(columns: impl Iterator<Item = &'c Column>, operator: &str, edge: &E
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Edge, bound};
+    use super::{Column, Edge, bound, count_query};
+
+    #[test]
+    fn the_count_appends_the_condition_bare_like_java() {
+        let query = count_query("\"s\".\"t\"", "ROW(\"a\") <= ROW(1)", Some("a = 1 OR b = 2"));
+        assert_eq!(
+            query,
+            r#"SELECT COUNT(1) FROM "s"."t" WHERE ROW("a") <= ROW(1) AND a = 1 OR b = 2"#
+        );
+        assert_eq!(count_query("t", "x", None), "SELECT COUNT(1) FROM t WHERE x");
+    }
 
     #[test]
     fn nulls_come_after_every_value() {

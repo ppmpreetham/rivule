@@ -2,7 +2,9 @@ use std::borrow::Cow;
 
 use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
-use rivule_core::{ColumnDefinition, Description, Schema, TableDefinition, Type as Connect};
+use rivule_core::{
+    ColumnDefinition, Description, JavaText, Schema, TableDefinition, Type as Connect,
+};
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
 use tokio_postgres::error::SqlState;
@@ -167,8 +169,12 @@ pub async fn reconnect(config: &Config) -> Result<Client, Error> {
 pub async fn captured_tables(client: &Client, filters: &Filters<'_>) -> Result<Vec<Row>, Error> {
     let mut tables = client.query(TABLES, &[]).await?;
     tables.retain(|row| filters.table(row.get(1), row.get(2)));
-    tables.sort_by_key(|row| filters.rank(row.get(1), row.get(2)));
+    tables.sort_by_cached_key(|row| order(filters, table_name(row)));
     Ok(tables)
+}
+
+fn order(filters: &Filters<'_>, name: String) -> (usize, JavaText<String>) {
+    (filters.rank(&name), JavaText(name))
 }
 
 pub async fn relation(client: &Client, schema: &str, table: &str) -> Result<Option<u32>, Error> {
@@ -204,6 +210,13 @@ pub async fn current_lsn(client: &Client) -> Result<Lsn, Error> {
 
 pub async fn current_xid(client: &Client) -> Result<u32, Error> {
     let row = client.query_one("SELECT (txid_current() % (2^32)::int8)::oid", &[]).await?;
+    Ok(row.get(0))
+}
+
+pub async fn transaction_micros(client: &Client) -> Result<i64, Error> {
+    let row = client
+        .query_one("SELECT (EXTRACT(EPOCH FROM CURRENT_TIMESTAMP) * 1000000)::int8", &[])
+        .await?;
     Ok(row.get(0))
 }
 
@@ -753,9 +766,23 @@ mod tests {
 
     use super::super::config::sample;
     use super::super::kind::Kind;
-    use super::{BASE, Definition};
+    use rivule_core::JavaText;
+
+    use super::{BASE, Definition, order};
 
     const WIDE: &str = include_str!("testdata/wide.json");
+
+    #[test]
+    fn tables_sort_by_include_rank_then_java_table_ids() {
+        let config = sample(r"debezium.source.table.include.list=s\\.z,s.*");
+        let filters = config.filters().expect("filters");
+        let names = ["s_x.t", "s.a", "s.B", "S.z", "s.\u{10000}", "s.\u{ffff}", "s.z"];
+        let mut names = names.map(|name| order(&filters, name.into()));
+        names.sort();
+        let names = names.map(|(_, JavaText(name))| name);
+        let expected = ["S.z", "s.z", "s.B", "s.a", "s.\u{10000}", "s.\u{ffff}", "s_x.t"];
+        assert_eq!(names, expected);
+    }
 
     #[test]
     fn listed_columns_resolve_like_catalog_columns() {

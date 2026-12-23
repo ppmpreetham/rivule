@@ -1,6 +1,8 @@
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use idna::domain_to_ascii;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -93,8 +95,25 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
+fn canonical(host: &str) -> Option<Cow<'_, str>> {
+    if let Some(literal) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        return Some(Cow::Borrowed(literal));
+    }
+    let ascii = if host.is_ascii() {
+        Ok(Cow::Borrowed(host))
+    } else {
+        domain_to_ascii(host).map(Cow::Owned)
+    };
+    let ascii = ascii.ok().filter(|ascii| ascii.split('.').all(|label| label.len() <= 63));
+    if ascii.is_none() {
+        tracing::error!(host, "Hostname {host} is invalid");
+    }
+    ascii
+}
+
 fn matches(host: &str, end_entity: &[u8]) -> bool {
-    let host = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(host);
+    let Some(host) = canonical(host) else { return false };
+    let host = &*host;
     let Ok(certificate) = Certificate::from_der(end_entity) else { return false };
     let Ok(names) = certificate.tbs_certificate().get_extension::<SubjectAltName>() else {
         return false;
@@ -164,7 +183,22 @@ mod tests {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
     use super::super::x509::certificate;
-    use super::{Verifier, java_ipv6, verify_host_name};
+    use super::{Verifier, canonical, java_ipv6, verify_host_name};
+
+    #[test]
+    fn non_ascii_host_names_are_compared_in_ascii_like_idn() {
+        assert_eq!(canonical("b\u{fc}cher.example").as_deref(), Some("xn--bcher-kva.example"));
+        assert_eq!(canonical("Db.Example").as_deref(), Some("Db.Example"));
+        assert_eq!(canonical("[::1]").as_deref(), Some("::1"));
+        let long = "a".repeat(63);
+        assert_eq!(
+            canonical(&format!("{long}.example")).as_deref(),
+            Some(&*format!("{long}.example"))
+        );
+        assert!(canonical(&format!("{long}a.example")).is_none());
+        assert!(canonical(&format!("b\u{fc}{long}.example")).is_none());
+        assert!(verify_host_name(&canonical("b\u{fc}cher.example").expect("ascii"), "*.example"));
+    }
 
     const CA: &[u8] = include_bytes!("testdata/ca.crt");
     const SERVER: &[u8] = include_bytes!("testdata/server.crt");

@@ -11,14 +11,13 @@ use super::Error;
 pub struct Signal {
     #[serde(default, deserialize_with = "text")]
     pub id: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", deserialize_with = "text")]
     pub kind: String,
     data: Box<RawValue>,
 }
 
 fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(deserializer)? {
-        Value::Null => String::new(),
         Value::String(text) => text,
         other => other.to_string(),
     })
@@ -338,12 +337,21 @@ mod tests {
 
     #[test]
     fn a_signal_line_needs_no_text_id() {
-        for (id, expected) in [(r#""id":"7","#, "7"), (r#""id":7,"#, "7"), ("", "")] {
+        let ids = [(r#""id":"7","#, "7"), (r#""id":7,"#, "7"), (r#""id":null,"#, "null"), ("", "")];
+        for (id, expected) in ids {
             let line = format!(r#"{{{id}"type":"log","data":{{"message":"hi"}}}}"#);
             let signal = serde_json::from_str::<Signal>(&line).expect("a signal");
             assert_eq!(signal.id, expected);
             assert!(matches!(signal.action(), Ok(Action::Log(text)) if text == "hi"));
         }
+    }
+
+    #[test]
+    fn a_null_type_is_read_as_text_like_java() {
+        let signal = serde_json::from_str::<Signal>(r#"{"id":"1","type":null,"data":null}"#);
+        let signal = signal.expect("a signal");
+        assert_eq!(signal.kind, "null");
+        assert!(matches!(signal.action(), Err(Error::UnknownType(kind)) if &*kind == "null"));
     }
 
     #[test]

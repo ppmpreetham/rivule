@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use rivule_config::Properties;
+use rivule_config::{Properties, int, items};
 use serde::Deserialize;
 
 use super::process::InProcess;
@@ -21,7 +21,7 @@ enum Channel {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Settings {
-    #[serde(rename = "enabled.channels")]
+    #[serde(rename = "enabled.channels", deserialize_with = "items")]
     channels: Vec<Channel>,
     #[serde(rename = "poll.interval.ms")]
     pub(super) interval: NonZeroU64,
@@ -35,7 +35,7 @@ pub struct Settings {
     pub(super) group: String,
     #[serde(rename = "kafka.poll.timeout.ms")]
     pub(super) timeout: u64,
-    #[serde(rename = "emit.failure.max.retries")]
+    #[serde(rename = "emit.failure.max.retries", deserialize_with = "int")]
     pub emit_retries: u32,
     #[serde(rename = "emit.failure.backoff.ms")]
     pub emit_backoff: NonZeroU64,
