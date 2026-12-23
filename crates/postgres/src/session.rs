@@ -12,27 +12,36 @@ use super::offset::Saved;
 
 const SAVE: Duration = Duration::from_secs(5);
 
-pub async fn run(config: &Config, engine: Engine, stop: &CancellationToken) -> Result<(), Error> {
-    let result = retry(config, engine, stop).await;
+pub async fn run(
+    config: &Config,
+    mut engine: Engine,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
+    let result = retry(config, &mut engine, stop).await;
+    engine.close().await;
     if config.drop_slot && config.policy().streams {
         remove(config).await;
     }
     result
 }
 
-async fn retry(config: &Config, mut engine: Engine, stop: &CancellationToken) -> Result<(), Error> {
+async fn retry(
+    config: &Config,
+    engine: &mut Engine,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
     let wait = Duration::from_millis(config.restart_wait.get());
     let limit = u32::try_from(config.max_retries).unwrap_or(u32::MAX);
     let (mut last, mut retries) = (None, 0);
     loop {
         let before = progress(last.as_ref());
-        let error = match Box::pin(attempt(config, &mut engine, &mut last, stop)).await {
+        let error = match Box::pin(attempt(config, engine, &mut last, stop)).await {
             Err(error) if error.is_retriable() => error,
             result => return result,
         };
         retries = if progress(last.as_ref()) == before { retries + 1 } else { 1 };
         if retries > limit {
-            save(&mut engine, last.as_ref()).await;
+            save(engine, last.as_ref()).await;
             return Err(error);
         }
         let cause: &dyn std::error::Error = &error;
@@ -40,7 +49,7 @@ async fn retry(config: &Config, mut engine: Engine, stop: &CancellationToken) ->
         tokio::select! {
             () = sleep(wait) => {}
             () = stop.cancelled() => {
-                save(&mut engine, last.as_ref()).await;
+                save(engine, last.as_ref()).await;
                 return Ok(());
             }
         }

@@ -3,8 +3,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use reqsign::{Signer, SigningCredential};
-use reqwest::Client;
 use reqwest::redirect::Policy;
+use reqwest::{Client, ClientBuilder};
 
 const CONNECT: Duration = Duration::from_secs(10);
 
@@ -25,8 +25,11 @@ impl From<reqwest::Error> for CloudError {
 }
 
 pub fn http_client(answer: Duration) -> reqwest::Result<Client> {
-    let client = Client::builder().redirect(Policy::none()).connect_timeout(CONNECT);
-    client.timeout(answer).build()
+    http_builder(CONNECT, answer).build()
+}
+
+pub fn http_builder(connect: Duration, answer: Duration) -> ClientBuilder {
+    Client::builder().redirect(Policy::none()).connect_timeout(connect).timeout(answer)
 }
 
 pub async fn exchange<K: SigningCredential>(

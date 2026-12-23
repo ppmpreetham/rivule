@@ -6942,6 +6942,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio 1.54.2",
  "tracing",
+ "url",
  "uuid 1.29.3",
 ]
 

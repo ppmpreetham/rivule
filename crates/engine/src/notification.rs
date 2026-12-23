@@ -1,9 +1,11 @@
 use std::fmt::{self, Display, Formatter};
+use std::time::Duration;
 
 use arrayvec::ArrayVec;
 use chrono::Utc;
-use rivule_config::Properties;
+use rivule_config::{Properties, flag};
 use rivule_core::{Description, Fields, Form, JavaOrder, Schema, Type, java_hash};
+use rivule_sink::{Hook, Target};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
@@ -11,6 +13,7 @@ use uuid::Uuid;
 use super::Error;
 use super::channel::{Channel, Layout};
 use super::heartbeat::checked_topic;
+use super::webhook::Webhook;
 
 const BUCKETS: u32 = 16;
 const ENTRIES: usize = 8;
@@ -20,9 +23,10 @@ const ENTRIES: usize = 8;
 enum Kind {
     Sink,
     Log,
+    Http,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct Settings {
     #[serde(rename = "topic.prefix")]
     connector: String,
@@ -30,12 +34,30 @@ struct Settings {
     channels: Vec<Kind>,
     #[serde(rename = "notification.sink.topic.name", default)]
     topic: Option<String>,
+    #[serde(rename = "notification.http.url", default)]
+    url: Option<String>,
+    #[serde(rename = "notification.http.timeout.ms", default)]
+    timeout: Option<String>,
+    #[serde(rename = "notification.http.retries", default)]
+    retries: Option<String>,
+    #[serde(
+        rename = "notification.http.allow.private.networks",
+        default,
+        deserialize_with = "flag"
+    )]
+    private: bool,
+    #[serde(rename = "notification.http.authorization", default)]
+    authorization: Option<String>,
 }
+
+const TIMEOUT: u64 = 5000;
+const RETRIES: u32 = 2;
 
 pub struct Notifier {
     connector: Box<str>,
     log: bool,
     pub(super) sink: Option<Channel>,
+    http: Option<Webhook>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -101,6 +123,8 @@ pub struct NoteKey<'n>(&'n Id<'n>);
 
 struct Data<'n>(&'n [(Key, Value<'n>)]);
 
+struct Bean<'n>(&'n Note<'n>);
+
 impl Aggregate<'_> {
     const fn name(self) -> &'static str {
         match self {
@@ -111,7 +135,11 @@ impl Aggregate<'_> {
 }
 
 impl Status {
-    const fn name(self) -> &'static str {
+    pub(super) const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Aborted | Self::Skipped)
+    }
+
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Started => "STARTED",
             Self::DataCollectionsResolved => "DATA_COLLECTIONS_RESOLVED",
@@ -203,6 +231,19 @@ impl Display for Note<'_> {
     }
 }
 
+impl Serialize for Bean<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Note { id, aggregate, status, data, timestamp } = self.0;
+        let mut map = serializer.serialize_map(Some(5))?;
+        map.serialize_entry("aggregateType", aggregate.name())?;
+        map.serialize_entry("type", status.name())?;
+        map.serialize_entry("additionalData", &Data(data))?;
+        map.serialize_entry("timestamp", timestamp)?;
+        map.serialize_entry("id", id)?;
+        map.end()
+    }
+}
+
 impl Fields for NoteKey<'_> {
     fn write<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
         map.serialize_entry("id", self.0)
@@ -269,16 +310,36 @@ impl Notifier {
         slot: usize,
     ) -> Result<Option<Self>, Error> {
         let settings = properties.section::<Settings>("debezium.source.")?;
+        let timeout = whole(settings.timeout.as_deref(), TIMEOUT)
+            .filter(|&timeout| timeout > 0)
+            .map(Duration::from_millis)
+            .ok_or(Error::NotificationOption(
+                "notification.http.timeout.ms",
+                "A positive, non-zero integer value is expected",
+            ))?;
+        let retries =
+            whole(settings.retries.as_deref(), RETRIES).ok_or(Error::NotificationOption(
+                "notification.http.retries",
+                "An non-negative integer is expected",
+            ))?;
         if settings.channels.is_empty() {
             return Ok(None);
         }
+        let http = if settings.channels.contains(&Kind::Http) {
+            let target = Target::new(settings.url.as_deref(), settings.private).await?;
+            let hook =
+                Hook::new(target, timeout, settings.authorization.as_deref(), settings.private)?;
+            Some(Webhook::start(hook, retries))
+        } else {
+            None
+        };
         let sink = if settings.channels.contains(&Kind::Sink) {
             Some(sink(layout, slot, settings.topic).await?)
         } else {
             None
         };
         let log = settings.channels.contains(&Kind::Log);
-        Ok(Some(Self { connector: settings.connector.into(), log, sink }))
+        Ok(Some(Self { connector: settings.connector.into(), log, sink, http }))
     }
 
     pub fn note<'a>(&'a self, notice: &Notice<'a>) -> Note<'a> {
@@ -286,8 +347,27 @@ impl Notifier {
         if self.log {
             tracing::info!("[Notification Service]  {note}");
         }
+        if let Some(http) = &self.http {
+            match serde_json::to_vec(&Bean(&note)) {
+                Ok(body) => http.send(note.status, body),
+                Err(error) => tracing::warn!(
+                    "Failed to serialize notification {}: {error}",
+                    note.status.name()
+                ),
+            }
+        }
         note
     }
+
+    pub async fn close(self) {
+        if let Some(http) = self.http {
+            http.close().await;
+        }
+    }
+}
+
+fn whole<T: TryFrom<i32>>(text: Option<&str>, default: T) -> Option<T> {
+    text.map_or(Some(default), |text| T::try_from(text.parse::<i32>().ok()?).ok())
 }
 
 async fn sink(layout: &Layout, slot: usize, topic: Option<String>) -> Result<Channel, Error> {
@@ -315,11 +395,16 @@ async fn sink(layout: &Layout, slot: usize, topic: Option<String>) -> Result<Cha
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as StdError;
+
+    use rivule_config::Properties;
     use rivule_core::Form;
     use serde_json::Value as Json;
 
+    use super::super::Error;
+    use super::super::engine::Engine;
     use super::super::header::Plain;
-    use super::{Aggregate, Key, Note, Notice, Status, Value};
+    use super::{Aggregate, Bean, Key, Note, Notice, Status, Value};
 
     fn note(aggregate: Aggregate<'_>, status: Status, data: &[(Key, Value<'_>)]) -> (String, Json) {
         let note = Note::new(&Notice { aggregate, status, data }, "srv");
@@ -408,5 +493,86 @@ mod tests {
             "{{id='ex1', aggregateType='Incremental Snapshot', type='PAUSED', additionalData={{connector_name=srv, data_collections=s1.a,s1.b}}, timestamp={timestamp}}}"
         );
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn the_http_body_is_the_java_bean_with_its_id() -> Result<(), serde_json::Error> {
+        let data = [(Key::DataCollections, Value::Text("s1.a"))];
+        let notice = Notice {
+            aggregate: Aggregate::Incremental(Some("ex1")),
+            status: Status::Paused,
+            data: &data,
+        };
+        let note = Note::new(&notice, "srv");
+        let expected = format!(
+            r#"{{"aggregateType":"Incremental Snapshot","type":"PAUSED","additionalData":{{"connector_name":"srv","data_collections":"s1.a"}},"timestamp":{},"id":"ex1"}}"#,
+            note.timestamp
+        );
+        assert_eq!(serde_json::to_string(&Bean(&note))?, expected);
+        assert!(
+            [Status::Completed, Status::Aborted, Status::Skipped]
+                .into_iter()
+                .all(Status::is_terminal)
+        );
+        assert!(!Status::TableScanCompleted.is_terminal());
+        Ok(())
+    }
+
+    async fn opened(options: &str) -> Result<Option<Error>, Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n{options}"
+        );
+        Ok(Engine::open(&Properties::parse(&text)?, "test").await.err())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn http_options_are_checked_like_java() -> Result<(), Box<dyn StdError>> {
+        let cases = [
+            (
+                "http",
+                "",
+                "The 'notification.http.url' value is invalid: HTTP notification URL must be provided when the 'http' notification channel is enabled",
+            ),
+            (
+                "http",
+                "url=http://127.0.0.1:1/x",
+                "The 'notification.http.url' value is invalid: URL resolves to non-public address: 127.0.0.1",
+            ),
+            (
+                "log",
+                "timeout.ms=0",
+                "The 'notification.http.timeout.ms' value is invalid: A positive, non-zero integer value is expected",
+            ),
+            (
+                "log",
+                "retries=-1",
+                "The 'notification.http.retries' value is invalid: An non-negative integer is expected",
+            ),
+            (
+                "log",
+                "retries=x",
+                "The 'notification.http.retries' value is invalid: An non-negative integer is expected",
+            ),
+            (
+                "log",
+                "timeout.ms=2147483648",
+                "The 'notification.http.timeout.ms' value is invalid: A positive, non-zero integer value is expected",
+            ),
+        ];
+        for (channels, option, message) in cases {
+            let options = format!(
+                "debezium.source.notification.enabled.channels={channels}\ndebezium.source.notification.http.{option}\n"
+            );
+            assert_eq!(
+                opened(&options).await?.map(|error| error.to_string()).as_deref(),
+                Some(message)
+            );
+        }
+        let options = "debezium.source.notification.enabled.channels=http\n\
+            debezium.source.notification.http.url=http://127.0.0.1:1/x\n\
+            debezium.source.notification.http.allow.private.networks=TRUE\n";
+        assert!(opened(options).await?.is_none());
+        Ok(())
     }
 }

@@ -172,7 +172,7 @@ impl Http {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::convert::Infallible;
     use std::error::Error as StdError;
 
@@ -184,7 +184,10 @@ mod tests {
 
     use super::{Batch, Body, Http, PREFIX};
 
-    async fn serve(listener: TcpListener, statuses: &[&str]) -> std::io::Result<Vec<String>> {
+    pub(crate) async fn serve(
+        listener: TcpListener,
+        statuses: &[&str],
+    ) -> std::io::Result<Vec<String>> {
         let mut requests = Vec::new();
         for status in statuses {
             let (mut socket, _) = listener.accept().await?;
@@ -272,7 +275,7 @@ mod tests {
         Ok(())
     }
 
-    fn header<'r>(request: &'r str, name: &str) -> Option<&'r str> {
+    pub(crate) fn header<'r>(request: &'r str, name: &str) -> Option<&'r str> {
         request.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
     }
 

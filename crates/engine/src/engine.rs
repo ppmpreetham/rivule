@@ -175,7 +175,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 19] = [
+    pub const SHARED: [&'static str; 24] = [
         "key.converter",
         "value.converter",
         "offset.storage",
@@ -195,6 +195,11 @@ impl Engine {
         "transaction.metadata.factory",
         "notification.enabled.channels",
         "notification.sink.topic.name",
+        "notification.http.url",
+        "notification.http.timeout.ms",
+        "notification.http.retries",
+        "notification.http.allow.private.networks",
+        "notification.http.authorization",
     ];
 
     pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
@@ -308,6 +313,12 @@ impl Engine {
         }
         drop(note);
         self.flush_full().await.map(drop)
+    }
+
+    pub async fn close(self) {
+        if let Some(notifier) = self.notifier {
+            notifier.close().await;
+        }
     }
 
     async fn flush_full(&mut self) -> Result<bool, Error> {
