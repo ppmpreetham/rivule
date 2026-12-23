@@ -188,7 +188,7 @@ impl Leaf {
                 ),
                 _,
             ) => Self::Moment,
-            (_, Type::Int16 | Type::Int32) => Self::Int,
+            (_, Type::Int8 | Type::Int16 | Type::Int32) => Self::Int,
             (_, Type::Int64) => Self::Long,
             (_, Type::Float) => Self::Float,
             (_, Type::Double) => Self::Double,

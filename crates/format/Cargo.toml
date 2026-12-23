@@ -21,6 +21,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"
+chrono.workspace = true
 
 [lints]
 workspace = true

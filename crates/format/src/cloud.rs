@@ -190,7 +190,7 @@ pub fn extension_name(field: &str, out: &mut String) {
 fn extension(schema: &Schema<'_>, always_optional: bool) -> Result<Schema<'static>, Error> {
     let base = match schema.r#type {
         Type::Boolean => Type::Boolean,
-        Type::Int16 | Type::Int32 => Type::Int32,
+        Type::Int8 | Type::Int16 | Type::Int32 => Type::Int32,
         Type::String | Type::Int64 => Type::String,
         other => {
             return Err(Error::CloudEvents(

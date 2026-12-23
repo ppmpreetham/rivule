@@ -190,7 +190,8 @@ impl Shape {
     pub fn of(schema: &Schema<'_>) -> Self {
         let name = schema.name.as_deref();
         match schema.r#type {
-            Type::Int16
+            Type::Int8
+            | Type::Int16
             | Type::Int32
             | Type::Int64
             | Type::Float

@@ -478,6 +478,7 @@ pub enum TimeMode {
     Connect,
     Microseconds,
     Nanoseconds,
+    Structured,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]

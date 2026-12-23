@@ -292,6 +292,7 @@ const fn supports_default(kind: Kind) -> bool {
             | Kind::Bytes
             | Kind::Unknown
             | Kind::TimeTz
+            | Kind::Structured(_)
             | Kind::Point
             | Kind::Box
             | Kind::Segment
@@ -305,6 +306,8 @@ const fn supports_default(kind: Kind) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use rivule_core::Structure;
+
     use super::{Hstore, HstoreText, Kind, default_text};
 
     #[test]
@@ -331,6 +334,7 @@ mod tests {
             (TEXT, "NULL::character varying", None),
             (Kind::Date(Calendar::Days), "CURRENT_DATE", Some("1970-01-01")),
             (Kind::Point, "'(1,2)'::point", None),
+            (Kind::Structured(Structure::Date), "'2020-01-01'::date", None),
             (Kind::Text(Text::Other), "'1.1.1.1'::inet", None),
         ] {
             assert_eq!(default_text(kind, false, expression).as_deref(), expected, "{expression}");

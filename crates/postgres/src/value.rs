@@ -9,8 +9,8 @@ use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal,
-    Line, Point, Shape, Span, bits, parse_date, parse_time, parse_timestamp, serialize_text,
-    unscaled,
+    Line, Point, Shape, Span, Structure, Structured, bits, parse_date, parse_time, parse_timestamp,
+    serialize_text, unscaled,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -21,6 +21,7 @@ use super::array::Array;
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
 use super::kind::{Calendar, Clock, Kind, Placeholder, Spatial, Unit, Vector, Width};
 use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped};
+use super::structured::structured;
 use super::vector::{Dense, Sparse};
 
 const DAY_NANOS: i64 = 86_400_000_000_000;
@@ -61,6 +62,7 @@ pub enum Value<'a> {
     IsoDate(IsoDate),
     JavaDate(JavaDate),
     Span(Span),
+    Structured(Structured),
     Point(Point),
     Circle(Circle),
     Line(Line),
@@ -255,6 +257,10 @@ impl<'a> Value<'a> {
                     IntervalMode::String => Self::Span(span),
                 }
             }
+            Kind::Structured(structure) => {
+                let infinite = infinity(text).map(|at| at == 0);
+                Self::Structured(structured(structure, text, infinite)?)
+            }
             Kind::Hstore => Self::hstore(text, false, setup),
             Kind::Spatial(spatial) => {
                 Self::Ewkb(Ewkb::parse(text, spatial == Spatial::Geometry, setup.form)?)
@@ -327,7 +333,7 @@ impl<'a> Value<'a> {
                 );
                 Self::Null
             }
-            (Kind::Date(_), true) => {
+            (Kind::Date(_) | Kind::Structured(Structure::Date), true) => {
                 tracing::warn!(
                     "An unchanged TOASTed date array cannot be written in this time.precision.mode, it is written as null"
                 );
@@ -594,6 +600,40 @@ mod tests {
         ] {
             assert_eq!(declared(oid, mode, text), expected, "{mode:?} {text}");
         }
+    }
+
+    #[test]
+    fn structured_mode_writes_debezium_structs_and_ignores_the_interval_mode() {
+        let (zoned, interval) = (Type::TIMETZ.oid(), Type::INTERVAL.oid());
+        for (oid, modifier, name) in [
+            (Type::DATE.oid(), -1, "io.debezium.time.StructuredDate"),
+            (Type::TIME.oid(), 3, "io.debezium.time.StructuredTime"),
+            (Type::TIMESTAMP.oid(), -1, "io.debezium.time.StructuredTimestamp"),
+            (zoned, -1, "io.debezium.time.StructuredZonedTime"),
+            (Type::TIMESTAMPTZ.oid(), 0, "io.debezium.time.StructuredZonedTimestamp"),
+            (interval, -1, "io.debezium.time.StructuredDuration"),
+        ] {
+            assert_eq!(named(TimeMode::Structured, oid, modifier).as_deref(), Some(name));
+        }
+        let mode = "structured\ndebezium.source.interval.handling.mode=string";
+        let precision = |modifier| {
+            converted(mode, interval, modifier, "1 day", Form::Text)
+                .and_then(|value| value["precision"].as_i64())
+        };
+        assert_eq!(precision(-1), Some(6));
+        assert_eq!(precision(0x7fff_0003), Some(3));
+        assert_eq!(precision(0x0400_ffff), Some(65535));
+        let hours = |text| converted("structured", interval, -1, text, Form::Text);
+        assert_eq!(
+            hours("-2147483648:00:00").map(|value| value["hours"].as_i64()),
+            Some(Some(i64::from(i32::MIN)))
+        );
+        assert_eq!(hours("2147483648:00:00"), None);
+        let text = converted("structured", zoned, 2, "01:02:03.45+05:30", Form::String);
+        let expected = json!({"hour": 1, "minute": 2, "second": 3, "nanos": 450_000_000,
+            "offsetSeconds": 19800, "precision": 2});
+        assert_eq!(text, Some(expected));
+        assert_eq!(converted("structured", Type::TIME.oid(), -1, "24:00:00", Form::Text), None);
     }
 
     #[test]

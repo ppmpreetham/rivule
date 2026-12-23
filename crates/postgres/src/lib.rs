@@ -19,6 +19,7 @@ mod slot;
 mod snapshot;
 mod source;
 mod stream;
+mod structured;
 mod table;
 mod tls;
 mod validation;

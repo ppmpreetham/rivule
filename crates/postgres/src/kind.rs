@@ -1,4 +1,4 @@
-use rivule_core::{Circle, Ewkb, Geometry, Line, Point, Schema, Type as Connect};
+use rivule_core::{Circle, Ewkb, Geometry, Line, Point, Schema, Structure, Type as Connect};
 use tokio_postgres::types::Type;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, TimeMode};
@@ -26,6 +26,7 @@ pub enum Kind {
     Timestamp(Clock),
     TimestampTz { width: Option<usize> },
     Interval,
+    Structured(Structure),
     Point,
     Box,
     Segment,
@@ -127,6 +128,11 @@ impl Kind {
                 _ => (class == ENUM).then_some(Self::Text(Text::Enum)),
             };
         };
+        if time == TimeMode::Structured
+            && let Some(structure) = structure(&builtin, modifier)
+        {
+            return Some(Self::Structured(structure));
+        }
         Some(match builtin {
             Type::BOOL => Self::Bool,
             Type::INT2 => Self::Int(Width::Short),
@@ -219,6 +225,7 @@ impl Kind {
             | Self::TimeTz
             | Self::Timestamp(_)
             | Self::TimestampTz { .. }
+            | Self::Structured(_)
             | Self::Unknown => Nesting::Fail,
             _ => Nesting::Null,
         }
@@ -258,6 +265,13 @@ impl Kind {
             Self::Date(_) | Self::Timestamp(_) => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
             Self::Time(_) | Self::TimeTz => "00:00:00",
+            Self::Structured(structure) => match structure {
+                Structure::Date | Structure::Timestamp(_) => "1970-01-01",
+                Structure::Time(_) => "00:00:00",
+                Structure::ZonedTime(_) => "00:00:00+00",
+                Structure::ZonedTimestamp(_) => "1970-01-01 00:00:00",
+                Structure::Duration(_) => "",
+            },
             Self::Point => "(0,0)",
             Self::Box => "(0,0),(1,1)",
             Self::Segment | Self::Path => "[(0,0),(1,0)]",
@@ -337,6 +351,7 @@ impl Kind {
                 IntervalMode::Numeric => time(Connect::Int64, "io.debezium.time.MicroDuration"),
                 IntervalMode::String => time(Connect::String, "io.debezium.time.Interval"),
             },
+            Self::Structured(structure) => structure.schema(),
             Self::Point => Point::schema(),
             Self::Circle => Circle::schema(),
             Self::Line => Line::schema(),
@@ -418,11 +433,25 @@ impl TimeMode {
             Self::Adaptive | Self::AdaptiveTimeMicroseconds | Self::Nanoseconds => {
                 Clock::Epoch(Unit::Nanos)
             }
-            Self::Microseconds => Clock::Epoch(Unit::Micros),
             Self::Isostring => Clock::Iso,
             Self::Connect => Clock::Connect,
+            Self::Microseconds | Self::Structured => Clock::Epoch(Unit::Micros),
         }
     }
+}
+
+const fn structure(builtin: &Type, modifier: i32) -> Option<Structure> {
+    let scale = if modifier == -1 { DEFAULT_PRECISION as i32 } else { modifier };
+    Some(match *builtin {
+        Type::DATE => Structure::Date,
+        Type::TIME => Structure::Time(scale),
+        Type::TIMETZ => Structure::ZonedTime(scale),
+        Type::TIMESTAMP => Structure::Timestamp(scale),
+        Type::TIMESTAMPTZ => Structure::ZonedTimestamp(scale),
+        Type::INTERVAL if modifier != -1 => Structure::Duration(modifier & 0xffff),
+        Type::INTERVAL => Structure::Duration(scale),
+        _ => return None,
+    })
 }
 
 fn refused_element(oid: u32) -> bool {

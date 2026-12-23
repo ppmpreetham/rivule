@@ -378,7 +378,8 @@ mod tests {
     use std::error::Error as StdError;
 
     use allocation_counter::measure;
-    use rivule_core::{Schema, Type};
+    use chrono::NaiveDate;
+    use rivule_core::{Moment, Schema, Structure, Structured, Type};
     use serde::Serialize;
 
     use super::{Codec, Names, Root};
@@ -475,6 +476,38 @@ mod tests {
         assert!(Root::try_from(&map).is_err());
         let maps = Schema::array(Schema::string_map().optional());
         assert!(Root::try_from(&Schema::from(Type::Struct).field("h", maps)).is_err());
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Dated {
+        d: Option<Structured>,
+    }
+
+    #[test]
+    fn structured_temporals_write_int8_fields_without_heap() -> Result<(), Box<dyn StdError>> {
+        let schema = Schema::from(Type::Struct).field("d", Structure::Date.schema().optional());
+        let text = Names::default().convert(&schema).to_string();
+        assert!(text.contains(r#"{"name":"month","type":["null",{"type":"int","connect.type":"int8"}],"default":null}"#), "{text}");
+        let date = NaiveDate::from_ymd_opt(2020, 1, 2).ok_or("date")?;
+        let event = || Dated {
+            d: Some(Structured { structure: Structure::Date, moment: Moment::Date(date) }),
+        };
+        let avro = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let root = Root::try_from(&schema)?;
+        let proto = root.to_string();
+        assert!(proto.contains(r#"int32 month = 2 [(confluent.field_meta) = { params: [{ key: "connect.type", value: "int8" }] }];"#), "{proto}");
+        let protobuf = Codec::Protobuf { id: 5, root };
+        for (codec, expected) in [
+            (avro, &b"\0\0\0\0\x05\x02\x02\xc8\x1f\x02\x02\x02\x04\0"[..]),
+            (protobuf, b"\0\0\0\0\x05\0\x0a\x07\x08\xe4\x0f\x10\x01\x18\x02"),
+        ] {
+            let mut out = Vec::with_capacity(64);
+            let mut result = Ok(());
+            let heap = measure(|| result = codec.encode(|_| event(), &mut out));
+            result?;
+            assert_eq!((out.as_slice(), heap.count_total), (expected, 0));
+        }
         Ok(())
     }
 

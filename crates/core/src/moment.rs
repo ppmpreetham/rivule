@@ -95,10 +95,10 @@ impl Serialize for IsoDate {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Span {
-    years: i32,
-    months: i32,
-    days: i32,
-    micros: i64,
+    pub(crate) years: i32,
+    pub(crate) months: i32,
+    pub(crate) days: i32,
+    pub(crate) micros: i64,
 }
 
 impl Span {
@@ -120,6 +120,11 @@ impl Span {
             *field = word.parse().ok()?;
         }
         Some(span)
+    }
+
+    #[must_use]
+    pub fn hours(self) -> Option<i32> {
+        i32::try_from(self.micros / 3_600_000_000).ok()
     }
 
     #[must_use]

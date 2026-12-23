@@ -30,6 +30,7 @@ pub struct Slot {
 #[derive(Debug)]
 pub enum Kind {
     Bool,
+    Int8,
     Int16,
     Int32,
     Int64,
@@ -73,7 +74,7 @@ impl Root {
                 Kind::Double => &[0],
                 Kind::Float => &[2, 2],
                 Kind::Int64 => &[2, 4],
-                Kind::Int16 | Kind::Int32 => &[2, 8],
+                Kind::Int8 | Kind::Int16 | Kind::Int32 => &[2, 8],
                 Kind::Bool => &[2, 12],
                 Kind::String => &[2, 14],
                 Kind::Bytes | Kind::Decimal { .. } | Kind::Entry | Kind::Message(_) => &[2, 16],
@@ -127,6 +128,7 @@ impl TryFrom<&Schema<'_>> for Kind {
         }
         Ok(match schema.r#type {
             Type::Boolean => Self::Bool,
+            Type::Int8 => Self::Int8,
             Type::Int16 => Self::Int16,
             Type::Int32 => Self::Int32,
             Type::Int64 => Self::Int64,
@@ -152,7 +154,7 @@ impl Kind {
     fn name(&self) -> &str {
         match self {
             Self::Bool => "bool",
-            Self::Int16 | Self::Int32 => "int32",
+            Self::Int8 | Self::Int16 | Self::Int32 => "int32",
             Self::Int64 => "int64",
             Self::Float => "float",
             Self::Double => "double",
@@ -208,6 +210,7 @@ impl Slot {
         let repeated = if self.repeated { "repeated " } else { "" };
         write!(f, "{:pad$}{repeated}{} {} = {}", "", self.kind.name(), self.name, self.tag)?;
         match self.kind {
+            Kind::Int8 => write_params(f, &[("connect.type", &"int8")])?,
             Kind::Int16 => write_params(f, &[("connect.type", &"int16")])?,
             Kind::Decimal { precision: 0, scale } => write_params(f, &[("scale", &scale)])?,
             Kind::Decimal { precision, scale } => {

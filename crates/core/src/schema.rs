@@ -6,6 +6,7 @@ use serde_json::value::RawValue;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Type {
+    Int8,
     Int16,
     Int32,
     Int64,
@@ -23,6 +24,7 @@ impl Type {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Int8 => "INT8",
             Self::Int16 => "INT16",
             Self::Int32 => "INT32",
             Self::Int64 => "INT64",

@@ -27,6 +27,15 @@ impl<'a> Array<'a> {
             Nesting::Null if nested && required => None,
             Nesting::Fail if nested => Some(Value::Null),
             _ if required && items.any(|item| item == ("NULL", false)) => None,
+            _ if matches!(kind, Kind::Structured(_))
+                && elements(body, kind.delimiter()).any(|item| failed(kind, item, setup)) =>
+            {
+                tracing::warn!(
+                    ?kind,
+                    "cannot convert an array element, the array is written as null"
+                );
+                Some(Value::Null)
+            }
             _ => Some(Value::Array(Self { kind, body, setup, nested })),
         }
     }
@@ -65,6 +74,10 @@ impl Serialize for Array<'_> {
     }
 }
 
+fn failed(kind: Kind, (text, quoted): (&str, bool), setup: Setup<'_>) -> bool {
+    (quoted || text != "NULL") && Value::scalar(kind, text, setup).is_none()
+}
+
 struct Nested<'a> {
     text: &'a str,
     class: &'static str,
@@ -87,7 +100,7 @@ impl Serialize for Nested<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::Form;
+    use rivule_core::{Form, Structure};
     use serde_json::{Value as Json, json, to_value};
 
     use super::super::config::sample;
@@ -121,6 +134,19 @@ mod tests {
         assert_eq!(vectors, None);
         let bounded = converted(Kind::Int(Width::Int), "[0:1]={7,8}", "");
         assert_eq!(bounded, Some(json!([7, 8])));
+    }
+
+    #[test]
+    fn a_structured_element_that_fails_empties_the_whole_array() {
+        let time = Kind::Structured(Structure::Time(3));
+        assert_eq!(converted(time, "{12:00:00,24:00:00}", ""), Some(Json::Null));
+        let times = converted(time, "{12:00:00.5,NULL}", "");
+        let first =
+            json!({"hour": 12, "minute": 0, "second": 0, "nanos": 500_000_000, "precision": 3});
+        assert_eq!(times, Some(json!([first, null])));
+        let zoned = Kind::Structured(Structure::ZonedTime(6));
+        let value = converted(zoned, "{24:00:00-00:30}", "").expect("an array");
+        assert_eq!(value[0]["offsetSeconds"], -1800);
     }
 
     #[test]

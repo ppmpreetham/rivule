@@ -38,7 +38,7 @@ impl<'s> Names<'s> {
     fn base(&mut self, schema: &'s Schema<'_>) -> Value {
         match schema.r#type {
             Type::Boolean => annotated("boolean", schema, []),
-            Type::Int16 | Type::Int32 => annotated("int", schema, []),
+            Type::Int8 | Type::Int16 | Type::Int32 => annotated("int", schema, []),
             Type::Int64 => annotated("long", schema, []),
             Type::Float => annotated("float", schema, []),
             Type::Double => annotated("double", schema, []),
@@ -141,7 +141,12 @@ fn annotated<const N: usize>(name: &str, schema: &Schema<'_>, head: [(&str, Valu
     let mut put = |key: &str, value: Option<Value>| {
         map.extend(value.map(|value| (key.to_owned(), value)));
     };
-    put("connect.type", (schema.r#type == Type::Int16).then(|| "int16".into()));
+    let small = match schema.r#type {
+        Type::Int8 => Some("int8"),
+        Type::Int16 => Some("int16"),
+        _ => None,
+    };
+    put("connect.type", small.map(Into::into));
     put("connect.doc", schema.doc.map(Into::into));
     put("connect.version", schema.version.map(Into::into));
     put("connect.parameters", (!schema.parameters.is_empty()).then(|| json!(schema.parameters)));
