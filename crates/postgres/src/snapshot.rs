@@ -34,6 +34,7 @@ use super::timescale;
 use super::validation::validate;
 
 const PAUSE: Duration = Duration::from_secs(5);
+const PROGRESS: Duration = Duration::from_secs(10);
 const GROWING: u32 = 16;
 const UNLIMITED: &str = "SET LOCAL statement_timeout = 0";
 const FATAL: [SqlState; 3] =
@@ -275,6 +276,7 @@ impl<'c> Connector<'c, Connected> {
     }
 
     async fn skipped(&mut self) -> Result<(), Error> {
+        self.engine.meters().snapshot.skipped();
         initial(self.engine, Status::Skipped, &[]).await?;
         Ok(self.engine.flush().await?)
     }
@@ -308,6 +310,8 @@ impl Catalog<'_> {
         scope: Scope<'_>,
         offset: &Offset,
     ) -> Result<(), Error> {
+        let snapshot = &self.engine.meters().snapshot;
+        snapshot.started();
         initial(self.engine, Status::Started, &[]).await?;
         let read = match self.read_tables(begin, scope, offset).await {
             Ok(()) => self.client.batch_execute("COMMIT").await.map_err(Error::from),
@@ -322,7 +326,13 @@ impl Catalog<'_> {
             Ok(()) if self.engine.until_beat().is_some() => self.beat().await,
             read => read,
         };
-        let status = if read.is_ok() { Status::Completed } else { Status::Aborted };
+        let status = if read.is_ok() {
+            snapshot.completed();
+            Status::Completed
+        } else {
+            snapshot.aborted();
+            Status::Aborted
+        };
         let notified = initial(self.engine, status, &[]).await;
         read.and(notified)
     }
@@ -352,11 +362,11 @@ impl Catalog<'_> {
             )
         });
         let notifies = self.engine.notifies();
-        let named = |tables: &[_]| {
-            if notifies { tables.iter().map(table_name).collect() } else { Vec::new() }
-        };
+        let snapshot = &self.engine.meters().snapshot;
+        let named = |tables: &[Found]| tables.iter().map(table_name).collect::<Vec<_>>();
         let mut names = named(&tables);
-        let captured = listed(&names);
+        snapshot.determined(&names);
+        let captured = if notifies { listed(&names) } else { String::new() };
         if notifies {
             names.sort_unstable();
             let resolved = listed(&names);
@@ -365,12 +375,16 @@ impl Catalog<'_> {
         }
         self.lock(&tables).await?;
         tables.retain(|row| {
-            !self.filters.is_signal(row.get(1), row.get(2))
-                && !unselected(scope.select(&table_name(row)), row)
+            let signal = self.filters.is_signal(row.get(1), row.get(2));
+            let skipped = !signal && unselected(scope.select(&table_name(row)), row);
+            if skipped {
+                snapshot.finished(&table_name(row), 0);
+            }
+            !signal && !skipped
         });
         let tables = self.ordered(tables).await?;
         let names = named(&tables);
-        let progress = java_set(&names);
+        let progress = if notifies { java_set(&names) } else { String::new() };
         let mut filled = Vec::with_capacity(tables.len());
         for row in &tables {
             let custom = matches!(scope.select(&table_name(row)), Select::Statement(_));
@@ -403,6 +417,7 @@ impl Catalog<'_> {
                 }
                 read => read?,
             };
+            snapshot.finished(names.get(index).map_or("", String::as_str), scanned);
             let data = [
                 (Key::ScannedCollection, current),
                 (Key::DataCollections, Value::Text(&captured)),
@@ -474,6 +489,7 @@ impl Catalog<'_> {
             .peekable()
         );
         let (mut scanned, mut picks, mut kept) = (0, None, None);
+        let mut due = Instant::now() + PROGRESS;
         while let Some(message) = rows.try_next().await? {
             let last = rows.as_mut().peek().await.is_none();
             let row = match message {
@@ -490,6 +506,10 @@ impl Catalog<'_> {
                 _ => continue,
             };
             scanned += 1;
+            if Instant::now() >= due {
+                engine.meters().snapshot.scanned(&table.id, scanned);
+                due = Instant::now() + PROGRESS;
+            }
             let snapshot = marker(place, &Place { first: scanned == 1, last });
             if scanned == 1 {
                 if picks.as_deref().is_some_and(|picks| short(&table.columns, &table.keys, picks)) {

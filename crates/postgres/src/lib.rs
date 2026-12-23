@@ -33,3 +33,4 @@ pub use error::Error;
 pub use session::run;
 
 pub const NAME: &str = source::Source::CONNECTOR;
+pub const CONTEXT: &str = "postgres";

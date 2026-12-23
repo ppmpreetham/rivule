@@ -5,7 +5,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures_util::future::poll_immediate;
 use pg_walstream::{CancellationToken, Lsn, Result as Reply};
-use rivule_core::{Change, Operation};
+use rivule_core::{Change, Operation, Source as _};
 use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
@@ -144,7 +144,13 @@ impl<'r> Attendance<'r> {
 
 impl Connector<'_, Positioned<'_>> {
     pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
+        let meters = self.engine.meters();
+        meters.streaming.connected(true);
+        if self.state.saved.queue.first().is_some() {
+            meters.snapshot.started();
+        }
         let result = Box::pin(self.run(stop)).await;
+        meters.streaming.connected(false);
         let Self {
             engine, client, state: Positioned { offset, transaction, saved, link, .. }, ..
         } = self;
@@ -497,6 +503,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.search = None;
         }
         if !self.filters.message(message.prefix) {
+            self.engine.meters().filtered(Operation::Message);
             return Ok(());
         }
         let notice = match &mut progress.messages {
@@ -508,6 +515,7 @@ impl Connector<'_, Positioned<'_>> {
         let transactional = message.transactional;
         let xid = source.xid.filter(|_| transactional);
         let (source, binary) = (Source { xid, ..source }, config.binary);
+        engine.meters().event(Operation::Message, source.metadata(), Utc::now().timestamp_millis());
         let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
         let mark = Mark::new(offset, offset.lsn);
         let mut part = mark.part(transaction, transactional, Collection::Unnamed(MESSAGE_ID));
@@ -546,6 +554,9 @@ impl Connector<'_, Positioned<'_>> {
         change: RowChange<'_>,
     ) -> Result<(), Error> {
         let Some(signals) = progress.tables.get(relation).map(|table| table.signals) else {
+            if progress.resume.accepts(lsn) && !matches!(change, RowChange::Truncate) {
+                self.engine.meters().filtered(change.operation());
+            }
             return Ok(());
         };
         if !progress.resume.accepts(lsn) {

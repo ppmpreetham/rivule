@@ -1,12 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::repeat_with;
-use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
-use rivule_config::{Properties, any_case, flag};
+use rivule_config::Properties;
 use rivule_core::{
     Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Parent, Row,
     Scalar, Source,
@@ -30,9 +29,11 @@ use super::edit::Edited;
 use super::enforce::Cuts;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
+use super::metrics::Meters;
 use super::neo4j::{CudValue, Verdict};
 use super::notification::{Notice, Notifier};
 use super::outbox::Value;
+use super::settings::Settings;
 use super::span::{Carried, Tracer};
 use super::transaction::{self, Block, Part, Position, Status};
 use super::transform::Input;
@@ -40,7 +41,6 @@ use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
 
-const BATCH: NonZeroUsize = NonZeroUsize::new(2048).expect("not zero");
 const KNOWN: [&str; 7] = [
     "source.",
     "sink.",
@@ -56,28 +56,6 @@ const AVRO_CONVERTERS: [&str; 2] = [
     "io.apicurio.registry.utils.converter.AvroConverter",
 ];
 
-#[derive(Debug, Deserialize)]
-struct Settings {
-    #[serde(rename = "topic.prefix")]
-    prefix: String,
-    #[serde(default = "default_name")]
-    name: String,
-    #[serde(rename = "tombstones.on.delete", default = "enabled", deserialize_with = "flag")]
-    tombstones: bool,
-    #[serde(rename = "extended.headers.enabled", default = "enabled", deserialize_with = "flag")]
-    context: bool,
-    #[serde(rename = "max.batch.size", default = "default_batch")]
-    batch: NonZeroUsize,
-    #[serde(rename = "schema.name.adjustment.mode", default, deserialize_with = "any_case")]
-    schema_names: Adjustment,
-    #[serde(rename = "key.converter", default)]
-    key_converter: Option<Box<str>>,
-    #[serde(rename = "value.converter", default)]
-    value_converter: Option<Box<str>>,
-    #[serde(rename = "field.name.adjustment.mode", default, deserialize_with = "any_case")]
-    field_names: Adjustment,
-}
-
 const OFFSET_OWNED: [&str; 2] = ["storage", "mismatch.strategy"];
 
 #[derive(Debug, Deserialize)]
@@ -85,18 +63,6 @@ const OFFSET_OWNED: [&str; 2] = ["storage", "mismatch.strategy"];
 struct OffsetSettings {
     #[serde(rename = "flush.interval.ms", default = "default_interval")]
     interval: u64,
-}
-
-fn default_name() -> String {
-    "kafka".into()
-}
-
-const fn enabled() -> bool {
-    true
-}
-
-const fn default_batch() -> NonZeroUsize {
-    BATCH
 }
 
 const fn default_interval() -> u64 {
@@ -124,6 +90,7 @@ pub struct Engine {
     schema_names: Adjuster,
     field_names: Adjuster,
     scratch: Vec<u8>,
+    meters: &'static Meters,
 }
 
 #[derive(Default)]
@@ -175,7 +142,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 24] = [
+    pub const SHARED: [&'static str; 29] = [
         "key.converter",
         "value.converter",
         "offset.storage",
@@ -200,9 +167,18 @@ impl Engine {
         "notification.http.retries",
         "notification.http.allow.private.networks",
         "notification.http.authorization",
+        "max.queue.size",
+        "max.queue.size.in.bytes",
+        "custom.metric.tags",
+        "statistics.metrics.enabled",
+        "advanced.metrics.enable",
     ];
 
-    pub async fn open(properties: &Properties, connector: &str) -> Result<Self, Error> {
+    pub async fn open(
+        properties: &Properties,
+        connector: &str,
+        meters: &'static Meters,
+    ) -> Result<Self, Error> {
         let mut options = properties.pairs("debezium.");
         if let Some((key, _)) =
             options.find(|(key, _)| !KNOWN.iter().any(|known| key.starts_with(known)))
@@ -253,6 +229,7 @@ impl Engine {
             scratch: Vec::new(),
             schema_names,
             field_names,
+            meters,
         })
     }
 
@@ -321,16 +298,23 @@ impl Engine {
         }
     }
 
+    #[must_use]
+    pub const fn meters(&self) -> &'static Meters {
+        self.meters
+    }
+
     async fn flush_full(&mut self) -> Result<bool, Error> {
         let full = self.batch.len() >= self.limit;
         if full {
             self.flush().await?;
         }
+        self.meters.queued(self.batch.len());
         Ok(full)
     }
 
     pub fn restart(&mut self) {
         self.batch.clear();
+        self.meters.queued(0);
         self.rest();
     }
 
@@ -342,6 +326,7 @@ impl Engine {
         if !self.batch.is_empty() {
             Box::pin(self.sink.write(&mut self.batch)).await?;
             self.batch.clear();
+            self.meters.queued(0);
         }
         Ok(())
     }
@@ -467,6 +452,7 @@ impl Engine {
             None => None,
         };
         let stamp = &Stamp { transaction, ..Stamp::now(source, event.op) };
+        self.meters.event(event.op, source.metadata(), stamp.ts_ms);
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self { layout, slots, batch, arena, lookup, tracer, scratch, .. } = self;
         let paths = Slot::paths(slots, channel);
@@ -848,6 +834,7 @@ mod tests {
     use serde_json::{Value, json, to_value};
 
     use super::{Change, Channel, Description, Engine, Properties};
+    use crate::metrics::leaked;
     use crate::{Collection, Part, Position, Transaction};
 
     source! {
@@ -961,7 +948,7 @@ mod tests {
             debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
             debezium.transforms.p.partition.payload.fields=after.v\n\
             debezium.transforms.p.partition.topic.num=7\n";
-        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let vector = Schema {
             items: Some(Box::new(Type::Double.into())),
             ..Schema::logical(Type::Array, "io.debezium.data.DoubleVector")
@@ -1041,7 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn chunks_move_to_their_hypertable_or_aggregate() -> Result<(), Box<dyn StdError>> {
-        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test", leaked()).await?;
         let hypertable = TableName::new("public", "metrics");
         let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate: None })).await?;
         let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
@@ -1078,7 +1065,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_chunks_keep_their_topic_and_source() -> Result<(), Box<dyn StdError>> {
-        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test", leaked()).await?;
         let lines = chunked(&mut engine, None).await?;
         let (topic, value, headers) = &lines[0];
         assert_eq!(topic, "t._timescaledb_internal._hyper_1_2_chunk");
@@ -1090,7 +1077,7 @@ mod tests {
 
     #[tokio::test]
     async fn chunk_events_use_no_heap_once_known() -> Result<(), Box<dyn StdError>> {
-        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test", leaked()).await?;
         let hypertable = TableName::new("public", "metrics");
         let chunk = Some(Chunk {
             name: TableName::new("_timescaledb_internal", "_hyper_1_2_chunk"),
@@ -1139,7 +1126,7 @@ mod tests {
     async fn events_use_no_heap_once_the_batch_has_grown() -> Result<(), Box<dyn StdError>> {
         let text = "debezium.source.topic.prefix=t\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n";
-        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let description = Description {
             topic: "t.a",
             database: None,
@@ -1173,7 +1160,7 @@ mod tests {
             debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
             debezium.transforms.p.partition.payload.fields=key.text\n\
             debezium.transforms.p.partition.topic.num=3\n";
-        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let description = Description {
             topic: "t.a",
             database: None,
@@ -1204,7 +1191,7 @@ mod tests {
             debezium.transforms.o.table.field.event.key=at\n\
             debezium.transforms.o.table.field.event.payload=text\n\
             debezium.transforms.o.table.expand.json.payload=true\n";
-        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let table = Description {
             topic: "t.a",
             database: None,
@@ -1240,7 +1227,7 @@ mod tests {
         let text = "debezium.source.topic.prefix=t\n\
             debezium.source.provide.transaction.metadata=true\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n";
-        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let description = Description {
             topic: "t.a",
             database: None,

@@ -118,6 +118,17 @@ pub trait Source: Serialize + Copy {
     fn sizing(&self) -> (usize, u64) {
         (0, 0)
     }
+
+    fn metadata(&self) -> Metadata {
+        Metadata::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub millis: Option<i64>,
+    pub transaction: Option<u64>,
+    pub incremental: bool,
 }
 
 #[derive(Debug)]

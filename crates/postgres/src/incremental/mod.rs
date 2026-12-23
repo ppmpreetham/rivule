@@ -241,11 +241,16 @@ async fn finish(
         data.extend(rows.map(|rows| (Key::TotalRows, Value::Count(rows))));
         notify(engine, queue, Status::TableScanCompleted, &data).await?;
     }
+    let snapshot = &engine.meters().snapshot;
     if completion == Completion::Succeeded {
+        if let Some(request) = queue.first() {
+            snapshot.finished(&request.name(), *scanned);
+        }
         *scanned = 0;
     }
     queue.skip();
     if queue.tables.is_empty() {
+        snapshot.completed();
         notify(engine, queue, Status::Completed, &[]).await?;
         queue.correlation = None;
     }
@@ -286,6 +291,7 @@ async fn read_next(
         let completion = match read_first(catalog, queue, relations).await {
             Ok(Some(filled)) => {
                 *scanned += filled.rows.len() as u64;
+                catalog.engine.meters().snapshot.scanned(&table, *scanned);
                 let size = u64::from(catalog.config.chunk_size.get());
                 notify_chunk(catalog.engine, queue, &filled, *scanned, size).await?;
                 return Ok(Some(filled));
@@ -475,9 +481,14 @@ impl Connector<'_, Positioned<'_>> {
                         |name: &str| tables.as_ref().is_none_or(|tables| tables.matches(name));
                     let stopped =
                         if engine.notifies() { stopped(queue, stops) } else { String::new() };
+                    let current = queue.first().map(Request::name);
                     if queue.remove(stops) {
+                        if let Some(current) = current {
+                            engine.meters().snapshot.finished(&current, *scanned);
+                        }
                         (*window, *scanned) = (None, 0);
                         if queue.tables.is_empty() {
+                            engine.meters().snapshot.aborted();
                             let data = [(Key::DataCollections, Value::Text(&stopped))];
                             notify(engine, queue, Status::Aborted, &data).await?;
                             queue.correlation = None;
@@ -487,10 +498,12 @@ impl Connector<'_, Positioned<'_>> {
                 }
                 Ok(Action::Pause) if !*paused && !queue.tables.is_empty() => {
                     *paused = true;
+                    engine.meters().snapshot.paused();
                     notify_listed(engine, queue, Status::Paused).await?;
                 }
                 Ok(Action::Resume) if *paused => {
                     *paused = false;
+                    engine.meters().snapshot.resumed();
                     notify_listed(engine, queue, Status::Resumed).await?;
                 }
                 _ => {}
@@ -529,6 +542,9 @@ impl Connector<'_, Positioned<'_>> {
             });
         }
         if started {
+            let snapshot = &engine.meters().snapshot;
+            snapshot.started();
+            snapshot.determined(queue.tables.iter().map(Request::name));
             notify_listed(engine, queue, Status::Started).await?;
             notify_listed(engine, queue, Status::DataCollectionsResolved).await?;
         }

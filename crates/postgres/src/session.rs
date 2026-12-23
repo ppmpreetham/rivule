@@ -76,6 +76,19 @@ async fn attempt(
     last: &mut Option<Saved>,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
+    let meters = engine.meters();
+    meters.register();
+    let result = Box::pin(work(config, engine, last, stop)).await;
+    meters.unregister();
+    result
+}
+
+async fn work(
+    config: &Config,
+    engine: &mut Engine,
+    last: &mut Option<Saved>,
+    stop: &CancellationToken,
+) -> Result<(), Error> {
     engine.restart();
     let positioned = async { Connector::connect(config, engine).await?.position(last).await };
     let connector = tokio::select! {

@@ -1,5 +1,5 @@
 use pg_walstream::Lsn;
-use rivule_core::{Schema, SnapshotRecord, Type, serialize_text, source};
+use rivule_core::{Metadata, Schema, SnapshotRecord, Type, serialize_text, source};
 use serde::{Serialize, Serializer};
 
 use super::config::Config;
@@ -28,6 +28,13 @@ source! {
     sizing |source| {
         let kept = usize::from(source.sequence.commit.is_some()) + usize::from(source.xmin.is_some());
         if source.snapshot == SnapshotRecord::False { (kept + 6, 61) } else { (kept + 7, 0) }
+    }
+    metadata |source| {
+        Metadata {
+            millis: Some(source.ts_ms),
+            transaction: source.xid.map(u64::from),
+            incremental: source.snapshot == SnapshotRecord::Incremental,
+        }
     }
     cloud ["name", "lsn", "txId", "sequence"]
 }

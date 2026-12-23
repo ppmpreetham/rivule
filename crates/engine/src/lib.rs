@@ -6,9 +6,12 @@ mod document;
 mod edit;
 mod enforce;
 mod engine;
+mod exporter;
+mod exposition;
 mod header;
 mod heartbeat;
 mod lift;
+mod metrics;
 mod neo4j;
 mod notification;
 mod outbox;
@@ -16,7 +19,10 @@ mod partition;
 mod predicate;
 mod probe;
 mod route;
+mod settings;
+mod sketch;
 mod span;
+mod tags;
 mod transaction;
 mod transform;
 mod tree;
@@ -27,6 +33,8 @@ mod zone;
 pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
+pub use exporter::Exporter;
+pub use metrics::Meters;
 pub use notification::{Aggregate, Key, Notice, Status, Value};
 pub use transaction::{Block, Collection, Part, Position, Transaction};
 pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_section};
@@ -130,11 +138,23 @@ pub enum Error {
     #[error(transparent)]
     NotificationUrl(#[from] rivule_sink::BadTarget),
     #[error("The '{0}' value is invalid: {1}")]
-    NotificationOption(&'static str, &'static str),
+    InvalidValue(&'static str, &'static str),
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
     #[error("only one TimescaleDb transform can be configured")]
     Timescales,
+    #[error("{0} is not supported")]
+    Metrics(&'static str),
+    #[error(
+        "The 'custom.metric.tags' value is invalid: The custom metric tag key '{0}' is not a valid JMX ObjectName property key"
+    )]
+    MetricTag(Box<str>),
+    #[error("the custom metric tag key '{0}' is part of Debezium's MBean name")]
+    ReservedTag(Box<str>),
+    #[error("JMX_EXPORTER_PORT must be a port number, not {0}")]
+    ExporterPort(Box<str>),
+    #[error("the metrics port cannot be opened")]
+    Exporter(#[source] std::io::Error),
 }
 
 impl Error {

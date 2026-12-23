@@ -39,6 +39,9 @@ flate2 = "1"
 hifijson = "0.5"
 hmac = "0.13"
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 indexmap = "2"
 itoa = "1"
 iso8601-duration = "0.2"
@@ -52,6 +55,7 @@ opentelemetry = { version = "0.33", default-features = false, features = ["trace
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
 p12-keystore = "0.4"
+parking_lot = "0.12"
 pem = "3"
 percent-encoding = "2"
 pg_walstream = "0.11"

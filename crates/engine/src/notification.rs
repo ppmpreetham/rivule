@@ -313,15 +313,14 @@ impl Notifier {
         let timeout = whole(settings.timeout.as_deref(), TIMEOUT)
             .filter(|&timeout| timeout > 0)
             .map(Duration::from_millis)
-            .ok_or(Error::NotificationOption(
+            .ok_or(Error::InvalidValue(
                 "notification.http.timeout.ms",
                 "A positive, non-zero integer value is expected",
             ))?;
-        let retries =
-            whole(settings.retries.as_deref(), RETRIES).ok_or(Error::NotificationOption(
-                "notification.http.retries",
-                "An non-negative integer is expected",
-            ))?;
+        let retries = whole(settings.retries.as_deref(), RETRIES).ok_or(Error::InvalidValue(
+            "notification.http.retries",
+            "An non-negative integer is expected",
+        ))?;
         if settings.channels.is_empty() {
             return Ok(None);
         }
@@ -404,6 +403,7 @@ mod tests {
     use super::super::Error;
     use super::super::engine::Engine;
     use super::super::header::Plain;
+    use super::super::metrics::leaked;
     use super::{Aggregate, Bean, Key, Note, Notice, Status, Value};
 
     fn note(aggregate: Aggregate<'_>, status: Status, data: &[(Key, Value<'_>)]) -> (String, Json) {
@@ -523,7 +523,7 @@ mod tests {
             "debezium.source.topic.prefix=t\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n{options}"
         );
-        Ok(Engine::open(&Properties::parse(&text)?, "test").await.err())
+        Ok(Engine::open(&Properties::parse(&text)?, "test", leaked()).await.err())
     }
 
     #[tokio::test(flavor = "multi_thread")]

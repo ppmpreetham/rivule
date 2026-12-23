@@ -12,14 +12,19 @@ indexmap.workspace = true
 arrayvec.workspace = true
 base64.workspace = true
 bumpalo.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hashbrown.workspace = true
 hifijson.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 num-bigint.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
+parking_lot.workspace = true
 regex.workspace = true
 rivule-config.workspace = true
 rivule-core.workspace = true
@@ -31,7 +36,7 @@ serde_json.workspace = true
 serde_serializer_quick_unsupported.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["net", "sync"] }
 tracing.workspace = true
 uuid.workspace = true
 

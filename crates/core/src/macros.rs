@@ -6,6 +6,7 @@ macro_rules! source {
             $($field:ident $(as $label:literal)?: $type:ty => $node:expr,)+
         }
         $(sizing |$this:ident| $sizing:block)?
+        $(metadata |$own:ident| $metadata:block)?
         $(cloud [$($id:literal),+ $(,)?])?
     ) => {
         $(#[$meta])*
@@ -46,6 +47,11 @@ macro_rules! source {
             $(fn sizing(&self) -> (usize, u64) {
                 let $this = self;
                 $sizing
+            })?
+
+            $(fn metadata(&self) -> $crate::Metadata {
+                let $own = self;
+                $metadata
             })?
         }
     };

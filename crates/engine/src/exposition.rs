@@ -1,0 +1,454 @@
+use std::cmp::Ordering;
+use std::fmt::{self, Display, Formatter, Write};
+
+use regex::{Captures, Regex};
+use rivule_core::JavaReal;
+
+use super::metrics::{Common, Count, Meters, Phase, Progress, now};
+
+const MAP: &str = "java.util.Map<java.lang.String, java.lang.Long>";
+const ROWS: &str = "RowsScanned";
+
+struct Rule {
+    pattern: &'static str,
+    name: &'static str,
+    labels: &'static [(&'static str, &'static str)],
+}
+
+const RULES: [Rule; 5] = [
+    Rule {
+        pattern: "debezium.([^:]+)<type=connector-metrics, context=([^,]+), server=([^,]+), key=([^>]+)><>RowsScanned",
+        name: "debezium_metrics_RowsScanned",
+        labels: &[("plugin", "${1}"), ("name", "${3}"), ("context", "${2}"), ("table", "${4}")],
+    },
+    Rule {
+        pattern: "debezium.([^:]+)<type=connector-metrics, server=([^,]+), task=([^,]+), context=([^,]+), database=([^>]+)>([^:]+)",
+        name: "debezium_metrics_${6}",
+        labels: &[
+            ("plugin", "${1}"),
+            ("name", "${2}"),
+            ("task", "${3}"),
+            ("context", "${4}"),
+            ("database", "${5}"),
+        ],
+    },
+    Rule {
+        pattern: "debezium.([^:]+)<type=connector-metrics, server=([^,]+), task=([^,]+), context=([^>]+)>([^:]+)",
+        name: "debezium_metrics_${5}",
+        labels: &[("plugin", "${1}"), ("name", "${2}"), ("task", "${3}"), ("context", "${4}")],
+    },
+    Rule {
+        pattern: "debezium.([^:]+)<type=connector-metrics, context=([^,]+), server=([^,]+), task=([^>]+)>([^:]+)",
+        name: "debezium_metrics_${5}",
+        labels: &[("plugin", "${1}"), ("name", "${3}"), ("task", "${4}"), ("context", "${2}")],
+    },
+    Rule {
+        pattern: "debezium.([^:]+)<type=connector-metrics, context=([^,]+), server=([^>]+)>([^:]+)",
+        name: "debezium_metrics_${4}",
+        labels: &[("plugin", "${1}"), ("name", "${3}"), ("context", "${2}")],
+    },
+];
+
+#[derive(Clone, Copy)]
+enum Reading {
+    Count(Count),
+    SinceLast,
+    QueueTotal,
+    QueueRemaining,
+    Zero,
+    Tables,
+    Remaining,
+    Phase(Phase),
+    Skipped,
+    Duration,
+    Paused,
+    Connected,
+    Behind,
+    Transactions,
+    Unchanged,
+    LagMin,
+    LagMax,
+    LagAverage,
+    Quantile(f64),
+    Messages,
+}
+
+const COMMON: [(&str, Reading); 12] = [
+    ("MilliSecondsSinceLastEvent", Reading::SinceLast),
+    ("TotalNumberOfEventsSeen", Reading::Count(Count::Total)),
+    ("TotalNumberOfCreateEventsSeen", Reading::Count(Count::Create)),
+    ("TotalNumberOfUpdateEventsSeen", Reading::Count(Count::Update)),
+    ("TotalNumberOfDeleteEventsSeen", Reading::Count(Count::Delete)),
+    ("TotalNumberOfReadEventsSeen", Reading::Count(Count::Read)),
+    ("NumberOfEventsFiltered", Reading::Count(Count::Filtered)),
+    ("NumberOfErroneousEvents", Reading::Count(Count::Erroneous)),
+    ("QueueTotalCapacity", Reading::QueueTotal),
+    ("QueueRemainingCapacity", Reading::QueueRemaining),
+    ("MaxQueueSizeInBytes", Reading::Zero),
+    ("CurrentQueueSizeInBytes", Reading::Zero),
+];
+
+const SNAPSHOT: [(&str, Reading); 9] = [
+    ("TotalTableCount", Reading::Tables),
+    ("RemainingTableCount", Reading::Remaining),
+    ("SnapshotRunning", Reading::Phase(Phase::Running)),
+    ("SnapshotPaused", Reading::Phase(Phase::Paused)),
+    ("SnapshotCompleted", Reading::Phase(Phase::Completed)),
+    ("SnapshotAborted", Reading::Phase(Phase::Aborted)),
+    ("SnapshotSkipped", Reading::Skipped),
+    ("SnapshotDurationInSeconds", Reading::Duration),
+    ("SnapshotPausedDurationInSeconds", Reading::Paused),
+];
+
+const STREAMING: [(&str, Reading); 11] = [
+    ("Connected", Reading::Connected),
+    ("MilliSecondsBehindSource", Reading::Behind),
+    ("NumberOfCommittedTransactions", Reading::Transactions),
+    ("NumberOfUnchangedEventsSkipped", Reading::Unchanged),
+    ("MilliSecondsBehindSourceMinValue", Reading::LagMin),
+    ("MilliSecondsBehindSourceMaxValue", Reading::LagMax),
+    ("MilliSecondsBehindSourceAverageValue", Reading::LagAverage),
+    ("MilliSecondsBehindSourceP50", Reading::Quantile(0.5)),
+    ("MilliSecondsBehindSourceP95", Reading::Quantile(0.95)),
+    ("MilliSecondsBehindSourceP99", Reading::Quantile(0.99)),
+    ("TotalNumberOfLogicalMessageEventsSeen", Reading::Messages),
+];
+
+#[derive(Clone, Copy)]
+enum Bean {
+    Snapshot,
+    Streaming,
+}
+
+impl Bean {
+    const fn context(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Streaming => "streaming",
+        }
+    }
+
+    const fn common(self, meters: &Meters) -> &Common {
+        match self {
+            Self::Snapshot => &meters.snapshot.common,
+            Self::Streaming => &meters.streaming.common,
+        }
+    }
+
+    const fn own(self) -> &'static [(&'static str, Reading)] {
+        match self {
+            Self::Snapshot => &SNAPSHOT,
+            Self::Streaming => &STREAMING,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Value {
+    Whole(i64),
+    Flag(bool),
+    Real(f64),
+}
+
+impl Value {
+    fn whole(value: u64) -> Self {
+        Self::Whole(i64::try_from(value).unwrap_or(i64::MAX))
+    }
+
+    const fn number(self) -> f64 {
+        match self {
+            Self::Whole(value) => value as f64,
+            Self::Flag(value) => {
+                if value {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Real(value) => value,
+        }
+    }
+}
+
+impl Display for Value {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Whole(value) => write!(f, "{value}"),
+            Self::Flag(value) => write!(f, "{value}"),
+            Self::Real(value) => write!(f, "{}", JavaReal(*value)),
+        }
+    }
+}
+
+fn read(reading: Reading, meters: &Meters, bean: Bean, now: i64) -> Option<Value> {
+    let (snapshot, streaming) = (&meters.snapshot, &meters.streaming);
+    let tables = |counted: fn(&Progress) -> bool| {
+        snapshot.with_tables(|tables| tables.values().filter(|table| counted(table)).count())
+    };
+    let value = match reading {
+        Reading::Count(count) => Value::whole(bean.common(meters).count(count)),
+        Reading::SinceLast => Value::Whole(bean.common(meters).since(now)),
+        Reading::QueueTotal => Value::Whole(i64::from(meters.capacity)),
+        Reading::QueueRemaining => Value::Whole(meters.remaining()),
+        Reading::Zero => Value::Whole(0),
+        Reading::Tables => Value::whole(tables(|table| table.captured) as u64),
+        Reading::Remaining => Value::whole(tables(|table| table.remaining) as u64),
+        Reading::Phase(phase) => Value::Flag(snapshot.is(phase)),
+        Reading::Skipped => Value::Flag(snapshot.is_skipped()),
+        Reading::Duration => Value::Whole(snapshot.duration(now)),
+        Reading::Paused => Value::Whole(snapshot.paused_duration()),
+        Reading::Connected => Value::Flag(streaming.is_connected()),
+        Reading::Behind => Value::Whole(streaming.lag.last().unwrap_or(-1)),
+        Reading::Transactions => Value::whole(streaming.transactions()),
+        Reading::Unchanged => Value::Whole(-1),
+        Reading::LagMin => Value::Whole(streaming.lag.min()?),
+        Reading::LagMax => Value::Whole(streaming.lag.max()?),
+        Reading::LagAverage => Value::Real(streaming.lag.average()?),
+        Reading::Quantile(quantile) => Value::Real(streaming.lag.quantile(quantile)?),
+        Reading::Messages => Value::whole(streaming.messages()),
+    };
+    Some(value)
+}
+
+struct Point {
+    name: String,
+    help: String,
+    labels: Vec<(String, String)>,
+    value: f64,
+}
+
+fn safe_name(name: &str) -> String {
+    let mut safe = String::with_capacity(name.len() + 1);
+    if name.starts_with(|char: char| char.is_ascii_digit()) {
+        safe.push('_');
+    }
+    for char in name.chars() {
+        let legal = char.is_ascii_alphanumeric() || char == ':';
+        if legal {
+            safe.push(char);
+        } else if !safe.ends_with('_') {
+            safe.push('_');
+        }
+    }
+    safe
+}
+
+fn expand(captures: &Captures<'_>, template: &str) -> String {
+    let mut out = String::new();
+    captures.expand(template, &mut out);
+    out
+}
+
+fn compare(left: &Point, right: &Point) -> Ordering {
+    let (left, right) = (&left.labels, &right.labels);
+    let names = left.iter().map(|(name, _)| name).cmp(right.iter().map(|(name, _)| name));
+    names
+        .then_with(|| left.iter().map(|(_, value)| value).cmp(right.iter().map(|(_, value)| value)))
+}
+
+fn escaped(text: &str, quotes: bool, out: &mut String) {
+    for char in text.chars() {
+        match char {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '"' if quotes => out.push_str("\\\""),
+            _ => out.push(char),
+        }
+    }
+}
+
+pub struct Exposition(Vec<(Regex, &'static Rule)>);
+
+impl Exposition {
+    pub fn new() -> Result<Self, regex::Error> {
+        let compiled = RULES.iter().map(|rule| {
+            Regex::new(&format!("^.*(?:{}).*$", rule.pattern)).map(|pattern| (pattern, rule))
+        });
+        compiled.collect::<Result<_, _>>().map(Self)
+    }
+
+    fn point(&self, bean: &str, attribute: &str, description: &str, value: Value) -> Option<Point> {
+        let subject = format!("{bean}<>{attribute}: {value}");
+        let (rule, captures) =
+            self.0.iter().find_map(|(pattern, rule)| Some((rule, pattern.captures(&subject)?)))?;
+        let name = safe_name(&expand(&captures, rule.name));
+        let mut labels = rule
+            .labels
+            .iter()
+            .map(|(name, value)| (safe_name(&expand(&captures, name)), expand(&captures, value)))
+            .filter(|(name, value)| !name.is_empty() && !value.is_empty())
+            .collect::<Vec<_>>();
+        labels.sort_by(|(left, _), (right, _)| left.cmp(right));
+        let help = format!("{description} ({bean}<>{attribute})");
+        Some(Point { name, help, labels, value: value.number() })
+            .filter(|point| !point.name.is_empty())
+    }
+
+    fn scrape(&self, meters: &Meters, now: i64) -> Vec<Point> {
+        let mut points = Vec::new();
+        for bean in [Bean::Streaming, Bean::Snapshot] {
+            let name = bean_name(meters, bean.context(), None);
+            for &(attribute, reading) in COMMON.iter().chain(bean.own()) {
+                let value = read(reading, meters, bean, now);
+                points
+                    .extend(value.and_then(|value| self.point(&name, attribute, attribute, value)));
+            }
+        }
+        let scanned = meters.snapshot.with_tables(|tables| {
+            let scanned =
+                tables.iter().filter_map(|(table, progress)| Some((table, progress.rows?)));
+            scanned.map(|(table, rows)| (Box::<str>::from(&**table), rows)).collect::<Vec<_>>()
+        });
+        for (table, rows) in scanned {
+            let name = bean_name(meters, Bean::Snapshot.context(), Some(&table));
+            points.extend(self.point(&name, ROWS, MAP, Value::whole(rows)));
+        }
+        points
+    }
+
+    pub fn render(&self, meters: &Meters) -> String {
+        let mut out = String::new();
+        if !meters.is_registered() {
+            return out;
+        }
+        let mut points = self.scrape(meters, now());
+        points.sort_by(|left, right| left.name.cmp(&right.name));
+        for family in points.chunk_by_mut(|left, right| left.name == right.name) {
+            let first = &family[0];
+            out.push_str("# HELP ");
+            out.push_str(&first.name);
+            out.push(' ');
+            escaped(&first.help, false, &mut out);
+            out.push_str("\n# TYPE ");
+            out.push_str(&first.name);
+            out.push_str(" gauge\n");
+            family.sort_by(compare);
+            family.iter().for_each(|point| write_point(point, &mut out));
+        }
+        out
+    }
+}
+
+fn bean_name(meters: &Meters, context: &str, key: Option<&str>) -> String {
+    let (plugin, properties) = (meters.plugin, meters.tags.properties());
+    let mut name =
+        format!("debezium.{plugin}<type=connector-metrics, context={context}, {properties}");
+    if let Some(key) = key {
+        name.push_str(", ");
+        name.push_str(meters.tags.row());
+        name.push('=');
+        name.push_str(key);
+    }
+    name.push('>');
+    name
+}
+
+fn write_point(point: &Point, out: &mut String) {
+    out.push_str(&point.name);
+    if !point.labels.is_empty() {
+        out.push('{');
+        for (at, (name, value)) in point.labels.iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            out.push_str(name);
+            out.push_str("=\"");
+            escaped(value, true, out);
+            out.push('"');
+        }
+        out.push('}');
+    }
+    let written = writeln!(out, " {}", JavaReal(point.value));
+    debug_assert!(written.is_ok(), "writing into a string does not fail");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use rivule_core::{Metadata, Operation};
+
+    use super::super::metrics::{leaked, now, tagged};
+    use super::{Exposition, safe_name};
+
+    #[test]
+    fn names_are_made_safe_like_the_exporter() {
+        assert_eq!(safe_name("debezium_metrics_<>RowsScanned"), "debezium_metrics_RowsScanned");
+        assert_eq!(safe_name("1a.b__c"), "_1a_b_c");
+    }
+
+    #[test]
+    fn unregistered_meters_render_nothing() -> Result<(), Box<dyn StdError>> {
+        assert_eq!(Exposition::new()?.render(leaked()), "");
+        Ok(())
+    }
+
+    #[test]
+    fn families_follow_the_metrics_yml_rules() -> Result<(), Box<dyn StdError>> {
+        let meters = leaked();
+        meters.register();
+        meters.snapshot.determined(["s1.b", "s1.a"]);
+        meters.snapshot.finished("s1.b", 3);
+        meters.snapshot.finished("s1.a", 12_000_000);
+        meters.snapshot.completed();
+        let at = now();
+        meters.event(
+            Operation::Create,
+            Metadata { millis: Some(at - 5), transaction: Some(9), incremental: false },
+            at,
+        );
+        let text = Exposition::new()?.render(meters);
+        let rows = "# HELP debezium_metrics_RowsScanned java.util.Map<java.lang.String, java.lang.Long> \
+            (debezium.test<type=connector-metrics, context=snapshot, server=srv, key=s1.b><>RowsScanned)\n\
+            # TYPE debezium_metrics_RowsScanned gauge\n\
+            debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",table=\"s1.a\"} 1.2E7\n\
+            debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",table=\"s1.b\"} 3.0\n";
+        assert!(text.contains(rows), "{text}");
+        let queue = "# HELP debezium_metrics_QueueTotalCapacity QueueTotalCapacity \
+            (debezium.test<type=connector-metrics, context=streaming, server=srv><>QueueTotalCapacity)\n\
+            # TYPE debezium_metrics_QueueTotalCapacity gauge\n\
+            debezium_metrics_QueueTotalCapacity{context=\"snapshot\",name=\"srv\",plugin=\"test\"} 8192.0\n\
+            debezium_metrics_QueueTotalCapacity{context=\"streaming\",name=\"srv\",plugin=\"test\"} 8192.0\n";
+        assert!(text.contains(queue), "{text}");
+        let lines = [
+            "debezium_metrics_SnapshotCompleted{context=\"snapshot\",name=\"srv\",plugin=\"test\"} 1.0\n",
+            "debezium_metrics_TotalTableCount{context=\"snapshot\",name=\"srv\",plugin=\"test\"} 2.0\n",
+            "debezium_metrics_RemainingTableCount{context=\"snapshot\",name=\"srv\",plugin=\"test\"} 0.0\n",
+            "debezium_metrics_NumberOfUnchangedEventsSkipped{context=\"streaming\",name=\"srv\",plugin=\"test\"} -1.0\n",
+            "debezium_metrics_MilliSecondsBehindSource{context=\"streaming\",name=\"srv\",plugin=\"test\"} 5.0\n",
+            "debezium_metrics_NumberOfCommittedTransactions{context=\"streaming\",name=\"srv\",plugin=\"test\"} 1.0\n",
+            "debezium_metrics_MilliSecondsBehindSourceAverageValue{context=\"streaming\",name=\"srv\",plugin=\"test\"} 5.0\n",
+        ];
+        lines.iter().for_each(|line| assert!(text.contains(line), "{line}"));
+        let names =
+            text.lines().filter_map(|line| line.strip_prefix("# TYPE ")).collect::<Vec<_>>();
+        assert!(names.is_sorted(), "{text}");
+        assert_eq!(names.len(), 33);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_tags_shift_the_matching_rule() -> Result<(), Box<dyn StdError>> {
+        let meters = tagged(Some("task=0"));
+        meters.register();
+        meters.snapshot.finished("s1.a", 1);
+        let text = Exposition::new()?.render(meters);
+        let line = "debezium_metrics_Connected{context=\"streaming\",name=\"srv\",plugin=\"test\",task=\"0\"} 0.0\n";
+        assert!(text.contains(line), "{text}");
+        let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",task=\"0, key=s1.a\"} 1.0\n";
+        assert!(text.contains(rows), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_tag_moves_the_row_key_like_the_exporter() -> Result<(), Box<dyn StdError>> {
+        let meters = tagged(Some("key=x"));
+        meters.register();
+        meters.snapshot.finished("s1.a", 2);
+        let text = Exposition::new()?.render(meters);
+        let help = "(debezium.test<type=connector-metrics, context=snapshot, server=srv, key=x, key_=s1.a><>RowsScanned)";
+        let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",table=\"x, key_=s1.a\"} 2.0\n";
+        assert!(text.contains(help) && text.contains(rows), "{text}");
+        Ok(())
+    }
+}

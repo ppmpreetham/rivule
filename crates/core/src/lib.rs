@@ -17,8 +17,8 @@ pub use changes::{
     same_name, table_id,
 };
 pub use event::{
-    Change, Chunk, Description, Fields, Operation, Parent, Reshape, Row, Scalar, SnapshotRecord,
-    Source, TableName,
+    Change, Chunk, Description, Fields, Metadata, Operation, Parent, Reshape, Row, Scalar,
+    SnapshotRecord, Source, TableName,
 };
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
 pub use java::{JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, java_hash};
