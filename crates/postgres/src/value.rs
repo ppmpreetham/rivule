@@ -6,17 +6,22 @@ use arrayvec::ArrayVec;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{NaiveDateTime, NaiveTime, Timelike};
+use md5::{Digest, Md5};
 use rivule_core::{
-    Blob, Circle, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal, Line,
-    Point, Shape, Span, bits, parse_date, parse_time, parse_timestamp, serialize_text, unscaled,
+    Blob, Circle, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal,
+    Line, Point, Shape, Span, bits, parse_date, parse_time, parse_timestamp, serialize_text,
+    unscaled,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
+use uuid::{Builder, Uuid};
 
+use super::array::Array;
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
-use super::kind::{Calendar, Clock, Kind, Unit};
-use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped, elements};
+use super::kind::{Calendar, Clock, Kind, Placeholder, Spatial, Unit, Vector, Width};
+use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped};
+use super::vector::{Dense, Sparse};
 
 const DAY_NANOS: i64 = 86_400_000_000_000;
 const LAST_NANOS: i64 = DAY_NANOS - 1;
@@ -60,6 +65,9 @@ pub enum Value<'a> {
     Circle(Circle),
     Line(Line),
     Geometry(Geometry),
+    Ewkb(Ewkb<'a>),
+    Dense(Dense<'a>),
+    Sparse(Sparse<'a>),
     Array(Array<'a>),
     Hstore(Hstore<'a>),
     HstoreText(HstoreText<'a>),
@@ -82,7 +90,7 @@ pub struct Unknown<'a> {
 }
 
 impl<'a> Unknown<'a> {
-    const fn new(text: &'a str, escaped: bool, setup: Setup<'_>) -> Self {
+    pub const fn new(text: &'a str, escaped: bool, setup: Setup<'_>) -> Self {
         let (mode, form) = (setup.config.binary, setup.form);
         Self { bytes: text.as_bytes(), escaped, limit: usize::MAX, mode, form }
     }
@@ -169,6 +177,7 @@ pub enum Marker<'a> {
     Bytes(&'a str, Form),
     Json(&'a str),
     Map(&'a str, Form),
+    Uuid(&'a str),
 }
 
 impl Serialize for Marker<'_> {
@@ -183,17 +192,19 @@ impl Serialize for Marker<'_> {
                 serializer.collect_str(&format_args!("{{{text}={text}}}"))
             }
             Self::Map(text, _) => serializer.collect_map([(text, text)]),
+            Self::Uuid(text) => {
+                let digest = Md5::digest(text.as_bytes()).into();
+                let mut buffer = Uuid::encode_buffer();
+                let uuid = Builder::from_md5_bytes(digest).into_uuid();
+                serializer.serialize_str(uuid.hyphenated().encode_lower(&mut buffer))
+            }
         }
     }
 }
 
 impl<'a> Value<'a> {
     pub fn new(kind: Kind, array: bool, text: &'a str, setup: Setup<'a>) -> Option<Self> {
-        if array {
-            Array::new(kind, text, setup).map(Self::Array)
-        } else {
-            Self::scalar(kind, text, setup)
-        }
+        if array { Array::value(kind, text, setup) } else { Self::scalar(kind, text, setup) }
     }
 
     pub fn scalar(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
@@ -244,16 +255,25 @@ impl<'a> Value<'a> {
                     IntervalMode::String => Self::Span(span),
                 }
             }
-            Kind::Hstore => match setup.config.hstore {
-                HstoreMode::Json => Self::HstoreText(HstoreText(Hstore(text))),
-                HstoreMode::Map if setup.form == Form::String => {
-                    Self::JavaMap(JavaMap(Hstore(text)))
-                }
-                HstoreMode::Map if setup.form == Form::Java => Self::Codes(&[]),
-                HstoreMode::Map => Self::Hstore(Hstore(text)),
-            },
+            Kind::Hstore => Self::hstore(text, false, setup),
+            Kind::Spatial(spatial) => {
+                Self::Ewkb(Ewkb::parse(text, spatial == Spatial::Geometry, setup.form)?)
+            }
+            Kind::Vector(Vector::Double) => Self::Dense(Dense::parse(text, false)?),
+            Kind::Vector(Vector::Float) => Self::Dense(Dense::parse(text, true)?),
+            Kind::Vector(Vector::Sparse) => Self::Sparse(Sparse::parse(text, setup.form)?),
             _ => Self::geometric(kind, text, setup.form)?,
         })
+    }
+
+    pub fn hstore(text: &'a str, nested: bool, setup: Setup<'a>) -> Self {
+        let hstore = Hstore::new(text, nested);
+        match setup.config.hstore {
+            HstoreMode::Json => Self::HstoreText(HstoreText(hstore)),
+            HstoreMode::Map if setup.form == Form::String => Self::JavaMap(JavaMap(hstore)),
+            HstoreMode::Map if setup.form == Form::Java => Self::Codes(&[]),
+            HstoreMode::Map => Self::Hstore(hstore),
+        }
     }
 
     pub fn declared(kind: Kind, array: bool, text: &'a str, setup: Setup<'a>) -> Option<Self> {
@@ -280,7 +300,12 @@ impl<'a> Value<'a> {
     pub fn unchanged(kind: Kind, array: bool, setup: Setup<'a>) -> Self {
         let text = setup.config.placeholder.as_str();
         match (kind, array) {
-            (Kind::Text(_), true) => Self::Marker([Marker::Text(text)]),
+            (_, true) if kind.placeholder() == Placeholder::Text => {
+                Self::Marker([Marker::Text(text)])
+            }
+            (_, true) if kind.placeholder() == Placeholder::Uuid => {
+                Self::Marker([Marker::Uuid(text)])
+            }
             (Kind::Bytes | Kind::Unknown, false) if setup.config.binary == BinaryMode::Bytes => {
                 Self::Single(Marker::Bytes(text, setup.form))
             }
@@ -289,7 +314,9 @@ impl<'a> Value<'a> {
             }
             (Kind::Text(_), false) => Self::Text(text),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
-            (Kind::Int(_) | Kind::Date(Calendar::Days), true) => Self::Codes(text.as_bytes()),
+            (Kind::Int(Width::Int | Width::Long) | Kind::Date(Calendar::Days), true) => {
+                Self::Codes(text.as_bytes())
+            }
             (Kind::Hstore, false) => match setup.config.hstore {
                 HstoreMode::Json => Self::Single(Marker::Json(text)),
                 HstoreMode::Map => Self::Single(Marker::Map(text, setup.form)),
@@ -436,47 +463,6 @@ impl<'a> Value<'a> {
             }
             _ => return None,
         })
-    }
-}
-
-#[derive(Debug)]
-pub struct Array<'a> {
-    kind: Kind,
-    body: &'a str,
-    setup: Setup<'a>,
-}
-
-impl<'a> Array<'a> {
-    pub fn new(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
-        let text = if text.starts_with('[') { text.split_once('=')?.1 } else { text };
-        let body = text.strip_prefix('{')?.strip_suffix('}')?;
-        let mut items = elements(body, ',');
-        let required = kind == Kind::Unknown && items.any(|item| item == ("NULL", false));
-        (!body.starts_with('{') && !required).then_some(Self { kind, body, setup })
-    }
-
-    fn element(&self, text: &'a str, quoted: bool) -> Value<'a> {
-        match self.kind {
-            _ if !quoted && text == "NULL" => Value::Null,
-            Kind::Text(_) if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
-            Kind::Unknown => Value::Unknown(Unknown::new(text, quoted, self.setup)),
-            Kind::Bytes => {
-                Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), self.setup)
-                    .unwrap_or(Value::Null)
-            }
-            kind => Value::scalar(kind, text, self.setup).unwrap_or(Value::Null),
-        }
-    }
-}
-
-impl Serialize for Array<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let delimiter = if self.kind == Kind::Box { ';' } else { ',' };
-        let mut seq = serializer.serialize_seq(Some(elements(self.body, delimiter).count()))?;
-        for (text, quoted) in elements(self.body, delimiter) {
-            seq.serialize_element(&self.element(text, quoted))?;
-        }
-        seq.end()
     }
 }
 

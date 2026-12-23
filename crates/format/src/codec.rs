@@ -398,6 +398,18 @@ mod tests {
         s: i64,
     }
 
+    #[derive(Serialize)]
+    struct Entry {
+        key: i16,
+        value: f64,
+    }
+
+    #[derive(Serialize)]
+    struct Sparse {
+        v: [Entry; 1],
+        w: [Entry; 0],
+    }
+
     const EVENT: Event = Event { id: 300, text: Some("abc"), tags: ["x", "y"], raw: &[1, 2] };
 
     fn schema() -> Schema<'static> {
@@ -444,6 +456,25 @@ mod tests {
         let mut out = Vec::new();
         codec.encode(|_| Moments { d: 1, t: 2, s: 3 }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x04\x06");
+        Ok(())
+    }
+
+    #[test]
+    fn avro_writes_maps_with_other_keys_as_entries() -> Result<(), Box<dyn StdError>> {
+        let entries = || Schema::map(Type::Int16.into(), Type::Double.into());
+        let schema = Schema::from(Type::Struct).field("v", entries()).field("w", entries());
+        let text = Names::default().convert(&schema).to_string();
+        let entry = r#"{"type":"array","items":{"type":"record","name":"MapEntry","namespace":"io.confluent.connect.avro","fields":[{"name":"key","type":{"type":"int","connect.type":"int16"}},{"name":"value","type":"double"}]}}"#;
+        assert!(text.contains(entry), "{text}");
+        assert!(text.contains(r#""type":{"type":"array","items":"MapEntry"}"#), "{text}");
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let mut out = Vec::new();
+        codec.encode(|_| Sparse { v: [Entry { key: 3, value: 1.0 }], w: [] }, &mut out)?;
+        assert_eq!(out, b"\0\0\0\0\x05\x02\x06\0\0\0\0\0\0\xf0\x3f\0\0");
+        let map = Schema::from(Type::Struct).field("v", entries());
+        assert!(Root::try_from(&map).is_err());
+        let maps = Schema::array(Schema::string_map().optional());
+        assert!(Root::try_from(&Schema::from(Type::Struct).field("h", maps)).is_err());
         Ok(())
     }
 

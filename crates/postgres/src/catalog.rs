@@ -471,7 +471,7 @@ impl Definition<'_> {
         }
         let (of, array) = self.element.as_ref().map_or((&self.base, false), |of| (of, true));
         let resolve = if array { Kind::resolve_element } else { Kind::resolve };
-        let opaque = || config.unknown_types && Kind::opaque(of.oid, of.name, array);
+        let opaque = || config.unknown_types && Kind::opaque(of.oid, array);
         let kind = resolve(of.oid, of.name, of.class, self.modifier, config.time);
         kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
     }

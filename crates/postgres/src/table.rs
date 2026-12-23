@@ -121,10 +121,10 @@ impl Field {
 
     pub fn schema(&self, allowed: Option<&str>, config: &Config) -> Result<Schema<'static>, Error> {
         let schema = self.kind.schema(allowed, config);
-        let schema = match (self.array, self.kind) {
-            (true, Kind::Unknown) => Schema::array(schema),
-            (true, _) => Schema::array(schema.optional()),
-            (false, _) => schema,
+        let schema = match self.array {
+            true if self.kind.optional_items() => Schema::array(schema.optional()),
+            true => Schema::array(schema),
+            false => schema,
         };
         let default = self
             .default

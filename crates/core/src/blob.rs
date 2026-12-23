@@ -43,7 +43,7 @@ impl Serialize for RawBytes<'_> {
         match self.1 {
             Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
             Form::Binary | Form::Java => serializer.serialize_bytes(self.0),
-            Form::String => serializer.collect_str(&JavaBytes(self.0)),
+            Form::String => serializer.collect_str(&JavaBytes::new(self.0.iter().copied())),
         }
     }
 }
@@ -71,15 +71,34 @@ impl Display for HexText<'_> {
     }
 }
 
+impl HexText<'_> {
+    fn octets(&self) -> impl Iterator<Item = u8> + '_ {
+        let pairs = self.text.as_bytes().as_chunks::<2>().0;
+        pairs.iter().map(|pair| {
+            let mut byte = [0];
+            hex::decode_to_slice(pair, &mut byte).map_or(0, |()| byte[0])
+        })
+    }
+}
+
 impl Serialize for HexText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let digit = |byte: u8| char::from(byte).to_digit(16).unwrap_or(0).to_le_bytes()[0];
-        let pairs = self.text.as_bytes().as_chunks().0;
-        let bytes = pairs.iter().map(|&[high, low]| digit(high) << 4 | digit(low));
         match self.form {
             Form::Text => serializer.collect_str(self),
-            Form::String => serializer.collect_str(&JavaBuffer(pairs.len())),
-            Form::Binary | Form::Java => serializer.collect_seq(bytes),
+            Form::String => serializer.collect_str(&JavaBuffer(self.text.len() / 2)),
+            Form::Binary | Form::Java => serializer.collect_seq(self.octets()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HexBytes<'a>(pub HexText<'a>);
+
+impl Serialize for HexBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0.form {
+            Form::String => serializer.collect_str(&JavaBytes::new(self.0.octets())),
+            _ => self.0.serialize(serializer),
         }
     }
 }

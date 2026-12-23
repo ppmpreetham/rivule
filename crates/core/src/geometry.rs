@@ -1,7 +1,10 @@
-use serde::ser::SerializeMap;
+use serde::ser::{SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
-use super::{Blob, Form, Schema, Type};
+use super::{Blob, Form, HexBytes, HexText, Schema, Type};
+
+const SRID_FLAG: u32 = 0x2000_0000;
+const EWKB_HEADER: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -157,13 +160,97 @@ impl Geometry {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Ewkb<'a> {
+    wkb: HexText<'a>,
+    srid: Option<i32>,
+    extended: bool,
+}
+
+impl<'a> Ewkb<'a> {
+    #[must_use]
+    pub fn parse(text: &'a str, extended: bool, form: Form) -> Option<Self> {
+        let valid =
+            text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let mut header = [0; EWKB_HEADER];
+        hex::decode_to_slice(text.get(..EWKB_HEADER * 2)?, &mut header).ok().filter(|()| valid)?;
+        let ([order], rest) = header.split_first_chunk::<1>()?;
+        let (shape, srid) = rest.split_first_chunk::<4>()?;
+        let read = |bytes: [u8; 4]| match order {
+            0 => u32::from_be_bytes(bytes),
+            _ => u32::from_le_bytes(bytes),
+        };
+        let srid = (read(*shape) & SRID_FLAG != 0)
+            .then(|| srid.first_chunk().map(|srid| read(*srid).cast_signed()))
+            .flatten();
+        Some(Self { wkb: HexText { text, form }, srid, extended })
+    }
+
+    #[must_use]
+    pub fn schema(extended: bool) -> Schema<'static> {
+        if extended {
+            return Geometry::schema();
+        }
+        Schema::logical(Type::Struct, "io.debezium.data.geometry.Geography")
+            .doc("Geography")
+            .field("wkb", Schema::from(Type::Bytes))
+            .field("srid", Schema::from(Type::Int32).optional())
+    }
+}
+
+impl Serialize for Ewkb<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let name = if self.extended { "Geometry" } else { "Geography" };
+        let mut shape = serializer.serialize_struct(name, 2 + usize::from(self.extended))?;
+        shape.serialize_field("wkb", &HexBytes(self.wkb))?;
+        shape.serialize_field("srid", &self.srid)?;
+        if self.extended {
+            shape.serialize_field("extensions", &None::<()>)?;
+        }
+        shape.end()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Form, Point};
+    use super::{Ewkb, Form, Point};
 
     #[test]
     fn point_carries_its_wkb() {
         let json = serde_json::to_string(&Point::new(1.0, 1.0, Form::Text)).expect("json");
         assert_eq!(json, r#"{"x":1.0,"y":1.0,"wkb":"AQEAAAAAAAAAAADwPwAAAAAAAPA/","srid":null}"#);
+    }
+
+    #[test]
+    fn ewkb_carries_its_srid() {
+        let json = |text, extended| {
+            let ewkb = Ewkb::parse(text, extended, Form::Text)?;
+            serde_json::to_string(&ewkb).ok()
+        };
+        let point = "0101000020730C00001C7C613255DE6540787AA52C435C42C0";
+        assert_eq!(
+            json(point, true).as_deref(),
+            Some(r#"{"wkb":"AQEAACBzDAAAHHxhMlXeZUB4eqUsQ1xCwA==","srid":3187,"extensions":null}"#)
+        );
+        let big = "00000000013FF00000000000003FF0000000000000";
+        assert_eq!(
+            json(big, false).as_deref(),
+            Some(r#"{"wkb":"AAAAAAE/8AAAAAAAAD/wAAAAAAAA","srid":null}"#)
+        );
+        let empty = "010700000000000000";
+        assert_eq!(
+            json(empty, true).as_deref(),
+            Some(r#"{"wkb":"AQcAAAAAAAAA","srid":null,"extensions":null}"#)
+        );
+        for broken in ["0107000000000000", "01070000000000000Z", "0107000000000000000"] {
+            assert!(json(broken, true).is_none(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn ewkb_prints_a_java_array_in_simple_strings() {
+        let ewkb = Ewkb::parse("010700000000000000", false, Form::String).expect("ewkb");
+        let text = serde_json::to_string(&ewkb).expect("json");
+        assert_eq!(text, r#"{"wkb":"[B@5fb61a39","srid":null}"#);
     }
 }

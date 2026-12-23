@@ -1,10 +1,11 @@
-use rivule_core::{Circle, Geometry, Line, Point, Schema, Type as Connect};
+use rivule_core::{Circle, Ewkb, Geometry, Line, Point, Schema, Type as Connect};
 use tokio_postgres::types::Type;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, TimeMode};
 
 const ENUM: i8 = b'e'.cast_signed();
 const DEFAULT_PRECISION: usize = 6;
+const EMPTY_GEOMETRY: &str = "010700000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -33,7 +34,36 @@ pub enum Kind {
     Circle,
     Line,
     Hstore,
+    Spatial(Spatial),
+    Vector(Vector),
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spatial {
+    Geometry,
+    Geography,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Vector {
+    Double,
+    Float,
+    Sparse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nesting {
+    Class(&'static str),
+    Null,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placeholder {
+    Text,
+    Uuid,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,12 +97,17 @@ pub enum Width {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Text {
     Plain,
+    Padded,
+    Internal,
     Enum,
     Json,
     Ltree,
     TsVector,
     Uuid,
     Xml,
+    Other,
+    Citext,
+    Isbn,
 }
 
 impl Kind {
@@ -82,7 +117,13 @@ impl Kind {
             return match name {
                 "hstore" => Some(Self::Hstore),
                 "ltree" => Some(Self::Text(Text::Ltree)),
-                "citext" | "isbn" => Some(Self::Text(Text::Plain)),
+                "citext" => Some(Self::Text(Text::Citext)),
+                "isbn" => Some(Self::Text(Text::Isbn)),
+                "geometry" => Some(Self::Spatial(Spatial::Geometry)),
+                "geography" => Some(Self::Spatial(Spatial::Geography)),
+                "vector" => Some(Self::Vector(Vector::Double)),
+                "halfvec" => Some(Self::Vector(Vector::Float)),
+                "sparsevec" => Some(Self::Vector(Vector::Sparse)),
                 _ => (class == ENUM).then_some(Self::Text(Text::Enum)),
             };
         };
@@ -121,12 +162,10 @@ impl Kind {
             Type::POLYGON => Self::Polygon,
             Type::CIRCLE => Self::Circle,
             Type::LINE => Self::Line,
-            Type::CHAR
-            | Type::NAME
-            | Type::TEXT
-            | Type::VARCHAR
-            | Type::BPCHAR
-            | Type::INET
+            Type::TEXT | Type::VARCHAR => Self::Text(Text::Plain),
+            Type::BPCHAR => Self::Text(Text::Padded),
+            Type::CHAR | Type::NAME => Self::Text(Text::Internal),
+            Type::INET
             | Type::CIDR
             | Type::MACADDR
             | Type::MACADDR8
@@ -135,7 +174,7 @@ impl Kind {
             | Type::NUM_RANGE
             | Type::TS_RANGE
             | Type::TSTZ_RANGE
-            | Type::DATE_RANGE => Self::Text(Text::Plain),
+            | Type::DATE_RANGE => Self::Text(Text::Other),
             Type::JSON | Type::JSONB => Self::Text(Text::Json),
             Type::XML => Self::Text(Text::Xml),
             Type::UUID => Self::Text(Text::Uuid),
@@ -151,16 +190,50 @@ impl Kind {
         modifier: i32,
         time: TimeMode,
     ) -> Option<Self> {
-        if refused_element(oid, name) {
-            None
-        } else {
-            Self::resolve(oid, name, class, modifier, time)
+        if refused_element(oid) { None } else { Self::resolve(oid, name, class, modifier, time) }
+    }
+
+    pub fn opaque(oid: u32, array: bool) -> bool {
+        !(array && refused_element(oid))
+    }
+
+    pub const fn delimiter(self) -> char {
+        match self {
+            Self::Box => ';',
+            Self::Spatial(_) => ':',
+            _ => ',',
         }
     }
 
-    pub fn opaque(oid: u32, name: &str, array: bool) -> bool {
-        let known = ["geometry", "geography", "vector", "halfvec", "sparsevec"];
-        !(known.contains(&name) || array && refused_element(oid, name))
+    pub const fn nesting(self) -> Nesting {
+        match self {
+            Self::Text(Text::Plain | Text::Padded | Text::Internal | Text::Enum | Text::Json) => {
+                Nesting::Class("java.lang.String")
+            }
+            Self::Text(Text::Uuid) => Nesting::Class("java.util.UUID"),
+            Self::Text(Text::Other | Text::Ltree | Text::TsVector) => {
+                Nesting::Class("java.lang.Object")
+            }
+            Self::Date(_)
+            | Self::Time(_)
+            | Self::TimeTz
+            | Self::Timestamp(_)
+            | Self::TimestampTz { .. }
+            | Self::Unknown => Nesting::Fail,
+            _ => Nesting::Null,
+        }
+    }
+
+    pub const fn optional_items(self) -> bool {
+        !matches!(self, Self::Unknown | Self::Vector(_) | Self::Text(Text::TsVector | Text::Isbn))
+    }
+
+    pub const fn placeholder(self) -> Placeholder {
+        match self {
+            Self::Text(Text::Plain | Text::Padded | Text::Json) => Placeholder::Text,
+            Self::Text(Text::Uuid) => Placeholder::Uuid,
+            _ => Placeholder::None,
+        }
     }
 
     pub const fn zero(self) -> (Self, &'static str) {
@@ -173,7 +246,14 @@ impl Kind {
             | Self::Money
             | Self::Bit
             | Self::Bits { .. } => "0",
-            Self::Text(_) | Self::Unstreamed | Self::Hstore | Self::Interval | Self::Unknown => "",
+            Self::Text(_)
+            | Self::Unstreamed
+            | Self::Hstore
+            | Self::Interval
+            | Self::Unknown
+            | Self::Vector(Vector::Sparse) => "",
+            Self::Vector(_) => "[]",
+            Self::Spatial(_) => EMPTY_GEOMETRY,
             Self::Bytes => "\\x",
             Self::Date(_) | Self::Timestamp(_) => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
@@ -263,8 +343,12 @@ impl Kind {
             Self::Box | Self::Segment | Self::Path | Self::Polygon => Geometry::schema(),
             Self::Hstore => match config.hstore {
                 HstoreMode::Json => Text::Json.schema(None),
-                HstoreMode::Map => Schema::string_map(),
+                HstoreMode::Map => {
+                    Schema::map(Connect::String.into(), Schema::from(Connect::String).optional())
+                }
             },
+            Self::Spatial(spatial) => Ewkb::schema(spatial == Spatial::Geometry),
+            Self::Vector(vector) => vector.schema(),
         }
     }
 }
@@ -273,7 +357,12 @@ impl Text {
     fn schema(self, allowed: Option<&str>) -> Schema<'static> {
         let logical = |name: &'static str| Schema::logical(Connect::String, name);
         match self {
-            Self::Plain => Connect::String.into(),
+            Self::Plain
+            | Self::Padded
+            | Self::Internal
+            | Self::Other
+            | Self::Citext
+            | Self::Isbn => Connect::String.into(),
             Self::Enum => logical("io.debezium.data.Enum")
                 .parameter("allowed", allowed.unwrap_or_default().to_owned()),
             Self::Json => logical("io.debezium.data.Json"),
@@ -281,6 +370,23 @@ impl Text {
             Self::TsVector => logical("io.debezium.data.Tsvector"),
             Self::Uuid => logical("io.debezium.data.Uuid"),
             Self::Xml => logical("io.debezium.data.Xml"),
+        }
+    }
+}
+
+impl Vector {
+    fn schema(self) -> Schema<'static> {
+        let dense = |name, items: Connect| Schema {
+            items: Some(Box::new(items.into())),
+            ..Schema::logical(Connect::Array, name)
+        };
+        match self {
+            Self::Double => dense("io.debezium.data.DoubleVector", Connect::Double),
+            Self::Float => dense("io.debezium.data.FloatVector", Connect::Float),
+            Self::Sparse => Schema::logical(Connect::Struct, "io.debezium.data.SparseDoubleVector")
+                .doc("Sparse double vector")
+                .field("dimensions", Schema::from(Connect::Int16))
+                .field("vector", Schema::map(Connect::Int16.into(), Connect::Double.into())),
         }
     }
 }
@@ -319,21 +425,20 @@ impl TimeMode {
     }
 }
 
-fn refused_element(oid: u32, name: &str) -> bool {
-    name == "hstore"
-        || matches!(
-            Type::from_oid(oid),
-            Some(
-                Type::MONEY
-                    | Type::NAME
-                    | Type::INTERVAL
-                    | Type::BIT
-                    | Type::VARBIT
-                    | Type::XML
-                    | Type::POINT
-                    | Type::REFCURSOR
-            )
+fn refused_element(oid: u32) -> bool {
+    matches!(
+        Type::from_oid(oid),
+        Some(
+            Type::MONEY
+                | Type::NAME
+                | Type::INTERVAL
+                | Type::BIT
+                | Type::VARBIT
+                | Type::XML
+                | Type::POINT
+                | Type::REFCURSOR
         )
+    )
 }
 
 fn decimal(scale: usize) -> Schema<'static> {

@@ -128,12 +128,13 @@ impl<'a> Schema<'a> {
     }
 
     #[must_use]
+    pub fn map(keys: Self, values: Self) -> Self {
+        Self { keys: Some(Box::new(keys)), values: Some(Box::new(values)), ..Type::Map.into() }
+    }
+
+    #[must_use]
     pub fn string_map() -> Self {
-        Self {
-            keys: Some(Box::new(Type::String.into())),
-            values: Some(Box::new(Type::String.into())),
-            ..Type::Map.into()
-        }
+        Self::map(Type::String.into(), Type::String.into())
     }
 
     #[must_use]

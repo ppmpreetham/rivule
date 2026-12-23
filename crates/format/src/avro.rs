@@ -2,13 +2,14 @@ use std::borrow::Cow;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rivule_core::{Field, Schema, Type};
+use rivule_core::{Schema, Type};
 use serde_json::{Map, Value, json};
 
 use super::DECIMAL;
 
 const DEFAULT_PRECISION: &str = "64";
 const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
+const MAP_ENTRY: &str = "io.confluent.connect.avro.MapEntry";
 
 #[derive(Default)]
 pub struct Names<'s> {
@@ -48,6 +49,15 @@ impl<'s> Names<'s> {
                     schema.items.as_deref().map_or(Value::Null, |items| self.convert(items));
                 annotated("array", schema, [("items", items)])
             }
+            Type::Map
+                if schema
+                    .keys
+                    .as_deref()
+                    .is_some_and(|keys| keys.r#type != Type::String || keys.optional) =>
+            {
+                let entry = self.entry(schema);
+                annotated("array", schema, [("items", entry)])
+            }
             Type::Map => {
                 let values =
                     schema.values.as_deref().map_or(Value::Null, |values| self.convert(values));
@@ -80,21 +90,40 @@ impl<'s> Names<'s> {
         };
         let (namespace, name) = full.rsplit_once('.').unwrap_or(("", &full));
         let outer = std::mem::replace(&mut self.space, namespace.into());
-        let fields =
-            schema.fields.iter().flatten().map(|field| self.field(field)).collect::<Value>();
+        let fields = schema
+            .fields
+            .iter()
+            .flatten()
+            .map(|field| self.field(&field.name, field.schema.as_ref()))
+            .collect::<Value>();
         self.space = outer;
         let head = [("name", name.into()), ("namespace", namespace.into()), ("fields", fields)];
         annotated("record", schema, head)
     }
 
-    fn field(&mut self, field: &'s Field<'_>) -> Value {
-        let schema = field.schema.as_ref();
+    fn entry(&mut self, schema: &'s Schema<'_>) -> Value {
+        if self.seen.contains(&MAP_ENTRY) {
+            return relative(MAP_ENTRY, &self.space);
+        }
+        self.seen.push(MAP_ENTRY);
+        let (namespace, name) = MAP_ENTRY.rsplit_once('.').unwrap_or_default();
+        let outer = std::mem::replace(&mut self.space, namespace.into());
+        let sides = [("key", schema.keys.as_deref()), ("value", schema.values.as_deref())];
+        let fields = sides
+            .into_iter()
+            .filter_map(|(side, schema)| Some(self.field(side, schema?)))
+            .collect::<Value>();
+        self.space = outer;
+        json!({ "type": "record", "name": name, "namespace": namespace, "fields": fields })
+    }
+
+    fn field(&mut self, name: &str, schema: &'s Schema<'_>) -> Value {
         let default = match default(schema) {
             None => schema.optional.then_some(Value::Null),
             Some(_) if schema.r#type == Type::Array => None,
             value => value,
         };
-        with(json!({ "name": field.name, "type": self.convert(schema) }), [("default", default)])
+        with(json!({ "name": name, "type": self.convert(schema) }), [("default", default)])
     }
 }
 

@@ -24,6 +24,7 @@ const OVERRIDES: &str = "snapshot.select.statement.overrides";
 const OVERRIDE: &str = "snapshot.select.statement.overrides.";
 const HEARTBEAT: &str = "debezium.source.heartbeat.interval.ms";
 const METADATA: &str = "debezium.source.provide.transaction.metadata";
+const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
     -c bytea_output=hex -c lc_monetary=C";
@@ -955,8 +956,11 @@ impl<'c> Filters<'c> {
     }
 
     pub fn table(&self, schema: &str, table: &str) -> bool {
+        let system = SYSTEM_TABLES.iter().any(|system| system.eq_ignore_ascii_case(table));
         self.is_signal(schema, table)
-            || self.schemas.accepts(schema) && self.tables.accepts(&format!("{schema}.{table}"))
+            || !system
+                && self.schemas.accepts(schema)
+                && self.tables.accepts(&format!("{schema}.{table}"))
     }
 
     pub fn snapshots(&self, schema: &str, table: &str) -> bool {
@@ -1065,6 +1069,16 @@ mod tests {
         assert_eq!((config.decimal, config.port), (DecimalMode::String, 5432));
         assert!(filters.table("public", "A") && filters.table("public", "b"));
         assert!(!filters.table("public", "ab"));
+    }
+
+    #[test]
+    fn postgis_reference_tables_are_system_tables() {
+        let config = parse(REQUIRED).expect("config");
+        let filters = config.filters().expect("filters");
+        assert!(
+            !filters.table("public", "spatial_ref_sys") && !filters.table("gis", "SPATIAL_REF_SYS")
+        );
+        assert!(filters.table("public", "spatial_ref"));
     }
 
     #[test]

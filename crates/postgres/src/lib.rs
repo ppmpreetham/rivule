@@ -1,3 +1,4 @@
+mod array;
 mod catalog;
 mod config;
 mod connector;
@@ -20,6 +21,7 @@ mod table;
 mod tls;
 mod validation;
 mod value;
+mod vector;
 
 pub use config::Config;
 pub use error::Error;

@@ -1,13 +1,12 @@
 use std::io::{Result, Write};
 
+use rivule_core::JavaReal;
 use serde::Serialize;
 use serde_json::Serializer;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 use smallvec::SmallVec;
 
 use super::Error;
-
-const PLAIN_DOUBLES: std::ops::Range<f64> = 1e-3..1e7;
 
 #[derive(Default)]
 struct JavaText {
@@ -37,33 +36,11 @@ impl JavaText {
     fn real<W: Write + ?Sized>(
         &mut self,
         writer: &mut W,
-        plain: bool,
-        value: impl std::fmt::Debug + std::fmt::UpperExp,
+        value: impl Copy + std::fmt::Debug + std::fmt::UpperExp + Into<f64>,
     ) -> Result<()> {
         self.start(writer)?;
-        real(writer, plain, value)
+        write!(writer, "{}", JavaReal(value))
     }
-}
-
-fn real<W: Write + ?Sized>(
-    writer: &mut W,
-    plain: bool,
-    value: impl std::fmt::Debug + std::fmt::UpperExp,
-) -> Result<()> {
-    if plain {
-        return write!(writer, "{value:?}");
-    }
-    let mut buffer = [0; 32];
-    let mut rest = &mut buffer[..];
-    write!(rest, "{value:E}")?;
-    let used = 32 - rest.len();
-    let at = buffer.iter().position(|byte| *byte == b'E').unwrap_or(used);
-    let (digits, power) = buffer[..used].split_at(at);
-    writer.write_all(digits)?;
-    if !digits.contains(&b'.') {
-        writer.write_all(b".0")?;
-    }
-    writer.write_all(power)
 }
 
 struct JavaNumbers;
@@ -81,11 +58,11 @@ impl Formatter for JavaNumbers {
     }
 
     fn write_f32<W: Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> Result<()> {
-        real(writer, value == 0.0 || PLAIN_DOUBLES.contains(&value.abs().into()), value)
+        write!(writer, "{}", JavaReal(value))
     }
 
     fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> Result<()> {
-        real(writer, value == 0.0 || PLAIN_DOUBLES.contains(&value.abs()), value)
+        write!(writer, "{}", JavaReal(value))
     }
 }
 
@@ -123,13 +100,11 @@ impl Formatter for JavaText {
     }
 
     fn write_f32<W: Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> Result<()> {
-        let plain = value == 0.0 || PLAIN_DOUBLES.contains(&value.abs().into());
-        self.real(writer, plain, value)
+        self.real(writer, value)
     }
 
     fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> Result<()> {
-        let plain = value == 0.0 || PLAIN_DOUBLES.contains(&value.abs());
-        self.real(writer, plain, value)
+        self.real(writer, value)
     }
 
     fn begin_string<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {

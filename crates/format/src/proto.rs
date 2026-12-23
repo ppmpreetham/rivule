@@ -102,6 +102,9 @@ impl TryFrom<&Schema<'_>> for Message {
 impl Slot {
     fn new(tag: u32, field: &Field<'_>) -> Result<Self, Error> {
         let schema = field.schema.as_ref();
+        if schema.items.as_deref().is_some_and(|items| items.r#type == Type::Map) {
+            return Err(Error::ProtobufSchema("an array of maps"));
+        }
         let mut kind = Kind::try_from(schema.items.as_deref().unwrap_or(schema))?;
         if let Kind::Message(message) = &mut kind
             && *message.name == *field.name
@@ -136,6 +139,9 @@ impl TryFrom<&Schema<'_>> for Kind {
             },
             Type::Bytes => Self::Bytes,
             Type::Array => return Err(Error::ProtobufSchema("an array in an array")),
+            Type::Map if schema.keys.as_deref().is_some_and(|keys| keys.r#type != Type::String) => {
+                return Err(Error::ProtobufSchema("a map with keys other than strings"));
+            }
             Type::Map => Self::Entry,
             Type::Struct => Self::Message(schema.try_into()?),
         })

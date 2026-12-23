@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::fmt::{Display, Formatter, Result, Write};
 use std::iter::from_fn;
+use std::mem::take;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -9,7 +10,7 @@ use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
-use super::kind::Kind;
+use super::kind::{Kind, Text};
 
 static LITERAL: LazyLock<Regex> = LazyLock::new(|| pattern(r"'((?:[^']|'')*)'"));
 static GENERATED: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,13 +26,16 @@ type Encoded<S> = std::result::Result<<S as Serializer>::Ok, <S as Serializer>::
 #[derive(Debug, Clone, Copy)]
 pub struct Unescaped<'a>(pub &'a str);
 
+fn unescape(mut chars: impl Iterator<Item = char>, active: bool) -> impl Iterator<Item = char> {
+    from_fn(move || match chars.next()? {
+        '\\' if active => chars.next().or(Some('\\')),
+        char => Some(char),
+    })
+}
+
 impl Display for Unescaped<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        let mut chars = self.0.chars();
-        while let Some(char) = chars.next() {
-            f.write_char(if char == '\\' { chars.next().unwrap_or(char) } else { char })?;
-        }
-        Ok(())
+        unescape(self.0.chars(), true).try_for_each(|char| f.write_char(char))
     }
 }
 
@@ -62,24 +66,60 @@ impl Serialize for Money<'_> {
     }
 }
 
-fn split_quoted(text: &str) -> Option<(&str, &str)> {
-    let text = text.strip_prefix('"')?;
+fn decoded(text: &str, nested: bool) -> impl Iterator<Item = (usize, u8)> {
+    let mut bytes = text.bytes().enumerate();
+    from_fn(move || match bytes.next()? {
+        (at, b'\\') if nested => Some((at, bytes.next()?.1)),
+        pair => Some(pair),
+    })
+}
+
+fn scan(
+    text: &str,
+    nested: bool,
+    mut quoted: bool,
+    mut stop: impl FnMut(u8, bool) -> bool,
+) -> Option<usize> {
     let mut escaped = false;
-    let end = text.bytes().position(|byte| {
-        let closes = byte == b'"' && !escaped;
-        escaped = byte == b'\\' && !escaped;
-        closes
+    decoded(text, nested).find_map(|(at, byte)| {
+        let plain = !take(&mut escaped);
+        escaped = plain && byte == b'\\';
+        quoted ^= plain && byte == b'"';
+        (plain && stop(byte, quoted)).then_some(at)
+    })
+}
+
+fn split_quoted(text: &str, nested: bool) -> Option<(&str, &str)> {
+    let quote = if nested { "\\\"" } else { "\"" };
+    let text = text.strip_prefix(quote)?;
+    let end = scan(text, nested, true, |byte, quoted| byte == b'"' && !quoted)?;
+    Some((&text[..end], &text[end + quote.len()..]))
+}
+
+fn split_braced(text: &str) -> Option<(&str, &str)> {
+    let mut depth = 0_usize;
+    let end = scan(text, false, false, |byte, quoted| match byte {
+        b'{' if !quoted => {
+            depth += 1;
+            false
+        }
+        b'}' if !quoted => {
+            depth = depth.saturating_sub(1);
+            depth == 0
+        }
+        _ => false,
     })?;
-    Some((&text[..end], &text[end + 1..]))
+    Some(text.split_at(end + 1))
 }
 
 pub fn elements(body: &str, delimiter: char) -> impl Iterator<Item = (&str, bool)> {
     let mut rest = body;
     from_fn(move || {
         let quoted = rest.starts_with('"');
-        let (text, after) = match split_quoted(rest) {
+        let (text, after) = match split_quoted(rest, false) {
             Some(parts) => parts,
             None if rest.is_empty() => return None,
+            None if rest.starts_with('{') => split_braced(rest)?,
             None => rest.split_at(rest.find(delimiter).unwrap_or(rest.len())),
         };
         rest = after.strip_prefix(delimiter).unwrap_or(after);
@@ -88,19 +128,51 @@ pub fn elements(body: &str, delimiter: char) -> impl Iterator<Item = (&str, bool
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Hstore<'a>(pub &'a str);
+pub struct Token<'a> {
+    raw: &'a str,
+    nested: bool,
+}
+
+impl<'a> Token<'a> {
+    fn escaped(self) -> impl Iterator<Item = char> + 'a {
+        unescape(self.raw.chars(), self.nested)
+    }
+}
+
+impl Display for Token<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        unescape(self.escaped(), true).try_for_each(|char| f.write_char(char))
+    }
+}
+
+impl Serialize for Token<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
+        serialize_text(self, serializer)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Hstore<'a> {
+    text: &'a str,
+    nested: bool,
+}
 
 impl<'a> Hstore<'a> {
-    fn pairs(self) -> impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone {
-        let mut rest = self.0;
+    pub const fn new(text: &'a str, nested: bool) -> Self {
+        Self { text, nested }
+    }
+
+    fn pairs(self) -> impl Iterator<Item = (Token<'a>, Option<Token<'a>>)> + Clone {
+        let (mut rest, nested) = (self.text, self.nested);
+        let token = move |raw| Token { raw, nested };
         from_fn(move || {
-            let (key, after) = split_quoted(rest)?;
+            let (key, after) = split_quoted(rest, nested)?;
             let after = after.strip_prefix("=>")?;
-            let (value, after) = split_quoted(after)
-                .map(|(value, after)| (Some(value), after))
+            let (value, after) = split_quoted(after, nested)
+                .map(|(value, after)| (Some(token(value)), after))
                 .or_else(|| Some((None, after.strip_prefix("NULL")?)))?;
             rest = after.strip_prefix(", ").unwrap_or(after);
-            Some((key, value))
+            Some((token(key), value))
         })
     }
 }
@@ -108,9 +180,7 @@ impl<'a> Hstore<'a> {
 impl Serialize for Hstore<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Encoded<S> {
         let mut map = serializer.serialize_map(Some(self.pairs().count()))?;
-        ordered(*self).try_for_each(|(key, value)| {
-            map.serialize_entry(&Unescaped(key), &value.map(Unescaped))
-        })?;
+        ordered(*self).try_for_each(|(key, value)| map.serialize_entry(&key, &value))?;
         map.end()
     }
 }
@@ -121,10 +191,10 @@ pub struct HstoreText<'a>(pub Hstore<'a>);
 #[derive(Debug, Clone, Copy)]
 pub struct JavaMap<'a>(pub Hstore<'a>);
 
-fn ordered(hstore: Hstore<'_>) -> impl Iterator<Item = (&str, Option<&str>)> {
+fn ordered(hstore: Hstore<'_>) -> impl Iterator<Item = (Token<'_>, Option<Token<'_>>)> {
     let pairs = hstore.pairs().collect::<SmallVec<[_; 32]>>();
     let mut order = JavaOrder::default();
-    order.sort(16, pairs.iter().map(|(key, _)| java_hash(Unescaped(key)).unwrap_or_default()));
+    order.sort(16, pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
     let order = order.order().collect::<SmallVec<[usize; 32]>>();
     order.into_iter().filter_map(move |at| pairs.get(at).copied())
 }
@@ -133,8 +203,11 @@ impl Display for JavaMap<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_char('{')?;
         for (at, (key, value)) in ordered(self.0).enumerate() {
-            let value = value.map_or(Unescaped("null"), Unescaped);
-            write!(f, "{}{}={value}", if at == 0 { "" } else { ", " }, Unescaped(key))?;
+            write!(f, "{}{key}=", if at == 0 { "" } else { ", " })?;
+            match value {
+                Some(value) => value.fmt(f)?,
+                None => f.write_str("null")?,
+            }
         }
         f.write_char('}')
     }
@@ -146,12 +219,12 @@ impl Serialize for JavaMap<'_> {
     }
 }
 
-struct Quoted<'a>(&'a str);
+struct Quoted<'a>(Token<'a>);
 
 impl Display for Quoted<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.write_char('"')?;
-        self.0.chars().try_for_each(|char| match char {
+        self.0.escaped().try_for_each(|char| match char {
             '\0'..' ' => write!(f, "\\u{:04x}", u32::from(char)),
             _ => f.write_char(char),
         })?;
@@ -181,7 +254,7 @@ impl Serialize for HstoreText<'_> {
 }
 
 pub fn default_text(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
-    let supported = if array { matches!(kind, Kind::Text(_)) } else { supports_default(kind) };
+    let supported = if array { kind == Kind::Text(Text::Plain) } else { supports_default(kind) };
     if !supported || expression.starts_with("NULL::") {
         return None;
     }
@@ -195,14 +268,27 @@ pub fn default_text(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_,
         Some(literal) => Cow::Borrowed(literal.get(1)?.as_str()),
         None => Cow::Borrowed(expression),
     };
-    let nested = array && (text.contains(['"', '\\']) || text.contains("NULL"));
+    let inner = text.strip_prefix('{').and_then(|text| text.strip_suffix('}'));
+    let refused = |inner: &str| {
+        inner.contains(['\'', '"', '\\', '{', '}'])
+            || !inner.trim().is_empty()
+                && inner
+                    .split(',')
+                    .map(str::trim)
+                    .any(|item| item.is_empty() || item.eq_ignore_ascii_case("NULL"))
+    };
+    let nested = array && inner.is_none_or(refused);
     (!nested).then(|| if text.contains("''") { text.replace("''", "'").into() } else { text })
 }
 
 const fn supports_default(kind: Kind) -> bool {
     !matches!(
         kind,
-        Kind::Money
+        Kind::Text(
+            Text::Internal | Text::Other | Text::Citext | Text::Isbn | Text::Ltree | Text::TsVector,
+        ) | Kind::Spatial(_)
+            | Kind::Vector(_)
+            | Kind::Money
             | Kind::Bytes
             | Kind::Unknown
             | Kind::TimeTz
@@ -225,9 +311,9 @@ mod tests {
     fn maps_print_in_java_hash_map_order() {
         let crowded = r#""a0"=>"1", "a@"=>"1", "aP"=>"1", "a`"=>"1", "ap"=>"1", "b!"=>"1", "b1"=>"1", "bA"=>"1", "bQ"=>"1""#;
         let java = "{a0=1, aP=1, ap=1, b1=1, bQ=1, a@=1, a`=1, b!=1, bA=1}";
-        assert_eq!(super::JavaMap(super::Hstore(crowded)).to_string(), java);
+        assert_eq!(super::JavaMap(Hstore::new(crowded, false)).to_string(), java);
         let small = r#""b"=>"2", "a"=>NULL"#;
-        assert_eq!(super::JavaMap(super::Hstore(small)).to_string(), "{a=null, b=2}");
+        assert_eq!(super::JavaMap(Hstore::new(small, false)).to_string(), "{a=null, b=2}");
     }
     use crate::kind::{Calendar, Text, Width};
 
@@ -245,15 +331,39 @@ mod tests {
             (TEXT, "NULL::character varying", None),
             (Kind::Date(Calendar::Days), "CURRENT_DATE", Some("1970-01-01")),
             (Kind::Point, "'(1,2)'::point", None),
+            (Kind::Text(Text::Other), "'1.1.1.1'::inet", None),
         ] {
             assert_eq!(default_text(kind, false, expression).as_deref(), expected, "{expression}");
+        }
+        for (kind, expression, expected) in [
+            (TEXT, "'{a,b}'::text[]", Some("{a,b}")),
+            (TEXT, "'{{a}}'::text[]", None),
+            (TEXT, "'{a''b}'::text[]", None),
+            (TEXT, "'{ANNULLED, null}'::text[]", None),
+            (TEXT, "'{ANNULLED}'::text[]", Some("{ANNULLED}")),
+            (TEXT, "'{}'::text[]", Some("{}")),
+            (Kind::Text(Text::Padded), "'{ab}'::bpchar[]", None),
+            (Kind::Text(Text::Uuid), "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid[]", None),
+        ] {
+            assert_eq!(default_text(kind, true, expression).as_deref(), expected, "{expression}");
         }
     }
 
     #[test]
     fn hstore_becomes_a_map_or_json_text() {
-        let hstore = Hstore(r#""a"=>"1", "q\"k"=>NULL"#);
+        let hstore = Hstore::new(r#""a"=>"1", "q\"k"=>NULL"#, false);
         assert_eq!(serde_json::to_string(&hstore).expect("json"), r#"{"a":"1","q\"k":null}"#);
         assert_eq!(HstoreText(hstore).to_string(), r#"{"a":"1","q\"k":null}"#);
+    }
+
+    #[test]
+    fn hstore_in_an_array_is_escaped_once_more() {
+        let element = r#"\"q\\\"x\"=>\"v,w\", \"k\"=>NULL, \"b\\\\s\"=>\"{}\""#;
+        let hstore = Hstore::new(element, true);
+        let json = r#"{"q\"x":"v,w","b\\s":"{}","k":null}"#;
+        assert_eq!(HstoreText(hstore).to_string(), json);
+        let map = serde_json::to_value(hstore).expect("json");
+        assert_eq!(map, serde_json::json!({"q\"x": "v,w", "k": null, "b\\s": "{}"}));
+        assert_eq!(super::JavaMap(hstore).to_string(), r#"{q"x=v,w, b\s={}, k=null}"#);
     }
 }

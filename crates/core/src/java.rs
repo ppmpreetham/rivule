@@ -1,11 +1,14 @@
-use std::fmt::{Display, Formatter, Result, Write};
+use std::fmt::{Debug, Display, Formatter, Result, UpperExp, Write};
 use std::iter::repeat_n;
+use std::ops::Range;
 
+use arrayvec::ArrayString;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
 use super::{Form, serialize_text};
 
+const PLAIN_REALS: Range<f64> = 1e-3..1e7;
 const DAY_MILLIS: i64 = 86_400_000;
 const GREGORIAN_DAY: i64 = -141_427;
 const UNIX_JULIAN_DAY: i64 = 2_440_588;
@@ -14,14 +17,39 @@ const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 #[derive(Debug, Clone, Copy)]
-pub struct JavaBytes<'a>(pub &'a [u8]);
+pub struct JavaBytes(i32);
 
-impl Display for JavaBytes<'_> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        let hash = self.0.iter().fold(1_i32, |hash, &byte| {
+impl JavaBytes {
+    pub fn new(bytes: impl IntoIterator<Item = u8>) -> Self {
+        Self(bytes.into_iter().fold(1_i32, |hash, byte| {
             hash.wrapping_mul(31).wrapping_add(i32::from(byte.cast_signed()))
-        });
-        write!(f, "[B@{hash:x}")
+        }))
+    }
+}
+
+impl Display for JavaBytes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "[B@{:x}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JavaReal<T>(pub T);
+
+impl<T: Copy + Debug + UpperExp + Into<f64>> Display for JavaReal<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let (value, wide) = (self.0, self.0.into());
+        if wide == 0.0 || PLAIN_REALS.contains(&wide.abs()) {
+            return write!(f, "{value:?}");
+        }
+        let mut text = ArrayString::<32>::new();
+        write!(text, "{value:E}")?;
+        let (digits, power) = text.split_at(text.find('E').unwrap_or(text.len()));
+        f.write_str(digits)?;
+        if !digits.contains('.') {
+            f.write_str(".0")?;
+        }
+        f.write_str(power)
     }
 }
 
@@ -267,8 +295,8 @@ mod tests {
 
     #[test]
     fn bytes_print_a_java_style_name() {
-        assert_eq!(JavaBytes(&[0, 255]).to_string(), "[B@3c0");
-        assert_eq!(JavaBytes(&[]).to_string(), "[B@1");
+        assert_eq!(JavaBytes::new([0, 255]).to_string(), "[B@3c0");
+        assert_eq!(JavaBytes::new([]).to_string(), "[B@1");
     }
 
     #[test]
