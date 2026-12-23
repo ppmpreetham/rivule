@@ -99,6 +99,8 @@ pub enum Error {
     TimezoneLists,
     #[error("a column has more than three column edits")]
     Edits,
+    #[error("a geometry or vector transform cannot follow another edit of the same column")]
+    ShapeAfterEdit,
     #[error("TimezoneConverter needs a valid {0}")]
     Timezone(&'static str),
     #[error("HeaderToValue needs valid {0}")]

@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter, Write};
 
-use rivule_core::{java_hash, serialize_text};
+use rivule_core::{Reshape, java_hash, serialize_text};
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 
@@ -57,6 +57,16 @@ impl<'a> Array<'a> {
 
 impl Serialize for Array<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.write(serializer, None)
+    }
+}
+
+impl Array<'_> {
+    pub fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        reshape: Option<Reshape<'_>>,
+    ) -> Result<S::Ok, S::Error> {
         let delimiter = self.kind.delimiter();
         let class = match self.kind.nesting() {
             Nesting::Class(class) => Some(class),
@@ -67,7 +77,11 @@ impl Serialize for Array<'_> {
             if self.nested {
                 seq.serialize_element(&class.map(|class| Nested { text, class }))?;
             } else {
-                seq.serialize_element(&self.element(text, quoted))?;
+                let value = self.element(text, quoted);
+                match reshape {
+                    Some(reshape) => seq.serialize_element(&value.reshaped(reshape))?,
+                    None => seq.serialize_element(&value)?,
+                }
             }
         }
         seq.end()

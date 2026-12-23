@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Error;
 use super::context::reference_schema;
-use super::edit::Stringify;
+use super::edit::{Format, Shaping, Stringify};
 use super::enforce::{Claim, Enforce, EnforceSettings};
 use super::header::{NEW_KEY, OLD_KEY};
 use super::lift::{HeaderToValue, SchemaSettings};
@@ -23,6 +23,7 @@ use super::tree::{Question, Walk};
 use super::zone::Converter;
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
+const SRIDS: [i32; 3] = [4326, 3857, 4269];
 const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
 const SOURCE_IDENTIFIER: &str = "__dbz__sourceIdentifier";
 
@@ -49,7 +50,7 @@ enum Action {
     Describe,
     Enforce(Enforce, Option<Box<Claim>>),
     Cud(Box<Cud>),
-    Inert,
+    Shape(Shaping),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -217,32 +218,25 @@ const fn yes() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SwapSettings {
-    #[serde(rename = "type")]
-    _type: String,
-    srids: Option<String>,
+fn shaping_option<'p>(
+    properties: &'p Properties,
+    section: &str,
+    class: &str,
+    option: &str,
+) -> Option<&'p str> {
+    let known = ["type", option];
+    properties
+        .pairs(section)
+        .filter(|(key, _)| !known.contains(key) && !Condition::KEYS.contains(key))
+        .for_each(|(key, _)| tracing::warn!("{class} ignores the unknown option {key}"));
+    properties.get(&format!("{section}{option}"))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FormatSettings {
-    #[serde(rename = "type")]
-    _type: String,
-    #[serde(default = "wkb")]
-    format: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct VectorSettings {
-    #[serde(rename = "type")]
-    _type: String,
-}
-
-fn wkb() -> String {
-    "wkb".into()
+fn srids(text: &str) -> Result<Box<[i32]>, Error> {
+    let body = text.trim_end_matches(',');
+    let items = if body.is_empty() && text.contains(',') { 0 } else { usize::MAX };
+    let items = body.split(',').take(items).map(java_trim);
+    items.map(|item| item.parse().map_err(|_| Error::Option("srids"))).collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -472,24 +466,18 @@ impl Action {
                 Self::Partition(Partitioning::new(&read(properties, section)?)?)
             }
             "io.debezium.transforms.SwapGeometryCoordinates" => {
-                let settings = read::<SwapSettings>(properties, section)?;
-                let srids = settings.srids.as_deref().unwrap_or("4326").split(',');
-                if srids.map(str::trim).any(|srid| srid.parse::<i32>().is_err()) {
-                    return Err(Error::Option("srids"));
-                }
-                Self::Inert
+                let text = shaping_option(properties, section, "SwapGeometryCoordinates", "srids");
+                Self::Shape(Shaping::Swap(text.map_or(Ok(SRIDS.into()), srids)?))
             }
             "io.debezium.transforms.GeometryFormatTransformer" => {
-                let settings = read::<FormatSettings>(properties, section)?;
-                let format = settings.format.trim();
-                if !["wkb", "ewkb"].iter().any(|known| format.eq_ignore_ascii_case(known)) {
-                    return Err(Error::Option("format"));
-                }
-                Self::Inert
+                let text =
+                    shaping_option(properties, section, "GeometryFormatTransformer", "format");
+                let format = text.map_or(Some(Format::Wkb), Format::parse);
+                Self::Shape(Shaping::Format(format.ok_or(Error::Option("format"))?))
             }
             "io.debezium.transforms.VectorToJsonConverter" => {
-                read::<VectorSettings>(properties, section)?;
-                Self::Inert
+                shaping_option(properties, section, "VectorToJsonConverter", "type");
+                Self::Shape(Shaping::Vector)
             }
             "io.debezium.transforms.tracing.ActivateTracingSpan" => {
                 Self::Activate(read(properties, section)?)
@@ -638,7 +626,7 @@ impl Transforms {
                             .map(|name| &**name),
                     );
                 }
-                (Action::Stringify(_), Value::Envelope | Value::Flat)
+                (Action::Stringify(_) | Action::Shape(_), Value::Envelope | Value::Flat)
                 | (Action::Timezone(_), Value::Envelope) => {
                     let topic = plan.place.topic.as_str().into();
                     plan.edits.push((at, value == Value::Flat, topic));
@@ -668,7 +656,7 @@ impl Transforms {
                     | Action::Describe
                     | Action::Enforce(..)
                     | Action::Cud(_)
-                    | Action::Inert,
+                    | Action::Shape(_),
                     _,
                 )
                 | (_, Value::Flat) => {}
@@ -737,6 +725,13 @@ impl Transforms {
         }
     }
 
+    pub fn shaping(&self, at: usize) -> Option<&Shaping> {
+        match &self.0.get(at)?.action {
+            Action::Shape(shaping) => Some(shaping),
+            _ => None,
+        }
+    }
+
     pub fn stringify(&self, at: usize) -> Option<&Stringify> {
         match &self.0.get(at)?.action {
             Action::Stringify(stringify) => Some(stringify),
@@ -763,7 +758,10 @@ impl Transforms {
 mod tests {
     use rivule_core::{Schema, Type, source};
 
-    use super::{Input, Place, Plan, Properties, Question, Reference, Start, Transforms, Walk};
+    use super::{
+        Format, Input, Place, Plan, Properties, Question, Reference, Shaping, Start, Transforms,
+        Walk, srids,
+    };
 
     source! {
         #[derive(Clone, Copy)]
@@ -906,5 +904,40 @@ mod tests {
         };
         assert_eq!(tombstone(false).as_deref(), Some("t"));
         assert_eq!(tombstone(true).as_deref(), Some("t.flat"));
+    }
+
+    #[test]
+    fn shaping_options_are_read_as_java() {
+        let listed = |text| srids(text).ok().map(<[i32]>::into_vec);
+        for (text, expected) in [
+            ("4326,", Some(vec![4326])),
+            ("4326,,", Some(vec![4326])),
+            ("+4326", Some(vec![4326])),
+            ("4326 , -1", Some(vec![4326, -1])),
+            (",", Some(vec![])),
+            ("\t4326\u{b}", Some(vec![4326])),
+            ("", None),
+            (" ", None),
+            (",4326", None),
+            ("abc", None),
+        ] {
+            assert_eq!(listed(text), expected, "{text:?}");
+        }
+        for (text, expected) in [
+            ("WKB", Some(Format::Wkb)),
+            (" ewkb ", Some(Format::Ewkb)),
+            ("", None),
+            ("e wkb", None),
+        ] {
+            assert_eq!(Format::parse(text), expected, "{text:?}");
+        }
+        let text = "debezium.transforms=s,f\n\
+            debezium.transforms.s.type=io.debezium.transforms.SwapGeometryCoordinates\n\
+            debezium.transforms.f.type=io.debezium.transforms.GeometryFormatTransformer\n";
+        let transforms =
+            Transforms::new(&Properties::parse(text).expect("properties")).expect("transforms");
+        let swap = transforms.shaping(0);
+        assert!(matches!(swap, Some(Shaping::Swap(srids)) if **srids == [4326, 3857, 4269]));
+        assert!(matches!(transforms.shaping(1), Some(Shaping::Format(Format::Wkb))));
     }
 }

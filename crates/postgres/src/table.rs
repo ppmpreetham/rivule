@@ -2,7 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::iter::repeat;
 
 use postgres_protocol::escape::escape_identifier;
-use rivule_core::{Fields, Form, Row as Record, Scalar, Schema};
+use rivule_core::{Fields, Form, Reshape, Row as Record, Scalar, Schema};
 use rivule_engine::Channel;
 use serde::ser::SerializeMap;
 use serde_json::value::to_raw_value;
@@ -12,7 +12,7 @@ use super::config::Config;
 use super::error::Error;
 use super::kind::Kind;
 use super::literal::default_text;
-use super::mapping::{Mapped, Mapping};
+use super::mapping::{Mapped, Mapping, Shaping};
 use super::pgoutput::{Datum, Tuple};
 use super::value::{Setup, Value};
 
@@ -254,6 +254,17 @@ impl<'a> Record for Row<'a> {
             _ => Scalar::Other,
         }
     }
+
+    fn reshaped(
+        &self,
+        at: usize,
+        form: Form,
+        reshape: Reshape<'_>,
+    ) -> Option<impl serde::Serialize> {
+        let (column, field, datum) = self.shown().nth(at)?;
+        let mapped = column.stored(field, datum, Setup { config: self.config, form });
+        Some(Shaping { mapped, reshape }).filter(|shaping| !is_null(&shaping.mapped))
+    }
 }
 
 const fn is_null(value: &Mapped<'_>) -> bool {
@@ -295,24 +306,20 @@ impl PartialEq for Key<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Row as Record, Scalar, Type};
+    use rivule_core::{Form, Reshape, Row as Record, Scalar, Spatial as Step, Type};
     use rivule_engine::Channel;
+    use serde_json::{Value as Json, json, to_value};
 
     use super::super::config::sample;
-    use super::super::kind::{Kind, Width};
+    use super::super::kind::{Kind, Spatial, Vector, Width};
     use super::super::pgoutput::{Frame, Message};
     use super::{Column, Field, Row, Table};
 
-    #[test]
-    fn columns_missing_from_the_tuple_are_read_as_null() {
-        let config = sample("");
-        let column = |name: &str, optional| Column {
-            name: name.into(),
-            label: None,
-            visible: true,
-            field: Some(Field::new((Kind::Int(Width::Int), false), optional, None, &config)),
-            mapping: None,
-        };
+    fn column(name: &str, field: Field) -> Column {
+        Column { name: name.into(), label: None, visible: true, field: Some(field), mapping: None }
+    }
+
+    fn table(columns: Box<[Column]>) -> Table {
         let channel = Channel {
             shape: 0,
             table: None,
@@ -323,15 +330,59 @@ mod tests {
             row: Type::Struct.into(),
             key_header: None,
         };
-        let columns = [column("a", false), column("b", false), column("c", true)];
-        let table = Table {
-            id: "s.t".into(),
-            dot: 1,
-            columns: columns.into(),
-            keys: Box::new([]),
-            signals: false,
-            channel,
+        Table { id: "s.t".into(), dot: 1, columns, keys: Box::new([]), signals: false, channel }
+    }
+
+    #[test]
+    fn reshaped_columns_rewrite_geometries_and_vectors() {
+        let config = sample("");
+        let field = |kind, array| Field::new((kind, array), true, None, &config);
+        let geometry = Kind::Spatial(Spatial::Geometry);
+        let columns = [
+            column("g", field(geometry, false)),
+            column("a", field(geometry, true)),
+            column("d", field(Kind::Vector(Vector::Double), false)),
+            column("s", field(Kind::Vector(Vector::Sparse), false)),
+        ];
+        let table = table(columns.into());
+        let point = "0101000020E6100000000000000000F03F0000000000000040";
+        let values = [point, &format!("{{{point}:NULL}}"), "[1,2.5]", "{3:0.5,1:2}/5"];
+        let mut bytes = [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"I\0\0\0\x09N\0\x04"].concat();
+        for value in values {
+            bytes.push(b't');
+            bytes.extend((value.len() as u32).to_be_bytes());
+            bytes.extend(value.bytes());
+        }
+        let Ok(Frame::Wal { message: Message::Insert { new, .. }, .. }) =
+            Frame::try_from(bytes.as_slice())
+        else {
+            unreachable!()
         };
+        let row = Row { table: &table, config: &config, tuple: new, old: None };
+        let shaped = |at, reshape| {
+            row.reshaped(at, Form::Text, reshape).and_then(|value| to_value(value).ok())
+        };
+        let swap = [Step::Swap(&[4326]), Step::Wkb];
+        let stripped =
+            json!({"wkb": "AQEAAAAAAAAAAAAAQAAAAAAAAPA/", "srid": 4326, "extensions": null});
+        assert_eq!(shaped(0, Reshape::Spatial(&swap)), Some(stripped));
+        let swapped = json!({"wkb": "AQEAACDmEAAAAAAAAAAAAEAAAAAAAADwPw==", "srid": 4326, "extensions": null});
+        let swap = [Step::Swap(&[4326])];
+        assert_eq!(shaped(1, Reshape::Spatial(&swap)), Some(json!([swapped, null])));
+        let dense = Json::from(r#"{ "values": [1.0, 2.5] }"#);
+        assert_eq!(shaped(2, Reshape::Json), Some(dense));
+        let sparse = Json::from(r#"{ "dimensions": 5, "vector": { "1": 2.0, "3": 0.5 } }"#);
+        assert_eq!(shaped(3, Reshape::Json), Some(sparse));
+    }
+
+    #[test]
+    fn columns_missing_from_the_tuple_are_read_as_null() {
+        let config = sample("");
+        let column = |name: &str, optional| {
+            column(name, Field::new((Kind::Int(Width::Int), false), optional, None, &config))
+        };
+        let columns = [column("a", false), column("b", false), column("c", true)];
+        let table = table(columns.into());
         let bytes = [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"I\0\0\0\x09N\0\x01t\0\0\0\x015"];
         let bytes = bytes.concat();
         let Ok(Frame::Wal { message: Message::Insert { new, .. }, .. }) =

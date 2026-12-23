@@ -795,9 +795,11 @@ mod tests {
 
     use allocation_counter::measure;
     use rivule_core::{
-        Blob, Fields, Form, Iso, Row, Scalar, Schema, Type, parse_timestamp, source, unscaled,
+        Blob, Ewkb, Fields, Form, Geometry, Iso, Reshape, Row, Scalar, Schema, Type, java_hash,
+        parse_timestamp, source, unscaled,
     };
     use serde::ser::SerializeMap;
+    use serde_json::{Value, json, to_value};
 
     use super::{Change, Channel, Description, Engine, Properties};
     use crate::{Collection, Part, Position, Transaction};
@@ -841,6 +843,96 @@ mod tests {
         fn scalar(&self, _: usize) -> Scalar<'_> {
             Scalar::Text(self.0)
         }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            Some(self.0)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Shapes;
+
+    const POINT: &str = "0101000020E6100000000000000000F03F0000000000000040";
+
+    impl Fields for Shapes {
+        fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("g", &Ewkb::parse(POINT, true, form))?;
+            map.serialize_entry("v", &[1.0])
+        }
+    }
+
+    impl Row for Shapes {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("g", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, _: Form) -> Option<impl serde::Serialize> {
+            None::<()>
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Other
+        }
+
+        fn reshaped(
+            &self,
+            at: usize,
+            form: Form,
+            reshape: Reshape<'_>,
+        ) -> Option<impl serde::Serialize> {
+            match (at, reshape) {
+                (0, Reshape::Spatial(steps)) => Ewkb::parse(POINT, true, form)
+                    .and_then(|ewkb| to_value(ewkb.reshaped(steps)).ok()),
+                (1, Reshape::Json) => Some(Value::from("vector")),
+                _ => None,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shaping_transforms_rewrite_their_columns() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=s,f,v,p\n\
+            debezium.transforms.s.type=io.debezium.transforms.SwapGeometryCoordinates\n\
+            debezium.transforms.s.other=ignored\n\
+            debezium.transforms.f.type=io.debezium.transforms.GeometryFormatTransformer\n\
+            debezium.transforms.v.type=io.debezium.transforms.VectorToJsonConverter\n\
+            debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+            debezium.transforms.p.partition.payload.fields=after.v\n\
+            debezium.transforms.p.partition.topic.num=7\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test").await?;
+        let vector = Schema {
+            items: Some(Box::new(Type::Double.into())),
+            ..Schema::logical(Type::Array, "io.debezium.data.DoubleVector")
+        };
+        let row =
+            Schema::from(Type::Struct).field("g", Geometry::schema()).field("v", vector.optional());
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+        };
+        let channel = engine.define(description).await?;
+        engine.emit(&channel, Change::Create(Shapes), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        assert_eq!(message.partition, Some((java_hash("vector")? & i32::MAX) % 7));
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        let fields = &value["schema"]["fields"][1]["fields"];
+        let json = json!({"type": "string", "optional": true, "name": "io.debezium.data.Json", "version": 1, "field": "v"});
+        assert_eq!(fields[1], json);
+        let after = json!({"g": {"wkb": "AQEAAAAAAAAAAAAAQAAAAAAAAPA/", "srid": 4326, "extensions": null}, "v": "vector"});
+        assert_eq!(value["payload"]["after"], after);
+        Ok(())
     }
 
     fn emit(engine: &mut Engine, channel: &Channel, change: Change<Line>) -> u64 {

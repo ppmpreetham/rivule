@@ -1,9 +1,10 @@
-use serde::ser::{SerializeMap, SerializeStruct};
+use serde::ser::{Error as _, SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
+use super::wkb::{Layout, Shaped, Spatial, postgis_srid};
 use super::{Blob, Form, HexBytes, HexText, Schema, Type};
 
-const SRID_FLAG: u32 = 0x2000_0000;
+pub const GEOMETRY: &str = "io.debezium.data.geometry.Geometry";
 const EWKB_HEADER: usize = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +132,7 @@ impl Serialize for Extensions {
 impl Geometry {
     #[must_use]
     pub fn schema() -> Schema<'static> {
-        let schema = Schema::logical(Type::Struct, "io.debezium.data.geometry.Geometry")
+        let schema = Schema::logical(Type::Struct, GEOMETRY)
             .doc("Geometry")
             .optional()
             .field("wkb", Schema::from(Type::Bytes))
@@ -170,19 +171,10 @@ pub struct Ewkb<'a> {
 impl<'a> Ewkb<'a> {
     #[must_use]
     pub fn parse(text: &'a str, extended: bool, form: Form) -> Option<Self> {
-        let valid =
-            text.len().is_multiple_of(2) && text.bytes().all(|byte| byte.is_ascii_hexdigit());
-        let mut header = [0; EWKB_HEADER];
-        hex::decode_to_slice(text.get(..EWKB_HEADER * 2)?, &mut header).ok().filter(|()| valid)?;
-        let ([order], rest) = header.split_first_chunk::<1>()?;
-        let (shape, srid) = rest.split_first_chunk::<4>()?;
-        let read = |bytes: [u8; 4]| match order {
-            0 => u32::from_be_bytes(bytes),
-            _ => u32::from_le_bytes(bytes),
-        };
-        let srid = (read(*shape) & SRID_FLAG != 0)
-            .then(|| srid.first_chunk().map(|srid| read(*srid).cast_signed()))
-            .flatten();
+        let valid = text.len() >= EWKB_HEADER * 2
+            && text.len().is_multiple_of(2)
+            && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let srid = postgis_srid(text).ok().filter(|_| valid)?;
         Some(Self { wkb: HexText { text, form }, srid, extended })
     }
 
@@ -198,16 +190,44 @@ impl<'a> Ewkb<'a> {
     }
 }
 
-impl Serialize for Ewkb<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl<'a> Ewkb<'a> {
+    fn write<S: Serializer>(&self, serializer: S, wkb: &impl Serialize) -> Result<S::Ok, S::Error> {
         let name = if self.extended { "Geometry" } else { "Geography" };
         let mut shape = serializer.serialize_struct(name, 2 + usize::from(self.extended))?;
-        shape.serialize_field("wkb", &HexBytes(self.wkb))?;
+        shape.serialize_field("wkb", wkb)?;
         shape.serialize_field("srid", &self.srid)?;
         if self.extended {
             shape.serialize_field("extensions", &None::<()>)?;
         }
         shape.end()
+    }
+
+    #[must_use]
+    pub const fn reshaped<'s>(self, steps: &'s [Spatial<'s>]) -> Reshaped<'a, 's> {
+        Reshaped { ewkb: self, steps }
+    }
+}
+
+impl Serialize for Ewkb<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.write(serializer, &HexBytes(self.wkb))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Reshaped<'a, 's> {
+    ewkb: Ewkb<'a>,
+    steps: &'s [Spatial<'s>],
+}
+
+impl Serialize for Reshaped<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Ewkb { wkb, srid, .. } = self.ewkb;
+        let layout = Layout::new(wkb.text, srid, self.steps).map_err(S::Error::custom)?;
+        if layout.unchanged() {
+            return self.ewkb.serialize(serializer);
+        }
+        self.ewkb.write(serializer, &Shaped { layout, form: wkb.form })
     }
 }
 

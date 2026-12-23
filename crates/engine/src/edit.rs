@@ -3,7 +3,10 @@ use std::io::Write;
 
 use arrayvec::ArrayVec;
 use rivule_config::java_trim;
-use rivule_core::{Fields, Form, Row, Schema, Source, Type};
+use rivule_core::{
+    DOUBLE_VECTOR, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, Reshape, Row, SPARSE_VECTOR, Schema,
+    Source, Spatial, Type,
+};
 use rivule_format::{write_java, write_json};
 use serde::Deserialize;
 use serde::ser::SerializeMap;
@@ -35,6 +38,22 @@ pub enum Edit {
     Json,
     Decimal,
     Zone(Shift),
+    Swap(usize),
+    Format(Format),
+    Vector,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Format {
+    Wkb,
+    Ewkb,
+}
+
+#[derive(Debug)]
+pub enum Shaping {
+    Swap(Box<[i32]>),
+    Format(Format),
+    Vector,
 }
 
 pub type Chain = ArrayVec<Edit, CHAIN>;
@@ -43,6 +62,7 @@ pub type Chain = ArrayVec<Edit, CHAIN>;
 pub struct Edits {
     sides: [Box<[Chain]>; 2],
     source: Vec<(Box<str>, Chain)>,
+    srids: Vec<Box<[i32]>>,
     any: bool,
 }
 
@@ -71,11 +91,13 @@ struct EditMap<'m, M, R> {
     map: &'m mut M,
     row: &'m R,
     chains: &'m [Chain],
+    srids: &'m [Box<[i32]>],
+    form: Form,
     at: usize,
     chain: Option<&'m Chain>,
 }
 
-struct Text<'a, T>(&'a T, Edit);
+struct Text<'a, T>(&'a T, bool);
 
 struct Sink<'f, 'g>(&'f mut Formatter<'g>);
 
@@ -134,6 +156,32 @@ impl Stringify {
     }
 }
 
+impl Format {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = java_trim(text);
+        [("wkb", Self::Wkb), ("ewkb", Self::Ewkb)]
+            .into_iter()
+            .find_map(|(name, format)| text.eq_ignore_ascii_case(name).then_some(format))
+    }
+}
+
+impl Shaping {
+    pub fn targets(&self, schema: &Schema<'_>) -> bool {
+        let named = |schema: &Schema<'_>, name| schema.name.as_deref() == Some(name);
+        match self {
+            Self::Swap(_) => {
+                named(schema, GEOMETRY)
+                    || schema.r#type == Type::Array
+                        && schema.items.as_deref().is_some_and(|items| named(items, GEOMETRY))
+            }
+            Self::Format(_) => named(schema, GEOMETRY),
+            Self::Vector => [DOUBLE_VECTOR, FLOAT_VECTOR, SPARSE_VECTOR]
+                .into_iter()
+                .any(|name| named(schema, name)),
+        }
+    }
+}
+
 impl Edit {
     pub fn of(schema: &Schema<'_>) -> Self {
         if schema.name.as_deref() == Some(DECIMAL) { Self::Decimal } else { Self::Json }
@@ -141,30 +189,71 @@ impl Edit {
 
     const fn form(self) -> Form {
         match self {
-            Self::Json | Self::Zone(_) => Form::Text,
             Self::Decimal => Form::Java,
+            Self::Json | Self::Zone(_) | Self::Swap(_) | Self::Format(_) | Self::Vector => {
+                Form::Text
+            }
+        }
+    }
+
+    const fn shapes(self) -> bool {
+        matches!(self, Self::Swap(_) | Self::Format(_) | Self::Vector)
+    }
+
+    fn spatial(self, srids: &[Box<[i32]>]) -> Option<Spatial<'_>> {
+        match self {
+            Self::Swap(at) => srids.get(at).map(|srids| Spatial::Swap(srids)),
+            Self::Format(Format::Wkb) => Some(Spatial::Wkb),
+            Self::Format(Format::Ewkb) => Some(Spatial::Ewkb),
+            Self::Json | Self::Decimal | Self::Zone(_) | Self::Vector => None,
         }
     }
 
     fn schema(self, schema: &Schema<'_>) -> Option<Schema<'static>> {
-        let text = Schema::from(Type::String);
-        match self {
-            Self::Zone(_) => None,
-            Self::Json | Self::Decimal => {
-                Some(if schema.optional { text.optional() } else { text })
-            }
-        }
+        let typed = match self {
+            Self::Zone(_) | Self::Swap(_) | Self::Format(_) => return None,
+            Self::Json | Self::Decimal => Schema::from(Type::String),
+            Self::Vector => Schema::logical(Type::String, JSON),
+        };
+        Some(if schema.optional { typed.optional() } else { typed })
     }
 }
 
 impl Edits {
     pub fn new(columns: usize) -> Self {
         let side = || (0..columns).map(|_| Chain::new()).collect();
-        Self { sides: [side(), side()], source: Vec::new(), any: false }
+        Self { sides: [side(), side()], source: Vec::new(), srids: Vec::new(), any: false }
+    }
+
+    pub fn shape(
+        &mut self,
+        shaping: &Shaping,
+        columns: impl Iterator<Item = usize>,
+    ) -> Result<bool, Error> {
+        let mut columns = columns.peekable();
+        if columns.peek().is_none() {
+            return Ok(false);
+        }
+        let edit = match shaping {
+            Shaping::Swap(srids) => {
+                self.srids.push(srids.as_ref().into());
+                Edit::Swap(self.srids.len() - 1)
+            }
+            Shaping::Format(format) => Edit::Format(*format),
+            Shaping::Vector => Edit::Vector,
+        };
+        columns.try_for_each(|column| {
+            self.push(0, column, edit)?;
+            self.push(1, column, edit)
+        })?;
+        Ok(true)
     }
 
     pub fn push(&mut self, side: usize, at: usize, edit: Edit) -> Result<(), Error> {
         if let Some(chain) = self.sides.get_mut(side).and_then(|chains| chains.get_mut(at)) {
+            if edit.shapes() && chain.iter().any(|done| !done.shapes()) {
+                return Err(Error::ShapeAfterEdit);
+            }
             chain.try_push(edit).map_err(|_| Error::Edits)?;
             self.any = true;
         }
@@ -227,7 +316,8 @@ impl<R: Row> Edited<'_, R> {
             };
         }
         let chains = &self.edits.sides[self.side.min(1)];
-        let mut edited = EditMap { map, row: &self.row, chains, at: 0, chain: None };
+        let srids = &self.edits.srids;
+        let mut edited = EditMap { map, row: &self.row, chains, srids, form, at: 0, chain: None };
         if self.raw {
             self.row.write_stored(form, &mut edited)
         } else {
@@ -248,8 +338,19 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         let Some(chain) = self.chain else { return self.map.serialize_value(value) };
-        let Some(&first) = chain.first() else { return self.map.serialize_value(value) };
-        let edited = self.row.stored(self.at - 1, first.form());
+        let (shapes, chain) = chain.split_at(chain.iter().take_while(|edit| edit.shapes()).count());
+        let form = chain.first().map_or(self.form, |edit| edit.form());
+        if shapes.is_empty() {
+            let edited = self.row.stored(self.at - 1, form);
+            return self
+                .map
+                .serialize_value(&edited.as_ref().map(|value| Applied { value, chain }));
+        }
+        let spatial = shapes.iter().filter_map(|edit| edit.spatial(self.srids));
+        let spatial = spatial.collect::<ArrayVec<_, CHAIN>>();
+        let reshape =
+            if shapes.contains(&Edit::Vector) { Reshape::Json } else { Reshape::Spatial(&spatial) };
+        let edited = self.row.reshaped(self.at - 1, form, reshape);
         self.map.serialize_value(&edited.as_ref().map(|value| Applied { value, chain }))
     }
 
@@ -272,7 +373,7 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
             }
             Some((&edit, rest)) => {
                 let inner = Applied { value: self.value, chain: rest };
-                serializer.collect_str(&Text(&inner, edit))
+                serializer.collect_str(&Text(&inner, edit == Edit::Json))
             }
         }
     }
@@ -281,10 +382,8 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
 impl<T: Serialize> Display for Text<'_, T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
         let mut sink = Sink(f);
-        let written = match self.1 {
-            Edit::Json => write_json(self.0, &mut sink),
-            Edit::Decimal | Edit::Zone(_) => write_java(self.0, &mut sink),
-        };
+        let written =
+            if self.1 { write_json(self.0, &mut sink) } else { write_java(self.0, &mut sink) };
         written.map_err(|_| std::fmt::Error)
     }
 }

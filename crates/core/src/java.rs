@@ -21,9 +21,23 @@ pub struct JavaBytes(i32);
 
 impl JavaBytes {
     pub fn new(bytes: impl IntoIterator<Item = u8>) -> Self {
-        Self(bytes.into_iter().fold(1_i32, |hash, byte| {
+        let mut hash = Self::default();
+        hash.extend(bytes);
+        hash
+    }
+}
+
+impl Default for JavaBytes {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl Extend<u8> for JavaBytes {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, bytes: I) {
+        self.0 = bytes.into_iter().fold(self.0, |hash, byte| {
             hash.wrapping_mul(31).wrapping_add(i32::from(byte.cast_signed()))
-        }))
+        });
     }
 }
 

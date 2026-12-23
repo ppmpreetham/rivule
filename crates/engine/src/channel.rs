@@ -10,7 +10,7 @@ use serde_json::to_string;
 use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
-use super::edit::{Edit, Edits};
+use super::edit::{Edit, Edits, Shaping};
 use super::enforce::{Claimable, Enforcing};
 use super::header::{CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
@@ -554,7 +554,7 @@ impl Layout {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
-        let edits = self.edits::<S>(plan, row, table)?;
+        let (edits, edited) = self.edits::<S>(plan, row, table)?;
         let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
@@ -562,11 +562,10 @@ impl Layout {
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
-        let edited = plan.edits.iter().map(|(at, ..)| *at);
-        let edited = edited.chain(plan.enforce.as_ref().map(|(at, _)| *at)).min();
+        let edited = edited.into_iter().chain(plan.enforce.as_ref().map(|(at, _)| *at)).min();
         if plan.cud.zip(edited).is_some_and(|(step, edited)| edited < step) {
             return Err(Error::Neo4j(
-                "Neo4jCudConverter after StringifyFields, TimezoneConverter or EnforceRecordSize is not supported".into(),
+                "Neo4jCudConverter after StringifyFields, TimezoneConverter, SwapGeometryCoordinates, GeometryFormatTransformer, VectorToJsonConverter or EnforceRecordSize is not supported".into(),
             ));
         }
         let cud = plan
@@ -754,11 +753,12 @@ impl Layout {
         plan: &Plan,
         row: &Schema<'_>,
         table: Option<&str>,
-    ) -> Result<Edits, Error> {
+    ) -> Result<(Edits, Option<usize>), Error> {
         if plan.edits.is_empty() {
-            return Ok(Edits::default());
+            return Ok((Edits::default(), None));
         }
         let mut edits = Edits::new(row.fields.as_ref().map_or(0, Vec::len));
+        let mut first = None;
         for (at, flat, topic) in &plan.edits {
             let edited = edits.schema(renamed(row, ""));
             if let Some(converter) = self.transforms.timezone(*at) {
@@ -772,6 +772,16 @@ impl Layout {
                     edits.shift_source(field, shift)?;
                 }
             }
+            if let Some(shaping) = self.transforms.shaping(*at) {
+                let fields = edited.fields.as_deref().unwrap_or_default();
+                let targets = fields.iter().enumerate();
+                let targets = targets.filter(|(_, field)| shaping.targets(field.schema.as_ref()));
+                if edits.shape(shaping, targets.map(|(column, _)| column))? {
+                    first = first.or(Some(*at));
+                }
+                continue;
+            }
+            first = first.or(Some(*at));
             let Some(stringify) = self.transforms.stringify(*at) else { continue };
             for column in stringify.targets(&edited, *flat)? {
                 let fields = edited.fields.as_deref().unwrap_or_default();
@@ -780,13 +790,21 @@ impl Layout {
                 edits.push(1, column, edit)?;
             }
         }
-        Ok(edits)
+        Ok((edits, first))
     }
 
     fn router<S: Source>(&self, plan: &Plan, channel: &Channel) -> Box<[Router]> {
+        let columns = channel.row.fields.as_deref().unwrap_or_default();
         let steps = plan.partitions.iter().filter_map(|&(at, keys)| {
             let partitioning = self.transforms.partitioning(at)?;
-            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, keys))
+            let json = |column: usize| {
+                let vector = |step: usize| {
+                    matches!(self.transforms.shaping(step), Some(shaping @ Shaping::Vector)
+                        if columns.get(column).is_some_and(|field| shaping.targets(field.schema.as_ref())))
+                };
+                plan.edits.iter().any(|&(step, ..)| step < at && vector(step))
+            };
+            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, keys, json))
         });
         steps.collect()
     }

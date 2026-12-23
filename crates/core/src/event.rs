@@ -1,7 +1,7 @@
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
-use super::{Form, Schema, Type};
+use super::{Form, Schema, Spatial, Type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Operation {
@@ -89,6 +89,14 @@ pub trait Row: Fields + Copy {
     }
 
     fn scalar(&self, at: usize) -> Scalar<'_>;
+
+    fn reshaped(&self, at: usize, form: Form, reshape: Reshape<'_>) -> Option<impl Serialize>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reshape<'a> {
+    Spatial(&'a [Spatial<'a>]),
+    Json,
 }
 
 pub trait Source: Serialize + Copy {

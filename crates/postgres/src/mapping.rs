@@ -3,7 +3,7 @@ use std::fmt::{self, Display, Formatter, Write};
 use arrayvec::{ArrayString, ArrayVec};
 use md2::Md2;
 use md5::Md5;
-use rivule_core::{HexText, serialize_text};
+use rivule_core::{HexText, Reshape, serialize_text};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use sha1::Sha1;
@@ -135,6 +135,20 @@ pub enum Mapped<'a> {
     Plain(Value<'a>),
     Cut(Value<'a>, usize),
     Hashed(&'a str, &'a Hash),
+}
+
+pub struct Shaping<'a, 's> {
+    pub mapped: Mapped<'a>,
+    pub reshape: Reshape<'s>,
+}
+
+impl Serialize for Shaping<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.mapped {
+            Mapped::Plain(value) => value.reshaped(self.reshape).serialize(serializer),
+            mapped => mapped.serialize(serializer),
+        }
+    }
 }
 
 impl Serialize for Mapped<'_> {

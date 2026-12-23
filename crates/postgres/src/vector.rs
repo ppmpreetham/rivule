@@ -87,6 +87,48 @@ impl Serialize for Sparse<'_> {
     }
 }
 
+pub struct Json<V>(pub V);
+
+impl Display for Json<Dense<'_>> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("{ \"values\": [")?;
+        for (at, part) in self.0.parts().enumerate() {
+            f.write_str(if at == 0 { "" } else { ", " })?;
+            if self.0.single {
+                write!(f, "{}", JavaReal(part.parse::<f32>().map_err(|_| fmt::Error)?))?;
+            } else {
+                write!(f, "{}", JavaReal(part.parse::<f64>().map_err(|_| fmt::Error)?))?;
+            }
+        }
+        f.write_str("] }")
+    }
+}
+
+impl Display for Json<Sparse<'_>> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{{ \"dimensions\": {}, \"vector\": {{ ", self.0.dimensions)?;
+        let entries = || self.0.entries().flatten();
+        if entries().is_sorted_by(|(left, _), (right, _)| left < right) {
+            write_entries(f, entries())?;
+        } else {
+            let mut sorted = entries().collect::<SmallVec<[_; 32]>>();
+            sorted.sort_by_key(|&(index, _)| index);
+            write_entries(f, sorted)?;
+        }
+        f.write_str(" } }")
+    }
+}
+
+fn write_entries(
+    f: &mut Formatter<'_>,
+    entries: impl IntoIterator<Item = (i16, f64)>,
+) -> fmt::Result {
+    entries.into_iter().enumerate().try_for_each(|(at, (index, value))| {
+        let comma = if at == 0 { "" } else { ", " };
+        write!(f, "{comma}\"{index}\": {}", JavaReal(value))
+    })
+}
+
 #[derive(Serialize)]
 struct Entry {
     key: i16,
@@ -125,7 +167,7 @@ mod tests {
     use rivule_core::Form;
     use serde_json::{Value, json, to_value};
 
-    use super::{Dense, Sparse};
+    use super::{Dense, Json, Sparse};
 
     fn sparse(text: &str, form: Form) -> Option<Value> {
         to_value(Sparse::parse(text, form)?).ok()
@@ -155,5 +197,23 @@ mod tests {
         for broken in ["{1:1}", "{1:1}/5/6", "{1:1}/40000", "{1-1}/5", "{1:1:2}/5", "[1:1]/5"] {
             assert_eq!(sparse(broken, Form::Text), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn vectors_print_as_java_json_text() {
+        let dense = |text, single| Dense::parse(text, single).map(|dense| Json(dense).to_string());
+        let doubles = dense("[1,2.5,-3e-5,1e7,123456789.125]", false);
+        let expected = r#"{ "values": [1.0, 2.5, -3.0E-5, 1.0E7, 1.23456789125E8] }"#;
+        assert_eq!(doubles.as_deref(), Some(expected));
+        let floats = dense("[0.1,2,0.00001]", true);
+        assert_eq!(floats.as_deref(), Some(r#"{ "values": [0.1, 2.0, 1.0E-5] }"#));
+        assert_eq!(dense("[]", true).as_deref(), Some(r#"{ "values": [] }"#));
+        let sparse = |text| Sparse::parse(text, Form::Text).map(|sparse| Json(sparse).to_string());
+        let expected = r#"{ "dimensions": 30, "vector": { "3": 0.5, "17": 1.0E-9, "20": 1.0 } }"#;
+        assert_eq!(sparse("{20:1,3:0.5,17:1e-9}/30").as_deref(), Some(expected));
+        let sorted = r#"{ "dimensions": 5, "vector": { "1": 2.0, "3": 0.5 } }"#;
+        assert_eq!(sparse("{1:2,3:0.5}/5").as_deref(), Some(sorted));
+        let empty = r#"{ "dimensions": 3, "vector": {  } }"#;
+        assert_eq!(sparse("{}/3").as_deref(), Some(empty));
     }
 }

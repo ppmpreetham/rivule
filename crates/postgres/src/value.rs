@@ -9,8 +9,8 @@ use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal,
-    Line, Point, Shape, Span, Structure, Structured, bits, parse_date, parse_time, parse_timestamp,
-    serialize_text, unscaled,
+    Line, Point, Reshape, Shape, Span, Structure, Structured, bits, parse_date, parse_time,
+    parse_timestamp, serialize_text, skipped_ewkb, unscaled,
 };
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
@@ -22,7 +22,7 @@ use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
 use super::kind::{Calendar, Clock, Kind, Placeholder, Spatial, Unit, Vector, Width};
 use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped};
 use super::structured::structured;
-use super::vector::{Dense, Sparse};
+use super::vector::{Dense, Json, Sparse};
 
 const DAY_NANOS: i64 = 86_400_000_000_000;
 const LAST_NANOS: i64 = DAY_NANOS - 1;
@@ -80,6 +80,29 @@ pub enum Value<'a> {
     Single(Marker<'a>),
     Codes(&'a [u8]),
     Unknown(Unknown<'a>),
+}
+
+pub struct Reshaped<'v, 'a, 's> {
+    value: &'v Value<'a>,
+    reshape: Reshape<'s>,
+}
+
+impl Serialize for Reshaped<'_, '_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match (self.value, self.reshape) {
+            (Value::Ewkb(ewkb), Reshape::Spatial(steps)) => {
+                ewkb.reshaped(steps).serialize(serializer)
+            }
+            (Value::Geometry(geometry), Reshape::Spatial(steps)) => {
+                skipped_ewkb(steps);
+                geometry.serialize(serializer)
+            }
+            (Value::Array(array), reshape) => array.write(serializer, Some(reshape)),
+            (Value::Dense(dense), Reshape::Json) => serializer.collect_str(&Json(*dense)),
+            (Value::Sparse(sparse), Reshape::Json) => serializer.collect_str(&Json(*sparse)),
+            (value, _) => value.serialize(serializer),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +228,10 @@ impl Serialize for Marker<'_> {
 }
 
 impl<'a> Value<'a> {
+    pub const fn reshaped<'s>(&self, reshape: Reshape<'s>) -> Reshaped<'_, 'a, 's> {
+        Reshaped { value: self, reshape }
+    }
+
     pub fn new(kind: Kind, array: bool, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         if array { Array::value(kind, text, setup) } else { Self::scalar(kind, text, setup) }
     }

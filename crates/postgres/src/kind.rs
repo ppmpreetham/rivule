@@ -1,4 +1,7 @@
-use rivule_core::{Circle, Ewkb, Geometry, Line, Point, Schema, Structure, Type as Connect};
+use rivule_core::{
+    Circle, DOUBLE_VECTOR, Ewkb, FLOAT_VECTOR, Geometry, JSON, Line, Point, SPARSE_VECTOR, Schema,
+    Structure, Type as Connect,
+};
 use tokio_postgres::types::Type;
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, TimeMode};
@@ -380,7 +383,7 @@ impl Text {
             | Self::Isbn => Connect::String.into(),
             Self::Enum => logical("io.debezium.data.Enum")
                 .parameter("allowed", allowed.unwrap_or_default().to_owned()),
-            Self::Json => logical("io.debezium.data.Json"),
+            Self::Json => logical(JSON),
             Self::Ltree => logical("io.debezium.data.Ltree"),
             Self::TsVector => logical("io.debezium.data.Tsvector"),
             Self::Uuid => logical("io.debezium.data.Uuid"),
@@ -396,9 +399,9 @@ impl Vector {
             ..Schema::logical(Connect::Array, name)
         };
         match self {
-            Self::Double => dense("io.debezium.data.DoubleVector", Connect::Double),
-            Self::Float => dense("io.debezium.data.FloatVector", Connect::Float),
-            Self::Sparse => Schema::logical(Connect::Struct, "io.debezium.data.SparseDoubleVector")
+            Self::Double => dense(DOUBLE_VECTOR, Connect::Double),
+            Self::Float => dense(FLOAT_VECTOR, Connect::Float),
+            Self::Sparse => Schema::logical(Connect::Struct, SPARSE_VECTOR)
                 .doc("Sparse double vector")
                 .field("dimensions", Schema::from(Connect::Int16))
                 .field("vector", Schema::map(Connect::Int16.into(), Connect::Double.into())),

@@ -3,6 +3,11 @@ use std::borrow::Cow;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+pub const JSON: &str = "io.debezium.data.Json";
+pub const DOUBLE_VECTOR: &str = "io.debezium.data.DoubleVector";
+pub const FLOAT_VECTOR: &str = "io.debezium.data.FloatVector";
+pub const SPARSE_VECTOR: &str = "io.debezium.data.SparseDoubleVector";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Type {

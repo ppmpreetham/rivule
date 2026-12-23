@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::io::Write;
 
 use arrayvec::ArrayVec;
-use rivule_core::{Form, Operation, Row, Schema, Source, Type, java_hash};
+use rivule_core::{Form, Operation, Reshape, Row, Schema, Source, Type, java_hash};
 use serde::ser::{Error as SerError, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -85,6 +85,7 @@ pub struct Router {
 enum Resolved {
     Key(usize, Kind),
     Row(Side, usize, Kind),
+    Json(Side, usize),
     Stamp(Reference, Kind),
 }
 
@@ -132,6 +133,7 @@ impl Partitioning {
         key: Option<&Schema<'_>>,
         row: &Schema<'_>,
         keys: bool,
+        json: impl Fn(usize) -> bool,
     ) -> Router {
         let columns = row.fields.as_deref().unwrap_or_default();
         let column = |name: &str| columns.iter().position(|field| field.name == name);
@@ -142,9 +144,12 @@ impl Partitioning {
                 let field = fields.iter().find(|field| field.name == **name)?;
                 Some(Resolved::Key(column(name)?, Kind::of(field.schema.as_ref())?))
             }
-            Target::Row(side, name) => {
-                column(name).and_then(|at| Some(Resolved::Row(*side, at, kind(at)?)))
-            }
+            Target::Row(side, name) => column(name).and_then(|at| {
+                if json(at) {
+                    return Some(Resolved::Json(*side, at));
+                }
+                Some(Resolved::Row(*side, at, kind(at)?))
+            }),
             Target::Stamp(text) => {
                 let of = Reference::new("", text);
                 let kind = Kind::of(&reference_schema::<S>(&of)?)?;
@@ -222,6 +227,11 @@ impl Router {
         let keys = dead || self.keys;
         let current = event.after.or(event.before);
         let change = if event.op == Operation::Delete { event.before } else { event.after };
+        let on = |side| match side {
+            Side::Before => event.before,
+            Side::After => event.after,
+            Side::Change => change,
+        };
         let mut found = false;
         let mut total = 0_i32;
         for field in &self.fields {
@@ -229,15 +239,13 @@ impl Router {
                 Resolved::Key(at, kind) => {
                     current.as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
                 }
-                Resolved::Row(..) | Resolved::Stamp(..) if keys => None,
+                Resolved::Row(..) | Resolved::Json(..) | Resolved::Stamp(..) if keys => None,
                 Resolved::Row(side, at, kind) => {
-                    let row = match side {
-                        Side::Before => event.before,
-                        Side::After => event.after,
-                        Side::Change => change,
-                    };
-                    row.as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
+                    on(side).as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
                 }
+                Resolved::Json(side, at) => on(side).as_ref().and_then(|row| {
+                    self.hash(Kind::One(Leaf::Text), row.reshaped(at, Form::Java, Reshape::Json)?)
+                }),
                 Resolved::Stamp(ref of, kind) => self.hash(kind, Single { of, stamp }),
             };
             if let Some(hashed) = hashed {
