@@ -3,6 +3,8 @@ use rivule_client::is_temporary_state;
 use rivule_signal::Mark;
 use tokio_postgres::error::SqlState;
 
+use super::tls::Error as TlsError;
+
 const AUTHORIZATION: &str = "28";
 const LOST: [&str; 2] = ["08", "57"];
 
@@ -12,12 +14,8 @@ pub enum Error {
     Engine(#[from] rivule_engine::Error),
     #[error("cannot describe a default value")]
     Json(#[from] serde_json::Error),
-    #[error("cannot read a TLS certificate or key")]
-    Certificate(#[from] std::io::Error),
-    #[error("the TLS settings cannot be used")]
-    Tls(#[from] native_tls::Error),
-    #[error("{0} is not a PEM file")]
-    NotPem(Box<str>),
+    #[error(transparent)]
+    Tls(#[from] TlsError),
     #[error(
         "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only'"
     )]
@@ -28,10 +26,6 @@ pub enum Error {
     AfterSnapshotCompletion,
     #[error("Failed to start replication stream at {0}")]
     NotStarted(Lsn, #[source] Box<Self>),
-    #[error("database.sslcert and database.sslkey must be set together")]
-    Identity,
-    #[error("database.sslmode={0} needs database.sslrootcert")]
-    NoRoot(&'static str),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]

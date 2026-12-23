@@ -1,7 +1,5 @@
-use std::env::var;
 use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::Path;
 
 use regex::{Regex, RegexSet};
 use rivule_config::{Properties, any_case, flag, java_trim};
@@ -11,8 +9,11 @@ use rivule_signal::Settings;
 use serde::Deserialize;
 
 use super::error::Error;
+use super::tls::{self, Raw, keys};
 
 const SOURCE: &str = "debezium.source.";
+const DATABASE: &str = "debezium.source.database.";
+const DRIVER: &str = "debezium.source.driver.";
 const MAPPED: [&str; 2] = ["column.mask.", "column.truncate."];
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
@@ -37,14 +38,8 @@ pub struct Config {
     pub password: String,
     #[serde(rename = "database.dbname")]
     pub database: String,
-    #[serde(rename = "database.sslmode", default, deserialize_with = "any_case")]
-    pub tls: TlsMode,
-    #[serde(rename = "database.sslrootcert")]
-    pub root_certificate: Option<String>,
-    #[serde(rename = "database.sslcert")]
-    pub certificate: Option<String>,
-    #[serde(rename = "database.sslkey")]
-    pub private_key: Option<String>,
+    #[serde(skip)]
+    pub tls: tls::Settings,
     #[serde(rename = "slot.name", default = "default::slot")]
     pub slot: String,
     #[serde(rename = "publication.name", default = "default::publication")]
@@ -344,35 +339,6 @@ pub enum HstoreMode {
     Map,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum TlsMode {
-    Disable,
-    Allow,
-    #[default]
-    Prefer,
-    Require,
-    VerifyCa,
-    VerifyFull,
-}
-
-impl TlsMode {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Disable => "disable",
-            Self::Allow => "allow",
-            Self::Prefer => "prefer",
-            Self::Require => "require",
-            Self::VerifyCa => "verify-ca",
-            Self::VerifyFull => "verify-full",
-        }
-    }
-
-    pub const fn verifies(self) -> bool {
-        matches!(self, Self::VerifyCa | Self::VerifyFull)
-    }
-}
-
 fn server_flag(text: &str) -> bool {
     let words = ["true", "1", "yes", "y", "on", "ja", "j", "si", "sim", "oui"];
     words.iter().any(|word| text.trim().eq_ignore_ascii_case(word))
@@ -402,7 +368,9 @@ pub fn names(text: &str) -> impl Iterator<Item = Option<&str>> {
 
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED].concat();
+        let tls_keys: Vec<String> = keys().collect();
+        let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED].concat();
+        shared.extend(tls_keys.iter().map(String::as_str));
         let config: Self = properties.section_without(SOURCE, &shared)?;
         if let Some(list) = &config.key_columns {
             check_key_columns(list)?;
@@ -419,20 +387,8 @@ impl Config {
             return Err(Error::AfterSnapshotCompletion);
         }
         let signals = Settings::new(properties)?;
-        let root_certificate = config.root_certificate.or_else(|| {
-            let home = if cfg!(windows) { var("APPDATA") } else { var("HOME") }.ok()?;
-            let folder = if cfg!(windows) { "postgresql" } else { ".postgresql" };
-            let path = Path::new(&home).join(folder).join("root.crt");
-            config.tls.verifies().then(|| path.to_string_lossy().into_owned())
-        });
-        Ok(Self {
-            root_certificate,
-            signals,
-            exit_after_snapshot,
-            shutdown_on_completion,
-            mappers,
-            ..config
-        })
+        let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
+        Ok(Self { tls, signals, exit_after_snapshot, shutdown_on_completion, mappers, ..config })
     }
 
     #[must_use]
@@ -780,6 +736,8 @@ pub fn sample(options: &str) -> Config {
 
 #[cfg(test)]
 mod tests {
+    use tokio_postgres::config::{SslMode, SslNegotiation};
+
     use super::{Action, Config, DecimalMode, Error, Properties, names};
 
     fn parse(text: &str) -> Result<Config, Error> {
@@ -789,6 +747,24 @@ mod tests {
 
     const REQUIRED: &str =
         "topic.prefix=t\ndatabase.hostname=h\ndatabase.user=u\ndatabase.dbname=d\n";
+
+    #[test]
+    fn tls_options_come_from_the_database_then_the_driver_prefix() {
+        let session = |options: &str| {
+            let config = parse(&format!("{REQUIRED}{options}")).expect("config");
+            let session = config.tls.load().expect("session");
+            (session.ssl_mode(), session.negotiation())
+        };
+        let disabled = session("database.sslmode=disable\ndriver.sslmode=require");
+        assert!(matches!(disabled, (SslMode::Disable, SslNegotiation::Postgres)));
+        let direct = session("driver.sslmode=require\ndriver.sslNegotiation=direct");
+        assert!(matches!(direct, (SslMode::Require, SslNegotiation::Direct)));
+        let preferred = session("database.sslNegotiation=direct");
+        assert!(matches!(preferred, (SslMode::Require, SslNegotiation::Direct)));
+        assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_err());
+        assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}database.sslmode=strict")).is_err());
+    }
 
     #[test]
     fn debezium_keys_are_read() {

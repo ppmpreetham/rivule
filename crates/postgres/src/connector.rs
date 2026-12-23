@@ -7,6 +7,7 @@ use super::catalog::{self, Catalog};
 use super::config::{Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::offset::{Offset, Saved};
+use super::tls::Files;
 
 pub struct Connector<'c, S> {
     pub(super) config: &'c Config,
@@ -56,7 +57,11 @@ impl<'c> Connector<'c, Connected> {
     pub(super) async fn replicate(&self) -> Result<PgReplicationConnection, Error> {
         let prepared = catalog::ensure_publication(&self.client, self.config, &self.filters);
         prepared.await.map_err(Error::setup)?;
-        Ok(PgReplicationConnection::connect_async(&conninfo(self.config)).await?)
+        let files = self.config.tls.load()?.files()?;
+        let connection =
+            PgReplicationConnection::connect_async(&conninfo(self.config, &files)).await;
+        files.close();
+        Ok(connection?)
     }
 }
 
@@ -71,14 +76,8 @@ impl<S> Connector<'_, S> {
     }
 }
 
-fn conninfo(config: &Config) -> String {
+fn conninfo(config: &Config, files: &Files) -> String {
     let quote = |value: &str| value.replace('\'', "''");
-    let files = [
-        ("sslrootcert", &config.root_certificate),
-        ("sslcert", &config.certificate),
-        ("sslkey", &config.private_key),
-    ];
-    let files = files.into_iter().filter_map(|(name, path)| Some((name, path.as_deref()?)));
     let start = format!(
         "host='{}' port={} user='{}' password='{}' dbname='{}' sslmode={} \
          replication=database options='{SESSION_OPTIONS}'",
@@ -87,7 +86,10 @@ fn conninfo(config: &Config) -> String {
         quote(&config.user),
         quote(&config.password),
         quote(&config.database),
-        config.tls.name(),
+        files.mode,
     );
-    files.fold(start, |text, (name, path)| format!("{text} {name}='{}'", quote(path)))
+    let start = if files.direct { start + " sslnegotiation=direct" } else { start };
+    files.paths().fold(start, |text, (name, path)| {
+        format!("{text} {name}='{}'", quote(&path.to_string_lossy()))
+    })
 }

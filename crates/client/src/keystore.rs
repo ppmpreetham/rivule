@@ -7,6 +7,7 @@ use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{ClientConfig, RootCertStore};
+use rustls_native_certs::load_native_certs;
 
 const JKS: [u8; 4] = [0xFE, 0xED, 0xFE, 0xED];
 
@@ -33,17 +34,26 @@ pub struct Keystore {
 
 #[derive(Default)]
 struct Found {
-    trusted: Vec<Pem>,
+    trusted: Vec<Vec<u8>>,
     store: Keystore,
 }
 
-fn certificate(content: impl Into<Vec<u8>>) -> Pem {
-    Pem::new("CERTIFICATE", content)
+pub fn certificates_pem<T: AsRef<[u8]>>(certificates: &[T]) -> String {
+    let blocks = certificates.iter().map(|of| Pem::new("CERTIFICATE", of.as_ref()));
+    encode_many(&blocks.collect::<Vec<_>>())
+}
+
+pub fn system_roots() -> Vec<CertificateDer<'static>> {
+    let native = load_native_certs();
+    for error in &native.errors {
+        tracing::warn!(%error, "a system certificate cannot be read");
+    }
+    native.certs
 }
 
 impl Found {
-    fn key(&mut self, key: impl Into<Vec<u8>>, chain: Vec<Pem>) {
-        self.store.chain = encode_many(&chain);
+    fn key(&mut self, key: impl Into<Vec<u8>>, chain: Vec<Vec<u8>>) {
+        self.store.chain = certificates_pem(&chain);
         self.store.key = encode(&Pem::new("PRIVATE KEY", key));
         self.trusted.extend(chain.into_iter().take(1));
     }
@@ -62,11 +72,11 @@ impl Keystore {
             for alias in store.aliases() {
                 if store.is_trusted_certificate_entry(&alias) {
                     let entry = store.get_trusted_certificate_entry(&alias)?;
-                    found.trusted.push(certificate(entry.certificate.content));
+                    found.trusted.push(entry.certificate.content);
                 } else {
                     let entry = store.get_private_key_entry(&alias, key_password.as_bytes())?;
                     let chain = entry.certificate_chain.into_iter();
-                    let chain = chain.map(|of| certificate(of.content)).collect();
+                    let chain = chain.map(|of| of.content).collect();
                     found.key(entry.private_key, chain);
                 }
             }
@@ -74,16 +84,16 @@ impl Keystore {
             let store = Pkcs12::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Relaxed)?;
             for (_, entry) in store.entries() {
                 match entry {
-                    KeyStoreEntry::Certificate(of) => found.trusted.push(certificate(of.as_der())),
+                    KeyStoreEntry::Certificate(of) => found.trusted.push(of.as_der().to_vec()),
                     KeyStoreEntry::PrivateKeyChain(of) => {
-                        let chain = of.certs().iter().map(|of| certificate(of.as_der())).collect();
+                        let chain = of.certs().iter().map(|of| of.as_der().to_vec()).collect();
                         found.key(of.key().as_der(), chain);
                     }
                     KeyStoreEntry::Secret(_) => {}
                 }
             }
         }
-        Ok(Self { trusted: encode_many(&found.trusted), ..found.store })
+        Ok(Self { trusted: certificates_pem(&found.trusted), ..found.store })
     }
 
     pub fn tls(&self) -> Result<ClientConfig, KeystoreError> {
@@ -101,12 +111,7 @@ impl Keystore {
         let mut roots = RootCertStore::empty();
         certificates(&self.trusted)?.into_iter().try_for_each(|root| roots.add(root))?;
         if system {
-            let native = rustls_native_certs::load_native_certs();
-            native
-                .errors
-                .iter()
-                .for_each(|error| tracing::warn!(%error, "a system certificate cannot be read"));
-            roots.add_parsable_certificates(native.certs);
+            roots.add_parsable_certificates(system_roots());
         }
 
         let builder = ClientConfig::builder_with_provider(default_provider().into())

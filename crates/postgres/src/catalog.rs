@@ -13,7 +13,6 @@ use super::kind::Kind;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
-use super::tls;
 
 const BASE: i8 = b'b'.cast_signed();
 const ENUM: i8 = b'e'.cast_signed();
@@ -43,6 +42,7 @@ const COLUMNS: &str = "WITH RECURSIVE base AS ( \
         ON true ORDER BY b.attnum";
 
 pub async fn connect(config: &Config) -> Result<Client, Error> {
+    let session = config.tls.load()?;
     let (client, connection) = ClientConfig::new()
         .host(&config.host)
         .port(config.port)
@@ -50,8 +50,9 @@ pub async fn connect(config: &Config) -> Result<Client, Error> {
         .password(&config.password)
         .dbname(&config.database)
         .options(SESSION_OPTIONS)
-        .ssl_mode(tls::mode(config.tls))
-        .connect(tls::connector(config)?)
+        .ssl_mode(session.ssl_mode())
+        .ssl_negotiation(session.negotiation())
+        .connect(session.connector(&config.host)?)
         .await?;
     tokio::spawn(async move {
         if let Err(error) = connection.await {
