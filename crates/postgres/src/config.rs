@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::error::Error;
 use super::identity::Identities;
-use super::slot::{Flush, Mismatch};
+use super::slot::{Flush, FlushTimeout, Mismatch};
 use super::tls::{self, Raw, keys};
 
 const SOURCE: &str = "debezium.source.";
@@ -106,6 +106,28 @@ pub struct Config {
     pub max_retries: i64,
     #[serde(rename = "slot.failover", default, deserialize_with = "flag")]
     pub failover: bool,
+    #[serde(rename = "slot.drop.on.stop", default, deserialize_with = "flag")]
+    pub drop_slot: bool,
+    #[serde(rename = "slot.stream.params", default)]
+    pub stream_params: String,
+    #[serde(rename = "lsn.flush.timeout.ms", default = "default::flush_timeout")]
+    flush_timeout: i64,
+    #[serde(rename = "lsn.flush.timeout.action", default, deserialize_with = "any_case")]
+    pub flush_timeout_action: FlushTimeout,
+    #[serde(
+        rename = "internal.create.slot.command.timeout",
+        default = "default::slot_command_timeout"
+    )]
+    slot_command_timeout: i64,
+    #[serde(
+        rename = "internal.wal.search.warning.interval.ms",
+        default = "default::search_warning_interval"
+    )]
+    search_warning_interval: i64,
+    #[serde(rename = "publish.via.partition.root", default, deserialize_with = "flag")]
+    pub via_partition_root: bool,
+    #[serde(rename = "schema.refresh.mode", default, deserialize_with = "any_case")]
+    _schema_refresh: SchemaRefresh,
     #[serde(rename = "xmin.fetch.interval.ms", default)]
     xmin_interval: i64,
     #[serde(rename = "replica.identity.autoset.values")]
@@ -174,8 +196,8 @@ pub struct Config {
     _allow_schema_changes: String,
     #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
     pub status_interval: u64,
-    #[serde(rename = "skipped.operations", default)]
-    pub skipped: Skipped,
+    #[serde(rename = "skipped.operations")]
+    skipped: Option<Skipped>,
     #[serde(rename = "decimal.handling.mode", default, deserialize_with = "any_case")]
     pub decimal: DecimalMode,
     #[serde(rename = "binary.handling.mode", default, deserialize_with = "any_case")]
@@ -247,6 +269,18 @@ mod default {
         const { NonZeroU64::new(10_000).expect("not zero") }
     }
 
+    pub const fn flush_timeout() -> i64 {
+        30_000
+    }
+
+    pub const fn slot_command_timeout() -> i64 {
+        90
+    }
+
+    pub const fn search_warning_interval() -> i64 {
+        60_000
+    }
+
     pub const fn query_timeout() -> u32 {
         600_000
     }
@@ -293,12 +327,6 @@ enum Plugin {
 #[serde(try_from = "String")]
 pub struct Skipped(Vec<Operation>);
 
-impl Default for Skipped {
-    fn default() -> Self {
-        Self(vec![Operation::Truncate])
-    }
-}
-
 impl TryFrom<String> for Skipped {
     type Error = String;
 
@@ -325,6 +353,14 @@ pub enum Autocreate {
     Filtered,
     NoTables,
     Disabled,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SchemaRefresh {
+    #[default]
+    ColumnsDiff,
+    ColumnsDiffExcludeUnchangedToast,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -565,6 +601,21 @@ impl Config {
             Mismatch::from_seek,
         );
         mismatch.announce();
+        if !(1..=i64::from(i32::MAX)).contains(&config.flush_timeout) {
+            return Err(Error::Range("lsn.flush.timeout.ms", "a positive integer"));
+        }
+        if config.slot_command_timeout < 0 {
+            return Err(Error::Range(
+                "internal.create.slot.command.timeout",
+                "a non-negative long",
+            ));
+        }
+        if config.search_warning_interval < 0 {
+            return Err(Error::Range(
+                "internal.wal.search.warning.interval.ms",
+                "a non-negative long",
+            ));
+        }
         if config.drain_timeout < 0 {
             return Err(Error::Range("database.shutdown.drain.timeout.ms", "a non-negative long"));
         }
@@ -710,7 +761,38 @@ impl Config {
 
     #[must_use]
     pub fn skips(&self, operation: Operation) -> bool {
-        self.skipped.0.contains(&operation)
+        self.skipped
+            .as_ref()
+            .map_or(operation == Operation::Truncate, |skipped| skipped.0.contains(&operation))
+    }
+
+    #[must_use]
+    pub fn published(&self) -> Option<impl Iterator<Item = &'static str>> {
+        let skipped = self.skipped.as_ref().filter(|skipped| !skipped.0.is_empty())?;
+        let kinds = [
+            (Operation::Create, "insert"),
+            (Operation::Update, "update"),
+            (Operation::Delete, "delete"),
+            (Operation::Truncate, "truncate"),
+        ];
+        Some(kinds.into_iter().filter(|(kind, _)| !skipped.0.contains(kind)).map(|(_, name)| name))
+    }
+
+    #[must_use]
+    pub const fn flush_timeout(&self) -> Duration {
+        Duration::from_millis(self.flush_timeout.unsigned_abs())
+    }
+
+    #[must_use]
+    pub fn slot_command_timeout(&self) -> Option<Duration> {
+        let seconds = self.slot_command_timeout.unsigned_abs();
+        (seconds > 0).then(|| Duration::from_secs(seconds))
+    }
+
+    #[must_use]
+    pub fn search_warning_interval(&self) -> Option<Duration> {
+        let millis = self.search_warning_interval.unsigned_abs();
+        (millis > 0).then(|| Duration::from_millis(millis))
     }
 
     fn rules(&self) -> Result<Box<[Rule<'_>]>, Error> {
@@ -1029,8 +1111,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Action, Config, DecimalMode, Error, Flush, HEARTBEAT, Isolation, METADATA, Mismatch,
-        Properties, RowOrder, names,
+        Action, Config, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation, METADATA,
+        Mismatch, Operation, Properties, RowOrder, names,
     };
 
     fn parse(text: &str) -> Result<Config, Error> {
@@ -1239,7 +1321,44 @@ mod tests {
 
     #[test]
     fn options_that_are_not_ported_are_errors() {
-        assert!(parse(&format!("{REQUIRED}slot.drop.on.stop=true")).is_err());
+        assert!(parse(&format!("{REQUIRED}table.ignore.builtin=true")).is_err());
+    }
+
+    #[test]
+    fn stop_flush_and_publication_options_are_read_and_checked() {
+        let config = |options: &str| parse(&format!("{REQUIRED}{options}")).expect("config");
+        let defaults = config("");
+        assert!(!defaults.drop_slot && !defaults.via_partition_root);
+        assert_eq!(defaults.flush_timeout(), Duration::from_secs(30));
+        assert_eq!(defaults.flush_timeout_action, FlushTimeout::Fail);
+        assert_eq!(defaults.slot_command_timeout(), Some(Duration::from_secs(90)));
+        assert_eq!(defaults.search_warning_interval(), Some(Duration::from_mins(1)));
+        assert!(defaults.published().is_none() && defaults.skips(Operation::Truncate));
+        let set = config(
+            "slot.drop.on.stop=TRUE\nlsn.flush.timeout.ms=5\nlsn.flush.timeout.action=Warn\n\
+            internal.create.slot.command.timeout=0\ninternal.wal.search.warning.interval.ms=0\n\
+            publish.via.partition.root=true\nschema.refresh.mode=columns_diff_exclude_unchanged_toast\n\
+            skipped.operations=u,t",
+        );
+        assert!(set.drop_slot && set.via_partition_root);
+        assert_eq!(set.flush_timeout(), Duration::from_millis(5));
+        assert_eq!(set.flush_timeout_action, FlushTimeout::Warn);
+        assert_eq!((set.slot_command_timeout(), set.search_warning_interval()), (None, None));
+        let published = set.published().map(Iterator::collect::<Vec<_>>);
+        assert_eq!(published, Some(vec!["insert", "delete"]));
+        let none = config("skipped.operations=none");
+        assert!(none.published().is_none() && !none.skips(Operation::Truncate));
+        for bad in [
+            "lsn.flush.timeout.ms=0",
+            "lsn.flush.timeout.ms=2147483648",
+            "lsn.flush.timeout.action=retry",
+            "internal.create.slot.command.timeout=-1",
+            "internal.wal.search.warning.interval.ms=-1",
+            "schema.refresh.mode=always",
+            "slot.drop.on.stop=maybe",
+        ] {
+            assert!(parse(&format!("{REQUIRED}{bad}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

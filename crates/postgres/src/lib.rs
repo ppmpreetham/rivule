@@ -1,5 +1,6 @@
 mod array;
 mod catalog;
+mod commands;
 mod config;
 mod connector;
 mod error;
@@ -12,6 +13,7 @@ mod message;
 mod notice;
 mod offset;
 mod pgoutput;
+mod search;
 mod session;
 mod slot;
 mod snapshot;

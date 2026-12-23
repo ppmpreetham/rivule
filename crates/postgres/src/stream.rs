@@ -12,6 +12,7 @@ use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::catalog::{Catalog, has_messages, limit};
+use super::commands::stream_options;
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
@@ -19,6 +20,7 @@ use super::incremental::{Incremental, signal};
 use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
+use super::search::Search;
 use super::slot::{advance, catalog_xmin, due};
 use super::source::Source;
 use super::table::{Row, Table};
@@ -53,6 +55,7 @@ pub struct Progress<'s> {
     messages: Option<Channel>,
     xmin: Option<Instant>,
     drain: Option<Drain>,
+    search: Option<Search>,
 }
 
 #[derive(Clone, Copy)]
@@ -173,12 +176,13 @@ impl Connector<'_, Positioned<'_>> {
 
     async fn begin(&mut self) -> Result<(), Error> {
         self.engine.commit(&*self.state.saved).await?;
-        let options = [
+        let fixed = [
             ("proto_version", "1"),
             ("publication_names", self.config.publication.as_str()),
             ("messages", "true"),
         ];
-        let options = &options[..if has_messages(&self.client).await? { 3 } else { 2 }];
+        let fixed = &fixed[..if has_messages(&self.client).await? { 3 } else { 2 }];
+        let options = stream_options(&self.config.stream_params, fixed);
         limit(&self.client, self.config).await?;
         if let Some(identities) = &self.config.identities {
             identities.apply(&self.client, &self.filters).await?;
@@ -190,7 +194,7 @@ impl Connector<'_, Positioned<'_>> {
         let delay = Duration::from_millis(config.slot_delay);
         for tries in 1.. {
             let started =
-                link.connection.start_replication_async(&config.slot, start.from.0, options);
+                link.connection.start_replication_async(&config.slot, start.from.0, &options);
             let error = match started.await {
                 Ok(()) => break,
                 Err(error) => Error::from(error),
@@ -235,6 +239,11 @@ impl Connector<'_, Positioned<'_>> {
             messages: None,
             xmin: None,
             drain: None,
+            search: self
+                .config
+                .search_warning_interval()
+                .filter(|_| self.state.start.mismatched)
+                .map(|every| Search::new(every, self.state.offset.processed)),
         };
         loop {
             if progress.drain.is_none() {
@@ -247,6 +256,9 @@ impl Connector<'_, Positioned<'_>> {
                 break;
             }
             let received = self.receive(&progress).await?;
+            if let Some(search) = &mut progress.search {
+                search.check();
+            }
             if let Some(drain) = &mut progress.drain {
                 self.drained(drain, received.is_some(), stop).await?;
             }
@@ -262,6 +274,9 @@ impl Connector<'_, Positioned<'_>> {
             match Frame::try_from(&*bytes)? {
                 Frame::Wal { lsn, message } => {
                     self.state.link.feedback.receive(lsn);
+                    if let Some(search) = &mut progress.search {
+                        search.received(lsn);
+                    }
                     self.apply(&mut progress, lsn, message).await?;
                 }
                 Frame::Keepalive { end, reply } => {
@@ -296,6 +311,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.drain.zip(config.drain).map(|(drain, timeout)| {
                 drain.wake(Duration::from_millis(config.status_interval), timeout)
             }),
+            progress.search.as_ref().map(Search::until_due),
         ];
         let due = due.into_iter().flatten().min();
         let next = state.link.connection.get_copy_data_async(stop);
@@ -394,6 +410,7 @@ impl Connector<'_, Positioned<'_>> {
                 if progress.resume == Resume::Transaction {
                     return Ok(());
                 }
+                progress.search = None;
                 let Self { config, engine, state, .. } = self;
                 let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
                 let mark = Mark::new(offset, lsn);
@@ -462,6 +479,7 @@ impl Connector<'_, Positioned<'_>> {
             offset.advance(lsn);
         } else {
             offset.pass(lsn);
+            progress.search = None;
         }
         if !self.filters.message(message.prefix) {
             return Ok(());
@@ -592,7 +610,12 @@ impl Connector<'_, Positioned<'_>> {
         saved.settle(*offset, transaction);
         attendance.during(engine.commit(&**saved)).await?;
         saved.queue.changed = false;
-        link.feedback.confirm(offset.flushed());
-        link.report().await
+        let lsn = offset.flushed();
+        link.feedback.confirm(lsn);
+        let limit = config.flush_timeout();
+        match timeout(limit, link.report()).await {
+            Ok(reported) => reported,
+            Err(_) => config.flush_timeout_action.expire(lsn, limit),
+        }
     }
 }

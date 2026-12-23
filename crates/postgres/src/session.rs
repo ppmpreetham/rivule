@@ -4,6 +4,7 @@ use pg_walstream::{CancellationToken, Lsn};
 use rivule_engine::Engine;
 use tokio::time::{sleep, timeout};
 
+use super::commands::remove;
 use super::config::Config;
 use super::connector::Connector;
 use super::error::Error;
@@ -11,11 +12,15 @@ use super::offset::Saved;
 
 const SAVE: Duration = Duration::from_secs(5);
 
-pub async fn run(
-    config: &Config,
-    mut engine: Engine,
-    stop: &CancellationToken,
-) -> Result<(), Error> {
+pub async fn run(config: &Config, engine: Engine, stop: &CancellationToken) -> Result<(), Error> {
+    let result = retry(config, engine, stop).await;
+    if config.drop_slot && config.policy().streams {
+        remove(config).await;
+    }
+    result
+}
+
+async fn retry(config: &Config, mut engine: Engine, stop: &CancellationToken) -> Result<(), Error> {
     let wait = Duration::from_millis(config.restart_wait.get());
     let limit = u32::try_from(config.max_retries).unwrap_or(u32::MAX);
     let (mut last, mut retries) = (None, 0);

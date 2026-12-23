@@ -108,6 +108,20 @@ pub enum Error {
     Seek(Lsn, Box<str>, Box<str>),
     #[error("{0} in snapshot.select.statement.overrides is not a valid table name")]
     TableName(Box<str>),
+    #[error(
+        "LSN flush operation timed out for LSN '{0}'. Task is configured to fail on timeout as configured by lsn.flush.timeout.action configuration."
+    )]
+    FlushTimeout(Lsn),
+    #[error(
+        "Creation of replication slot failed; query to create replication slot timed out, please make sure that there are no long running queries on the database."
+    )]
+    SlotTimeout(#[source] Box<Self>),
+    #[error(
+        "Creation of publication failed: query to create/update publication timed out, please make sure that there are no maintenance activities going on the database end."
+    )]
+    PublicationTimeout(#[source] Box<Self>),
+    #[error("the creation of replication slot '{0}' did not stop after it was cancelled")]
+    SlotStuck(Box<str>),
 }
 
 impl Error {
@@ -119,6 +133,12 @@ impl Error {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn timed_out(&self) -> bool {
+        self.code().is_some_and(|code| {
+            code == SqlState::QUERY_CANCELED || code == SqlState::LOCK_NOT_AVAILABLE
+        })
     }
 
     pub(super) fn setup(self) -> Self {
@@ -150,7 +170,7 @@ impl Error {
     pub fn is_retriable(&self) -> bool {
         let database = match self {
             Self::Replication(error) => !matches!(error, ReplicationError::Config(_)),
-            Self::Query(_) | Self::Disconnected => true,
+            Self::Query(_) | Self::Disconnected | Self::SlotStuck(_) => true,
             Self::Engine(error) => error.is_temporary(),
             _ => false,
         };

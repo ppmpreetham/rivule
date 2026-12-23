@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
-use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions, SlotType};
+use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions};
 use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
@@ -19,6 +19,7 @@ use super::catalog::{
     Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
     wal_end,
 };
+use super::commands::create;
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
@@ -295,16 +296,8 @@ impl<'c> Connector<'c, Connected> {
         let failover = self.config.failover && allows_failover(&self.client).await?;
         let snapshot = Some("export".into());
         let options = ReplicationSlotOptions { snapshot, failover, ..Default::default() };
-        let created = replication
-            .create_replication_slot_with_options_async(
-                &self.config.slot,
-                SlotType::Logical,
-                Some("pgoutput"),
-                &options,
-            )
-            .await?;
-        let start = created.get_value(0, 1).ok_or(Error::Malformed)?.parse()?;
-        Ok(Slot { start: Some(start), exported: created.get_value(0, 2), fresh: true })
+        let (start, exported) = create(&self.client, replication, self.config, &options).await?;
+        Ok(Slot { start: Some(start.parse()?), exported, fresh: true })
     }
 
     async fn snapshot(&mut self, slot: &Slot, offset: &Offset) -> Result<(), Error> {

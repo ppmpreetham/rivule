@@ -40,6 +40,36 @@ impl Flush {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FlushTimeout {
+    #[default]
+    Fail,
+    Warn,
+    Ignore,
+}
+
+impl FlushTimeout {
+    pub fn expire(self, lsn: Lsn, after: Duration) -> Result<(), Error> {
+        let millis = after.as_millis();
+        match self {
+            Self::Fail => {
+                tracing::error!(
+                    "LSN flush operation for LSN '{lsn}' did not complete within the configured timeout of {millis} ms. "
+                );
+                return Err(Error::FlushTimeout(lsn));
+            }
+            Self::Warn => tracing::warn!(
+                "LSN flush operation for LSN '{lsn}' did not complete within the configured timeout of {millis} ms. Continuing to process as configured by lsn.flush.timeout.action configuration."
+            ),
+            Self::Ignore => tracing::debug!(
+                "LSN flush operation for LSN '{lsn}' did not complete within the configured timeout of {millis} ms. Continuing to process as configured by lsn.flush.timeout.action configuration."
+            ),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mismatch {
     #[default]
     NoValidation,
@@ -169,6 +199,7 @@ pub fn due(next: &mut Option<Instant>, every: Option<Duration>, known: bool) -> 
 pub struct Start {
     pub from: Lsn,
     pub seek: Option<Lsn>,
+    pub mismatched: bool,
 }
 
 pub struct Positions {
@@ -185,13 +216,14 @@ impl Positions {
         mismatch: Mismatch,
         flush: Flush,
     ) -> Start {
-        let Some(offset) = offset else { return Start { from: self.default, seek: None } };
+        let Some(offset) = offset else {
+            return Start { from: self.default, seek: None, mismatched: false };
+        };
         let stored = offset.processed;
-        if let Some(confirmed) = self.existed
-            && confirmed > stored
-            && !mismatch.seeks_offset()
-            && flush != Flush::ConnectorAndDriver
-        {
+        let ahead = self.existed.filter(|&confirmed| {
+            confirmed > stored && !mismatch.seeks_offset() && flush != Flush::ConnectorAndDriver
+        });
+        if let Some(confirmed) = ahead {
             tracing::warn!(
                 "The replication slot '{slot}' has confirmed flushed LSN '{confirmed}', which is past the stored offset LSN '{stored}'. Changes between these positions will not be streamed again, and the search for the WAL resume position may wait until the next transaction is written to the WAL. Review the 'offset.mismatch.strategy' setting if the slot should be trusted."
             );
@@ -202,10 +234,11 @@ impl Positions {
                 self.wal
             );
         }
+        let mismatched = ahead.is_some() || stored > self.wal;
         let from =
             if stored < self.default && mismatch.seeks_offset() { self.default } else { stored };
         let behind = mismatch.seeks_slot() && from > self.default && flush != Flush::Manual;
-        Start { from, seek: behind.then(|| offset.flushed()) }
+        Start { from, seek: behind.then(|| offset.flushed()), mismatched }
     }
 }
 
@@ -293,7 +326,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{Feedback, Flush, Mismatch, Positions, Start, due};
+    use super::{Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Start, due};
     use crate::offset::Offset;
 
     const STORED: Offset = Offset::starting(Lsn(500), 7, 0);
@@ -306,28 +339,48 @@ mod tests {
     #[test]
     fn a_slot_ahead_of_the_offset_is_trusted_only_when_configured() {
         let ahead = |mismatch| start(700, 700, mismatch, Flush::Connector);
-        assert_eq!(ahead(Mismatch::NoValidation), Start { from: Lsn(500), seek: None });
-        assert_eq!(ahead(Mismatch::TrustOffset), Start { from: Lsn(500), seek: None });
-        assert_eq!(ahead(Mismatch::TrustSlot), Start { from: Lsn(700), seek: None });
-        assert_eq!(ahead(Mismatch::TrustGreaterLsn), Start { from: Lsn(700), seek: None });
+        let at = |from, mismatched| Start { from: Lsn(from), seek: None, mismatched };
+        assert_eq!(ahead(Mismatch::NoValidation), at(500, true));
+        assert_eq!(ahead(Mismatch::TrustOffset), at(500, true));
+        assert_eq!(ahead(Mismatch::TrustSlot), at(700, false));
+        assert_eq!(ahead(Mismatch::TrustGreaterLsn), at(700, false));
+        let driver = start(700, 700, Mismatch::NoValidation, Flush::ConnectorAndDriver);
+        assert!(!driver.mismatched);
+        assert!(!start(500, 500, Mismatch::NoValidation, Flush::Connector).mismatched);
     }
 
     #[test]
     fn without_a_saved_offset_streaming_starts_at_the_slot() {
         let found = Positions { existed: Some(Lsn(950)), default: Lsn(900), wal: Lsn(900) };
         let start = found.start("s", None, Mismatch::TrustOffset, Flush::Connector);
-        assert_eq!(start, Start { from: Lsn(900), seek: None });
+        assert_eq!(start, Start { from: Lsn(900), seek: None, mismatched: false });
     }
 
     #[test]
     fn a_slot_behind_the_offset_is_advanced_unless_flushing_is_manual() {
         let behind = |mismatch, flush| start(300, 300, mismatch, flush);
-        let seek = Start { from: Lsn(500), seek: Some(Lsn(500)) };
+        let seek = Start { from: Lsn(500), seek: Some(Lsn(500)), mismatched: false };
         assert_eq!(behind(Mismatch::TrustOffset, Flush::Connector), seek);
         assert_eq!(behind(Mismatch::TrustGreaterLsn, Flush::ConnectorAndDriver), seek);
         assert_eq!(behind(Mismatch::TrustOffset, Flush::Manual).seek, None);
         assert_eq!(behind(Mismatch::TrustSlot, Flush::Connector).seek, None);
         assert_eq!(behind(Mismatch::NoValidation, Flush::Connector).seek, None);
+    }
+
+    #[test]
+    fn an_offset_past_the_server_wal_is_a_mismatch() {
+        let found = Positions { existed: None, default: Lsn(400), wal: Lsn(450) };
+        let start = found.start("s", Some(&STORED), Mismatch::NoValidation, Flush::Connector);
+        assert!(start.mismatched);
+    }
+
+    #[test]
+    fn only_the_fail_action_stops_on_a_flush_timeout() {
+        let after = Duration::from_secs(1);
+        let failed = FlushTimeout::Fail.expire(Lsn(5), after);
+        assert!(matches!(failed, Err(Error::FlushTimeout(Lsn(5)))));
+        assert!(FlushTimeout::Warn.expire(Lsn(5), after).is_ok());
+        assert!(FlushTimeout::Ignore.expire(Lsn(5), after).is_ok());
     }
 
     #[test]

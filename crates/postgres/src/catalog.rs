@@ -182,15 +182,37 @@ pub async fn ensure_publication(
                 .map(|row| qualified(row.get(1), row.get(2)))
                 .reduce(|list, table| list + ", " + &table)
                 .ok_or_else(|| Error::NoTables(name.into()))?;
-            let (verb, link) = if exists { ("ALTER", "SET") } else { ("CREATE", "FOR") };
-            format!("{verb} PUBLICATION {publication} {link} TABLE {tables}")
+            if exists {
+                format!("ALTER PUBLICATION {publication} SET TABLE {tables}")
+            } else {
+                format!("CREATE PUBLICATION {publication} FOR TABLE {tables}{}", options(config))
+            }
         }
         (_, true) => return Ok(()),
-        (Autocreate::AllTables, _) => format!("CREATE PUBLICATION {publication} FOR ALL TABLES"),
-        (Autocreate::NoTables, _) => format!("CREATE PUBLICATION {publication}"),
+        (Autocreate::AllTables, _) => {
+            format!("CREATE PUBLICATION {publication} FOR ALL TABLES{}", options(config))
+        }
+        (Autocreate::NoTables, _) => {
+            format!("CREATE PUBLICATION {publication}{}", options(config))
+        }
         (Autocreate::Disabled, _) => return Err(Error::NoPublication(name.into())),
     };
-    Ok(client.batch_execute(&statement).await?)
+    tracing::info!("Creating Publication with statement '{statement}'");
+    let limit = config.slot_command_timeout().map_or(0, |limit| limit.as_millis());
+    let limit = limit.min(i32::MAX.cast_unsigned().into());
+    let timed = format!("SET LOCAL statement_timeout = {limit}; {statement}");
+    client.batch_execute(&timed).await.map_err(Error::from).map_err(|error| {
+        if error.timed_out() { Error::PublicationTimeout(Box::new(error)) } else { error }
+    })
+}
+
+fn options(config: &Config) -> String {
+    let root = config.via_partition_root.then(|| "publish_via_partition_root = true".into());
+    let publish = config
+        .published()
+        .map(|kinds| format!("publish = '{}'", kinds.collect::<Vec<_>>().join(",")));
+    let options = root.into_iter().chain(publish).collect::<Vec<String>>();
+    if options.is_empty() { String::new() } else { format!(" WITH ({})", options.join(", ")) }
 }
 
 pub fn table_name(row: &Row) -> String {
@@ -224,11 +246,12 @@ impl Catalog<'_> {
         let rows = self.client.query(COLUMNS, &[&id]).await?;
         let columns = relation.columns().map(|column| {
             let column = column?;
-            let row = rows.iter().find(|row| {
-                row.get::<_, &str>(0) == column.name && row.get::<_, u32>(1) == column.oid
-            });
+            let row = rows.iter().find(|row| row.get::<_, &str>(0) == column.name);
             Ok(match row {
-                Some(row) => Definition::from(row).streamed(column.modifier),
+                Some(row) if row.get::<_, u32>(1) == column.oid => {
+                    Definition::from(row).streamed(column.modifier)
+                }
+                Some(row) => Definition::from(row).retyped(column),
                 None => Definition::from(column),
             })
         });
@@ -474,6 +497,13 @@ impl Definition<'_> {
         let opaque = || config.unknown_types && Kind::opaque(of.oid, array);
         let kind = resolve(of.oid, of.name, of.class, self.modifier, config.time);
         kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
+    }
+}
+
+impl<'a> Definition<'a> {
+    fn retyped(self, column: RelationColumn<'a>) -> Self {
+        let Self { required, default, key, comment, .. } = self;
+        Self { required, default, key, comment, ..Self::from(column) }
     }
 }
 
