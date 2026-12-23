@@ -150,6 +150,10 @@ impl JavaOrder {
     pub fn order(&self) -> impl Iterator<Item = usize> + '_ {
         self.order.iter().map(|&at| at as usize)
     }
+
+    pub fn into_order(self) -> impl Iterator<Item = usize> {
+        self.order.into_iter().map(|at| at as usize)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

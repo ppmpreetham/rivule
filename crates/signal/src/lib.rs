@@ -2,7 +2,7 @@ mod action;
 mod inbox;
 mod settings;
 
-pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Signal};
+pub use action::{Action, Blocking, Execute, Mark, Patterns, Select, Selects, Signal, table_id};
 pub use inbox::Inbox;
 pub use settings::Settings;
 

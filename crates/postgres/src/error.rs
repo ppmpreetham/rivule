@@ -78,6 +78,20 @@ pub enum Error {
     Algorithm(Box<str>),
     #[error("Cannot create field because of field name duplication {0}")]
     Duplicate(Box<str>),
+    #[error(
+        "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined"
+    )]
+    LockName,
+    #[error("Unable to find {0} snapshot lock mode. Please check your configuration.")]
+    LockMode(Box<str>),
+    #[error(
+        "Data row is smaller than a column index, internal schema representation is probably out of sync with real database schema"
+    )]
+    RowSize,
+    #[error("{0} must be {1}")]
+    Range(&'static str, &'static str),
+    #[error("{0} in snapshot.select.statement.overrides is not a valid table name")]
+    TableName(Box<str>),
 }
 
 impl Error {

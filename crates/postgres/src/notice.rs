@@ -44,12 +44,16 @@ pub fn listed<T: Display>(names: impl IntoIterator<Item = T>) -> String {
     written.map(|()| list).unwrap_or_default()
 }
 
-pub fn java_set(names: &[String]) -> String {
-    let buckets = (names.len() * 4 / 3 + 1).max(BUCKETS).next_power_of_two();
+pub fn java_order(names: &[String], buckets: u32) -> impl Iterator<Item = &String> {
     let mut order = JavaOrder::default();
     let hashes = names.iter().map(|name| java_hash(name).unwrap_or_default());
-    order.sort(u32::try_from(buckets).unwrap_or(u32::MAX), hashes);
-    listed(order.order().map(|at| &names[at]))
+    order.sort(buckets, hashes);
+    order.into_order().map(|at| &names[at])
+}
+
+pub fn java_set(names: &[String]) -> String {
+    let buckets = (names.len() * 4 / 3 + 1).max(BUCKETS).next_power_of_two();
+    listed(java_order(names, u32::try_from(buckets).unwrap_or(u32::MAX)))
 }
 
 #[cfg(test)]

@@ -91,6 +91,11 @@ pub async fn has_rows(client: &Client, schema: &str, table: &str) -> Result<bool
     Ok(client.query_one(&query, &[]).await?.get(0))
 }
 
+pub async fn row_count(client: &Client, schema: &str, table: &str) -> Result<i64, Error> {
+    let query = format!("SELECT COUNT(1) FROM {}", qualified(schema, table));
+    Ok(client.query_one(&query, &[]).await?.get(0))
+}
+
 pub async fn confirmed_lsn(client: &Client, slot: &str) -> Result<Option<Lsn>, Error> {
     let query = "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
         WHERE slot_name = $1 AND database = current_database()";

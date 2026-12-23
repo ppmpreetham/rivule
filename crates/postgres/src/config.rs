@@ -1,11 +1,12 @@
 use std::iter;
 use std::num::{NonZeroU32, NonZeroU64};
 
+use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
 use rivule_config::{Properties, any_case, flag, java_trim};
 use rivule_core::{JavaOrder, Operation, java_hash};
 use rivule_engine::Engine;
-use rivule_signal::Settings;
+use rivule_signal::{Selects, Settings, table_id};
 use serde::Deserialize;
 
 use super::error::Error;
@@ -15,6 +16,8 @@ const SOURCE: &str = "debezium.source.";
 const DATABASE: &str = "debezium.source.database.";
 const DRIVER: &str = "debezium.source.driver.";
 const MAPPED: [&str; 2] = ["column.mask.", "column.truncate."];
+const OVERRIDES: &str = "snapshot.select.statement.overrides";
+const OVERRIDE: &str = "snapshot.select.statement.overrides.";
 
 pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
     -c bytea_output=hex -c lc_monetary=C";
@@ -70,6 +73,28 @@ pub struct Config {
     _snapshot_schema: String,
     #[serde(rename = "snapshot.mode.configuration.based.snapshot.on.schema.error", default)]
     _snapshot_on_schema_error: String,
+    #[serde(rename = "snapshot.delay.ms", default)]
+    snapshot_delay: i64,
+    #[serde(rename = "snapshot.fetch.size")]
+    fetch_size: Option<i32>,
+    #[serde(rename = "snapshot.select.statement.overrides")]
+    overridden: Option<String>,
+    #[serde(skip)]
+    pub overrides: Selects,
+    #[serde(rename = "snapshot.include.collection.list")]
+    snapshot_include: Option<String>,
+    #[serde(rename = "snapshot.max.threads", default = "default::max_threads")]
+    max_threads: i32,
+    #[serde(rename = "snapshot.isolation.mode", default, deserialize_with = "any_case")]
+    pub isolation: Isolation,
+    #[serde(rename = "snapshot.locking.mode", default, deserialize_with = "any_case")]
+    locking: Locking,
+    #[serde(rename = "snapshot.locking.mode.custom.name", default)]
+    lock_name: String,
+    #[serde(rename = "snapshot.lock.timeout.ms", default = "default::lock_timeout")]
+    pub lock_timeout: i64,
+    #[serde(rename = "snapshot.tables.order.by.row.count", default, deserialize_with = "any_case")]
+    row_order: RowOrder,
     #[serde(rename = "errors.max.retries", default = "default::retries")]
     pub max_retries: i64,
     #[serde(rename = "slot.max.retries", default = "default::slot_retries")]
@@ -161,6 +186,14 @@ mod default {
 
     pub const fn chunk_size() -> NonZeroU32 {
         const { NonZeroU32::new(1024).expect("not zero") }
+    }
+
+    pub const fn max_threads() -> i32 {
+        1
+    }
+
+    pub const fn lock_timeout() -> i64 {
+        10_000
     }
 
     pub const fn retries() -> i64 {
@@ -273,6 +306,51 @@ pub enum SnapshotMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    #[default]
+    Serializable,
+    RepeatableRead,
+    ReadCommitted,
+    ReadUncommitted,
+}
+
+impl Isolation {
+    #[must_use]
+    pub const fn begin(self) -> &'static str {
+        match self {
+            Self::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE",
+            Self::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            Self::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY",
+            Self::ReadUncommitted => "BEGIN ISOLATION LEVEL READ UNCOMMITTED, READ ONLY",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_consistent(self) -> bool {
+        matches!(self, Self::Serializable | Self::RepeatableRead)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Locking {
+    Shared,
+    #[default]
+    None,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowOrder {
+    Ascending,
+    Descending,
+    #[default]
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Watermarks {
     #[default]
     InsertInsert,
@@ -369,11 +447,27 @@ pub fn names(text: &str) -> impl Iterator<Item = Option<&str>> {
 impl Config {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
-        let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED].concat();
+        let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE]].concat();
         shared.extend(tls_keys.iter().map(String::as_str));
         let config: Self = properties.section_without(SOURCE, &shared)?;
         if let Some(list) = &config.key_columns {
             check_key_columns(list)?;
+        }
+        match config.locking {
+            Locking::Custom if config.lock_name.is_empty() => return Err(Error::LockName),
+            Locking::Custom => return Err(Error::LockMode(config.lock_name.as_str().into())),
+            Locking::Shared | Locking::None => {}
+        }
+        let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
+        let overrides = overrides.transpose()?;
+        if config.snapshot_delay < 0 {
+            return Err(Error::Range("snapshot.delay.ms", "a non-negative long"));
+        }
+        if config.fetch_size.is_some_and(i32::is_negative) {
+            return Err(Error::Range("snapshot.fetch.size", "a non-negative integer"));
+        }
+        if config.max_threads < 1 {
+            return Err(Error::Range("snapshot.max.threads", "a positive integer"));
         }
         let mappers = mappers(properties)?;
         let flag =
@@ -388,7 +482,16 @@ impl Config {
         }
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
-        Ok(Self { tls, signals, exit_after_snapshot, shutdown_on_completion, mappers, ..config })
+        let overrides = overrides.unwrap_or_default();
+        Ok(Self {
+            tls,
+            overrides,
+            signals,
+            exit_after_snapshot,
+            shutdown_on_completion,
+            mappers,
+            ..config
+        })
     }
 
     #[must_use]
@@ -406,6 +509,21 @@ impl Config {
             ),
         };
         Policy { reads, streams, recovers }
+    }
+
+    #[must_use]
+    pub const fn locks(&self) -> bool {
+        matches!(self.locking, Locking::Shared)
+    }
+
+    #[must_use]
+    pub const fn row_order(&self) -> RowOrder {
+        if self.max_threads > 1 { self.row_order } else { RowOrder::Disabled }
+    }
+
+    #[must_use]
+    pub fn snapshot_delay(&self) -> u64 {
+        u64::try_from(self.snapshot_delay).unwrap_or_default()
     }
 
     #[must_use]
@@ -455,6 +573,12 @@ impl Config {
                 self.message_include.as_deref(),
                 self.message_exclude.as_deref(),
             )?,
+            snapshot: self
+                .snapshot_include
+                .as_deref()
+                .filter(|list| !list.trim().is_empty())
+                .map(patterns)
+                .transpose()?,
             mappers: self.rules()?,
             keys: self.key_columns.as_deref().map_or(Ok(Vec::new()), key_patterns)?.into(),
         })
@@ -479,6 +603,31 @@ impl Config {
             .chain(late.iter().map(Mapper::rule))
             .collect::<Result<_, _>>()?)
     }
+}
+
+fn overrides(properties: &Properties, list: &str) -> Result<Selects, Error> {
+    let mut parts = list.split(',').collect::<Vec<_>>();
+    while parts.len() > 1 && parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts == [""] && list.contains(',') {
+        parts.clear();
+    }
+    let mut selects = Vec::with_capacity(parts.len());
+    for table in parts.into_iter().map(java_trim) {
+        let Some(statement) = properties.get(&format!("{SOURCE}{OVERRIDE}{table}")) else {
+            tracing::warn!(
+                "Detected {OVERRIDES} for {OVERRIDE}{table} but no statement property {table} defined"
+            );
+            continue;
+        };
+        if table.is_empty() {
+            continue;
+        }
+        let id = table_id(table).ok_or_else(|| Error::TableName(table.into()))?;
+        selects.push((id, java_trim(statement).to_owned()));
+    }
+    Ok(selects.into_iter().collect())
 }
 
 #[derive(Debug)]
@@ -621,6 +770,7 @@ pub struct Filters<'c> {
     tables: Filter,
     columns: Filter,
     messages: Filter,
+    snapshot: Option<RegexSet>,
     mappers: Box<[Rule<'c>]>,
     keys: Box<[RegexSet]>,
 }
@@ -671,6 +821,11 @@ pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<Regex
     }))
 }
 
+pub fn selects(set: &RegexSet, schema: &str, table: &str) -> bool {
+    let quoted = || format!("{}.{}", escape_identifier(schema), escape_identifier(table));
+    set.is_match(&format!("{schema}.{table}")) || set.is_match(&quoted())
+}
+
 impl<'c> Filters<'c> {
     pub fn message(&self, prefix: &str) -> bool {
         self.messages.accepts(prefix)
@@ -679,6 +834,10 @@ impl<'c> Filters<'c> {
     pub fn table(&self, schema: &str, table: &str) -> bool {
         self.is_signal(schema, table)
             || self.schemas.accepts(schema) && self.tables.accepts(&format!("{schema}.{table}"))
+    }
+
+    pub fn snapshots(&self, schema: &str, table: &str) -> bool {
+        self.snapshot.as_ref().is_none_or(|set| selects(set, schema, table))
     }
 
     pub fn is_signal(&self, schema: &str, table: &str) -> bool {
@@ -738,7 +897,9 @@ pub fn sample(options: &str) -> Config {
 mod tests {
     use tokio_postgres::config::{SslMode, SslNegotiation};
 
-    use super::{Action, Config, DecimalMode, Error, Properties, names};
+    use rivule_signal::Select;
+
+    use super::{Action, Config, DecimalMode, Error, Isolation, Properties, RowOrder, names};
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
@@ -845,6 +1006,93 @@ mod tests {
         for bad in ["public.t", "", "a:b;;c:d", "a:b,"] {
             assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn snapshot_options_are_read_and_checked() {
+        let config = parse(REQUIRED).expect("config");
+        assert_eq!((config.snapshot_delay, config.lock_timeout), (0, 10_000));
+        assert_eq!(
+            (config.isolation, config.locks(), config.row_order()),
+            (Isolation::Serializable, false, RowOrder::Disabled)
+        );
+        let text = format!(
+            "{REQUIRED}snapshot.delay.ms=5\nsnapshot.fetch.size=0\nsnapshot.isolation.mode=READ_COMMITTED\n\
+            snapshot.locking.mode=Shared\nsnapshot.lock.timeout.ms=-1\nsnapshot.tables.order.by.row.count=descending"
+        );
+        let config = parse(&text).expect("config");
+        assert_eq!((config.snapshot_delay, config.lock_timeout, config.locks()), (5, -1, true));
+        assert!(!config.isolation.is_consistent());
+        assert_eq!(config.isolation.begin(), "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY");
+        assert_eq!(config.row_order(), RowOrder::Disabled);
+        let threads = parse(&format!("{text}\nsnapshot.max.threads=2")).expect("config");
+        assert_eq!(threads.row_order(), RowOrder::Descending);
+        for bad in [
+            "snapshot.max.threads=0",
+            "snapshot.delay.ms=-1",
+            "snapshot.fetch.size=-1",
+            "snapshot.isolation.mode=snapshot",
+            "snapshot.locking.mode=exclusive",
+            "snapshot.tables.order.by.row.count=up",
+            "snapshot.fetch.size=2147483648",
+            "snapshot.max.threads=2147483648",
+            "snapshot.delay.ms=9223372036854775808",
+            "snapshot.select.statement.overrides=public..a\nsnapshot.select.statement.overrides.public..a=SELECT 1",
+        ] {
+            assert!(parse(&format!("{REQUIRED}{bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_custom_lock_mode_cannot_be_loaded() {
+        let custom = |name: &str| {
+            let text = format!("{REQUIRED}snapshot.locking.mode=custom\n{name}");
+            parse(&text).err().map(|error| error.to_string())
+        };
+        let empty = "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined";
+        assert_eq!(custom("").as_deref(), Some(empty));
+        let missing = "Unable to find mine snapshot lock mode. Please check your configuration.";
+        assert_eq!(custom("snapshot.locking.mode.custom.name=mine").as_deref(), Some(missing));
+        assert!(parse(&format!("{REQUIRED}snapshot.locking.mode.custom.name=mine")).is_ok());
+    }
+
+    #[test]
+    fn select_overrides_are_found_by_table_id() {
+        let text = format!(
+            "{REQUIRED}snapshot.select.statement.overrides=public.a, \"public\".\"b\",public.c,public.d\n\
+            snapshot.select.statement.overrides.public.a=SELECT 1 AS id\n\
+            snapshot.select.statement.overrides.\"public\".\"b\"=SELECT 2 AS id\n\
+            snapshot.select.statement.overrides.public.d= \n\
+            snapshot.select.statement.overrides.public.e=SELECT 5"
+        );
+        let config = parse(&text).expect("config");
+        let select = |table| config.overrides.select(table);
+        assert_eq!(select("public.a"), Select::Statement("SELECT 1 AS id"));
+        assert_eq!(select("public.b"), Select::Statement("SELECT 2 AS id"));
+        assert_eq!(select("public.c"), Select::Columns);
+        assert_eq!(select("public.d"), Select::Skipped);
+        assert_eq!(select("public.e"), Select::Columns);
+        assert_eq!(select("public.A"), Select::Columns);
+        let trailing = format!(
+            "{REQUIRED}snapshot.select.statement.overrides=public.a,,\n\
+            snapshot.select.statement.overrides.public.a=SELECT 1 AS id"
+        );
+        let config = parse(&trailing).expect("config");
+        assert_eq!(config.overrides.select("public.a"), Select::Statement("SELECT 1 AS id"));
+    }
+
+    #[test]
+    fn the_snapshot_list_matches_plain_and_quoted_names() {
+        let text = format!("{REQUIRED}snapshot.include.collection.list=public.a,\"s\"\\.\"b\"");
+        let config = parse(&text).expect("config");
+        let filters = config.filters().expect("filters");
+        assert!(filters.snapshots("public", "A") && filters.snapshots("s", "b"));
+        assert!(!filters.snapshots("public", "b") && !filters.snapshots("s", "a"));
+        let bad =
+            parse(&format!("{REQUIRED}snapshot.include.collection.list=public.(")).expect("config");
+        assert!(bad.filters().is_err());
+        let all = parse(&format!("{REQUIRED}snapshot.include.collection.list= ")).expect("config");
+        assert!(all.filters().expect("filters").snapshots("x", "y"));
     }
 
     #[test]

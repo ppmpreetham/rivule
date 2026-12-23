@@ -68,8 +68,11 @@ pub struct Execute {
 #[derive(Debug)]
 pub struct Blocking {
     tables: Vec<String>,
-    conditions: Vec<(String, String)>,
+    conditions: Selects,
 }
+
+#[derive(Debug, Default)]
+pub struct Selects(Vec<(String, String)>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Select<'a> {
@@ -127,7 +130,8 @@ enum Parse {
     Quoted(char),
 }
 
-fn table_id(text: &str) -> Option<String> {
+#[must_use]
+pub fn table_id(text: &str) -> Option<String> {
     let (mut parts, mut state, mut chars) =
         (Vec::<String>::new(), Parse::Start, text.chars().peekable());
     while let Some(char) = chars.next() {
@@ -181,11 +185,24 @@ impl Blocking {
 
     #[must_use]
     pub fn select(&self, table: &str) -> Select<'_> {
-        let found = self.conditions.iter().find(|(id, _)| id == table);
+        self.conditions.select(table)
+    }
+}
+
+impl Selects {
+    #[must_use]
+    pub fn select(&self, table: &str) -> Select<'_> {
+        let found = self.0.iter().rfind(|(id, _)| id == table);
         found.map_or(Select::Columns, |(_, filter)| match java_trim(filter) {
             "" => Select::Skipped,
             _ => Select::Statement(filter),
         })
+    }
+}
+
+impl FromIterator<(String, String)> for Selects {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Self {
+        Self(pairs.into_iter().collect())
     }
 }
 
@@ -271,7 +288,7 @@ impl Request {
             keyed.push((id, filter));
         }
         let tables = tables.iter().map(|table| java_trim(table).to_owned()).collect();
-        Ok(Action::Block(Blocking { tables, conditions: keyed }))
+        Ok(Action::Block(Blocking { tables, conditions: Selects(keyed) }))
     }
 }
 

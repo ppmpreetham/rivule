@@ -1,6 +1,8 @@
 use std::borrow::Cow;
+use std::iter;
 use std::mem::take;
 use std::pin::pin;
+use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::{StreamExt, TryStreamExt, future};
@@ -8,18 +10,19 @@ use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions, SlotTyp
 use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
-use rivule_signal::{Blocking, Select};
-use tokio::time::Instant;
+use rivule_signal::{Blocking, Select, Selects};
+use tokio::time::{Instant, sleep};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
+use tokio_postgres::{Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
 use super::catalog::{
-    Catalog, captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows, table_name,
+    Catalog, captured_tables, confirmed_lsn, current_lsn, current_xid, has_rows, qualified,
+    row_count, table_name,
 };
-use super::config::{Config, Policy, Reads, patterns_of};
+use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
-use super::notice::{Completion, java_set, listed};
+use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{Offset, Saved};
 use super::pgoutput::Tuple;
 use super::source::Source;
@@ -27,21 +30,22 @@ use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table};
 use super::validation::validate;
 
-const DEFERRABLE: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE";
+const PAUSE: Duration = Duration::from_secs(5);
+const GROWING: u32 = 16;
 const UNLIMITED: &str = "SET LOCAL statement_timeout = 0";
 const FATAL: [SqlState; 3] =
     [SqlState::ADMIN_SHUTDOWN, SqlState::CANNOT_CONNECT_NOW, SqlState::UNDEFINED_TABLE];
 
 #[derive(Clone, Copy)]
 pub enum Scope<'s> {
-    Captured,
+    Captured(&'s Selects, bool),
     Requested(&'s Blocking, bool),
 }
 
 impl<'s> Scope<'s> {
     fn select(self, table: &str) -> Select<'s> {
         match self {
-            Self::Captured => Select::Columns,
+            Self::Captured(overrides, _) => overrides.select(table),
             Self::Requested(blocking, _) => blocking.select(table),
         }
     }
@@ -52,8 +56,12 @@ impl<'s> Scope<'s> {
     }
 
     const fn is_consistent(self) -> bool {
-        !matches!(self, Self::Requested(_, false))
+        matches!(self, Self::Captured(_, true) | Self::Requested(_, true))
     }
+}
+
+const fn opening(isolation: Isolation, fresh: bool) -> (&'static str, bool) {
+    if fresh { (isolation.begin(), isolation.is_consistent()) } else { ("BEGIN", false) }
 }
 
 fn tolerated(result: Result<(), Error>) -> Result<(), Error> {
@@ -83,8 +91,9 @@ const fn marker(table: &Place, row: &Place) -> SnapshotRecord {
 }
 
 struct Slot {
-    start: Lsn,
+    start: Option<Lsn>,
     exported: Option<String>,
+    fresh: bool,
 }
 
 type Picks = Option<Box<[Option<usize>]>>;
@@ -125,6 +134,34 @@ fn pick<'n>(columns: &[Column], names: &[&'n str]) -> Result<Box<[Option<usize>]
         }
     }
     Ok(picks.into())
+}
+
+fn short(columns: &[Column], keys: &[usize], picks: &[Option<usize>]) -> bool {
+    let width = picks.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
+    let mut rest = columns.iter().enumerate().skip(width);
+    rest.any(|(at, column)| keys.contains(&at) || column.visible)
+}
+
+fn unselected(select: Select<'_>, row: &Found) -> bool {
+    let skipped = select == Select::Skipped;
+    if skipped {
+        let table = table_name(row);
+        tracing::warn!("For table '{table}' the select statement was not provided, skipping table");
+    }
+    skipped
+}
+
+async fn pause(delay: u64) {
+    let end = Instant::now() + Duration::from_millis(delay);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let seconds = (left + Duration::from_nanos(999_999)).as_millis() / 1000;
+        tracing::info!("The connector will wait for {seconds}s before proceeding");
+        sleep(PAUSE).await;
+    }
 }
 
 async fn send(
@@ -171,8 +208,8 @@ impl<'c> Connector<'c, Connected> {
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
             if reads != Reads::Never && !(resumes && saved.is_some()) {
-                let start = current_lsn(&self.client).await?;
-                self.first_offset(Slot { start, exported: None }).await?;
+                let fresh = confirmed_lsn(&self.client, &self.config.slot).await?.is_none();
+                self.first_offset(Slot { start: None, exported: None, fresh }).await?;
             } else {
                 self.skipped().await?;
             }
@@ -203,7 +240,9 @@ impl<'c> Connector<'c, Connected> {
                 self.skipped().await?;
                 offset
             }
-            (None, Some(start)) => self.first_offset(Slot { start, exported: None }).await?,
+            (None, Some(start)) => {
+                self.first_offset(Slot { start: Some(start), exported: None, fresh: false }).await?
+            }
             (None, None) => {
                 let slot = self.create_slot(&mut replication).await.map_err(Error::setup)?;
                 self.first_offset(slot).await?
@@ -217,12 +256,20 @@ impl<'c> Connector<'c, Connected> {
     }
 
     async fn first_offset(&mut self, slot: Slot) -> Result<Offset, Error> {
+        let reads = self.config.policy().reads != Reads::Never;
+        if reads {
+            pause(self.config.snapshot_delay()).await;
+        }
+        let start = match slot.start {
+            Some(start) => start,
+            None => current_lsn(&self.client).await?,
+        };
         let xid = current_xid(&self.client).await?;
-        let offset = Offset::starting(slot.start, xid, Utc::now().timestamp_micros());
-        if self.config.policy().reads == Reads::Never {
-            self.skipped().await?;
+        let offset = Offset::starting(start, xid, Utc::now().timestamp_micros());
+        if reads {
+            self.snapshot(&slot, &offset).await?;
         } else {
-            self.snapshot(slot.exported.as_deref(), &offset).await?;
+            self.skipped().await?;
         }
         self.engine.commit(&offset).await?;
         Ok(offset)
@@ -245,14 +292,20 @@ impl<'c> Connector<'c, Connected> {
             )
             .await?;
         let start = created.get_value(0, 1).ok_or(Error::Malformed)?.parse()?;
-        Ok(Slot { start, exported: created.get_value(0, 2) })
+        Ok(Slot { start: Some(start), exported: created.get_value(0, 2), fresh: true })
     }
 
-    async fn snapshot(&mut self, exported: Option<&str>, offset: &Offset) -> Result<(), Error> {
-        let begin = exported.map_or(Cow::Borrowed(DEFERRABLE), |id| {
-            format!("BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '{id}'").into()
-        });
-        self.catalog().snapshot(&begin, Scope::Captured, offset).await
+    async fn snapshot(&mut self, slot: &Slot, offset: &Offset) -> Result<(), Error> {
+        let (begin, consistent) = opening(self.config.isolation, slot.fresh);
+        let (begin, consistent) = if let Some(id) = &slot.exported {
+            let begin =
+                format!("BEGIN ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '{id}'");
+            (Cow::Owned(begin), true)
+        } else {
+            (Cow::Borrowed(begin), consistent)
+        };
+        let scope = Scope::Captured(&self.config.overrides, consistent);
+        self.catalog().snapshot(&begin, scope, offset).await
     }
 }
 
@@ -299,12 +352,13 @@ impl Catalog<'_> {
         let requested = scope.patterns()?;
         self.client.batch_execute(begin).await?;
         let mut tables = captured_tables(self.client, self.filters).await?;
-        if let Some(requested) = &requested {
-            tables.retain(|row| {
-                let (schema, table) = (row.get::<_, &str>(1), row.get::<_, &str>(2));
-                requested.is_match(&format!("{schema}.{table}"))
-            });
-        }
+        tables.retain(|row| {
+            let (schema, table) = (row.get(1), row.get(2));
+            requested.as_ref().map_or_else(
+                || self.filters.snapshots(schema, table),
+                |requested| selects(requested, schema, table),
+            )
+        });
         let notifies = self.engine.notifies();
         let named = |tables: &[_]| {
             if notifies { tables.iter().map(table_name).collect() } else { Vec::new() }
@@ -317,10 +371,12 @@ impl Catalog<'_> {
             let data = [(Key::DataCollections, Value::Text(&resolved))];
             initial(self.engine, Status::DataCollectionsResolved, &data).await?;
         }
+        self.lock(&tables).await?;
         tables.retain(|row| {
             !self.filters.is_signal(row.get(1), row.get(2))
-                && scope.select(&table_name(row)) != Select::Skipped
+                && !unselected(scope.select(&table_name(row)), row)
         });
+        let tables = self.ordered(tables).await?;
         let names = named(&tables);
         let progress = java_set(&names);
         let mut filled = Vec::with_capacity(tables.len());
@@ -368,6 +424,40 @@ impl Catalog<'_> {
         Ok(self.engine.flush().await?)
     }
 
+    async fn lock(&self, tables: &[Found]) -> Result<(), Error> {
+        if !self.config.locks() || tables.is_empty() {
+            return Ok(());
+        }
+        let quoted = tables.iter().map(|row| qualified(row.get(1), row.get(2))).collect::<Vec<_>>();
+        let timeout = self.config.lock_timeout;
+        let locks = java_order(&quoted, GROWING)
+            .map(|table| format!("\nLOCK TABLE {table} IN ACCESS SHARE MODE;"));
+        let statements = iter::once(format!("SET LOCAL lock_timeout = {timeout};"))
+            .chain(locks)
+            .collect::<String>();
+        let seconds = timeout.div_euclid(1000);
+        tracing::info!("Waiting a maximum of '{seconds}' seconds for each table lock");
+        Ok(self.client.batch_execute(&statements).await?)
+    }
+
+    async fn ordered(&self, tables: Vec<Found>) -> Result<Vec<Found>, Error> {
+        let order = self.config.row_order();
+        if order == RowOrder::Disabled {
+            return Ok(tables);
+        }
+        let name = if order == RowOrder::Descending { "DESCENDING" } else { "ASCENDING" };
+        tracing::info!("Sort tables by row count '{name}'");
+        let mut counted = Vec::with_capacity(tables.len());
+        for row in tables {
+            counted.push((row_count(self.client, row.get(1), row.get(2)).await?, row));
+        }
+        counted.sort_by(|(left, _), (right, _)| match order {
+            RowOrder::Descending => right.cmp(left),
+            RowOrder::Ascending | RowOrder::Disabled => left.cmp(right),
+        });
+        Ok(counted.into_iter().map(|(_, row)| row).collect())
+    }
+
     async fn read(
         &mut self,
         table: Table,
@@ -410,6 +500,9 @@ impl Catalog<'_> {
             scanned += 1;
             let snapshot = marker(place, &Place { first: scanned == 1, last });
             if scanned == 1 {
+                if picks.as_deref().is_some_and(|picks| short(&table.columns, &table.keys, picks)) {
+                    return Err(Error::RowSize);
+                }
                 release(engine, config, offset, held.take()).await?;
             }
             if last {
@@ -430,10 +523,12 @@ impl Connector<'_, Positioned<'_>> {
         for blocking in take(&mut progress.blocking) {
             let Self { config, filters, client, engine, state } = self;
             let Positioned { offset, link, saved, isolated, .. } = state;
+            pause(config.snapshot_delay()).await;
             let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
-            let begin = format!("{}; {UNLIMITED}", if *isolated { DEFERRABLE } else { "BEGIN" });
+            let (begin, consistent) = opening(config.isolation, *isolated);
+            let begin = format!("{begin}; {UNLIMITED}");
             let mut catalog = Catalog { client, config, filters, engine };
-            let read = catalog.snapshot(&begin, Scope::Requested(&blocking, *isolated), &offset);
+            let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), &offset);
             let attendance = Attendance::new(config, link, saved.offset.processed, progress.stop);
             match attendance.unless_stopped(Box::pin(read)).await {
                 Ok(Some(())) => {}
@@ -457,7 +552,7 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_core::SnapshotRecord;
 
-    use super::{Column, Place, marker, pick, same};
+    use super::{Column, Place, marker, pick, same, short};
 
     fn column(name: &str) -> Column {
         Column { name: name.into(), label: None, visible: true, field: None, mapping: None }
@@ -472,6 +567,17 @@ mod tests {
         let shadowed = pick(&["a", "A"].map(column), &["a"]);
         assert_eq!(shadowed.as_deref(), Ok(&[None, Some(0)][..]));
         assert!(same("ID", "id") && !same("Straße", "STRASSE") && !same("ab", "a"));
+    }
+
+    #[test]
+    fn a_statement_must_reach_the_last_needed_column() {
+        let mut columns = ["id", "v", "hidden"].map(column);
+        columns[2].visible = false;
+        assert!(short(&columns, &[2], &[Some(0), Some(1), None]));
+        assert!(short(&columns, &[1], &[Some(0), None, None]));
+        assert!(!short(&columns, &[0], &[None, Some(0), None]));
+        assert!(short(&columns, &[], &[None, None, None]));
+        assert!(!short(&columns, &[], &[Some(0), Some(1), None]));
     }
 
     #[test]
