@@ -20,10 +20,10 @@ use uuid::Uuid;
 
 use super::Error;
 use super::channel::{
-    Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone,
+    Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone, late,
 };
 use super::claim::{Claimed, Oversized, Request};
-use super::cloud::{Clouded, Event as Cloud};
+use super::cloud::{Clouded, Event as Cloud, Found};
 use super::context::Stamp;
 use super::edit::Edited;
 use super::enforce::Cuts;
@@ -126,6 +126,7 @@ async fn announce(
     address.write(&mut draft, key, None)?;
     if !codec.is_null() {
         draft.value(|out| codec.encode(|form| Plain(value, form), out))?;
+        late(&mut draft, codec);
     }
     draft.finish();
     Ok(())
@@ -656,8 +657,11 @@ fn write_cloud<R: Row, S: Source>(
 ) -> Result<(), Error> {
     let (before, after) = (event.before, event.after);
     Cloud::<R, S>::encode_data(cloud, before, after, extra, scratch)?;
-    let encoded = &**scratch;
-    let event = |form| Cloud { cloud, before, after, stamp, form, extra, encoded };
+    let data = scratch.len();
+    let found = Found::read(&cloud.codec, |name| draft.last_header(name), scratch)?;
+    let meta = &found.meta(scratch)?;
+    let encoded = &scratch[..data];
+    let event = |form| Cloud { cloud, before, after, stamp, form, extra, encoded, meta };
     Ok(draft.value(|out| cloud.codec.event.encode(event, out))?)
 }
 
@@ -815,8 +819,14 @@ fn write<R: Row, S: Source>(
     match (&table.cloud, &cud) {
         (Some(cloud), _) => write_cloud(&mut draft, cloud, event, stamp, extra, scratch)?,
         (None, _) if codec.is_null() => {}
-        (None, Some(cud)) => draft.value(|out| codec.encode(|_| cud, out))?,
-        (None, None) if view(Form::Java).is_some() => draft.value(|out| codec.encode(view, out))?,
+        (None, Some(cud)) => {
+            draft.value(|out| codec.encode(|_| cud, out))?;
+            late(&mut draft, codec);
+        }
+        (None, None) if view(Form::Java).is_some() => {
+            draft.value(|out| codec.encode(view, out))?;
+            late(&mut draft, codec);
+        }
         (None, None) => {
             if let Some(codec) = &table.null {
                 draft.value(|out| codec.encode(|_| None::<()>, out))?;
@@ -850,6 +860,16 @@ mod tests {
         pub struct Origin<'a>("test.Source") {
             name: &'a str => Schema::from(Type::String),
         }
+    }
+
+    source! {
+        #[derive(Clone, Copy)]
+        pub struct Clouded<'a>("io.debezium.connector.test.Source") {
+            connector: &'a str => Schema::from(Type::String),
+            name: &'a str => Schema::from(Type::String),
+            ts_ms: i64 => Schema::from(Type::Int64),
+        }
+        cloud ["name"]
     }
 
     source! {
@@ -1151,6 +1171,44 @@ mod tests {
         engine.batch.clear();
         let heap = emit(&mut engine, &channel, Change::Update(Some(new), new));
         assert_eq!((engine.batch.len(), heap), (1, 0));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cloudevents_keys_are_null_and_traces_come_from_headers()
+    -> Result<(), Box<dyn StdError>> {
+        let base = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.format.key=cloudevents\n\
+            debezium.format.value=cloudevents\n";
+        let description = || Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: None,
+        };
+        let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+        let mut engine = Engine::open(&Properties::parse(base)?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        engine.emit(&channel, Change::Create(Line("x")), source, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        assert!(message.key.is_none());
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        assert_eq!(
+            (&value["id"], &value["type"]),
+            (&json!("name:n"), &json!("io.debezium.connector.test.DataChangeEvent"))
+        );
+        assert!(value.get("traceparent").is_none());
+        let traced =
+            format!("{base}debezium.format.value.opentelemetry.tracing.attributes.enable=true\n");
+        let mut engine = Engine::open(&Properties::parse(&traced)?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        let failed = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
+        let error = failed.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains("traceparent"), "{error}");
         Ok(())
     }
 

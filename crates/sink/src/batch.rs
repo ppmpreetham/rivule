@@ -12,6 +12,7 @@ pub struct Batch {
     bytes: Bytes,
     records: Vec<Record>,
     headers: Vec<(Span, Span)>,
+    late: Vec<(Span, Span)>,
     raw: bool,
 }
 
@@ -84,6 +85,7 @@ impl Batch {
     }
 
     pub fn draft(&mut self, topic: &str) -> Draft<'_> {
+        self.late.clear();
         let topic = self.append(topic.as_bytes());
         let headers = self.headers.len()..self.headers.len();
         let record = Record { topic, partition: None, key: None, value: None, headers };
@@ -132,7 +134,26 @@ impl Draft<'_> {
         Ok(())
     }
 
+    pub fn late_header(&mut self, name: &str, value: &[u8]) {
+        let name = self.batch.append(name.as_bytes());
+        let value = self.batch.append(value);
+        self.batch.late.push((name, value));
+    }
+
+    #[must_use]
+    pub fn last_header(&self, name: &str) -> Option<&[u8]> {
+        let bytes = &self.batch.draft;
+        let headers = self.batch.headers.get(self.record.headers.start..).unwrap_or_default();
+        headers
+            .iter()
+            .rev()
+            .find(|(key, _)| bytes.get(key.start..key.end) == Some(name.as_bytes()))
+            .and_then(|(_, value)| bytes.get(value.start..value.end))
+    }
+
     pub fn finish(mut self) {
+        let Batch { headers, late, .. } = &mut *self.batch;
+        headers.append(late);
         self.record.headers.end = self.batch.headers.len();
         self.batch.records.push(self.record);
     }
@@ -189,6 +210,10 @@ mod tests {
         let mut draft = batch.draft("a");
         draft.key(put("k"))?;
         draft.header("h", put("1"))?;
+        draft.header("g", put("2"))?;
+        draft.late_header("late", b"4");
+        draft.header("h", put("3"))?;
+        assert_eq!((draft.last_header("h"), draft.last_header("x")), (Some(&b"3"[..]), None));
         draft.finish();
         batch.draft("b").finish();
         batch.seal();
@@ -197,7 +222,12 @@ mod tests {
             (messages[0].topic, messages[0].key, messages[0].value),
             ("a", Some(&b"k"[..]), None)
         );
-        assert!(messages[0].headers().eq([("h", &b"1"[..])]));
+        assert!(messages[0].headers().eq([
+            ("h", &b"1"[..]),
+            ("g", b"2"),
+            ("h", b"3"),
+            ("late", b"4")
+        ]));
         assert_eq!((messages[1].topic, messages[1].headers().len()), ("b", 0));
         drop(messages);
         let capacity = batch.bytes.len();

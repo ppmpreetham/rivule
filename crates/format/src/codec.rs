@@ -9,7 +9,7 @@ use super::avro::Names;
 use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
 use super::proto::Root;
 use super::protobuf;
-use super::registry::{Apicurio, Registry, Role};
+use super::registry::{Apicurio, IfExists, Registry, Role, Secret};
 use super::text;
 use super::{DECIMAL, Error};
 
@@ -46,22 +46,54 @@ pub struct Settings {
     apicurio: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.auto-register")]
     auto_register: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auto-register.if-exists")]
+    if_exists: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.find-latest")]
     find_latest: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.artifact.group-id")]
     group: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.artifact.artifact-id")]
+    artifact: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.use-id")]
     use_id: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.canonicalize")]
+    canonical: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auth.username")]
+    username: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auth.password")]
+    password: Option<Secret>,
+    #[serde(rename = ".apicurio.registry.headers.enabled")]
+    headers: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.headers.key.globalId.name")]
+    key_global: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.headers.value.globalId.name")]
+    value_global: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.headers.key.contentId.name")]
+    key_content: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.headers.value.contentId.name")]
+    value_content: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.url")]
     ce_apicurio: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.auto-register")]
     ce_auto_register: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auto-register.if-exists")]
+    ce_if_exists: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.find-latest")]
     ce_find_latest: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.artifact.group-id")]
     ce_group: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.artifact.artifact-id")]
+    ce_artifact: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.use-id")]
     ce_use_id: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.canonicalize")]
+    ce_canonical: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auth.username")]
+    ce_username: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auth.password")]
+    ce_password: Option<Secret>,
+    #[serde(rename = ".avro.apicurio.registry.headers.enabled")]
+    ce_headers: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type")]
     delegate: Option<String>,
     #[serde(
@@ -109,12 +141,19 @@ pub enum Format {
 }
 
 #[derive(Debug)]
+pub struct Headed {
+    name: Box<str>,
+    id: [u8; 8],
+    encoding: &'static str,
+}
+
+#[derive(Debug)]
 pub enum Codec {
     Json,
     JsonSchema(Box<str>),
     Text,
     Raw,
-    Avro { id: u32, schema: Box<serde_avro_fast::Schema> },
+    Avro { id: u32, schema: Box<serde_avro_fast::Schema>, header: Option<Box<Headed>> },
     Protobuf { id: u32, root: Root },
     Bytes(Box<Self>),
     Null,
@@ -130,47 +169,121 @@ const fn enabled() -> bool {
     true
 }
 
-fn apicurio(
-    url: Option<&str>,
-    [auto_register, find_latest, use_id]: [Option<&str>; 3],
-    group: Option<&str>,
-) -> Result<Option<Registry>, Error> {
-    let Some(url) = url else { return Ok(None) };
-    let flag = |value: Option<&str>, name: &'static str| match value.map(str::trim) {
-        None => Ok(false),
-        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(_) => Err(Error::Apicurio(name)),
-    };
-    let global_id = match use_id.map(str::trim) {
-        None | Some("contentId") => false,
-        Some("globalId") => true,
-        Some(_) => return Err(Error::Apicurio("use-id")),
-    };
-    let apicurio = Apicurio {
-        group: group.map(Into::into),
-        auto_register: flag(auto_register, "auto-register")?,
-        find_latest: flag(find_latest, "find-latest")?,
-        global_id,
-        known: std::sync::Mutex::default(),
-    };
-    Ok(Some(Registry::apicurio(url, apicurio)))
+struct ApicurioText<'a> {
+    url: Option<&'a str>,
+    auto_register: Option<&'a str>,
+    if_exists: Option<&'a str>,
+    find_latest: Option<&'a str>,
+    group: Option<&'a str>,
+    artifact: Option<&'a str>,
+    use_id: Option<&'a str>,
+    canonical: Option<&'a str>,
+    username: Option<&'a str>,
+    password: Option<&'a str>,
+    headers: Option<&'a str>,
+    names: [Option<&'a str>; 4],
+}
+
+impl ApicurioText<'_> {
+    fn registry(self) -> Result<Option<Registry>, Error> {
+        let Some(url) = self.url else { return Ok(None) };
+        let flag = |value: Option<&str>, name: &'static str| match value.map(str::trim) {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(_) => Err(Error::Apicurio(name)),
+        };
+        let global_id = match self.use_id.map(str::trim) {
+            None | Some("contentId") => false,
+            Some("globalId") => true,
+            Some(_) => return Err(Error::Apicurio("use-id")),
+        };
+        let if_exists = match self.if_exists.map(str::trim) {
+            None | Some("FIND_OR_CREATE_VERSION") => IfExists::FindOrCreateVersion,
+            Some("FAIL") => IfExists::Fail,
+            Some("CREATE_VERSION") => IfExists::CreateVersion,
+            Some(_) => return Err(Error::Apicurio("auto-register.if-exists")),
+        };
+        let headers = flag(self.headers, "headers.enabled")?.then(|| {
+            let [key_global, value_global, key_content, value_content] = self.names;
+            let named = |name: Option<&str>, default: &str| Box::from(name.unwrap_or(default));
+            if global_id {
+                [
+                    named(key_global, "apicurio.key.globalId"),
+                    named(value_global, "apicurio.value.globalId"),
+                ]
+            } else {
+                [
+                    named(key_content, "apicurio.key.contentId"),
+                    named(value_content, "apicurio.value.contentId"),
+                ]
+            }
+        });
+        let apicurio = Apicurio {
+            group: self.group.map(Into::into),
+            artifact: self.artifact.map(Into::into),
+            auto_register: flag(self.auto_register, "auto-register")?,
+            if_exists,
+            find_latest: flag(self.find_latest, "find-latest")?,
+            canonical: flag(self.canonical, "canonicalize")?,
+            global_id,
+            auth: self.username.map(|user| (user.into(), self.password.map(Into::into))),
+            headers,
+            known: std::sync::Mutex::default(),
+        };
+        Ok(Some(Registry::apicurio(url, apicurio)))
+    }
 }
 
 impl Settings {
     fn apicurio(&self) -> Result<Option<Registry>, Error> {
-        let flags =
-            [self.auto_register.as_deref(), self.find_latest.as_deref(), self.use_id.as_deref()];
-        apicurio(self.apicurio.as_deref(), flags, self.group.as_deref())
+        ApicurioText {
+            url: self.apicurio.as_deref(),
+            auto_register: self.auto_register.as_deref(),
+            if_exists: self.if_exists.as_deref(),
+            find_latest: self.find_latest.as_deref(),
+            group: self.group.as_deref(),
+            artifact: self.artifact.as_deref(),
+            use_id: self.use_id.as_deref(),
+            canonical: self.canonical.as_deref(),
+            username: self.username.as_deref(),
+            password: self.password.as_ref().map(Secret::expose),
+            headers: self.headers.as_deref(),
+            names: [
+                self.key_global.as_deref(),
+                self.value_global.as_deref(),
+                self.key_content.as_deref(),
+                self.value_content.as_deref(),
+            ],
+        }
+        .registry()
     }
 
     fn cloud_apicurio(&self) -> Result<Option<Registry>, Error> {
-        let flags = [
-            self.ce_auto_register.as_deref(),
-            self.ce_find_latest.as_deref(),
-            self.ce_use_id.as_deref(),
-        ];
-        apicurio(self.ce_apicurio.as_deref(), flags, self.ce_group.as_deref())
+        if self.ce_headers.as_deref().is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "avro.apicurio.registry.headers.enabled has no effect on CloudEvents, as in Debezium"
+                );
+            });
+        }
+        ApicurioText {
+            url: self.ce_apicurio.as_deref(),
+            auto_register: self.ce_auto_register.as_deref(),
+            if_exists: self.ce_if_exists.as_deref(),
+            find_latest: self.ce_find_latest.as_deref(),
+            group: self.ce_group.as_deref(),
+            artifact: self.ce_artifact.as_deref(),
+            use_id: self.ce_use_id.as_deref(),
+            canonical: self.ce_canonical.as_deref(),
+            username: self.ce_username.as_deref(),
+            password: self.ce_password.as_ref().map(Secret::expose),
+            headers: None,
+            names: [None; 4],
+        }
+        .registry()
     }
 
     fn cloud(&self) -> CloudSettings {
@@ -285,7 +398,20 @@ impl Format {
                 Ok(Codec::Bytes(Box::new(delegate.ok_or(Error::NoDelegate)?.codec(schema)?)))
             }
             Self::Binary(delegate) => delegate.ok_or(Error::NoDelegate)?.codec(schema),
-            Self::Avro(registry) => Ok(avro(registry, topic, role, schema).await?.0),
+            Self::Avro(registry) => match avro(registry, topic, role, schema).await?.0 {
+                Codec::Avro { id, schema, .. } => {
+                    let header = registry.id_header(role).map(|name| {
+                        let encoding = match role {
+                            Role::Key => "apicurio.key.encoding",
+                            Role::Value => "apicurio.value.encoding",
+                        };
+                        let id = u64::from(id).to_be_bytes();
+                        Box::new(Headed { name: name.into(), id, encoding })
+                    });
+                    Ok(Codec::Avro { id, schema, header })
+                }
+                other => Ok(other),
+            },
             Self::Protobuf(registry) => {
                 let root = Root::try_from(schema)?;
                 let text = root.to_string();
@@ -313,6 +439,16 @@ impl Codec {
         matches!(self, Self::Json | Self::JsonSchema(_))
     }
 
+    pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        let header = match self {
+            Self::Avro { header: Some(header), .. } => Some(&**header),
+            _ => None,
+        };
+        header.into_iter().flat_map(|Headed { name, id, encoding }| {
+            [(&**name, &id[..]), (*encoding, &b"BINARY"[..])]
+        })
+    }
+
     pub fn encode<T: Serialize>(
         &self,
         view: impl FnOnce(Form) -> T,
@@ -337,8 +473,10 @@ impl Codec {
             }
             Self::Text => text::encode(value, out)?,
             Self::Raw => protobuf::raw(value, out)?,
-            Self::Avro { id, schema } => {
-                frame(out, *id);
+            Self::Avro { id, schema, header } => {
+                if header.is_none() {
+                    frame(out, *id);
+                }
                 let mut config = SerializerConfig::new(schema);
                 serde_avro_fast::to_datum(
                     value,
@@ -365,7 +503,7 @@ pub async fn avro(
     let text = Names::default().convert(schema).to_string();
     let id = registry.register(topic, role, "AVRO", &text).await?;
     let physical = text.replace(DECIMAL_TAG, "");
-    Ok((Codec::Avro { id, schema: Box::new(physical.parse()?) }, id))
+    Ok((Codec::Avro { id, schema: Box::new(physical.parse()?), header: None }, id))
 }
 
 fn frame(out: &mut Vec<u8>, id: u32) {
@@ -382,7 +520,8 @@ mod tests {
     use rivule_core::{Moment, Schema, Structure, Structured, Type};
     use serde::Serialize;
 
-    use super::{Codec, Names, Root};
+    use super::{ApicurioText, Codec, Error, Headed, Names, Root};
+    use crate::registry::Role;
 
     #[derive(Serialize)]
     struct Event {
@@ -433,7 +572,7 @@ mod tests {
     #[test]
     fn avro_follows_the_specification_without_heap() -> Result<(), Box<dyn StdError>> {
         let text = Names::default().convert(&schema()).to_string();
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
         check(&codec, b"\0\0\0\0\x05\xd8\x04\x02\x06abc\x04\x02x\x02y\0\x04\x01\x02")
     }
 
@@ -453,7 +592,7 @@ mod tests {
         for logical in ["date", "time-millis", "timestamp-millis"] {
             assert!(text.contains(&format!(r#""logicalType":"{logical}""#)), "{text}");
         }
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
         let mut out = Vec::new();
         codec.encode(|_| Moments { d: 1, t: 2, s: 3 }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x04\x06");
@@ -468,7 +607,7 @@ mod tests {
         let entry = r#"{"type":"array","items":{"type":"record","name":"MapEntry","namespace":"io.confluent.connect.avro","fields":[{"name":"key","type":{"type":"int","connect.type":"int16"}},{"name":"value","type":"double"}]}}"#;
         assert!(text.contains(entry), "{text}");
         assert!(text.contains(r#""type":{"type":"array","items":"MapEntry"}"#), "{text}");
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
         let mut out = Vec::new();
         codec.encode(|_| Sparse { v: [Entry { key: 3, value: 1.0 }], w: [] }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x06\0\0\0\0\0\0\xf0\x3f\0\0");
@@ -493,7 +632,7 @@ mod tests {
         let event = || Dated {
             d: Some(Structured { structure: Structure::Date, moment: Moment::Date(date) }),
         };
-        let avro = Codec::Avro { id: 5, schema: Box::new(text.parse()?) };
+        let avro = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
         let root = Root::try_from(&schema)?;
         let proto = root.to_string();
         assert!(proto.contains(r#"int32 month = 2 [(confluent.field_meta) = { params: [{ key: "connect.type", value: "int8" }] }];"#), "{proto}");
@@ -521,6 +660,66 @@ mod tests {
         assert!(Root::try_from(&Schema::from(Type::Struct).field("a", nested)).is_err());
         let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
         assert!(Root::try_from(&Schema::from(Type::Struct).field("d", date)).is_err());
+        Ok(())
+    }
+
+    fn text(headers: Option<&'static str>, use_id: Option<&'static str>) -> ApicurioText<'static> {
+        ApicurioText {
+            url: Some("http://registry"),
+            auto_register: None,
+            if_exists: None,
+            find_latest: None,
+            group: None,
+            artifact: None,
+            use_id,
+            canonical: None,
+            username: None,
+            password: None,
+            headers,
+            names: [None, Some("own"), None, None],
+        }
+    }
+
+    #[test]
+    fn apicurio_headers_follow_the_id_option() -> Result<(), Box<dyn StdError>> {
+        let registry = text(Some("true"), None).registry()?.ok_or("no registry")?;
+        let names = (registry.id_header(Role::Key), registry.id_header(Role::Value));
+        assert_eq!(names, (Some("apicurio.key.contentId"), Some("apicurio.value.contentId")));
+        let registry = text(Some("TRUE"), Some("globalId")).registry()?.ok_or("no registry")?;
+        let names = (registry.id_header(Role::Key), registry.id_header(Role::Value));
+        assert_eq!(names, (Some("apicurio.key.globalId"), Some("own")));
+        let registry = text(None, None).registry()?.ok_or("no registry")?;
+        assert_eq!(registry.id_header(Role::Value), None);
+        assert!(matches!(
+            text(Some("yes"), None).registry(),
+            Err(Error::Apicurio("headers.enabled"))
+        ));
+        let secret =
+            ApicurioText { username: Some("u"), password: Some("hunter2"), ..text(None, None) };
+        let shown = format!("{:?}", secret.registry()?.ok_or("no registry")?);
+        assert!(shown.contains("********") && !shown.contains("hunter2"), "{shown}");
+        let exists = ApicurioText { if_exists: Some("SKIP"), ..text(None, None) };
+        assert!(matches!(exists.registry(), Err(Error::Apicurio("auto-register.if-exists"))));
+        Ok(())
+    }
+
+    #[test]
+    fn avro_with_apicurio_headers_writes_no_frame() -> Result<(), Box<dyn StdError>> {
+        let text = Names::default().convert(&schema()).to_string();
+        let name = "apicurio.value.contentId".into();
+        let header = Some(Box::new(Headed {
+            name,
+            id: 5u64.to_be_bytes(),
+            encoding: "apicurio.value.encoding",
+        }));
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header };
+        check(&codec, b"\xd8\x04\x02\x06abc\x04\x02x\x02y\0\x04\x01\x02")?;
+        let headers = codec.headers().collect::<Vec<_>>();
+        let expected = [
+            ("apicurio.value.contentId", &[0, 0, 0, 0, 0, 0, 0, 5][..]),
+            ("apicurio.value.encoding", b"BINARY"),
+        ];
+        assert_eq!(headers, expected);
         Ok(())
     }
 }

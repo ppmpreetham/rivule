@@ -101,7 +101,7 @@ async fn main() -> Result<ExitCode> {
         });
         code
     });
-    let work = capture(&properties, &config, problems, meters, &signal);
+    let work = Box::pin(capture(&properties, &config, problems, meters, &signal));
     let finished = match exporter {
         Some(exporter) => tokio::select! {
             finished = work => finished,
@@ -136,7 +136,7 @@ async fn capture(
         () = signal.cancelled() => return Ok(()),
     };
     let finished = match engine {
-        Ok(engine) => run(config, engine, signal).await,
+        Ok(engine) => Box::pin(run(config, engine, signal)).await,
         Err(error) => Err::<(), Error>(error),
     };
     if !config.shutdown_on_completion && !signal.is_cancelled() {

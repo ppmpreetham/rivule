@@ -9,7 +9,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use super::Error;
-use super::channel::Layout;
+use super::channel::{Layout, late};
 use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
 use super::header::{Constant, write_constants};
@@ -432,8 +432,9 @@ impl Outbox {
         let value = |at| move |form| event.row.value(at, form);
         draft.partition(event.partition);
         let is_null = |at| event.row.scalar(at) == Scalar::Null;
-        if outlet.key.writes_null() || !is_null(self.key) {
+        if !outlet.key.is_null() && (outlet.key.writes_null() || !is_null(self.key)) {
             draft.key(|out| outlet.key.encode(value(self.key), out))?;
+            late(&mut draft, &outlet.key);
         }
         for (Field { name, at }, codec) in &self.headers {
             draft.header(name, |out| codec.encode(value(*at), out))?;
@@ -443,6 +444,7 @@ impl Outbox {
         {
             let value = |form| Value { outbox: self, event, form };
             draft.value(|out| outlet.value.encode(value, out))?;
+            late(&mut draft, &outlet.value);
         }
         write_constants(&outlet.headers, &mut draft)?;
         draft.finish();
