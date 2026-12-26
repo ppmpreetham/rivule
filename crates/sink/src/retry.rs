@@ -14,7 +14,7 @@ pub struct Retry {
     pub factor: f64,
 }
 
-pub struct Chain<'a>(pub &'a (dyn Error + 'static));
+pub struct Chain<'a>(pub &'a (dyn Error + 'a));
 
 impl Display for Chain<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {

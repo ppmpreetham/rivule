@@ -1,5 +1,6 @@
 use std::error::Error as _;
 use std::fmt::{self, Display, Formatter};
+use std::io::{self, ErrorKind};
 use std::iter::successors;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use tokio_postgres::error::DbError;
 use super::catalog::{self, Usage};
 use super::config::Config;
 use super::error::Error;
+use super::tls::Error as TlsError;
 
 const HOST: &str = "database.hostname";
 const READ_ONLY_VERSION: i32 = 13;
@@ -24,20 +26,24 @@ const ROLES: &str = "SELECT r.rolcanlogin AS rolcanlogin, r.rolreplication AS ro
     JOIN pg_catalog.pg_roles b ON (m.roleid = b.oid) WHERE m.member = r.oid), 'rds_replication') AS BOOL) IS TRUE AS aws_replication \
     FROM pg_roles r WHERE r.rolname = current_user";
 
+const REFUSED: &str = "Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.";
+const HOSTNAME: &str = "The hostname ";
+const NO_TLS: &str = "server does not support TLS";
+
 enum Failure {
-    Sql(Error),
+    Sql { error: Error, opening: bool },
     ReadOnly,
 }
 
-impl From<Error> for Failure {
-    fn from(error: Error) -> Self {
-        Self::Sql(error)
+impl Failure {
+    const fn opening(error: Error) -> Self {
+        Self::Sql { error, opening: true }
     }
 }
 
 impl From<tokio_postgres::Error> for Failure {
     fn from(error: tokio_postgres::Error) -> Self {
-        Self::Sql(error.into())
+        Self::Sql { error: error.into(), opening: false }
     }
 }
 
@@ -66,17 +72,77 @@ impl Display for Server<'_> {
     }
 }
 
-struct Cause<'e>(&'e Error);
+enum Opening<'e> {
+    Refused,
+    Failed,
+    NoTls,
+    Hostname(&'e str),
+    Tls(&'e dyn std::error::Error),
+}
+
+impl<'e> Opening<'e> {
+    fn of(error: &'e tokio_postgres::Error) -> Option<Self> {
+        let text = error.to_string();
+        if text == "connection closed" {
+            return Some(Self::Failed);
+        }
+        let source = error.source()?;
+        let io = source.downcast_ref::<io::Error>();
+        let opening = match text.as_str() {
+            "error connecting to server"
+                if io.is_some_and(|io| io.kind() == ErrorKind::ConnectionRefused) =>
+            {
+                Self::Refused
+            }
+            "error connecting to server" | "error communicating with the server" => Self::Failed,
+            "error performing TLS handshake" if source.to_string() == NO_TLS => Self::NoTls,
+            "error performing TLS handshake" => {
+                match io.and_then(io::Error::get_ref).and_then(|inner| inner.downcast_ref()) {
+                    Some(rustls::Error::General(text)) if text.starts_with(HOSTNAME) => {
+                        Self::Hostname(text)
+                    }
+                    _ => Self::Tls(source),
+                }
+            }
+            _ => return None,
+        };
+        Some(opening)
+    }
+}
+
+struct Cause<'e> {
+    config: &'e Config,
+    error: &'e Error,
+    opening: bool,
+}
 
 impl Display for Cause<'_> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        if let Error::Query(error) = self.0
-            && let Some(server) = error.as_db_error()
-        {
-            return Server(server).fmt(formatter);
+        let Config { host, port, .. } = self.config;
+        match self.error {
+            Error::Query(error) if let Some(server) = error.as_db_error() => {
+                return Server(server).fmt(formatter);
+            }
+            Error::Query(error)
+                if self.opening
+                    && let Some(opening) = Opening::of(error) =>
+            {
+                return match opening {
+                    Opening::Refused => {
+                        write!(formatter, "Connection to {host}:{port} refused. {REFUSED}")
+                    }
+                    Opening::Failed => formatter.write_str("The connection attempt failed."),
+                    Opening::NoTls => formatter.write_str("The server does not support SSL."),
+                    Opening::Hostname(text) => formatter.write_str(text),
+                    Opening::Tls(cause) => write!(formatter, "SSL error: {cause}"),
+                };
+            }
+            Error::Tls(TlsError::Unusable(_) | TlsError::Files(_)) => {}
+            Error::Tls(error) => return write!(formatter, "{error}"),
+            _ => {}
         }
-        write!(formatter, "{}", self.0)?;
-        for cause in successors(self.0.source(), |&cause| cause.source()) {
+        write!(formatter, "{}", self.error)?;
+        for cause in successors(self.error.source(), |&cause| cause.source()) {
             write!(formatter, ": {cause}")?;
         }
         Ok(())
@@ -90,7 +156,7 @@ impl Config {
             let limit = Duration::from_millis(u64::try_from(millis).unwrap_or_default());
             match timeout(limit, self.test()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(Failure::Sql(error))) => {
+                Ok(Err(Failure::Sql { error, opening })) => {
                     let cause: &dyn std::error::Error = &error;
                     tracing::error!(
                         error = cause,
@@ -98,7 +164,7 @@ impl Config {
                         Jdbc(self),
                         self.user
                     );
-                    let cause = Cause(&error);
+                    let cause = Cause { config: self, error: &error, opening };
                     problems.report(
                         HOST,
                         format_args!("Error while validating connector config: {cause}"),
@@ -126,7 +192,8 @@ impl Config {
     }
 
     async fn test(&self) -> Result<(), Failure> {
-        let (client, _shutdown) = catalog::connect(self, Usage::Validate).await?;
+        let (client, _shutdown) =
+            catalog::connect(self, Usage::Validate).await.map_err(Failure::opening)?;
         client.simple_query("SELECT version()").await?;
         tracing::info!(
             "Successfully tested connection for {} with user '{}'",
@@ -184,12 +251,29 @@ mod tests {
             debezium.source.database.dbname=d\n";
         let config = Config::new(&mut Properties::parse(text)?)?;
         let text = config.verify(Problems::default()).await.err().map(|error| error.to_string());
-        let text = text.unwrap_or_default();
-        assert!(
-            text.starts_with(
-                "Connector configuration is not valid. Error while validating connector config: "
-            ),
-            "{text}"
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Connector configuration is not valid. Error while validating connector config: Connection to 127.0.0.1:1 refused. Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections."
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusals_wait_for_the_connection_check() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "debezium.source.topic.prefix=t\ndebezium.source.database.hostname=host.invalid\n\
+            debezium.source.database.user=u\ndebezium.source.database.dbname=d\n\
+            debezium.source.snapshot.locking.mode=custom\n\
+            debezium.source.snapshot.locking.mode.custom.name=mine\n";
+        let mut problems = Problems::default();
+        let config = Config::read(&mut Properties::parse(text)?, &mut problems)?;
+        let text = config.verify(problems).await.err().map(|error| error.to_string());
+        assert_eq!(
+            text.as_deref(),
+            Some(
+                "Connector configuration is not valid. Error while validating connector config: The connection attempt failed."
+            )
         );
         Ok(())
     }

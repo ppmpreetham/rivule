@@ -1,3 +1,4 @@
+use std::error::Error as StdError;
 use std::fmt::Display;
 
 use rivule_core::{JavaOrder, java_hash};
@@ -7,12 +8,21 @@ use super::Error;
 const BUCKETS: u32 = 256;
 const PREFIX: &str = "Connector configuration is not valid.";
 
+type Refusal = Box<dyn StdError + Send + Sync>;
+
 #[derive(Debug, Default)]
-pub struct Problems(Vec<(&'static str, String)>);
+pub struct Problems {
+    found: Vec<(&'static str, String)>,
+    refused: Option<Refusal>,
+}
 
 impl Problems {
     pub fn report(&mut self, field: &'static str, problem: impl Display) {
-        self.0.push((field, problem.to_string()));
+        self.found.push((field, problem.to_string()));
+    }
+
+    pub fn refuse(&mut self, refusal: impl Into<Refusal>) {
+        self.refused.get_or_insert_with(|| refusal.into());
     }
 
     pub fn invalid(&mut self, field: &'static str, problem: &str) {
@@ -29,19 +39,20 @@ impl Problems {
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.found.is_empty()
     }
 
     pub fn finish(self) -> Result<(), Error> {
-        if self.0.is_empty() {
-            return Ok(());
+        let Self { found, refused } = self;
+        if found.is_empty() {
+            return refused.map_or(Ok(()), |refusal| Err(Error::Refused(refusal)));
         }
         let mut order = JavaOrder::default();
-        order.sort(BUCKETS, self.0.iter().map(|(field, _)| java_hash(field).unwrap_or_default()));
+        order.sort(BUCKETS, found.iter().map(|(field, _)| java_hash(field).unwrap_or_default()));
         let mut text = String::from(PREFIX);
         for at in order.order() {
             text.push(' ');
-            text.push_str(&self.0[at].1);
+            text.push_str(&found[at].1);
         }
         Err(Error::Invalid(text.into()))
     }
@@ -67,5 +78,27 @@ mod tests {
         );
         assert!(Problems::default().is_empty());
         assert!(Problems::default().finish().is_ok());
+    }
+
+    #[test]
+    fn a_refusal_waits_for_the_config_problems() {
+        let mut problems = Problems::default();
+        problems.refuse("first");
+        problems.refuse("second");
+        assert!(problems.is_empty());
+        let mut reported = Problems::default();
+        reported.refuse("first");
+        reported.invalid("snapshot.delay.ms", "A non-negative long value is expected");
+        let texts = [problems, reported]
+            .map(|problems| problems.finish().err().map(|error| error.to_string()));
+        assert_eq!(
+            texts.each_ref().map(Option::as_deref),
+            [
+                Some("first"),
+                Some(
+                    "Connector configuration is not valid. The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected"
+                )
+            ]
+        );
     }
 }

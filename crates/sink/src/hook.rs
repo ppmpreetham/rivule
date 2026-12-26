@@ -23,7 +23,7 @@ pub struct Target(Url);
 pub struct Hook {
     client: Client,
     target: Target,
-    authorization: Option<HeaderValue>,
+    authorization: Option<Result<HeaderValue, Box<str>>>,
     private: bool,
 }
 
@@ -56,7 +56,7 @@ pub enum Refusal {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum Failure {
+pub enum Failure<'h> {
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("HTTP {}", .0.as_u16())]
@@ -65,6 +65,8 @@ pub enum Failure {
     ConnectTimeout,
     #[error("request timed out")]
     Timeout,
+    #[error("invalid header value: \"{0}\"")]
+    Header(&'h str),
     #[error(transparent)]
     Http(reqwest::Error),
 }
@@ -86,7 +88,7 @@ impl Display for JavaAddress {
     }
 }
 
-impl From<reqwest::Error> for Failure {
+impl From<reqwest::Error> for Failure<'_> {
     fn from(error: reqwest::Error) -> Self {
         match (error.is_timeout(), error.is_connect()) {
             (true, true) => Self::ConnectTimeout,
@@ -138,6 +140,15 @@ impl Target {
     }
 }
 
+fn header_value(text: &str) -> Result<HeaderValue, Box<str>> {
+    let valid = |c| matches!(c, ' ' | '\t' | '!'..='~' | '\u{80}'..='\u{ff}');
+    let ascii = |c| u8::try_from(c).ok().filter(u8::is_ascii).unwrap_or(b'?');
+    let bytes = text.chars().all(valid).then(|| text.chars().map(ascii).collect::<Vec<_>>());
+    let mut value = bytes.and_then(|bytes| HeaderValue::from_bytes(&bytes).ok()).ok_or(text)?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 const fn public(address: IpAddr) -> Result<(), Refusal> {
     let address = address.to_canonical();
     let private = match address {
@@ -162,14 +173,7 @@ impl Hook {
         authorization: Option<&str>,
         private: bool,
     ) -> Result<Self, Error> {
-        let authorization = authorization
-            .filter(|value| !value.is_empty())
-            .map(|value| HeaderValue::from_str(value).map_err(|_| Error::Header))
-            .transpose()?
-            .map(|mut value| {
-                value.set_sensitive(true);
-                value
-            });
+        let authorization = authorization.filter(|value| !value.is_empty()).map(header_value);
         let client = http_builder(timeout, timeout).no_proxy().build().map_err(Error::Http)?;
         Ok(Self { client, target, authorization, private })
     }
@@ -178,8 +182,11 @@ impl Hook {
         &self.target
     }
 
-    pub async fn post(&self, body: Vec<u8>, attempts: NonZeroU32) -> Result<(), Failure> {
+    pub async fn post(&self, body: Vec<u8>, attempts: NonZeroU32) -> Result<(), Failure<'_>> {
         self.target.check(self.private).await?;
+        if let Some(Err(value)) = &self.authorization {
+            return Err(Failure::Header(value));
+        }
         let body = Bytes::from(body);
         let retries = attempts.get() - 1;
         let retry = Retry {
@@ -200,15 +207,15 @@ impl Hook {
         }
     }
 
-    async fn attempt(&self, body: Bytes) -> Result<(), Failure> {
+    async fn attempt(&self, body: Bytes) -> Result<(), Failure<'static>> {
         let request = self
             .client
             .post(self.target.0.as_str())
             .header(CONTENT_TYPE, "application/json")
             .body(body);
         let request = match &self.authorization {
-            Some(value) => request.header(AUTHORIZATION, value),
-            None => request,
+            Some(Ok(value)) => request.header(AUTHORIZATION, value),
+            _ => request,
         };
         let status = request.send().await.map_err(Failure::from)?.status();
         if status.is_success() { Ok(()) } else { Err(Failure::Status(status)) }
@@ -293,7 +300,9 @@ mod tests {
     async fn failures_are_tried_again_with_the_java_headers() -> Result<(), Box<dyn Error>> {
         let (hook, server) =
             listening(&["500 Internal Server Error", "204 No Content"], true, "u:p@").await?;
-        hook.post(b"{}".to_vec(), NonZeroU32::MIN.saturating_add(1)).await?;
+        hook.post(b"{}".to_vec(), NonZeroU32::MIN.saturating_add(1))
+            .await
+            .map_err(|failure| failure.to_string())?;
         let requests = server.await??;
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(|request| request.starts_with("POST /hook HTTP/1.1\r\n")
@@ -326,6 +335,35 @@ mod tests {
         let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await;
         assert!(matches!(failure, Err(Failure::Timeout)));
         drop(listener);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bad_authorization_fails_each_delivery_like_java() -> Result<(), Box<dyn Error>> {
+        let target = || Target::new(Some("http://127.0.0.1:1/hook"), true);
+        let hook = Hook::new(target().await?, Duration::from_secs(1), Some("a\nb"), true)?;
+        let failure = hook.post(b"{}".to_vec(), NonZeroU32::MAX).await.err();
+        let failure = failure.map(|failure| failure.to_string());
+        assert_eq!(failure.as_deref(), Some("invalid header value: \"a\nb\""));
+        for wide in ["\u{100}", "\u{7f}"] {
+            let hook = Hook::new(target().await?, Duration::from_secs(1), Some(wide), true)?;
+            let failure = hook.post(b"{}".to_vec(), NonZeroU32::MAX).await;
+            assert!(matches!(failure, Err(Failure::Header(_))));
+        }
+        let (listener, url) = {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/hook", listener.local_addr()?);
+            (listener, url)
+        };
+        let server = tokio::spawn(serve(listener, &["204 No Content"]));
+        let target = Target::new(Some(&url), true).await?;
+        let hook = Hook::new(target, Duration::from_secs(5), Some("caf\u{e9}\tx"), true)?;
+        hook.post(b"{}".to_vec(), NonZeroU32::MIN).await.map_err(|failure| failure.to_string())?;
+        let requests = server.await??;
+        assert_eq!(
+            requests.iter().map(|request| header(request, "authorization")).collect::<Vec<_>>(),
+            [Some("caf?\tx")]
+        );
         Ok(())
     }
 }

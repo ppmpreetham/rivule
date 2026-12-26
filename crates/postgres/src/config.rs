@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
-use regex::{Regex, RegexSet};
+use regex::{Regex, RegexBuilder, RegexSet};
 use rivule_config::{Entries, Properties, any_case, flag, java_split, java_trim};
 use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
 use rivule_engine::{Engine, Problems};
@@ -600,7 +600,6 @@ impl Config {
         {
             problems.report("message.key.columns", key_entries(list));
         }
-        let mut refused = None;
         let locking = match (config.locking, config.lock_name.as_str()) {
             (Locking::Custom, "") => {
                 problems.invalid(LOCK_NAME, EMPTY_LOCK_NAME);
@@ -609,14 +608,14 @@ impl Config {
             (Locking::Custom, "shared") => Locking::Shared,
             (Locking::Custom, "none" | "no_locking_support") => Locking::None,
             (Locking::Custom, name) => {
-                refused = Some(Error::LockMode(name.into()));
+                problems.refuse(Error::LockMode(name.into()));
                 Locking::None
             }
             (locking, _) => locking,
         };
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
         let overrides = overrides.transpose().unwrap_or_else(|error| {
-            refused.get_or_insert(error);
+            problems.refuse(error);
             None
         });
         config.check_ranges(problems);
@@ -642,12 +641,13 @@ impl Config {
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
         let shutdown_on_completion = flag("debezium.shutdown.on.completion").unwrap_or(true);
-        if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
-            refused.get_or_insert(Error::AfterSnapshot);
-        }
-        if exit_after_snapshot && !shutdown_on_completion {
-            refused.get_or_insert(Error::AfterSnapshotCompletion);
-        }
+        let shutdown = if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
+            Some(Error::AfterSnapshot)
+        } else if exit_after_snapshot && !shutdown_on_completion {
+            Some(Error::AfterSnapshotCompletion)
+        } else {
+            None
+        };
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let timescale = timescale::Settings::new(properties)?;
@@ -670,8 +670,8 @@ impl Config {
             ..config
         };
         config.fill_heartbeat(properties);
-        config.check_lists(problems)?;
-        match refused {
+        config.check_lists(problems);
+        match shutdown {
             Some(error) if problems.is_empty() => Err(error),
             _ => Ok(config),
         }
@@ -712,22 +712,35 @@ impl Config {
         }
     }
 
-    fn check_lists(&self, problems: &mut Problems) -> Result<(), Error> {
+    fn check_lists(&self, problems: &mut Problems) {
         let pairs = [
             ("schema", &self.schema_include, &self.schema_exclude),
             ("table", &self.table_include, &self.table_exclude),
             ("column", &self.column_include, &self.column_exclude),
             ("message.prefix", &self.message_include, &self.message_exclude),
         ];
-        let mut clashed = false;
+        let mut valid = true;
         for (name, include, exclude) in pairs {
+            let (exclude_field, include_field) = lists(name);
+            valid &= check_patterns(problems, include_field, include.as_deref());
             if given(include.as_deref()).is_some() && given(exclude.as_deref()).is_some() {
-                let (exclude, include) = lists(name);
-                problems.invalid(exclude, &format!("\"{include}\" is already specified"));
-                clashed = true;
+                let clash = format!("\"{include_field}\" is already specified");
+                problems.invalid(exclude_field, &clash);
+                valid = false;
             }
+            valid &= check_patterns(problems, exclude_field, exclude.as_deref());
         }
-        if clashed { Ok(()) } else { self.filters().map(drop) }
+        let lists = [
+            ("snapshot.include.collection.list", &self.snapshot_include),
+            ("column.propagate.source.type", &self.propagate_columns),
+            ("datatype.propagate.source.type", &self.propagate_types),
+        ];
+        for (field, list) in lists {
+            valid &= check_patterns(problems, field, list.as_deref());
+        }
+        if valid && let Err(error) = self.filters() {
+            problems.refuse(error);
+        }
     }
 
     #[must_use]
@@ -1128,11 +1141,26 @@ fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
 }
 
 pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<RegexSet, regex::Error> {
-    let lists = lists.into_iter().map(|list| list.replace("\\,", "\0"));
-    RegexSet::new(lists.flat_map(|list| {
-        let patterns = list.split(',').map(|pattern| pattern.trim().replace('\0', ","));
-        patterns.map(|pattern| format!("^(?i:{pattern})$")).collect::<Vec<_>>()
-    }))
+    let patterns = lists.into_iter().flat_map(split_patterns);
+    RegexSet::new(patterns.map(|pattern| format!("^(?i:{pattern})$")))
+}
+
+fn split_patterns(list: &str) -> Vec<String> {
+    let list = list.replace("\\,", "\0");
+    list.split(',').map(|pattern| java_trim(pattern).replace('\0', ",")).collect()
+}
+
+fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&str>) -> bool {
+    let Some(error) = list.and_then(invalid_pattern) else { return true };
+    let expected = "A comma-separated list of valid regular expressions is expected, but";
+    problems.invalid(field, &format!("{expected} {error}"));
+    false
+}
+
+fn invalid_pattern(list: &str) -> Option<regex::Error> {
+    split_patterns(list)
+        .into_iter()
+        .find_map(|pattern| RegexBuilder::new(&pattern).case_insensitive(true).build().err())
 }
 
 pub fn selects(set: &RegexSet, schema: &str, table: &str) -> bool {
@@ -1428,6 +1456,38 @@ mod tests {
                 The 'column.exclude.list' value is invalid: \"column.include.list\" is already specified \
                 The 'connection.validation.timeout.ms' value is invalid: A positive, non-zero long value is expected"
             )
+        );
+    }
+
+    #[test]
+    fn bad_patterns_are_reported_per_field_with_the_other_problems() {
+        let text = format!(
+            "{REQUIRED}table.include.list=a,(b\ntable.exclude.list=c\nsnapshot.delay.ms=-1\n\
+            datatype.propagate.source.type=[x\nsnapshot.include.collection.list=ok\\\\,fine,also"
+        );
+        let error = parse(&text).err().map(|error| error.to_string()).unwrap_or_default();
+        let expected = "A comma-separated list of valid regular expressions is expected, but regex parse error:";
+        assert!(
+            error.starts_with(&format!(
+                "Connector configuration is not valid. The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
+                The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
+                The 'table.include.list' value is invalid: {expected}\n    (b\n"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!(
+                "The 'datatype.propagate.source.type' value is invalid: {expected}\n    [x\n"
+            )),
+            "{error}"
+        );
+        let mapper = format!("{REQUIRED}column.mask.with.3.chars=(a\nsnapshot.delay.ms=-1");
+        let error = parse(&mapper).err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.starts_with("Connector configuration is not valid. The 'snapshot.delay.ms'"));
+        let mapper = parse(&format!("{REQUIRED}column.mask.with.3.chars=(a")).err();
+        assert_eq!(
+            mapper.map(|error| error.to_string()).as_deref(),
+            Some("a filter is not a valid pattern")
         );
     }
 

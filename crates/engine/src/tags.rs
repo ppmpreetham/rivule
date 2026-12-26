@@ -5,7 +5,7 @@ use super::Error;
 pub const TAGS: &str = "custom.metric.tags";
 const PAIRS: &str =
     "A equivalent-separated map of valid key/value pairs is expected, for example: k1=v1,k2=v2";
-const RESERVED: [&str; 2] = ["type", "context"];
+const RESERVED: &str = "context";
 
 pub struct Tags {
     properties: Box<str>,
@@ -57,20 +57,30 @@ fn pairs(tags: Option<&str>) -> Result<Vec<(&str, &str)>, Error> {
     if let Some((key, _)) = pairs.iter().find(|(key, _)| !is_key(key)) {
         return Err(Error::MetricTag((*key).into()));
     }
-    if let Some((key, _)) = pairs.iter().find(|(key, _)| RESERVED.contains(key)) {
+    if let Some((key, _)) = pairs.iter().find(|(key, _)| *key == RESERVED) {
         return Err(Error::ReservedTag((*key).into()));
     }
     Ok(pairs)
 }
 
 impl Tags {
-    pub fn new(server: &str, tags: Option<&str>) -> Result<Self, Error> {
+    pub fn new(plugin: &str, server: &str, tags: Option<&str>) -> Result<Self, Error> {
         let mut pairs = vec![("server", server)];
         for (key, value) in self::pairs(tags)? {
             match pairs.iter_mut().find(|(known, _)| *known == key) {
                 Some(pair) => pair.1 = value,
                 None => pairs.push((key, value)),
             }
+        }
+        if pairs.iter().any(|(key, _)| *key == "type") {
+            let mut name = format!("debezium.{plugin}:type=connector-metrics,context=snapshot");
+            for (key, value) in &pairs {
+                name.push(',');
+                name.push_str(key);
+                name.push('=');
+                sanitized(value, &mut name);
+            }
+            return Err(Error::MetricName(name.into()));
         }
         let mut row = String::from("key");
         while pairs.iter().any(|(key, _)| *key == row) {
@@ -100,7 +110,7 @@ mod tests {
     use super::Tags;
 
     fn tags(text: Option<&str>) -> Result<String, String> {
-        Tags::new("srv", text)
+        Tags::new("postgres", "srv", text)
             .map(|tags| tags.properties().into())
             .map_err(|error| error.to_string())
     }
@@ -120,7 +130,11 @@ mod tests {
         assert!(tags(Some("k1=v=w")).is_err());
         assert!(tags(Some("k1=v1,,k2=v2")).is_err());
         assert!(tags(Some("k?=v")).is_err());
-        assert!(tags(Some("type=v")).is_err());
+        assert_eq!(
+            tags(Some("a=1,type=v:w,server=s")),
+            Err(r#"Invalid metric name 'debezium.postgres:type=connector-metrics,context=snapshot,server=s,a=1,type="v:w"'"#.into())
+        );
+        assert!(tags(Some("context=v")).is_err());
         let first = tags(Some("k?=v,k1")).err().unwrap_or_default();
         assert!(first.contains("A equivalent-separated map"), "{first}");
         let key = tags(Some("k?=v")).err().unwrap_or_default();
@@ -132,8 +146,8 @@ mod tests {
 
     #[test]
     fn the_row_key_steps_aside_like_the_exporter() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(Tags::new("srv", None)?.row(), "key");
-        assert_eq!(Tags::new("srv", Some("key=x,key_=y"))?.row(), "key__");
+        assert_eq!(Tags::new("postgres", "srv", None)?.row(), "key");
+        assert_eq!(Tags::new("postgres", "srv", Some("key=x,key_=y"))?.row(), "key__");
         Ok(())
     }
 }

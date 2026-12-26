@@ -409,18 +409,18 @@ impl Meters {
         let bytes = problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref()));
         let refused =
             [(QUEUE_BYTES, bytes.unwrap_or(0) > 0), ("advanced.metrics.enable", settings.advanced)];
-        let refused = refused.into_iter().find_map(|(name, refused)| refused.then_some(name));
-        let tags = match Tags::new(&settings.prefix, settings.tags.as_deref()) {
-            Err(reserved @ Error::ReservedTag(_)) if problems.is_empty() && refused.is_none() => {
-                return Err(reserved);
+        if let Some(name) = refused.into_iter().find_map(|(name, refused)| refused.then_some(name))
+        {
+            problems.refuse(Error::Metrics(name));
+        }
+        let tags = match Tags::new(plugin, &settings.prefix, settings.tags.as_deref()) {
+            Err(reserved @ (Error::ReservedTag(_) | Error::MetricName(_))) => {
+                problems.refuse(reserved);
+                None
             }
-            Err(Error::ReservedTag(_)) => None,
             tags => problems.check(TAGS, tags),
         };
-        if let Some(name) = refused.filter(|_| problems.is_empty()) {
-            return Err(Error::Metrics(name));
-        }
-        let tags = tags.map_or_else(|| Tags::new(&settings.prefix, None), Ok)?;
+        let tags = tags.map_or_else(|| Tags::new(plugin, &settings.prefix, None), Ok)?;
         Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, settings.statistics))))
     }
 
@@ -482,7 +482,7 @@ pub fn leaked() -> &'static Meters {
 
 #[cfg(test)]
 pub fn tagged(tags: Option<&str>) -> &'static Meters {
-    let tags = Tags::new("srv", tags).expect("valid tags");
+    let tags = Tags::new("test", "srv", tags).expect("valid tags");
     Box::leak(Box::new(Meters::new("test", tags, QUEUE, true)))
 }
 

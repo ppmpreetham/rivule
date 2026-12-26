@@ -150,6 +150,8 @@ pub enum Error {
     InvalidValue(&'static str, &'static str),
     #[error("{0}")]
     Invalid(Box<str>),
+    #[error(transparent)]
+    Refused(Box<dyn std::error::Error + Send + Sync>),
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
     #[error("only one TimescaleDb transform can be configured")]
@@ -162,6 +164,8 @@ pub enum Error {
     MetricTag(Box<str>),
     #[error("the custom metric tag key '{0}' is part of Debezium's MBean name")]
     ReservedTag(Box<str>),
+    #[error("Invalid metric name '{0}'")]
+    MetricName(Box<str>),
     #[error("JMX_EXPORTER_PORT must be a port number, not {0}")]
     ExporterPort(Box<str>),
     #[error("the metrics port cannot be opened")]
