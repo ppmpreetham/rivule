@@ -131,6 +131,8 @@ pub enum Error {
         "Creation of publication failed: query to create/update publication timed out, please make sure that there are no maintenance activities going on the database end."
     )]
     PublicationTimeout(#[source] Box<Self>),
+    #[error("Creation of replication slot failed{hint}", hint = if *.0 { DISTINCT_SLOT } else { "" })]
+    SlotFailed(bool, #[source] Box<Self>),
     #[error("the creation of replication slot '{0}' did not stop after it was cancelled")]
     SlotStuck(Box<str>),
     #[error("{0}")]
@@ -158,16 +160,29 @@ impl Error {
         }
     }
 
-    pub(super) fn not_started(self, at: Lsn) -> Self {
-        let message = match &self {
+    fn server_message(&self) -> Option<&str> {
+        match self {
             Self::Replication(error) => error.server_error().map(|error| error.message.as_str()),
             Self::Query(error) => error.as_db_error().map(DbError::message),
             _ => None,
-        };
-        let in_use = message
+        }
+    }
+
+    pub(super) fn not_started(self, at: Lsn) -> Self {
+        let in_use = self
+            .server_message()
             .and_then(|message| message.split_once("replication slot "))
             .is_some_and(|(_, rest)| rest.contains(" is active"));
         Self::NotStarted(at, in_use, Box::new(self))
+    }
+
+    pub(super) fn slot_failed(self) -> Self {
+        if self.code().is_none_or(|code| is_temporary_state(code.code())) {
+            return self;
+        }
+        let exists =
+            self.server_message().is_some_and(|message| message.contains("already exists"));
+        Self::SlotFailed(exists, Box::new(self))
     }
 
     pub(super) fn timed_out(&self) -> bool {
@@ -241,6 +256,24 @@ mod tests {
             failed("replication slot \"s\" does not exist"),
             "Failed to start replication stream at 0/10"
         );
+    }
+
+    #[test]
+    fn a_failed_slot_creation_is_wrapped_like_java() {
+        let failed = |code: &str, message: &str| {
+            let mut server = ServerError::default();
+            (server.message, server.code) = (message.into(), code.parse().ok());
+            let error = ReplicationError::Protocol("failed".into(), Some(Box::new(server)));
+            Error::Replication(error).slot_failed()
+        };
+        assert_eq!(
+            failed("42710", "replication slot \"s\" already exists").to_string(),
+            "Creation of replication slot failed; when setting up multiple connectors for the same database host, please make sure to use a distinct replication slot name for each."
+        );
+        let other = failed("42501", "permission denied to create replication slot");
+        assert_eq!(other.to_string(), "Creation of replication slot failed");
+        assert!(!other.is_retriable());
+        assert!(matches!(failed("08006", "lost"), Error::Replication(_)));
     }
 
     #[test]

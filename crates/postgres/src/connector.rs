@@ -42,6 +42,7 @@ impl Link {
 
 pub struct Positioned<'c> {
     pub(super) offset: Offset,
+    pub(super) held: Option<Offset>,
     pub(super) transaction: Transaction,
     pub(super) saved: &'c mut Saved,
     pub(super) link: Link,
@@ -59,7 +60,8 @@ impl<'c> Positioned<'c> {
     ) -> Self {
         let mut transaction = Transaction::default();
         transaction.assign(&saved.transaction);
-        Self { offset: saved.offset, transaction, saved, link, isolated, start, shutdown }
+        let offset = saved.offset;
+        Self { offset, held: None, transaction, saved, link, isolated, start, shutdown }
     }
 }
 

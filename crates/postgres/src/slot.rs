@@ -187,14 +187,32 @@ pub async fn allows_failover(client: &Client) -> Result<bool, Error> {
     Ok(primary)
 }
 
-pub fn due(next: &mut Option<Instant>, every: Option<Duration>, known: bool) -> bool {
-    let Some(every) = every else { return false };
-    let now = Instant::now();
-    let elapsed = next.is_none_or(|next| now >= next);
-    if elapsed {
-        *next = Some(now + every);
+const LONGEST: Duration = Duration::from_secs(1 << 32);
+
+pub struct Schedule {
+    next: Instant,
+    every: Duration,
+}
+
+impl Schedule {
+    pub fn new(every: Duration) -> Self {
+        let every = every.min(LONGEST);
+        Self { next: Instant::now() + every, every }
     }
-    elapsed || !known
+
+    pub fn elapsed(&mut self) -> bool {
+        self.elapsed_at(Instant::now())
+    }
+
+    fn elapsed_at(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        let missed = (now - self.next).as_nanos() / self.every.as_nanos().max(1) + 1;
+        let ahead = self.every.saturating_mul(u32::try_from(missed).unwrap_or(u32::MAX));
+        self.next = self.next.checked_add(ahead.min(LONGEST)).unwrap_or(now + LONGEST);
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,7 +346,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Start, due};
+    use super::{Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Schedule, Start};
     use crate::offset::Offset;
 
     const STORED: Offset = Offset::starting(Lsn(500), 7, 0);
@@ -386,13 +404,18 @@ mod tests {
     }
 
     #[test]
-    fn the_slot_xmin_is_fetched_once_per_interval_or_while_unknown() {
-        let mut next = None;
-        assert!(!due(&mut next, None, false));
-        let every = Some(Duration::from_secs(60));
-        assert!(due(&mut next, every, false));
-        assert!(!due(&mut next, every, true));
-        assert!(due(&mut next, every, false));
+    fn the_slot_xmin_schedule_keeps_a_fixed_rate() {
+        let every = Duration::from_millis(100);
+        let mut schedule = Schedule::new(every);
+        let start = schedule.next - every;
+        assert!(!schedule.elapsed_at(start + Duration::from_millis(99)));
+        assert!(schedule.elapsed_at(start + Duration::from_millis(130)));
+        assert_eq!(schedule.next, start + Duration::from_millis(200));
+        assert!(schedule.elapsed_at(start + Duration::from_millis(450)));
+        assert_eq!(schedule.next, start + Duration::from_millis(500));
+        assert!(schedule.elapsed_at(start + Duration::from_millis(500)));
+        assert_eq!(schedule.next, start + Duration::from_millis(600));
+        assert!(!Schedule::new(Duration::MAX).elapsed());
     }
 
     #[test]

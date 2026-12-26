@@ -286,7 +286,7 @@ impl Transaction {
     pub fn assign(&mut self, from: &Self) {
         self.clear();
         self.id.push_str(&from.id);
-        (self.open, self.total, self.buckets) = (from.open, from.total, from.buckets);
+        (self.open, self.total, self.buckets) = (from.open, from.total, BUCKETS);
         for (name, count) in from.entries() {
             let at = self.enlist(name.lookup());
             self.counts[at] = count;
@@ -605,10 +605,28 @@ mod tests {
         for table in ["public.t3", "public.u"] {
             event(&mut context, 1, Collection::Named(table));
         }
-        let end = record(&mut context, Status::End);
-        let names = end["value"]["data_collections"].as_array().map(|list| {
-            list.iter().filter_map(|item| item["data_collection"].as_str()).collect::<Vec<_>>()
-        });
-        assert_eq!(names, Some(vec!["public.u", "public.t3"]));
+        assert_eq!(collections(&mut context), ["public.u", "public.t3"]);
+    }
+
+    fn collections(context: &mut Transaction) -> Vec<String> {
+        let end = record(context, Status::End);
+        let list = end["value"]["data_collections"].as_array().map(Vec::as_slice);
+        let names = list.unwrap_or_default().iter();
+        names.filter_map(|item| item["data_collection"].as_str().map(str::to_owned)).collect()
+    }
+
+    #[test]
+    fn a_reconnect_starts_from_a_new_map() {
+        let mut context = Transaction::default();
+        for at in 0..13 {
+            event(&mut context, at, Collection::Named(&format!("t{at}")));
+        }
+        context.end();
+        for table in ["public.t3", "public.u"] {
+            event(&mut context, 1, Collection::Named(table));
+        }
+        let mut restarted = Transaction::default();
+        restarted.assign(&context);
+        assert_eq!(collections(&mut restarted), ["public.t3", "public.u"]);
     }
 }

@@ -22,6 +22,7 @@ pub async fn create(
         tries += 1;
         let error = match create_once(client, replication, config, options).await {
             Err(error) if error.timed_out() => error,
+            Err(error) => return Err(error.slot_failed()),
             created => return created,
         };
         if tries > config.slot_retries {

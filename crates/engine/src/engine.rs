@@ -254,6 +254,11 @@ impl Engine {
     }
 
     #[must_use]
+    pub const fn tracks_transactions(&self) -> bool {
+        self.transactions.is_some()
+    }
+
+    #[must_use]
     pub fn until_beat(&self) -> Option<Duration> {
         self.heartbeat.as_ref().map(Heartbeat::until_due)
     }
