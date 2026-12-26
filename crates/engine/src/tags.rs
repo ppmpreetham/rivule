@@ -2,7 +2,7 @@ use rivule_config::{java_split, java_trim};
 
 use super::Error;
 
-const TAGS: &str = "custom.metric.tags";
+pub const TAGS: &str = "custom.metric.tags";
 const PAIRS: &str =
     "A equivalent-separated map of valid key/value pairs is expected, for example: k1=v1,k2=v2";
 const RESERVED: [&str; 2] = ["type", "context"];

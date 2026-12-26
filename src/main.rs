@@ -1,17 +1,78 @@
 use std::env::args;
 use std::fs::read_to_string;
-use std::io::stderr;
+use std::io::{self, stderr};
+use std::process::ExitCode;
 
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use pg_walstream::CancellationToken;
 use rivule_config::Properties;
-use rivule_engine::{Engine, Exporter, Meters};
-use rivule_postgres::{CONTEXT, Config, NAME, run};
+use rivule_engine::{Engine, Exporter, Meters, Problems, check_notifications};
+use rivule_postgres::{CONTEXT, Config, Error, NAME, run};
 use rustls::crypto::aws_lc_rs;
 use tracing_subscriber::EnvFilter;
 
+const INTERRUPT: u8 = 130;
+const TERMINATE: u8 = 143;
+#[cfg(unix)]
+const HANGUP: u8 = 129;
+
+#[cfg(unix)]
+struct Interrupts([tokio::signal::unix::Signal; 3]);
+
+#[cfg(unix)]
+impl Interrupts {
+    fn listen() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self([
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        ]))
+    }
+
+    async fn next(self) -> u8 {
+        let Self([mut interrupt, mut terminate, mut hangup]) = self;
+        tokio::select! {
+            _ = interrupt.recv() => INTERRUPT,
+            _ = terminate.recv() => TERMINATE,
+            _ = hangup.recv() => HANGUP,
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Interrupts {
+    interrupt: tokio::signal::windows::CtrlC,
+    close: tokio::signal::windows::CtrlClose,
+    logoff: tokio::signal::windows::CtrlLogoff,
+    shutdown: tokio::signal::windows::CtrlShutdown,
+}
+
+#[cfg(windows)]
+impl Interrupts {
+    fn listen() -> io::Result<Self> {
+        use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        Ok(Self {
+            interrupt: ctrl_c()?,
+            close: ctrl_close()?,
+            logoff: ctrl_logoff()?,
+            shutdown: ctrl_shutdown()?,
+        })
+    }
+
+    async fn next(self) -> u8 {
+        let Self { mut interrupt, mut close, mut logoff, mut shutdown } = self;
+        tokio::select! {
+            _ = interrupt.recv() => INTERRUPT,
+            _ = close.recv() => TERMINATE,
+            _ = logoff.recv() => TERMINATE,
+            _ = shutdown.recv() => TERMINATE,
+        }
+    }
+}
+
 #[tokio::main(worker_threads = 1)]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(stderr)
@@ -22,33 +83,57 @@ async fn main() -> Result<()> {
     let path = args().nth(1).ok_or_else(|| miette!("usage: rivule <application.properties>"))?;
     let text = read_to_string(&path).into_diagnostic().wrap_err(path)?;
     let mut properties = Properties::parse(&text).into_diagnostic()?;
-    let config = Config::new(&mut properties).into_diagnostic()?;
-    let meters = Meters::open(&properties, CONTEXT).into_diagnostic()?;
+    let mut problems = Problems::default();
+    let config = Config::read(&mut properties, &mut problems).into_diagnostic()?;
+    let meters = Meters::open(&properties, CONTEXT, &mut problems).into_diagnostic()?;
+    check_notifications(&properties, &mut problems).await.into_diagnostic()?;
     let exporter = Exporter::bind().await.into_diagnostic()?;
     let stop = CancellationToken::new();
     let signal = stop.child_token();
-    ctrlc::set_handler(move || stop.cancel()).into_diagnostic()?;
-    let work = capture(&properties, &config, meters, &signal);
-    match exporter {
+    let interrupts = Interrupts::listen().into_diagnostic()?;
+    let interrupted = tokio::spawn(async move {
+        let code = interrupts.next().await;
+        stop.cancel();
+        code
+    });
+    let work = capture(&properties, &config, problems, meters, &signal);
+    let finished = match exporter {
         Some(exporter) => tokio::select! {
             finished = work => finished,
             never = exporter.serve(meters) => match never {},
         },
         None => work.await,
+    };
+    if !signal.is_cancelled() {
+        return finished.map(|()| ExitCode::SUCCESS);
     }
+    if let Err(error) = finished {
+        tracing::error!("Debezium engine completed with a failure: {error}");
+    }
+    Ok(ExitCode::from(interrupted.await.into_diagnostic()?))
 }
 
 async fn capture(
     properties: &Properties,
     config: &Config,
+    problems: Problems,
     meters: &'static Meters,
     signal: &CancellationToken,
 ) -> Result<()> {
+    let started = async {
+        match config.verify(problems).await {
+            Ok(()) => Engine::open(properties, NAME, meters).await.map(Ok).into_diagnostic(),
+            Err(error) => Ok(Err(error)),
+        }
+    };
     let engine = tokio::select! {
-        engine = Engine::open(properties, NAME, meters) => engine.into_diagnostic()?,
+        engine = started => engine?,
         () = signal.cancelled() => return Ok(()),
     };
-    let finished = run(config, engine, signal).await;
+    let finished = match engine {
+        Ok(engine) => run(config, engine, signal).await,
+        Err(error) => Err::<(), Error>(error),
+    };
     if !config.shutdown_on_completion && !signal.is_cancelled() {
         match &finished {
             Ok(()) => tracing::info!("Debezium engine completed normally"),

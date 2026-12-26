@@ -27,6 +27,7 @@ mod tls;
 mod validation;
 mod value;
 mod vector;
+mod verify;
 
 pub use config::Config;
 pub use error::Error;

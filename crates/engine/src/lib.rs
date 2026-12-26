@@ -19,6 +19,7 @@ mod outbox;
 mod partition;
 mod predicate;
 mod probe;
+mod problems;
 mod route;
 mod settings;
 mod sketch;
@@ -36,7 +37,8 @@ pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 pub use exporter::Exporter;
 pub use metrics::Meters;
-pub use notification::{Aggregate, Key, Notice, Status, Value};
+pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};
+pub use problems::Problems;
 pub use transaction::{Block, Collection, Part, Position, Transaction};
 pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_section};
 
@@ -144,12 +146,10 @@ pub enum Error {
         "The 'notification.sink.topic.name' value is invalid: Notification topic name must be provided when kafka notification channel is enabled"
     )]
     NotificationTopic,
-    #[error(transparent)]
-    NotificationUrl(#[from] rivule_sink::BadTarget),
     #[error("The '{0}' value is invalid: {1}")]
     InvalidValue(&'static str, &'static str),
-    #[error("{}", Problems(.0))]
-    Invalid(Box<[Self]>),
+    #[error("{0}")]
+    Invalid(Box<str>),
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
     #[error("only one TimescaleDb transform can be configured")]
@@ -172,17 +172,5 @@ impl Error {
     #[must_use]
     pub fn is_temporary(&self) -> bool {
         matches!(self, Self::Storage(error) if error.is_temporary())
-    }
-}
-
-struct Problems<'e>(&'e [Error]);
-
-impl std::fmt::Display for Problems<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (at, error) in self.0.iter().enumerate() {
-            let space = if at == 0 { "" } else { " " };
-            write!(formatter, "{space}{error}")?;
-        }
-        Ok(())
     }
 }
