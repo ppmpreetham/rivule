@@ -56,9 +56,42 @@ pub fn java_set(names: &[String]) -> String {
     listed(java_order(names, u32::try_from(buckets).unwrap_or(u32::MAX)))
 }
 
+pub fn table_ids(hashes: &[i32]) -> impl Iterator<Item = usize> + use<> {
+    let mut order = JavaOrder::default();
+    order.sort(16, hashes.iter().copied());
+    let spread =
+        |at: usize| (hashes[at].cast_unsigned() ^ hashes[at].cast_unsigned() >> 16) as usize;
+    let mut bins = (0..BUCKETS).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (count, at) in order.into_order().enumerate() {
+        let mask = bins.len() - 1;
+        bins[spread(at) & mask].push(at);
+        if (count + 1) * 4 >= bins.len() * 3 {
+            bins = grown(bins, spread);
+        }
+    }
+    bins.into_iter().flatten()
+}
+
+fn grown(bins: Vec<Vec<usize>>, spread: impl Fn(usize) -> usize) -> Vec<Vec<usize>> {
+    let size = bins.len();
+    let mut grown = (0..size * 2).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (at, bin) in bins.into_iter().enumerate() {
+        let high = |&node: &usize| spread(node) & size != 0;
+        let Some(last) = bin.last().map(high) else { continue };
+        let run = bin.iter().rposition(|node| high(node) != last).map_or(0, |at| at + 1);
+        for node in bin[..run].iter().rev() {
+            grown[at + size * usize::from(high(node))].push(*node);
+        }
+        grown[at + size * usize::from(last)].extend_from_slice(&bin[run..]);
+    }
+    grown
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{java_set, listed};
+    use rivule_core::java_hash;
+
+    use super::{java_set, listed, table_ids};
 
     #[test]
     fn a_hash_set_lists_tables_by_bucket() {
@@ -66,5 +99,32 @@ mod tests {
         assert_eq!(java_set(&names), "s1.a,s1.c,s1.b,s1.nokey");
         assert_eq!(listed(["a", "b"]), "a,b");
         assert_eq!(listed::<&str>([]), "");
+    }
+
+    #[test]
+    fn table_ids_follow_the_concurrent_map_of_java_schemas() {
+        let expected = [
+            (4, "s2.t2,s0.t0,s1.t1,s0.t3"),
+            (12, "s2.t2,s1.t10,s0.t0,s1.t1,s2.t11,s0.t6,s1.t7,s0.t3,s1.t4,s2.t5,s0.t9,s2.t8"),
+            (
+                13,
+                "s2.t2,s1.t10,s0.t0,s1.t1,s2.t11,s0.t6,s1.t7,s0.t3,s1.t4,s0.t12,s2.t5,s0.t9,s2.t8",
+            ),
+            (
+                30,
+                "s1.t13,s2.t2,s1.t10,s0.t0,s1.t19,s1.t16,s0.t27,s2.t11,s0.t6,s0.t21,s0.t3,s2.t14,s2.t5,s0.t24,s0.t9,s2.t17,s2.t8,s1.t25,s1.t22,s1.t1,s1.t28,s0.t18,s2.t23,s2.t20,s1.t7,s2.t29,s1.t4,s0.t12,s2.t26,s0.t15",
+            ),
+            (
+                50,
+                "s2.t2,s1.t34,s1.t31,s1.t37,s0.t27,s2.t32,s2.t35,s0.t21,s2.t5,s0.t24,s2.t38,s2.t8,s1.t46,s1.t43,s1.t40,s1.t49,s2.t44,s0.t18,s2.t41,s0.t12,s2.t47,s0.t15,s1.t13,s1.t10,s0.t0,s1.t19,s1.t16,s2.t11,s0.t6,s0.t42,s0.t3,s0.t45,s2.t14,s0.t9,s0.t48,s2.t17,s1.t25,s1.t22,s1.t1,s1.t28,s0.t39,s2.t23,s2.t20,s0.t30,s1.t7,s2.t29,s0.t33,s1.t4,s2.t26,s0.t36",
+            ),
+        ];
+        for (count, expected) in expected {
+            let mut names = (0..count).map(|at| format!("s{}.t{at}", at % 3)).collect::<Vec<_>>();
+            names.sort_unstable();
+            let hashes = names.iter().map(|name| java_hash(name).unwrap_or_default());
+            let ordered = table_ids(&hashes.collect::<Vec<_>>()).map(|at| &names[at]);
+            assert_eq!(listed(ordered.collect::<Vec<_>>()), expected);
+        }
     }
 }
