@@ -648,6 +648,14 @@ mod tests {
         assert!(super::Partitioning::new(&settings("change.tags,change.nums,")).is_ok());
         assert!(super::Partitioning::new(&settings("a,,b")).is_err());
         assert!(super::Partitioning::new(&settings(",a")).is_err());
+        let path = |text| super::Target::new(text);
+        assert!(
+            matches!(path("after.id."), Some(super::Target::Row(super::Side::After, id)) if &*id == "id")
+        );
+        assert!(
+            matches!(path("after. id"), Some(super::Target::Row(super::Side::After, id)) if &*id == "id")
+        );
+        assert!(path("after.id. .").is_none());
     }
 
     #[test]

@@ -56,9 +56,15 @@ pub type Paths = Tree<Option<Plan>, Option<Path>, 3>;
 
 pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1>>;
 
+#[derive(Clone, Copy)]
+enum RouteBy {
+    Column(usize),
+    Deleted,
+}
+
 pub struct Rerouted {
     base: Plan,
-    column: Option<usize>,
+    column: Option<RouteBy>,
     name: Box<str>,
     legs: Legs,
 }
@@ -396,7 +402,11 @@ impl Layout {
             let text = |field: &rivule_core::Field<'_>| {
                 field.name == name && field.schema.as_ref().r#type == Type::String
             };
-            let column = fields.position(text);
+            let deleted = name == "__deleted" && route.is_some_and(Unwrap::rewrites);
+            let column = fields
+                .position(text)
+                .map(RouteBy::Column)
+                .or_else(|| deleted.then_some(RouteBy::Deleted));
             let base = plan.retopic(&plan.place.topic);
             let name = name.into();
             return Ok(Path::Routed(Box::new(Rerouted { base, column, name, legs: Legs::new() })));
@@ -428,11 +438,18 @@ impl Layout {
         if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
             return Ok(None);
         }
-        let column = column.ok_or_else(|| Error::RouteField(name.as_ref().into()))?;
-        let row = if event.op == Operation::Delete { event.before } else { event.after };
+        let failed = || Error::RouteField(name.as_ref().into());
+        let deleted = event.op == Operation::Delete;
         let mut text = ArrayVec::<u8, ROUTE>::new();
-        if let Some(value) = row.as_ref().and_then(|row| row.value(column, Form::Java)) {
-            write_java(&value, &mut text).map_err(|_| Error::RouteField(name.as_ref().into()))?;
+        match (column.ok_or_else(failed)?, deleted) {
+            (RouteBy::Column(column), _) => {
+                let row = if deleted { event.before } else { event.after };
+                if let Some(value) = row.as_ref().and_then(|row| row.value(column, Form::Java)) {
+                    write_java(&value, &mut text).map_err(|_| failed())?;
+                }
+            }
+            (RouteBy::Deleted, false) => text.extend(*b"false"),
+            (RouteBy::Deleted, true) => return Err(failed()),
         }
         let text = str::from_utf8(&text).unwrap_or_default();
         let topic = if text.trim_matches(|char| char <= ' ').is_empty() {

@@ -973,9 +973,10 @@ fn mappers(properties: &Properties) -> Vec<Mapper> {
 
 fn check_key_columns(list: &str) -> Result<(), Error> {
     let pattern = Regex::new(KEY_COLUMNS)?;
-    let mut segments = segments(list);
-    let bad = list.is_empty().then_some(list);
-    let bad = bad.or_else(|| segments.find(|segment| !pattern.is_match(segment)));
+    if list.is_empty() {
+        return Err(Error::NoKeyColumns);
+    }
+    let bad = segments(list).find(|segment| !pattern.is_match(segment));
     bad.map_or(Ok(()), |segment| Err(Error::KeyColumns(segment.into())))
 }
 
@@ -1272,6 +1273,15 @@ mod tests {
         for bad in ["public.t", "", "a:b;;c:d", "a:b,"] {
             assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
         }
+        let error = |list: &str| super::check_key_columns(list).map_err(|error| error.to_string());
+        assert_eq!(
+            error("a:b; c"),
+            Err(r"The 'message.key.columns' value is invalid:  c has an invalid format (expecting '^\s*([^:]+):([^:,]+(,[^:,]+)*)\s*$')".into())
+        );
+        assert_eq!(
+            error(""),
+            Err("The 'message.key.columns' value is invalid: Must not be empty".into())
+        );
     }
 
     #[test]

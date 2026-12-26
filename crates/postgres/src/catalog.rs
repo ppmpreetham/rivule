@@ -229,7 +229,7 @@ pub async fn ensure_publication(
     let publication = escape_identifier(name);
     let query = "SELECT FROM pg_publication WHERE pubname = $1";
     let exists = client.query_opt(query, &[&name]).await?.is_some();
-    let statement = match (config.autocreate, exists) {
+    let published = match (config.autocreate, exists) {
         (Autocreate::Filtered, _) => {
             let tables = captured_tables(client, filters).await?;
             if exists && tables.is_empty() {
@@ -269,22 +269,16 @@ pub async fn ensure_publication(
                 .map(|row| qualified(row.get(1), row.get(2)))
                 .reduce(|list, table| list + ", " + &table)
                 .ok_or_else(|| Error::NoTables(name.into()))?;
-            if exists {
-                format!("ALTER PUBLICATION {publication} SET TABLE {tables}")
-            } else {
-                format!("CREATE PUBLICATION {publication} FOR TABLE {tables}{}", options(config))
-            }
+            if exists { Published::Altered(tables) } else { Published::Listed(tables) }
         }
         (_, true) => return Ok(()),
-        (Autocreate::AllTables, _) => {
-            format!("CREATE PUBLICATION {publication} FOR ALL TABLES{}", options(config))
-        }
-        (Autocreate::NoTables, _) => {
-            format!("CREATE PUBLICATION {publication}{}", options(config))
-        }
+        (Autocreate::AllTables, _) => Published::All,
+        (Autocreate::NoTables, _) => Published::Empty,
         (Autocreate::Disabled, _) => return Err(Error::NoPublication(name.into())),
     };
-    tracing::info!("Creating Publication with statement '{statement}'");
+    let options = options(config, !matches!(published, Published::Altered(_)));
+    let (action, statement) = published.statement(&publication, &options);
+    tracing::info!("{action} with statement '{statement}'");
     let limit = config.slot_command_timeout().map_or(0, |limit| limit.as_millis());
     let limit = limit.min(i32::MAX.cast_unsigned().into());
     let timed = format!("SET LOCAL statement_timeout = {limit}; {statement}");
@@ -293,8 +287,38 @@ pub async fn ensure_publication(
     })
 }
 
-fn options(config: &Config) -> String {
-    let root = config.via_partition_root.then(|| "publish_via_partition_root = true".into());
+enum Published {
+    Listed(String),
+    Altered(String),
+    All,
+    Empty,
+}
+
+impl Published {
+    fn statement(self, publication: &str, options: &str) -> (&'static str, String) {
+        match self {
+            Self::Listed(tables) => (
+                "Creating Publication",
+                format!("CREATE PUBLICATION {publication} FOR TABLE {tables}{options};"),
+            ),
+            Self::Altered(tables) => (
+                "Updating Publication",
+                format!("ALTER PUBLICATION {publication} SET TABLE {tables}{options};"),
+            ),
+            Self::All => (
+                "Creating Publication",
+                format!("CREATE PUBLICATION {publication} FOR ALL TABLES{options};"),
+            ),
+            Self::Empty => {
+                ("Creating publication", format!("CREATE PUBLICATION {publication}{options};"))
+            }
+        }
+    }
+}
+
+fn options(config: &Config, created: bool) -> String {
+    let root =
+        (created && config.via_partition_root).then(|| "publish_via_partition_root = true".into());
     let publish = config
         .published()
         .map(|kinds| format!("publish = '{}'", kinds.collect::<Vec<_>>().join(",")));
@@ -768,9 +792,49 @@ mod tests {
     use super::super::kind::Kind;
     use rivule_core::JavaText;
 
-    use super::{BASE, Definition, order};
+    use super::{BASE, Definition, Published, options, order};
 
     const WIDE: &str = include_str!("testdata/wide.json");
+
+    #[test]
+    fn publication_statements_and_log_texts_follow_java() {
+        let statement = |published: Published| published.statement("\"p\"", " WITH (x)");
+        let tables = || "\"s\".\"t\"".to_owned();
+        assert_eq!(
+            statement(Published::Listed(tables())),
+            (
+                "Creating Publication",
+                "CREATE PUBLICATION \"p\" FOR TABLE \"s\".\"t\" WITH (x);".into()
+            )
+        );
+        assert_eq!(
+            statement(Published::Altered(tables())),
+            (
+                "Updating Publication",
+                "ALTER PUBLICATION \"p\" SET TABLE \"s\".\"t\" WITH (x);".into()
+            )
+        );
+        assert_eq!(
+            statement(Published::All),
+            ("Creating Publication", "CREATE PUBLICATION \"p\" FOR ALL TABLES WITH (x);".into())
+        );
+        assert_eq!(
+            statement(Published::Empty),
+            ("Creating publication", "CREATE PUBLICATION \"p\" WITH (x);".into())
+        );
+    }
+
+    #[test]
+    fn altered_publications_only_reapply_the_publish_operations() {
+        let config = sample(
+            "debezium.source.publish.via.partition.root=true\n\
+             debezium.source.skipped.operations=t,d",
+        );
+        let created = "publish_via_partition_root = true, publish = 'insert,update'";
+        assert_eq!(options(&config, true), format!(" WITH ({created})"));
+        assert_eq!(options(&config, false), " WITH (publish = 'insert,update')");
+        assert_eq!(options(&sample("debezium.source.publish.via.partition.root=true"), false), "");
+    }
 
     #[test]
     fn tables_sort_by_include_rank_then_java_table_ids() {

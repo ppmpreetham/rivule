@@ -121,16 +121,13 @@ impl<'q> Chunk<'q, Described> {
 impl Chunk<'_, Bounded<'_>> {
     pub async fn read(self, size: NonZeroU32) -> Result<Option<Filled>, Error> {
         let Bounded { relation, last, end } = self.state;
-        let after = last.map(|last| format!("{} AND ", bound(self.columns(), ">", last)));
-        let until = bound(self.columns(), "<=", end);
-        let condition = self.request.condition.iter().map(|text| format!(" AND ({text})"));
-        let query = format!(
-            "{} WHERE {}{until}{} ORDER BY {} LIMIT {size}",
-            self.table.select(),
-            after.unwrap_or_default(),
-            condition.collect::<String>(),
-            list(self.columns().map(|column| escape_identifier(&column.name))),
-        );
+        let window = Window {
+            after: last.map(|last| bound(self.columns(), ">", last)),
+            until: bound(self.columns(), "<=", end),
+            order: list(self.columns().map(|column| escape_identifier(&column.name))),
+        };
+        let query =
+            chunk_query(&self.table.select(), &window, self.request.condition.as_deref(), size);
         let rows = rows(self.client, &query).await?;
         let Some(end) = rows.last().map(|row| edge(row, self.keys.iter().copied())) else {
             return Ok(None);
@@ -152,6 +149,23 @@ async fn rows(client: &Client, query: &str) -> Result<Vec<SimpleQueryRow>, Error
         _ => None,
     });
     Ok(rows.collect())
+}
+
+struct Window {
+    after: Option<String>,
+    until: String,
+    order: String,
+}
+
+fn chunk_query(select: &str, window: &Window, condition: Option<&str>, size: NonZeroU32) -> String {
+    let Window { after, until, order } = window;
+    let after = after.as_ref().map(|after| format!("{after} AND "));
+    let condition = condition.map(|text| format!(" AND ({text})"));
+    format!(
+        "{select} WHERE {}{until}{} ORDER BY {order} LIMIT {size}",
+        after.unwrap_or_default(),
+        condition.unwrap_or_default()
+    )
 }
 
 fn count_query(table: &str, until: &str, condition: Option<&str>) -> String {
@@ -180,7 +194,32 @@ fn bound<'c>(columns: impl Iterator<Item = &'c Column>, operator: &str, edge: &E
 
 #[cfg(test)]
 mod tests {
-    use super::{Column, Edge, bound, count_query};
+    use std::num::NonZeroU32;
+
+    use super::{Column, Edge, Window, bound, chunk_query, count_query};
+
+    #[test]
+    fn the_first_chunk_is_bounded_by_the_largest_key_like_java() {
+        let window = |after: Option<&str>| Window {
+            after: after.map(Into::into),
+            until: "ROW(\"a\") <= ROW('9')".into(),
+            order: "\"a\"".into(),
+        };
+        let size = NonZeroU32::MIN;
+        assert_eq!(
+            chunk_query("SELECT * FROM t", &window(None), None, size),
+            r#"SELECT * FROM t WHERE ROW("a") <= ROW('9') ORDER BY "a" LIMIT 1"#
+        );
+        assert_eq!(
+            chunk_query(
+                "SELECT * FROM t",
+                &window(Some("ROW(\"a\") > ROW('3')")),
+                Some("b = 1"),
+                size
+            ),
+            r#"SELECT * FROM t WHERE ROW("a") > ROW('3') AND ROW("a") <= ROW('9') AND (b = 1) ORDER BY "a" LIMIT 1"#
+        );
+    }
 
     #[test]
     fn the_count_appends_the_condition_bare_like_java() {

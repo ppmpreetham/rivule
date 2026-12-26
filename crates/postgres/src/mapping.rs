@@ -419,6 +419,12 @@ mod tests {
     fn algorithms_use_java_names() {
         assert!(Algorithm::named("sha-512/256").is_some() && Algorithm::named("SHA").is_some());
         assert!(Algorithm::named("SHA3256").is_none() && Algorithm::named("BLAKE2").is_none());
+        let hashing = Hashing { algorithm: "BLAKE2".into(), salt: String::new(), v2: false };
+        let error = Hash::new(&hashing, -1).map(|_| ()).map_err(|error| error.to_string());
+        assert_eq!(
+            error,
+            Err("java.security.NoSuchAlgorithmException: BLAKE2 MessageDigest not available".into())
+        );
     }
 
     #[test]

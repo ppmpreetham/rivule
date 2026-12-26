@@ -5,11 +5,12 @@ use std::iter::successors;
 use pg_walstream::{Lsn, ReplicationError};
 use rivule_client::is_temporary_state;
 use rivule_signal::Mark;
-use tokio_postgres::error::SqlState;
+use tokio_postgres::error::{DbError, SqlState};
 
 use super::tls::Error as TlsError;
 
 const AUTHORIZATION: &str = "28";
+const DISTINCT_SLOT: &str = "; when setting up multiple connectors for the same database host, please make sure to use a distinct replication slot name for each.";
 const LOST: [&str; 2] = ["08", "57"];
 const LOST_IO: [ErrorKind; 10] = [
     ErrorKind::ConnectionRefused,
@@ -40,8 +41,8 @@ pub enum Error {
         "'debezium.shutdown.after.snapshot' requires 'debezium.shutdown.on.completion=true', otherwise the process keeps running after the engine stops"
     )]
     AfterSnapshotCompletion,
-    #[error("Failed to start replication stream at {0}")]
-    NotStarted(Lsn, #[source] Box<Self>),
+    #[error("Failed to start replication stream at {0}{hint}", hint = if *.1 { DISTINCT_SLOT } else { "" })]
+    NotStarted(Lsn, bool, #[source] Box<Self>),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]
@@ -87,9 +88,11 @@ pub enum Error {
     #[error("unknown option {0}")]
     Option(Box<str>),
     #[error(
-        "message.key.columns: {0:?} has an invalid format (expecting '<table>:<column>,<column>;...')"
+        "The 'message.key.columns' value is invalid: {0} has an invalid format (expecting '^\\s*([^:]+):([^:,]+(,[^:,]+)*)\\s*$')"
     )]
     KeyColumns(Box<str>),
+    #[error("The 'message.key.columns' value is invalid: Must not be empty")]
+    NoKeyColumns,
     #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
     Algorithm(Box<str>),
     #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
@@ -165,6 +168,18 @@ impl Error {
         }
     }
 
+    pub(super) fn not_started(self, at: Lsn) -> Self {
+        let message = match &self {
+            Self::Replication(error) => error.server_error().map(|error| error.message.as_str()),
+            Self::Query(error) => error.as_db_error().map(DbError::message),
+            _ => None,
+        };
+        let in_use = message
+            .and_then(|message| message.split_once("replication slot "))
+            .is_some_and(|(_, rest)| rest.contains(" is active"));
+        Self::NotStarted(at, in_use, Box::new(self))
+    }
+
     pub(super) fn timed_out(&self) -> bool {
         self.code().is_some_and(|code| {
             code == SqlState::QUERY_CANCELED || code == SqlState::LOCK_NOT_AVAILABLE
@@ -215,9 +230,28 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
+    use pg_walstream::{Lsn, ReplicationError, ServerError};
     use rivule_signal::Mark;
 
     use super::Error;
+
+    #[test]
+    fn a_slot_in_use_hints_at_distinct_slot_names() {
+        let failed = |message: &str| {
+            let mut server = ServerError::default();
+            server.message = message.into();
+            let error = ReplicationError::Protocol("failed".into(), Some(Box::new(server)));
+            Error::Replication(error).not_started(Lsn(16)).to_string()
+        };
+        assert_eq!(
+            failed("replication slot \"s\" is active for PID 7"),
+            "Failed to start replication stream at 0/10; when setting up multiple connectors for the same database host, please make sure to use a distinct replication slot name for each."
+        );
+        assert_eq!(
+            failed("replication slot \"s\" does not exist"),
+            "Failed to start replication stream at 0/10"
+        );
+    }
 
     #[test]
     fn a_failed_watermark_gives_the_table_up() {

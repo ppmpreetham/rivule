@@ -221,7 +221,7 @@ impl Connector<'_, Positioned<'_>> {
                 return Err(error);
             }
             if tries > config.slot_retries {
-                return Err(Error::NotStarted(start.from, Box::new(error)));
+                return Err(error.not_started(start.from));
             }
             tracing::warn!(
                 %error,

@@ -835,7 +835,7 @@ mod tests {
 
     use super::{Change, Channel, Description, Engine, Properties};
     use crate::metrics::leaked;
-    use crate::{Collection, Part, Position, Transaction};
+    use crate::{Collection, Error, Part, Position, Transaction};
 
     source! {
         #[derive(Clone, Copy)]
@@ -1178,6 +1178,33 @@ mod tests {
         engine.batch.clear();
         let heap = emit(&mut engine, &channel, Change::Update(Some(row), row));
         assert_eq!((engine.batch.len(), heap), (1, 0));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_by_the_deleted_field_takes_its_text() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.delete.tombstone.handling.mode=rewrite\n\
+            debezium.transforms.u.route.by.field=__deleted\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let row = Line("route");
+        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        assert_eq!(engine.batch.messages().next().ok_or("no message")?.topic, "false");
+        let deleted = engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await;
+        assert!(matches!(deleted, Err(Error::RouteField(name)) if &*name == "__deleted"));
         Ok(())
     }
 
