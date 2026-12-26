@@ -1,10 +1,10 @@
-use regex::Regex;
 use rivule_config::{any_case, flag};
 use rivule_core::{Adjustment, NameKind, Namer};
 use serde::Deserialize;
 use std::borrow::Cow;
 
 use super::Error;
+use super::expression::{Expression, Replacement};
 
 #[derive(Debug)]
 pub struct Route {
@@ -22,8 +22,9 @@ struct Identity {
 
 #[derive(Debug)]
 pub struct Pattern {
-    regex: Regex,
-    replacement: Box<str>,
+    whole: Expression,
+    first: Expression,
+    replacement: Replacement,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +46,10 @@ pub struct RouteSettings {
     field_replacement: String,
     #[serde(rename = "schema.name.adjustment.mode", default, deserialize_with = "any_case")]
     adjustment: Adjustment,
+    #[serde(rename = "logical.destination.cache.size")]
+    cache: Option<String>,
+    #[serde(rename = "logical.table.cache.size")]
+    table_cache: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -104,15 +109,16 @@ impl Destination {
 
 impl Pattern {
     pub fn new(regex: &str, replacement: &str) -> Result<Self, Error> {
-        let groups = Regex::new(r"\$(\d+)")?;
+        let first = Expression::find(regex)?;
         Ok(Self {
-            regex: Regex::new(&format!("^(?:{})$", regex.trim()))?,
-            replacement: groups.replace_all(replacement.trim(), "$${$1}").into(),
+            whole: Expression::whole(regex, false)?,
+            replacement: Replacement::new(replacement, &first)?,
+            first,
         })
     }
 
     pub fn apply(&self, text: &str) -> Option<String> {
-        self.regex.is_match(text).then(|| self.regex.replace(text, &*self.replacement).into_owned())
+        self.whole.is_match(text).then(|| self.replacement.first(&self.first, text))
     }
 }
 
@@ -126,18 +132,36 @@ impl TryFrom<RegexSettings> for Route {
 }
 
 impl Route {
-    pub fn new(settings: &RouteSettings, default_field: &str) -> Result<Self, Error> {
+    pub fn new<'p>(
+        settings: &'p RouteSettings,
+        default_field: &str,
+        raw: impl Fn(&str) -> Option<&'p str>,
+    ) -> Result<Self, Error> {
+        if settings.cache.is_some() || settings.table_cache.is_some() {
+            tracing::warn!(
+                "the logical destination cache size has no effect, routes are cached per table"
+            );
+        }
+        let text = |key: &str, trimmed: &'p str| raw(key).unwrap_or(trimmed);
         let identity = |pattern| Identity {
             name: settings.field.as_deref().unwrap_or(default_field).into(),
             pattern,
         };
-        let pattern = settings
-            .field_regex
-            .as_deref()
-            .map(|regex| Pattern::new(regex, &settings.field_replacement))
-            .transpose()?;
+        let pattern = match settings.field_regex.as_deref().filter(|regex| !regex.is_empty()) {
+            Some(_) if settings.field_replacement.is_empty() => {
+                return Err(Error::Option("key.field.replacement"));
+            }
+            Some(regex) => Some(Pattern::new(
+                text("key.field.regex", regex),
+                text("key.field.replacement", &settings.field_replacement),
+            )?),
+            None => None,
+        };
         Ok(Self {
-            topic: Pattern::new(&settings.regex, &settings.replacement)?,
+            topic: Pattern::new(
+                text("topic.regex", &settings.regex),
+                text("topic.replacement", &settings.replacement),
+            )?,
             identity: settings.unique.then(|| identity(pattern)),
             logical: true,
             names: (settings.adjustment != Adjustment::None)

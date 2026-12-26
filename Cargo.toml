@@ -70,6 +70,7 @@ rabbitmq-stream-client = "0.11"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }
 regex = "1"
+fancy-regex = "0.19"
 pulsar = { version = "6", default-features = false, features = ["compression", "tokio-rustls-runtime"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 reqsign = { version = "0.21", default-features = false, features = ["aws", "azure", "default-context", "default-crypto", "google"] }

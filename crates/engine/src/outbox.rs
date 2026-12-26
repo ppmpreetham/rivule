@@ -147,6 +147,17 @@ struct Trace {
     required: bool,
 }
 
+const ENVELOPES: usize = 10_000;
+
+#[derive(Default)]
+pub struct Envelopes(hashbrown::HashMap<Vec<u8>, Envelope>);
+
+struct Envelope {
+    route: Box<str>,
+    payload: Box<[u8]>,
+    expanded: bool,
+}
+
 pub type Outlets = Tree<Option<Plan>, Option<Outlet>, 1>;
 pub type Routes = hashbrown::HashMap<Vec<u8>, Outlets>;
 
@@ -242,7 +253,7 @@ impl Outbox {
         }
         let version = settings.version.as_deref().filter(|_| fields.is_some());
         Ok(Self {
-            name: name.trim_end_matches(".Value").into(),
+            name: name.into(),
             step,
             route: position(row, &settings.route, Some(Type::String))?,
             key: position(row, &settings.key, None)?,
@@ -329,6 +340,47 @@ impl Outbox {
         })
     }
 
+    pub fn envelope<'e, R: Row>(
+        &self,
+        envelopes: &'e mut Envelopes,
+        row: &Schema<'static>,
+        event: &Event<'_, R>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<&'e str, Error> {
+        if self.fields.is_none() {
+            return Ok("");
+        }
+        scratch.clear();
+        serde_json::to_writer(&mut *scratch, &(self.step, event.version))?;
+        let split = scratch.len();
+        match &event.document {
+            Some(document) => serde_json::to_writer(&mut *scratch, &document.shape)?,
+            None => {
+                serde_json::to_writer(&mut *scratch, column(row, self.payload).schema.as_ref())?;
+            }
+        }
+        let (key, payload) = match self.version {
+            Some(_) => scratch.split_at(split),
+            None => (scratch.as_slice(), &[][..]),
+        };
+        let Envelopes(known) = envelopes;
+        if known.len() >= ENVELOPES && !known.contains_key(key) {
+            known.clear();
+        }
+        let expanded = event.document.is_some();
+        let envelope = known.entry_ref(key).or_insert_with(|| Envelope {
+            route: event.route.into(),
+            payload: payload.into(),
+            expanded,
+        });
+        let null = event.row.scalar(self.payload) == Scalar::Null;
+        let mismatch = !null && (expanded || envelope.expanded) && *envelope.payload != *payload;
+        match self.version {
+            Some(_) if mismatch => Err(Error::OutboxVersion(event.version)),
+            _ => Ok(&envelope.route),
+        }
+    }
+
     pub fn headers(&self) -> impl Iterator<Item = &str> {
         self.headers.iter().map(|(field, _)| &*field.name)
     }
@@ -336,6 +388,7 @@ impl Outbox {
     pub async fn outlet<R>(
         &self,
         topic: &str,
+        named: &str,
         headers: Box<[Constant]>,
         row: &Schema<'static>,
         event: &Event<'_, R>,
@@ -347,11 +400,12 @@ impl Outbox {
             |document| document.shape.schema(Some(&column(row, self.payload).name)).into(),
         );
         let whole = if let Some(fields) = &self.fields {
-            let envelope = Schema {
-                name: Some(format!("{}.{}.Value", self.name, event.route).into()),
-                version: event.version,
-                ..Type::Struct.into()
+            let name = match self.name.rsplit_once('.') {
+                Some((space, last)) => format!("{space}.{named}.{last}"),
+                None => format!("{named}.{}", self.name),
             };
+            let envelope =
+                Schema { name: Some(name.into()), version: event.version, ..Type::Struct.into() };
             fields
                 .iter()
                 .fold(envelope.field(PAYLOAD, payload), |schema, Field { name, at }| {

@@ -4,7 +4,6 @@ use arrayvec::ArrayString;
 use base64::display::Base64Display;
 use base64::engine::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use regex::Regex;
 use rivule_config::java_trim;
 use rivule_core::{Fields, Form, JavaBuffer, RawBytes, Schema, Type};
 use rivule_storage::{ClaimSettings, Claims};
@@ -14,6 +13,7 @@ use serde_serializer_quick_unsupported::serializer_unsupported;
 use smallvec::SmallVec;
 
 use super::Error;
+use super::expression::Expression;
 use super::partition::Magnitude;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
@@ -45,7 +45,7 @@ pub struct Enforce {
 const STORAGE: &str = "io.debezium.storage.s3.S3OversizedRecordStorage";
 
 pub struct Claim {
-    selectors: Box<[Regex]>,
+    selectors: Box<[Expression]>,
     pub store: Claims,
 }
 
@@ -67,9 +67,8 @@ impl Claim {
         };
         let columns = settings.columns.as_deref().unwrap_or_default().split(',');
         let columns = columns.map(java_trim).filter(|column| !column.is_empty());
-        let selectors = columns
-            .map(|column| Regex::new(&format!("(?i)^(?:{column})$")))
-            .collect::<Result<Box<_>, _>>()?;
+        let selectors =
+            columns.map(|column| Expression::whole(column, true)).collect::<Result<Box<_>, _>>()?;
         if selectors.is_empty() {
             return Err(Error::Enforce("claim.check.columns.include.list"));
         }

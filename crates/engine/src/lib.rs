@@ -8,6 +8,7 @@ mod enforce;
 mod engine;
 mod exporter;
 mod exposition;
+mod expression;
 mod header;
 mod heartbeat;
 mod lift;
@@ -55,6 +56,10 @@ pub enum Error {
     Offset(#[from] serde_json::Error),
     #[error("a transform has an invalid pattern")]
     Pattern(#[from] regex::Error),
+    #[error("the pattern {0:?} is not valid: {1}")]
+    Expression(Box<str>, Box<str>),
+    #[error("outbox events of schema version {0:?} carry payloads of different schemas")]
+    OutboxVersion(Option<i32>),
     #[error("the option debezium.{0} is not supported")]
     UnknownOption(Box<str>),
     #[error("debezium.format.header must be json or simplestring")]

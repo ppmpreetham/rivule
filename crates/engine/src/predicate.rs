@@ -1,13 +1,13 @@
-use regex::Regex;
 use rivule_config::{Properties, any_case};
 use serde::{Deserialize, Serialize};
 
 use super::Error;
+use super::expression::Expression;
 use super::probe::Probe;
 
 #[derive(Debug)]
 pub enum Predicate {
-    Topic(Regex),
+    Topic(Expression),
     Tombstone,
     Header(Box<str>),
     Field(Match),
@@ -22,7 +22,7 @@ pub struct Condition {
 #[derive(Debug)]
 pub struct Match {
     path: Box<[Box<str>]>,
-    pattern: Regex,
+    pattern: Expression,
     unevaluable: Unevaluable,
 }
 
@@ -62,8 +62,8 @@ enum Settings {
     },
 }
 
-fn whole(pattern: &str) -> Result<Regex, Error> {
-    Ok(Regex::new(&format!("^(?:{pattern})$"))?)
+fn whole(pattern: &str) -> Result<Expression, Error> {
+    Expression::whole(pattern, false)
 }
 
 impl Predicate {
@@ -89,7 +89,7 @@ impl TryFrom<Settings> for Predicate {
                     path: field.split('.').map(Into::into).collect(),
                     pattern: match mode {
                         Mode::Full => whole(&pattern)?,
-                        Mode::Partial => Regex::new(&pattern)?,
+                        Mode::Partial => Expression::find(&pattern)?,
                     },
                     unevaluable,
                 })

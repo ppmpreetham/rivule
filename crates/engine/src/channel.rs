@@ -511,6 +511,7 @@ impl Layout {
         outbox: &Outbox,
         row: &Schema<'static>,
         event: &Routed<'_, impl Row>,
+        named: &str,
         ask: impl FnMut(Question) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Outlet>, Error> {
         let walk = |answers: &[bool]| {
@@ -523,7 +524,7 @@ impl Layout {
             let Some(plan) = plan else { return Ok(None) };
             let echoes = self.echoes::<S>(&plan.echoes).await?;
             let topic = &plan.place.topic;
-            outbox.outlet(topic, echoes, row, event, self).await.map(Some)
+            outbox.outlet(topic, named, echoes, row, event, self).await.map(Some)
         };
         Ok(routes.find(0, ask, walk, build).await?.as_mut())
     }
