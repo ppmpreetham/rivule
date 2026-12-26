@@ -21,7 +21,7 @@ use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
-use super::slot::{advance, catalog_xmin, due};
+use super::slot::{Schedule, advance, catalog_xmin};
 use super::source::Source;
 use super::table::Row;
 use super::timescale;
@@ -29,6 +29,7 @@ use super::timescale;
 type Received = Reply<Bytes>;
 
 const GRACE: Duration = Duration::from_secs(5);
+const BACKLOG: u64 = 10_000;
 const MESSAGE_ID: &str =
     "io.debezium.connector.postgresql.LogicalDecodingMessageMonitor$LogicalDecodingMessageId";
 
@@ -54,9 +55,26 @@ pub struct Progress<'s> {
     resume: Resume,
     open: bool,
     messages: Option<Channel>,
-    xmin: Option<Instant>,
+    xmin: Option<Schedule>,
     drain: Option<Drain>,
     search: Option<Search>,
+    backlog: Backlog,
+}
+
+#[derive(Default)]
+struct Backlog(u64);
+
+impl Backlog {
+    fn note(&mut self, dispatched: bool, beats: bool) {
+        self.0 = if dispatched { 0 } else { self.0.saturating_add(1) };
+        if self.0 > BACKLOG && !beats {
+            tracing::warn!(
+                "Received {} events which were all filtered out, so no offset could be committed. This prevents the replication slot from acknowledging the processed WAL offsets, causing a growing backlog of non-removeable WAL segments on the database server. Consider to either adjust your filter configuration or enable heartbeat events (via the heartbeat.interval.ms option) to avoid this situation.",
+                self.0
+            );
+            self.0 = 0;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -142,6 +160,12 @@ impl<'r> Attendance<'r> {
     }
 }
 
+impl Positioned<'_> {
+    pub(super) fn kept(&self) -> Offset {
+        self.held.unwrap_or(self.offset)
+    }
+}
+
 impl Connector<'_, Positioned<'_>> {
     pub async fn stream(mut self, stop: &CancellationToken) -> Result<(), Error> {
         let meters = self.engine.meters();
@@ -151,16 +175,15 @@ impl Connector<'_, Positioned<'_>> {
         }
         let result = Box::pin(self.run(stop)).await;
         meters.streaming.connected(false);
-        let Self {
-            engine, client, state: Positioned { offset, transaction, saved, link, .. }, ..
-        } = self;
+        let kept = self.state.kept();
+        let Self { engine, client, state: Positioned { transaction, saved, link, .. }, .. } = self;
         drop((client, link));
         let result = match result {
             Err(error) if error.is_retriable() => {
                 tokio::select! {
                     flushed = engine.flush() => {
                         flushed?;
-                        saved.settle(offset, &transaction);
+                        saved.settle(kept, &transaction);
                         Err(error)
                     }
                     () = expired(stop) => Err(Error::Stopped),
@@ -255,13 +278,14 @@ impl Connector<'_, Positioned<'_>> {
             resume: Resume::Live,
             open: false,
             messages: None,
-            xmin: None,
+            xmin: self.config.xmin_interval().map(Schedule::new),
             drain: None,
             search: self
                 .config
                 .search_warning_interval()
                 .filter(|_| self.state.start.mismatched)
                 .map(|every| Search::new(every, self.state.offset.processed)),
+            backlog: Backlog::default(),
         };
         loop {
             if progress.drain.is_none() {
@@ -320,7 +344,7 @@ impl Connector<'_, Positioned<'_>> {
         }
         let Self { config, engine, state, .. } = self;
         Self::attend(config, state, stop).during(engine.flush()).await?;
-        let unsaved = state.saved.queue.changed || state.saved.offset != state.offset;
+        let unsaved = state.saved.queue.changed || state.saved.offset != state.kept();
         let due = [
             unsaved.then(|| engine.until_due()),
             engine.until_beat(),
@@ -372,10 +396,11 @@ impl Connector<'_, Positioned<'_>> {
         if drain.active.elapsed() < Duration::from_millis(self.config.status_interval) {
             return Ok(());
         }
+        self.state.held = None;
         self.checkpoint(stop, true).await?;
         tracing::info!(
             "The replication stream is drained; confirming commit LSN '{}' to the server",
-            self.state.offset.flushed()
+            self.state.kept().flushed()
         );
         Err(Error::Disconnected)
     }
@@ -385,6 +410,7 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         let Self { config, filters, client, engine, hypertables, state } = self;
+        state.held = None;
         let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
         Self::attend(config, state, stop).during(catalog.beat()).await
     }
@@ -413,25 +439,24 @@ impl Connector<'_, Positioned<'_>> {
         lsn: Lsn,
         message: Message<'_>,
     ) -> Result<(), Error> {
-        if message.is_positioned()
-            && due(
-                &mut progress.xmin,
-                self.config.xmin_interval(),
-                self.state.offset.xmin.is_some(),
-            )
-        {
-            self.state.offset.xmin = catalog_xmin(&self.client, &self.config.slot).await?;
-        }
         match message {
             Message::Begin { commit, micros, xid } => {
                 self.reach(progress, commit).await?;
                 progress.open = true;
                 progress.origin.name.clear();
+                let before = self.state.offset;
                 progress.resume = self.state.offset.begin(commit, xid, micros);
                 if progress.resume == Resume::Transaction {
                     return Ok(());
                 }
+                self.fetch_xmin(progress).await?;
                 progress.search = None;
+                if self.engine.tracks_transactions() {
+                    self.state.held = None;
+                    progress.backlog.note(true, self.engine.until_beat().is_some());
+                } else {
+                    self.state.held.get_or_insert(before);
+                }
                 let Self { config, engine, state, .. } = self;
                 let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
                 let mark = Mark::new(offset, lsn);
@@ -446,7 +471,14 @@ impl Connector<'_, Positioned<'_>> {
             }
             Message::Commit => {
                 progress.open = false;
+                self.fetch_xmin(progress).await?;
                 self.state.offset.commit(lsn);
+                let beats = self.engine.until_beat().is_some();
+                progress.backlog.note(false, beats);
+                if self.engine.tracks_transactions() {
+                    self.state.held = None;
+                    progress.backlog.note(true, beats);
+                }
                 let Self { config, engine, state, .. } = self;
                 let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
                 let mark = Mark::new(offset, lsn);
@@ -481,31 +513,48 @@ impl Connector<'_, Positioned<'_>> {
         }
     }
 
+    async fn fetch_xmin(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
+        let Some(schedule) = &mut progress.xmin else { return Ok(()) };
+        if schedule.elapsed() || self.state.offset.xmin.is_none() {
+            self.state.offset.xmin = catalog_xmin(&self.client, &self.config.slot).await?;
+        }
+        Ok(())
+    }
+
     async fn notify(
         &mut self,
         progress: &mut Progress<'_>,
         lsn: Lsn,
         message: Logical<'_>,
     ) -> Result<(), Error> {
-        let offset = &mut self.state.offset;
         let is_new = if message.transactional {
             progress.resume.accepts(lsn)
         } else {
-            lsn >= offset.processed
+            lsn >= self.state.offset.processed
         };
         if !is_new {
             return Ok(());
         }
+        self.fetch_xmin(progress).await?;
+        let offset = &mut self.state.offset;
+        let before = *offset;
+        let beats = self.engine.until_beat().is_some();
         if message.transactional {
             offset.advance(lsn);
         } else {
             offset.pass(lsn);
             progress.search = None;
+            progress.backlog.note(false, beats);
         }
+        progress.backlog.note(true, beats);
         if !self.filters.message(message.prefix) {
             self.engine.meters().filtered(Operation::Message);
+            if !message.transactional {
+                self.state.held.get_or_insert(before);
+            }
             return Ok(());
         }
+        self.state.held = None;
         let notice = match &mut progress.messages {
             Some(notice) => notice,
             none => none.insert(define(self.engine, self.config).await?),
@@ -555,6 +604,9 @@ impl Connector<'_, Positioned<'_>> {
     ) -> Result<(), Error> {
         let Some(signals) = progress.tables.get(relation).map(|table| table.signals) else {
             if progress.resume.accepts(lsn) && !matches!(change, RowChange::Truncate) {
+                tracing::info!(
+                    "Received a NOOP event. This event is no longer processed, and ignored."
+                );
                 self.engine.meters().filtered(change.operation());
             }
             return Ok(());
@@ -562,6 +614,8 @@ impl Connector<'_, Positioned<'_>> {
         if !progress.resume.accepts(lsn) {
             return Ok(());
         }
+        self.fetch_xmin(progress).await?;
+        progress.backlog.note(true, self.engine.until_beat().is_some());
         let config = self.config;
         let mut offset = self.state.offset;
         offset.advance(lsn);
@@ -613,6 +667,7 @@ impl Connector<'_, Positioned<'_>> {
         collection: Option<&str>,
     ) -> Result<(), Error> {
         let Self { config, engine, state, .. } = self;
+        state.held = None;
         let (offset, transaction, attendance) = Self::split(config, state, stop);
         let mark = Mark::new(offset, offset.lsn);
         let part = collection.map(|name| mark.part(transaction, true, Collection::Named(name)));
@@ -631,17 +686,39 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         let Self { config, engine, state, .. } = self;
-        let Positioned { offset, transaction, saved, link, .. } = state;
+        if state.saved.queue.changed {
+            state.held = None;
+        }
+        let kept = state.kept();
+        let Positioned { transaction, saved, link, .. } = state;
         let attendance = Attendance::new(config, link, stop);
-        saved.settle(*offset, transaction);
+        saved.settle(kept, transaction);
         attendance.during(engine.commit(&**saved)).await?;
         saved.queue.changed = false;
-        let lsn = offset.flushed();
+        let lsn = kept.flushed();
         link.feedback.confirm(lsn);
         let limit = config.flush_timeout();
         match timeout(limit, link.report()).await {
             Ok(reported) => reported,
             Err(_) => config.flush_timeout_action.expire(lsn, limit),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BACKLOG, Backlog};
+
+    #[test]
+    fn the_backlog_warning_counts_like_java() {
+        let mut backlog = Backlog::default();
+        (0..BACKLOG).for_each(|_| backlog.note(false, false));
+        assert_eq!(backlog.0, BACKLOG);
+        backlog.note(false, false);
+        assert_eq!(backlog.0, 0);
+        (0..=BACKLOG).for_each(|_| backlog.note(false, true));
+        assert_eq!(backlog.0, BACKLOG + 1);
+        backlog.note(true, true);
+        assert_eq!(backlog.0, 0);
     }
 }

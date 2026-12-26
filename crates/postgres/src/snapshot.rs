@@ -548,6 +548,7 @@ impl Connector<'_, Positioned<'_>> {
     pub(super) async fn block(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         for blocking in take(&mut progress.blocking) {
             let Self { config, filters, client, engine, hypertables, state } = self;
+            state.held = None;
             let Positioned { offset, link, isolated, .. } = state;
             pause(config.snapshot_delay()).await;
             let (begin, consistent) = opening(config.isolation, *isolated);
