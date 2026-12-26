@@ -236,6 +236,36 @@ impl Kind {
         }
     }
 
+    pub const fn fallible(self) -> bool {
+        !matches!(
+            self,
+            Self::Bool
+                | Self::Int(_)
+                | Self::Real
+                | Self::Double
+                | Self::Text(_)
+                | Self::Unstreamed
+                | Self::Bit
+                | Self::Bits { .. }
+                | Self::Hstore
+                | Self::Unknown
+        )
+    }
+
+    pub const fn throws(self) -> bool {
+        matches!(
+            self,
+            Self::Date(_)
+                | Self::Time(_)
+                | Self::TimeTz
+                | Self::Timestamp(_)
+                | Self::TimestampTz { .. }
+                | Self::Interval
+                | Self::Structured(_)
+                | Self::Vector(_)
+        )
+    }
+
     pub const fn optional_items(self) -> bool {
         !matches!(self, Self::Unknown | Self::Vector(_) | Self::Text(Text::TsVector | Text::Isbn))
     }

@@ -23,7 +23,7 @@ use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
 use super::slot::{advance, catalog_xmin, due};
 use super::source::Source;
-use super::table::Row;
+use super::table::{Row, check};
 use super::timescale;
 
 type Received = Reply<Bytes>;
@@ -612,6 +612,7 @@ impl Connector<'_, Positioned<'_>> {
         source: Source<'_>,
         collection: Option<&str>,
     ) -> Result<(), Error> {
+        check(&change)?;
         let Self { config, engine, state, .. } = self;
         let (offset, transaction, attendance) = Self::split(config, state, stop);
         let mark = Mark::new(offset, offset.lsn);

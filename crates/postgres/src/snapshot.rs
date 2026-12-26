@@ -29,7 +29,7 @@ use super::pgoutput::Tuple;
 use super::slot::{self, Positions, allows_failover};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
-use super::table::{Column, Row, Table};
+use super::table::{Column, Row, Table, check};
 use super::timescale;
 use super::validation::validate;
 
@@ -162,8 +162,9 @@ async fn send(
     snapshot: SnapshotRecord,
 ) -> Result<(), Error> {
     let source = Source { snapshot, ..Source::new(config, table.names(), offset) };
-    let row = Row { table, config, tuple, old: None };
-    engine.emit(&table.channel, Change::Read(row), source, None).await?;
+    let change = Change::Read(Row { table, config, tuple, old: None });
+    check(&change)?;
+    engine.emit(&table.channel, change, source, None).await?;
     Ok(())
 }
 

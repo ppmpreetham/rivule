@@ -17,42 +17,47 @@ pub struct Array<'a> {
 }
 
 impl<'a> Array<'a> {
-    pub fn value(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Value<'a>> {
+    pub fn body(text: &str) -> Option<(&str, bool)> {
         let text = if text.starts_with('[') { text.split_once('=')?.1 } else { text };
         let body = text.strip_prefix('{')?.strip_suffix('}')?;
-        let nested = body.starts_with('{');
+        Some((body, body.starts_with('{')))
+    }
+
+    pub fn value(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Value<'a>> {
+        let (body, nested) = Self::body(text)?;
         let mut items = elements(body, kind.delimiter());
         let required = !kind.optional_items();
         match kind.nesting() {
             Nesting::Null if nested && required => None,
-            Nesting::Fail if nested => Some(Value::Null),
+            Nesting::Fail if nested => None,
             _ if required && items.any(|item| item == ("NULL", false)) => None,
-            _ if matches!(kind, Kind::Structured(_))
-                && elements(body, kind.delimiter()).any(|item| failed(kind, item, setup)) =>
-            {
-                tracing::warn!(
-                    ?kind,
-                    "cannot convert an array element, the array is written as null"
-                );
-                Some(Value::Null)
-            }
+            _ if kind.throws() && !nested && failing(kind, body, setup) => None,
             _ => Some(Value::Array(Self { kind, body, setup, nested })),
         }
     }
 
-    fn element(&self, text: &'a str, quoted: bool) -> Value<'a> {
-        match self.kind {
-            _ if !quoted && text == "NULL" => Value::Null,
-            Kind::Text(_) if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
-            Kind::Unknown => Value::Unknown(Unknown::new(text, quoted, self.setup)),
-            Kind::Bytes => {
-                Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), self.setup)
-                    .unwrap_or(Value::Null)
-            }
-            Kind::Hstore => Value::hstore(text, quoted, self.setup),
-            kind => Value::scalar(kind, text, self.setup).unwrap_or(Value::Null),
-        }
+    pub fn unexpected(kind: Kind, array: bool, text: &str, setup: Setup<'_>) -> bool {
+        array
+            && kind.fallible()
+            && !kind.throws()
+            && Self::body(text).is_some_and(|(body, nested)| !nested && failing(kind, body, setup))
     }
+}
+
+fn failing(kind: Kind, body: &str, setup: Setup<'_>) -> bool {
+    elements(body, kind.delimiter())
+        .any(|(text, quoted)| element(kind, text, quoted, setup).is_none())
+}
+
+fn element<'a>(kind: Kind, text: &'a str, quoted: bool, setup: Setup<'a>) -> Option<Value<'a>> {
+    Some(match kind {
+        _ if !quoted && text == "NULL" => Value::Null,
+        Kind::Text(_) if quoted && text.contains('\\') => Value::Unescaped(Unescaped(text)),
+        Kind::Unknown => Value::Unknown(Unknown::new(text, quoted, setup)),
+        Kind::Bytes => Value::scalar(Kind::Bytes, text.strip_prefix('\\').unwrap_or(text), setup)?,
+        Kind::Hstore => Value::hstore(text, quoted, setup),
+        kind => Value::scalar(kind, text, setup)?,
+    })
 }
 
 impl Serialize for Array<'_> {
@@ -77,7 +82,7 @@ impl Array<'_> {
             if self.nested {
                 seq.serialize_element(&class.map(|class| Nested { text, class }))?;
             } else {
-                let value = self.element(text, quoted);
+                let value = element(self.kind, text, quoted, self.setup).unwrap_or(Value::Null);
                 match reshape {
                     Some(reshape) => seq.serialize_element(&value.reshaped(reshape))?,
                     None => seq.serialize_element(&value)?,
@@ -86,10 +91,6 @@ impl Array<'_> {
         }
         seq.end()
     }
-}
-
-fn failed(kind: Kind, (text, quoted): (&str, bool), setup: Setup<'_>) -> bool {
-    (quoted || text != "NULL") && Value::scalar(kind, text, setup).is_none()
 }
 
 struct Nested<'a> {
@@ -143,7 +144,7 @@ mod tests {
         let first = texts[0].as_str().expect("text");
         assert!(first.starts_with("[[Ljava.lang.String;@"), "{first}");
         let dates = converted(Kind::Date(super::super::kind::Calendar::Days), "{{2020-01-01}}", "");
-        assert_eq!(dates, Some(Json::Null));
+        assert_eq!(dates, None);
         let vectors = converted(Kind::Vector(Vector::Double), r#"{{"[1,2]"},{"[3,4]"}}"#, "");
         assert_eq!(vectors, None);
         let bounded = converted(Kind::Int(Width::Int), "[0:1]={7,8}", "");
@@ -151,9 +152,9 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_element_that_fails_empties_the_whole_array() {
+    fn a_structured_element_that_fails_fails_the_whole_array() {
         let time = Kind::Structured(Structure::Time(3));
-        assert_eq!(converted(time, "{12:00:00,24:00:00}", ""), Some(Json::Null));
+        assert_eq!(converted(time, "{12:00:00,24:00:00}", ""), None);
         let times = converted(time, "{12:00:00.5,NULL}", "");
         let first =
             json!({"hour": 12, "minute": 0, "second": 0, "nanos": 500_000_000, "precision": 3});

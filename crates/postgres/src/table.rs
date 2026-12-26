@@ -2,19 +2,20 @@ use std::hash::{Hash, Hasher};
 use std::iter::repeat;
 
 use postgres_protocol::escape::escape_identifier;
-use rivule_core::{Fields, Form, Reshape, Row as Record, Scalar, Schema};
+use rivule_core::{Change, Fields, Form, Reshape, Row as Record, Scalar, Schema};
 use rivule_engine::Channel;
 use serde::ser::SerializeMap;
 use serde_json::value::to_raw_value;
 
+use super::array::Array;
 use super::catalog::qualified;
-use super::config::Config;
+use super::config::{Config, Converting};
 use super::error::Error;
 use super::kind::Kind;
 use super::literal::default_text;
 use super::mapping::{Mapped, Mapping, Shaping};
 use super::pgoutput::{Datum, Tuple};
-use super::value::{Setup, Value};
+use super::value::{Failed, Fault, Setup, Site, Value};
 
 pub struct Table {
     pub id: Box<str>,
@@ -52,28 +53,27 @@ impl Column {
         self.field.as_ref().is_none_or(|field| field.optional)
     }
 
-    fn stored<'a>(&'a self, field: &'a Field, datum: Datum<'a>, setup: Setup<'a>) -> Mapped<'a> {
-        let value = field.stored(datum, setup);
+    fn site<'a>(&'a self, table: &'a str, setup: Setup<'a>) -> Site<'a> {
+        Site { table, column: &self.name, setup }
+    }
+
+    fn stored<'a>(&'a self, field: &'a Field, datum: Datum<'a>, site: Site<'a>) -> Mapped<'a> {
+        let value = field.stored(datum, site);
         match &self.mapping {
-            Some(mapping) => mapping.apply(value, setup.config),
+            Some(mapping) => mapping.apply(value, site.setup.config),
             None => Mapped::Plain(value),
         }
     }
 
-    fn value<'a>(&'a self, field: &'a Field, datum: Datum<'a>, setup: Setup<'a>) -> Mapped<'a> {
-        match self.mapping.as_ref().map(|_| self.stored(field, datum, setup)) {
-            Some(Mapped::Plain(Value::Null)) | None => Mapped::Plain(field.value(datum, setup)),
+    fn value<'a>(&'a self, field: &'a Field, datum: Datum<'a>, site: Site<'a>) -> Mapped<'a> {
+        match self.mapping.as_ref().map(|_| self.stored(field, datum, site)) {
+            Some(Mapped::Plain(Value::Null)) | None => Mapped::Plain(field.value(datum, site)),
             Some(mapped) => mapped,
         }
     }
 
-    fn changed<'a>(
-        &'a self,
-        field: &'a Field,
-        [new, old]: [Datum<'a>; 2],
-        setup: Setup<'a>,
-    ) -> bool {
-        let text = |datum| match self.value(field, datum, setup) {
+    fn changed<'a>(&'a self, field: &'a Field, [new, old]: [Datum<'a>; 2], site: Site<'a>) -> bool {
+        let text = |datum| match self.value(field, datum, site) {
             Mapped::Plain(Value::Text(text)) => Some(text),
             _ => None,
         };
@@ -103,13 +103,14 @@ pub struct Field {
     array: bool,
     optional: bool,
     default: Option<Box<str>>,
+    type_name: Box<str>,
 }
 
 impl Field {
     pub fn new(
         (kind, array): (Kind, bool),
-        optional: bool,
-        default: Option<&str>,
+        (optional, default): (bool, Option<&str>),
+        type_name: &str,
         config: &Config,
     ) -> Self {
         let setup = Setup { config, form: Form::Text };
@@ -117,7 +118,7 @@ impl Field {
             .and_then(|expression| default_text(kind, array, expression))
             .filter(|text| Value::declared(kind, array, text, setup).is_some())
             .map(Into::into);
-        Self { kind, array, optional, default }
+        Self { kind, array, optional, default, type_name: type_name.into() }
     }
 
     pub fn schema(&self, allowed: Option<&str>, config: &Config) -> Result<Schema<'static>, Error> {
@@ -145,28 +146,103 @@ impl Field {
         Value::declared(kind, self.array, text, setup).unwrap_or(Value::Null)
     }
 
-    fn stored<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {
+    pub fn type_name(&self) -> &str {
+        &self.type_name
+    }
+
+    fn lenient(&self, config: &Config) -> bool {
+        self.optional || !self.array && self.kind.schema(None, config).optional
+    }
+
+    fn stored<'a>(&'a self, datum: Datum<'a>, site: Site<'a>) -> Value<'a> {
         match datum {
             Datum::Null if self.optional => Value::Null,
             Datum::Text(_) if self.optional && self.kind == Kind::Unstreamed => Value::Null,
-            datum => self.value(datum, setup),
+            datum => self.value(datum, site),
         }
     }
 
-    fn value<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Value<'a> {
+    fn convert<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Result<Value<'a>, Fault> {
         match datum {
-            Datum::Null => self.absent(setup),
-            Datum::Text(_) if self.kind == Kind::Unstreamed => self.absent(setup),
+            Datum::Null => Ok(self.absent(setup)),
+            Datum::Text(_) if self.kind == Kind::Unstreamed => Ok(self.absent(setup)),
             Datum::Unchanged => Value::unchanged(self.kind, self.array, setup),
-            Datum::Text(text) => {
-                Value::new(self.kind, self.array, text, setup).unwrap_or_else(|| {
-                    tracing::warn!(kind = ?self.kind, "cannot convert a value");
-                    let nullable = !self.array && self.kind.schema(None, setup.config).optional;
-                    if self.optional || nullable { Value::Null } else { self.absent(setup) }
-                })
-            }
+            Datum::Text(text) => Value::new(self.kind, self.array, text, setup)
+                .ok_or_else(|| Fault::of(self.kind, self.array, text)),
         }
     }
+
+    fn settle(&self, fault: Fault, config: &Config, key: bool) -> Settled {
+        match fault {
+            Fault::Interval => Settled::Stop(Fault::Interval),
+            _ if key => Settled::Stop(Fault::Convert),
+            Fault::Unexpected if self.lenient(config) => Settled::Null,
+            _ if config.converting == Converting::Fail => Settled::Stop(Fault::Convert),
+            _ if self.lenient(config) => Settled::Null,
+            _ if self.default.is_some() => Settled::Default,
+            _ => Settled::Stop(Fault::Required),
+        }
+    }
+
+    fn value<'a>(&'a self, datum: Datum<'a>, site: Site<'a>) -> Value<'a> {
+        self.convert(datum, site.setup).unwrap_or_else(|fault| {
+            match self.settle(fault, site.setup.config, false) {
+                Settled::Null => Value::Null,
+                Settled::Default => self.absent(site.setup),
+                Settled::Stop(fault) => Value::Failed(Failed { field: self, site, fault }),
+            }
+        })
+    }
+
+    fn check<'a>(&'a self, datum: Datum<'a>, site: Site<'a>, key: bool) -> Result<(), Failed<'a>> {
+        let failed = |fault| Failed { field: self, site, fault };
+        if matches!(datum, Datum::Text(_)) && !self.array && !self.kind.fallible() {
+            return Ok(());
+        }
+        let fault = match (self.convert(datum, site.setup), datum) {
+            (Err(fault), _) => fault,
+            (Ok(_), Datum::Text(text))
+                if Array::unexpected(self.kind, self.array, text, site.setup) =>
+            {
+                tracing::warn!("{}", failed(Fault::Unexpected));
+                return Ok(());
+            }
+            (Ok(_), _) => return Ok(()),
+        };
+        let config = site.setup.config;
+        let settled = self.settle(fault, config, key);
+        match (fault, &settled) {
+            (Fault::Unexpected, Settled::Null) => tracing::warn!("{}", failed(fault)),
+            (Fault::Interval, _) => {}
+            _ if key => {}
+            _ => match config.converting {
+                Converting::Fail => tracing::error!("{}", failed(Fault::Convert)),
+                Converting::Warn => tracing::warn!("{}", failed(Fault::Convert)),
+                Converting::Skip => tracing::debug!("{}", failed(Fault::Convert)),
+            },
+        }
+        match settled {
+            Settled::Stop(fault) => Err(failed(fault)),
+            Settled::Null | Settled::Default => Ok(()),
+        }
+    }
+}
+
+enum Settled {
+    Null,
+    Default,
+    Stop(Fault),
+}
+
+pub fn check(change: &Change<Row<'_>>) -> Result<(), Error> {
+    let checked = match *change {
+        Change::Read(row) | Change::Create(row) | Change::Delete(row) => row.check(true),
+        Change::Update(old, new) => {
+            old.map_or(Ok(()), |old| old.check(false)).and_then(|()| new.check(true))
+        }
+        Change::Truncate => Ok(()),
+    };
+    checked.map_err(|failed| Error::Converting(failed.to_string().into()))
 }
 
 #[derive(Clone, Copy)]
@@ -196,20 +272,37 @@ impl<'a> Row<'a> {
         self.columns().filter(|(column, ..)| column.visible)
     }
 
+    fn check(self, keyed: bool) -> Result<(), Failed<'a>> {
+        let setup = self.setup(Form::Text);
+        let mut columns = self.table.columns.iter().zip(self.data()).enumerate();
+        columns.try_for_each(|(at, (column, datum))| {
+            let Some(field) = &column.field else { return Ok(()) };
+            let key = keyed && self.table.keys.contains(&at);
+            if !key && !column.visible {
+                return Ok(());
+            }
+            field.check(datum, column.site(&self.table.id, setup), key)
+        })
+    }
+
+    const fn setup(self, form: Form) -> Setup<'a> {
+        Setup { config: self.config, form }
+    }
+
     fn at(self, at: usize, form: Form) -> Mapped<'a> {
-        let setup = Setup { config: self.config, form };
         let shown = self.shown().nth(at);
         shown.map_or(Mapped::Plain(Value::Null), |(column, field, datum)| {
-            column.value(field, datum, setup)
+            column.value(field, datum, column.site(&self.table.id, self.setup(form)))
         })
     }
 }
 
 impl Fields for Row<'_> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
-        let setup = Setup { config: self.config, form };
+        let setup = self.setup(form);
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(column.label(), &column.value(field, datum, setup))
+            let site = column.site(&self.table.id, setup);
+            map.serialize_entry(column.label(), &column.value(field, datum, site))
         })
     }
 }
@@ -222,24 +315,26 @@ impl<'a> Record for Row<'a> {
     }
 
     fn changes(self, old: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
-        let setup = Setup { config: self.config, form: Form::Text };
+        let setup = self.setup(Form::Text);
+        let table = &self.table.id;
         self.columns().zip(old.columns()).filter(|((column, ..), _)| column.visible).map(
             move |((column, field, new), (_, _, old))| {
-                (column.label(), column.changed(field, [new, old], setup))
+                (column.label(), column.changed(field, [new, old], column.site(table, setup)))
             },
         )
     }
 
     fn stored(&self, at: usize, form: Form) -> Option<impl serde::Serialize> {
         let (column, field, datum) = self.shown().nth(at)?;
-        let setup = Setup { config: self.config, form };
-        Some(column.stored(field, datum, setup)).filter(|value| !is_null(value))
+        let site = column.site(&self.table.id, self.setup(form));
+        Some(column.stored(field, datum, site)).filter(|value| !is_null(value))
     }
 
     fn write_stored<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
-        let setup = Setup { config: self.config, form };
+        let setup = self.setup(form);
         self.shown().try_for_each(|(column, field, datum)| {
-            map.serialize_entry(column.label(), &column.stored(field, datum, setup))
+            let site = column.site(&self.table.id, setup);
+            map.serialize_entry(column.label(), &column.stored(field, datum, site))
         })
     }
 
@@ -263,7 +358,7 @@ impl<'a> Record for Row<'a> {
         reshape: Reshape<'_>,
     ) -> Option<impl serde::Serialize> {
         let (column, field, datum) = self.shown().nth(at)?;
-        let mapped = column.stored(field, datum, Setup { config: self.config, form });
+        let mapped = column.stored(field, datum, column.site(&self.table.id, self.setup(form)));
         Some(Shaping { mapped, reshape }).filter(|shaping| !is_null(&shaping.mapped))
     }
 }
@@ -285,10 +380,11 @@ impl<'a> Key<'a> {
 
 impl Fields for Key<'_> {
     fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
-        let setup = Setup { config: self.0.config, form };
+        let setup = self.0.setup(form);
         self.data().try_for_each(|(column, datum)| {
             let Some(field) = &column.field else { return Ok(()) };
-            map.serialize_entry(column.label(), &field.value(datum, setup))
+            let site = column.site(&self.0.table.id, setup);
+            map.serialize_entry(column.label(), &field.value(datum, site))
         })
     }
 }
@@ -307,14 +403,14 @@ impl PartialEq for Key<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Form, Reshape, Row as Record, Scalar, Spatial as Step, Type};
+    use rivule_core::{Form, Reshape, Row as Record, Scalar, Spatial as Step, Structure, Type};
     use rivule_engine::Channel;
     use serde_json::{Value as Json, json, to_value};
 
     use super::super::config::sample;
-    use super::super::kind::{Kind, Spatial, Vector, Width};
+    use super::super::kind::{Calendar, Kind, Spatial, Vector, Width};
     use super::super::pgoutput::{Datum, Frame, Message};
-    use super::super::value::Setup;
+    use super::super::value::{Setup, Site};
     use super::{Column, Field, Row, Table};
 
     fn column(name: &str, field: Field) -> Column {
@@ -339,7 +435,7 @@ mod tests {
     #[test]
     fn reshaped_columns_rewrite_geometries_and_vectors() {
         let config = sample("");
-        let field = |kind, array| Field::new((kind, array), true, None, &config);
+        let field = |kind, array| Field::new((kind, array), (true, None), "", &config);
         let geometry = Kind::Spatial(Spatial::Geometry);
         let columns = [
             column("g", field(geometry, false)),
@@ -378,21 +474,146 @@ mod tests {
         assert_eq!(shaped(3, Reshape::Json), Some(sparse));
     }
 
-    #[test]
-    fn unconvertible_values_of_optional_schemas_are_null_like_java() {
-        let config = sample("");
+    fn emitted(options: &str, field: &Field, datum: Datum<'_>, key: bool) -> Result<Json, String> {
+        let config = sample(options);
         let setup = Setup { config: &config, form: Form::Text };
-        let required = |kind| Field::new((kind, false), false, None, &config);
-        let converted = |field: &Field| to_value(field.value(Datum::Text("zz"), setup)).ok();
-        assert_eq!(converted(&required(Kind::Spatial(Spatial::Geometry))), Some(Json::Null));
-        assert_eq!(converted(&required(Kind::Int(Width::Int))), Some(json!(0)));
+        let site = Site { table: "s.t", column: "c", setup };
+        field.check(datum, site, key).map_err(|failed| failed.to_string())?;
+        to_value(field.value(datum, site)).map_err(|error| error.to_string())
+    }
+
+    fn converted(options: &str, field: &Field, datum: Datum<'_>) -> Result<Json, String> {
+        emitted(options, field, datum, false)
+    }
+
+    fn field(kind: (Kind, bool), required: bool, default: Option<&str>, name: &str) -> Field {
+        Field::new(kind, (!required, default), name, &sample(""))
+    }
+
+    fn failed(name: &str) -> Result<Json, String> {
+        Err(format!("Failed to properly convert data value for 's.t.c' of type {name}"))
+    }
+
+    fn required(schema: &str) -> Result<Json, String> {
+        Err(format!(r#"Invalid value: null used for required field: "c", schema type: {schema}"#))
+    }
+
+    const FAIL: &str = "debezium.source.event.converting.failure.handling.mode=fail";
+    const SKIP: &str = "debezium.source.event.converting.failure.handling.mode=SKIP";
+    const DATE: (Kind, bool) = (Kind::Date(Calendar::Days), false);
+
+    #[test]
+    fn a_failed_conversion_is_null_with_warn_and_skip_and_stops_with_fail() {
+        let date = field(DATE, false, None, "date");
+        for options in ["", SKIP] {
+            assert_eq!(converted(options, &date, Datum::Text("zz")), Ok(Json::Null));
+        }
+        assert_eq!(converted(FAIL, &date, Datum::Text("zz")), failed("date"));
+        assert_eq!(converted(FAIL, &date, Datum::Text("1970-01-02")), Ok(json!(1)));
+        let sparse = field((Kind::Vector(Vector::Sparse), false), false, None, "sparsevec");
+        let wide = Datum::Text("{1:0.5}/40000");
+        assert_eq!(converted("", &sparse, wide), Ok(Json::Null));
+        assert_eq!(converted(FAIL, &sparse, wide), failed("sparsevec"));
+    }
+
+    #[test]
+    fn a_key_column_that_fails_stops_in_every_mode() {
+        let date = field(DATE, true, Some("1970-01-02"), "date");
+        for options in ["", SKIP, FAIL] {
+            assert_eq!(emitted(options, &date, Datum::Text("zz"), true), failed("date"));
+        }
+        assert_eq!(emitted("", &date, Datum::Text("zz"), false), Ok(json!(1)));
+    }
+
+    #[test]
+    fn a_failure_the_converter_does_not_throw_is_null_without_the_mode() {
+        let geometry = field((Kind::Spatial(Spatial::Geometry), false), true, None, "geometry");
+        assert_eq!(converted(FAIL, &geometry, Datum::Text("zz")), Ok(Json::Null));
+        let geography = field((Kind::Spatial(Spatial::Geography), false), true, None, "geography");
+        assert_eq!(converted("", &geography, Datum::Text("zz")), required("STRUCT"));
+        assert_eq!(converted(FAIL, &geography, Datum::Text("zz")), failed("geography"));
+        let points = field((Kind::Point, true), false, None, "_point");
+        assert_eq!(
+            converted(FAIL, &points, Datum::Text(r#"{"(1,2)","(x,2)"}"#)),
+            Ok(
+                json!([{"x": 1.0, "y": 2.0, "wkb": "AQEAAAAAAAAAAADwPwAAAAAAAABA", "srid": null}, null])
+            )
+        );
+    }
+
+    #[test]
+    fn a_required_column_takes_its_default_or_fails_the_event_like_the_struct_check() {
+        let date = field(DATE, true, None, "date");
+        for options in ["", SKIP] {
+            assert_eq!(converted(options, &date, Datum::Text("zz")), required("INT32"));
+        }
+        let defaulted = field(DATE, true, Some("1970-01-02"), "date");
+        assert_eq!(converted("", &defaulted, Datum::Text("zz")), Ok(json!(1)));
+        assert_eq!(converted(FAIL, &defaulted, Datum::Text("zz")), failed("date"));
+        let times = field((Kind::Structured(Structure::Time(6)), true), true, None, "_time");
+        let midnight = Datum::Text("{12:00:00,24:00:00}");
+        let options = "debezium.source.time.precision.mode=structured";
+        assert_eq!(converted(options, &times, midnight), required("ARRAY"));
+    }
+
+    #[test]
+    fn unchanged_toasted_values_without_placeholder_follow_the_mode_like_java() {
+        let geometry =
+            |required| field((Kind::Spatial(Spatial::Geometry), false), required, None, "geometry");
+        let ints = |required| field((Kind::Int(Width::Short), true), required, None, "_int2");
+        let dates = field((Kind::Date(Calendar::Iso), true), false, None, "_date");
+        for required in [false, true] {
+            assert_eq!(converted(SKIP, &geometry(required), Datum::Unchanged), Ok(Json::Null));
+            assert_eq!(converted(FAIL, &geometry(required), Datum::Unchanged), failed("geometry"));
+            assert_eq!(converted(FAIL, &ints(required), Datum::Unchanged), failed("_int2"));
+        }
+        assert_eq!(converted("", &ints(false), Datum::Unchanged), Ok(Json::Null));
+        assert_eq!(converted("", &ints(true), Datum::Unchanged), required("ARRAY"));
+        assert_eq!(converted(FAIL, &dates, Datum::Unchanged), failed("_date"));
+        let base64 = "debezium.source.binary.handling.mode=base64";
+        let bytes = |required| field((Kind::Bytes, false), required, None, "bytea");
+        assert_eq!(
+            converted(&format!("{base64}\n{FAIL}"), &bytes(false), Datum::Unchanged),
+            Ok(Json::Null)
+        );
+        assert_eq!(converted(base64, &bytes(true), Datum::Unchanged), required("STRING"));
+    }
+
+    #[test]
+    fn an_interval_beyond_java_hours_fails_the_event_in_every_mode() {
+        let interval = field((Kind::Interval, false), false, None, "interval");
+        let intervals = field((Kind::Interval, true), false, None, "_interval");
+        let failed = Err("org.postgresql.util.PSQLException: Conversion of interval failed".into());
+        for options in ["", SKIP, FAIL] {
+            assert_eq!(converted(options, &interval, Datum::Text("2562047788:00:00")), failed);
+            let many = Datum::Text(r#"[0:1]={"01:00:00","2562047788:00:00"}"#);
+            assert_eq!(converted(options, &intervals, many), failed);
+        }
+        assert_eq!(
+            converted("", &interval, Datum::Text("2147483647:00:00")),
+            Ok(json!(7_730_941_129_200_000_000_i64))
+        );
+    }
+
+    #[test]
+    fn array_failures_null_the_whole_array_or_stop() {
+        let dates = field((Kind::Date(Calendar::Days), true), false, None, "_date");
+        let nested = Datum::Text("{{2020-01-01}}");
+        assert_eq!(converted("", &dates, nested), Ok(Json::Null));
+        assert_eq!(converted(FAIL, &dates, nested), failed("_date"));
+        let unknown = field((Kind::Unknown, true), false, None, "_x");
+        assert_eq!(converted("", &unknown, Datum::Text("{a,NULL}")), Ok(Json::Null));
+        assert_eq!(converted(FAIL, &unknown, Datum::Text("{a,NULL}")), failed("_x"));
+        let sparse = field((Kind::Vector(Vector::Sparse), true), false, None, "_sparsevec");
+        let wide = Datum::Text(r#"{"{1:1}/3","{1:1}/40000"}"#);
+        assert_eq!(converted("", &sparse, wide), Ok(Json::Null));
     }
 
     #[test]
     fn columns_missing_from_the_tuple_are_read_as_null() {
         let config = sample("");
         let column = |name: &str, optional| {
-            column(name, Field::new((Kind::Int(Width::Int), false), optional, None, &config))
+            column(name, Field::new((Kind::Int(Width::Int), false), (optional, None), "", &config))
         };
         let columns = [column("a", false), column("b", false), column("c", true)];
         let table = table(columns.into());

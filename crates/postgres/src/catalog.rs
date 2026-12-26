@@ -502,7 +502,8 @@ impl Definition<'_> {
 
     fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
         let kind = self.kind(config);
-        let field = kind.map(|kind| Field::new(kind, !self.required, self.default, config));
+        let optional = (!self.required, self.default);
+        let field = kind.map(|kind| Field::new(kind, optional, self.type_name(), config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }

@@ -63,6 +63,8 @@ pub enum Error {
     BothLists(&'static str),
     #[error("the publication or the replication slot cannot be prepared")]
     Setup(#[source] Box<Self>),
+    #[error("{0}")]
+    Converting(Box<str>),
     #[error("the connector was stopped during a write")]
     Stopped,
     #[error("the catalog connection is closed")]

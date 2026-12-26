@@ -11,7 +11,7 @@ use rivule_core::{
     Line, Point, Reshape, Shape, Span, Structure, Structured, bits, parse_date, parse_time,
     parse_timestamp, serialize_text, skipped_ewkb, unscaled,
 };
-use serde::ser::SerializeSeq;
+use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 use uuid::{Builder, Uuid};
@@ -19,8 +19,9 @@ use uuid::{Builder, Uuid};
 use super::array::Array;
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode};
 use super::kind::{Calendar, Clock, Kind, Placeholder, Spatial, Unit, Vector, Width};
-use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped};
+use super::literal::{Hstore, HstoreText, JavaMap, Money, Unescaped, elements};
 use super::structured::structured;
+use super::table::Field;
 use super::vector::{Dense, Json, Sparse};
 
 const DAY_NANOS: i64 = 86_400_000_000_000;
@@ -43,9 +44,85 @@ pub struct Setup<'a> {
     pub form: Form,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Site<'a> {
+    pub table: &'a str,
+    pub column: &'a str,
+    pub setup: Setup<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Fault {
+    Convert,
+    Unexpected,
+    Required,
+    Interval,
+}
+
+impl Fault {
+    pub fn of(kind: Kind, array: bool, text: &str) -> Self {
+        let span = matches!(kind, Kind::Interval | Kind::Structured(Structure::Duration(_)));
+        let overflows = |text: &str| Span::parse(text).is_some_and(|span| span.hours().is_none());
+        let overflown = match Array::body(text) {
+            _ if !span => false,
+            Some((body, false)) if array => elements(body, ',').any(|(text, _)| overflows(text)),
+            _ if array => false,
+            _ => overflows(text),
+        };
+        match () {
+            () if overflown => Self::Interval,
+            () if array || kind.throws() => Self::Convert,
+            () => Self::Unexpected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Failed<'a> {
+    pub field: &'a Field,
+    pub site: Site<'a>,
+    pub fault: Fault,
+}
+
+impl Display for Failed<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Site { table, column, setup } = self.site;
+        match self.fault {
+            Fault::Convert => write!(
+                f,
+                "Failed to properly convert data value for '{table}.{column}' of type {}",
+                self.field.type_name()
+            ),
+            Fault::Required => match self.field.schema(None, setup.config) {
+                Ok(schema) => write!(
+                    f,
+                    "Invalid value: null used for required field: \"{column}\", schema type: {}",
+                    schema.r#type.name()
+                ),
+                Err(error) => error.fmt(f),
+            },
+            Fault::Unexpected => write!(
+                f,
+                "Unexpected value for JDBC type {} and column '{table}.{column}', it is written as null",
+                self.field.type_name()
+            ),
+            Fault::Interval => {
+                f.write_str("org.postgresql.util.PSQLException: Conversion of interval failed")
+            }
+        }
+    }
+}
+
+impl Serialize for Failed<'_> {
+    fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(S::Error::custom(self))
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Value<'a> {
+    Failed(Failed<'a>),
     Null,
     Bool(bool),
     Int(i64),
@@ -277,7 +354,7 @@ impl<'a> Value<'a> {
                 Self::Iso(Iso { date: Some(moment.date()), time: moment.time(), width })
             }
             Kind::Interval => {
-                let span = Span::parse(text)?;
+                let span = Span::parse(text).filter(|span| span.hours().is_some())?;
                 match setup.config.interval {
                     IntervalMode::Numeric => Self::Int(span.total_micros()),
                     IntervalMode::String => Self::Span(span),
@@ -329,21 +406,20 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn unchanged(kind: Kind, array: bool, setup: Setup<'a>) -> Self {
+    pub fn unchanged(kind: Kind, array: bool, setup: Setup<'a>) -> Result<Self, Fault> {
         let text = setup.config.placeholder.as_str();
-        match (kind, array) {
+        Ok(match (kind, array) {
             (_, true) if kind.placeholder() == Placeholder::Text => {
                 Self::Marker([Marker::Text(text)])
             }
             (_, true) if kind.placeholder() == Placeholder::Uuid => {
                 Self::Marker([Marker::Uuid(text)])
             }
-            (Kind::Bytes | Kind::Unknown, false) if setup.config.binary == BinaryMode::Bytes => {
-                Self::Single(Marker::Bytes(text, setup.form))
-            }
-            (Kind::Bytes | Kind::Unknown, false) if setup.config.binary == BinaryMode::Hex => {
-                Self::Text(text)
-            }
+            (Kind::Bytes | Kind::Unknown, false) => match setup.config.binary {
+                BinaryMode::Bytes => Self::Single(Marker::Bytes(text, setup.form)),
+                BinaryMode::Hex => Self::Text(text),
+                BinaryMode::Base64 => return Err(Fault::Unexpected),
+            },
             (Kind::Text(_), false) => Self::Text(text),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
             (Kind::Int(Width::Int | Width::Long) | Kind::Date(Calendar::Days), true) => {
@@ -353,20 +429,8 @@ impl<'a> Value<'a> {
                 HstoreMode::Json => Self::Single(Marker::Json(text)),
                 HstoreMode::Map => Self::Single(Marker::Map(text, setup.form)),
             },
-            (Kind::Bytes | Kind::Unknown, false) => {
-                tracing::warn!(
-                    "Unexpected JDBC BINARY value for an unchanged TOASTed column, it is written as null"
-                );
-                Self::Null
-            }
-            (Kind::Date(_) | Kind::Structured(Structure::Date), true) => {
-                tracing::warn!(
-                    "An unchanged TOASTed date array cannot be written in this time.precision.mode, it is written as null"
-                );
-                Self::Null
-            }
-            _ => Self::Null,
-        }
+            _ => return Err(Fault::Convert),
+        })
     }
 
     fn date(text: &str, calendar: Calendar, form: Form) -> Option<Self> {
@@ -559,15 +623,15 @@ mod tests {
         let setup = Setup { config: &config, form: Form::Text };
         let unchanged = |oid: u32| {
             let kind = Kind::resolve(oid, "", 0, -1, config.time).expect("a kind");
-            to_value(Value::unchanged(kind, true, setup)).expect("json")
+            Value::unchanged(kind, true, setup).ok().map(|value| to_value(value).expect("json"))
         };
         let codes = json!([
             95, 95, 100, 101, 98, 101, 122, 105, 117, 109, 95, 117, 110, 97, 118, 97, 105, 108, 97,
             98, 108, 101, 95, 118, 97, 108, 117, 101
         ]);
-        assert_eq!(unchanged(Type::INT8.oid()), codes);
-        assert_eq!(unchanged(Type::INT4.oid()), codes);
-        assert_eq!(unchanged(Type::OID.oid()), Json::Null);
+        assert_eq!(unchanged(Type::INT8.oid()).as_ref(), Some(&codes));
+        assert_eq!(unchanged(Type::INT4.oid()).as_ref(), Some(&codes));
+        assert_eq!(unchanged(Type::OID.oid()), None);
     }
 
     #[test]

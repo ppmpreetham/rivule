@@ -239,6 +239,12 @@ pub struct Config {
     propagate_types: Option<String>,
     #[serde(rename = "message.key.columns")]
     key_columns: Option<String>,
+    #[serde(
+        rename = "event.converting.failure.handling.mode",
+        default,
+        deserialize_with = "any_case"
+    )]
+    pub converting: Converting,
     #[serde(rename = "include.unknown.datatypes", default, deserialize_with = "flag")]
     pub unknown_types: bool,
     #[serde(
@@ -466,6 +472,15 @@ pub enum DecimalMode {
     Precise,
     Double,
     String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Converting {
+    Skip,
+    #[default]
+    Warn,
+    Fail,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1139,8 +1154,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Action, Config, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation, METADATA,
-        Mismatch, Operation, Properties, RowOrder, TimeMode,
+        Action, Config, Converting, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation,
+        METADATA, Mismatch, Operation, Properties, RowOrder, TimeMode,
     };
 
     fn parse(text: &str) -> Result<Config, Error> {
@@ -1518,6 +1533,18 @@ mod tests {
         );
         let config = parse(&text).expect("config");
         assert_eq!((config.time, config.decimal), (TimeMode::Connect, DecimalMode::String));
+    }
+
+    #[test]
+    fn the_converting_failure_mode_is_read_in_any_case() {
+        let mode = |value: &str| {
+            parse(&format!("{REQUIRED}event.converting.failure.handling.mode={value}"))
+                .map(|config| config.converting)
+        };
+        assert_eq!(parse(REQUIRED).map(|config| config.converting).ok(), Some(Converting::Warn));
+        assert_eq!(mode("FAIL").ok(), Some(Converting::Fail));
+        assert_eq!(mode("skip").ok(), Some(Converting::Skip));
+        assert!(mode("drop").is_err());
     }
 
     #[test]

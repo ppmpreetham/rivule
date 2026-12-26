@@ -86,6 +86,7 @@ impl Mapping {
 
     pub fn apply<'a>(&'a self, value: Value<'a>, config: &Config) -> Mapped<'a> {
         match (self, value) {
+            (_, Value::Failed(failed)) => Mapped::Plain(Value::Failed(failed)),
             (Self::Mask(mask), _) => Mapped::Plain(Value::Text(mask)),
             (Self::Hash(hash), Value::Text(text)) => Mapped::Hashed(text, hash),
             (Self::Hash(_), value) => Mapped::Plain(value),
