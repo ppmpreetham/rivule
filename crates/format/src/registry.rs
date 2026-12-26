@@ -27,12 +27,35 @@ impl Role {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IfExists {
+    Fail,
+    CreateVersion,
+    #[default]
+    FindOrCreateVersion,
+}
+
+impl IfExists {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fail => "FAIL",
+            Self::CreateVersion => "CREATE_VERSION",
+            Self::FindOrCreateVersion => "FIND_OR_CREATE_VERSION",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Apicurio {
     pub group: Option<Box<str>>,
+    pub artifact: Option<Box<str>>,
     pub auto_register: bool,
+    pub if_exists: IfExists,
     pub find_latest: bool,
+    pub canonical: bool,
     pub global_id: bool,
+    pub auth: Option<(Box<str>, Option<Box<str>>)>,
+    pub headers: Option<[Box<str>; 2]>,
     pub known: Mutex<HashMap<Box<str>, u32>>,
 }
 
@@ -102,6 +125,22 @@ impl Registry {
         Self { apicurio: Some(apicurio), ..Self::new(url) }
     }
 
+    #[must_use]
+    pub fn id_header(&self, role: Role) -> Option<&str> {
+        let [key, value] = self.apicurio.as_ref()?.headers.as_ref()?;
+        Some(match role {
+            Role::Key => key,
+            Role::Value => value,
+        })
+    }
+
+    fn send(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match self.apicurio.as_ref().and_then(|apicurio| apicurio.auth.as_ref()) {
+            Some((user, password)) => request.basic_auth(user, password.as_deref()),
+            None => request,
+        }
+    }
+
     pub async fn register(
         &self,
         topic: &str,
@@ -114,7 +153,10 @@ impl Registry {
             if let Some(id) = known {
                 return Ok(id);
             }
-            let artifact = format!("{topic}-{}", role.suffix());
+            let artifact = match &apicurio.artifact {
+                Some(artifact) => Cow::Borrowed(&**artifact),
+                None => Cow::Owned(format!("{topic}-{}", role.suffix())),
+            };
             let id = self.artifacts(apicurio, &artifact, kind, schema).await?;
             if let Ok(mut known) = apicurio.known.lock() {
                 known.insert(schema.into(), id);
@@ -264,26 +306,28 @@ impl Registry {
             }
             let body = json!({ "artifactId": artifact, "artifactType": kind, "firstVersion": { "content": content } });
             let created = self
-                .client
-                .post(format!(
-                    "{url}/groups/{}/artifacts?canonical=false&ifExists=FIND_OR_CREATE_VERSION",
-                    utf8_percent_encode(group, SEGMENT)
-                ))
+                .send(self.client.post(format!(
+                    "{url}/groups/{}/artifacts?canonical={}&ifExists={}",
+                    utf8_percent_encode(group, SEGMENT),
+                    apicurio.canonical,
+                    apicurio.if_exists.as_str()
+                )))
                 .header("content-type", "application/json")
                 .body(body.to_string());
             created.send().await?.error_for_status()?.json::<Created>().await?.version
         } else if apicurio.find_latest {
-            let latest = self.client.get(format!(
+            let latest = self.send(self.client.get(format!(
                 "{url}/groups/{}/artifacts/{}/versions/branch=latest",
                 utf8_percent_encode(group, SEGMENT),
                 utf8_percent_encode(artifact, SEGMENT)
-            ));
+            )));
             latest.send().await?.error_for_status()?.json::<Version>().await?
         } else {
+            let canonical = if apicurio.canonical { "true" } else { "false" };
             let query = [
                 ("artifactId", artifact),
                 ("artifactType", kind),
-                ("canonical", "false"),
+                ("canonical", canonical),
                 ("groupId", group),
                 ("limit", "100"),
                 ("order", "desc"),
@@ -291,7 +335,7 @@ impl Registry {
             ];
             let query =
                 form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish();
-            let search = self.client.post(format!("{url}/search/versions?{query}"));
+            let search = self.send(self.client.post(format!("{url}/search/versions?{query}")));
             let search = search.header("content-type", "application/json").body(schema.to_owned());
             let found = search.send().await?.error_for_status()?.json::<Found>().await?;
             found.versions.into_iter().next().ok_or_else(|| Error::NoArtifact(artifact.into()))?

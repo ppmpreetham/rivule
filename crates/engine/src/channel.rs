@@ -274,11 +274,6 @@ impl Layout {
             Ok::<_, Error>((name.into(), bytes.into()))
         });
         let key = format(properties, "debezium.format.key")?;
-        if matches!(key, Format::CloudEvents(_)) {
-            return Err(Error::Format(rivule_format::Error::CloudEvents(
-                "cloudevents is only supported as the value format".into(),
-            )));
-        }
         Ok(Self {
             names,
             server: server.into(),
@@ -986,8 +981,19 @@ impl Address {
             (None, Some(codec)) => (codec, &[][..]),
             (None, None) => return Ok(()),
         };
+        if codec.is_null() {
+            return Ok(());
+        }
         let identity = self.identity.as_ref();
-        Ok(draft.key(|out| codec.encode(|form| Keyed { key, identity, form, skip }, out))?)
+        draft.key(|out| codec.encode(|form| Keyed { key, identity, form, skip }, out))?;
+        late(draft, codec);
+        Ok(())
+    }
+}
+
+pub fn late(draft: &mut Draft<'_>, codec: &Codec) {
+    for (name, value) in codec.headers() {
+        draft.late_header(name, value);
     }
 }
 

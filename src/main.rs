@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     let stop = CancellationToken::new();
     let signal = stop.child_token();
     ctrlc::set_handler(move || stop.cancel()).into_diagnostic()?;
-    let work = capture(&properties, &config, meters, &signal);
+    let work = Box::pin(capture(&properties, &config, meters, &signal));
     match exporter {
         Some(exporter) => tokio::select! {
             finished = work => finished,

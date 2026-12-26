@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::Error;
 use super::codec::{Codec, avro};
@@ -44,12 +45,13 @@ pub struct Cloud {
     pub extensions: bool,
     adjustment: Adjustment,
     name: Option<Box<str>>,
+    metadata: Metadata,
 }
 
 #[derive(Debug)]
 pub enum Data {
     Json,
-    JsonSchema(Box<RawValue>),
+    JsonSchema { text: Box<RawValue>, name: Range<usize> },
     Avro(Codec),
 }
 
@@ -59,6 +61,7 @@ pub struct CloudCodec {
     pub data: Data,
     pub content_type: &'static str,
     pub data_schema: Option<Box<str>>,
+    pub metadata: Metadata,
 }
 
 fn flag(text: Option<&str>, default: bool, name: &str) -> Result<bool, Error> {
@@ -70,54 +73,80 @@ fn flag(text: Option<&str>, default: bool, name: &str) -> Result<bool, Error> {
     }
 }
 
-fn metadata(text: &str, header_name: bool) -> Result<(), Error> {
-    let mut parts = text.split(',').map(str::trim);
-    let global = parts.next().unwrap_or_default().to_ascii_lowercase();
-    match &*global {
-        "value" => {}
-        "header" => {
-            return Err(Error::CloudEvents(
-                "metadata.source with a header global source is not supported".into(),
-            ));
-        }
-        other => {
-            return Err(Error::CloudEvents(
-                format!("Global metadata source can't be {}", other.to_ascii_uppercase()).into(),
-            ));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Value,
+    Header,
+    Generate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub id: Origin,
+    pub kind: Origin,
+    pub trace: Option<Origin>,
+    pub name: Origin,
+}
+
+impl Origin {
+    fn parse(text: &str) -> Option<Self> {
+        match &*text.trim().to_ascii_lowercase() {
+            "value" => Some(Self::Value),
+            "header" => Some(Self::Header),
+            "generate" => Some(Self::Generate),
+            _ => None,
         }
     }
+
+    const fn upper(self) -> &'static str {
+        match self {
+            Self::Value => "VALUE",
+            Self::Header => "HEADER",
+            Self::Generate => "GENERATE",
+        }
+    }
+}
+
+fn metadata(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Error> {
+    let fail = |text: String| Err(Error::CloudEvents(text.into()));
+    let mut parts = text.split(',').map(str::trim);
+    let global = parts.next().unwrap_or_default();
+    let global = match Origin::parse(global) {
+        Some(Origin::Value) => Origin::Value,
+        Some(Origin::Header) => {
+            return fail("metadata.source with a header global source is not supported".into());
+        }
+        Some(other) => return fail(format!("Global metadata source can't be {}", other.upper())),
+        None => {
+            return fail(format!(
+                "Global metadata source can't be {}",
+                global.to_ascii_uppercase()
+            ));
+        }
+    };
+    let mut custom = [None; 4];
     for part in parts {
         let mut pieces = part.split(':');
         let (field, source) =
             (pieces.next().unwrap_or_default(), pieces.next().unwrap_or_default());
-        let source = source.trim().to_ascii_lowercase();
-        if !matches!(&*source, "header" | "generate") {
-            let shown = if matches!(&*source, "value") {
-                "Field metadata source can't be VALUE".into()
-            } else {
-                format!("Field source `{source}` is not valid")
-            };
-            return Err(Error::CloudEvents(shown.into()));
-        }
-        let header = source == "header";
-        match field {
-            "id" | "type" if header => {
-                return Err(Error::CloudEvents(
-                    format!("metadata.source {field}:header is not supported").into(),
-                ));
-            }
-            "dataSchemaName" if header && header_name => {
-                return Err(Error::CloudEvents("dataSchemaName:header is not supported".into()));
-            }
-            "id" | "type" | "traceparent" | "dataSchemaName" => {}
-            other => {
-                return Err(Error::CloudEvents(
-                    format!("Field `{other}` is not allowed to set custom source").into(),
-                ));
-            }
-        }
+        let origin = match Origin::parse(source) {
+            None => return fail(format!("Field source `{source}` is not valid")),
+            Some(Origin::Value) => return fail("Field metadata source can't be VALUE".into()),
+            Some(origin) => origin,
+        };
+        let at = match field {
+            "id" => 0,
+            "type" => 1,
+            "traceparent" => 2,
+            "dataSchemaName" => 3,
+            other => return fail(format!("Field `{other}` is not allowed to set custom source")),
+        };
+        custom[at] = Some(origin);
     }
-    Ok(())
+    let [id, kind, trace, name] = custom.map(|origin| origin.unwrap_or(global));
+    let trace = tracing.then_some(trace);
+    let name = if name == Origin::Header && !header_name { Origin::Generate } else { name };
+    Ok(Metadata { id, kind, trace, name })
 }
 
 impl Cloud {
@@ -131,14 +160,18 @@ impl Cloud {
         }
         let tracing =
             flag(settings.tracing.as_deref(), false, "opentelemetry.tracing.attributes.enable")?;
-        if tracing {
-            return Err(Error::CloudEvents(
-                "opentelemetry.tracing.attributes.enable is not supported".into(),
-            ));
-        }
         let header_name =
             flag(settings.header_name.as_deref(), false, "schema.data.name.source.header.enable")?;
-        metadata(settings.metadata.as_deref().unwrap_or(DEFAULT_METADATA), header_name)?;
+        let metadata = metadata(
+            settings.metadata.as_deref().unwrap_or(DEFAULT_METADATA),
+            tracing,
+            header_name,
+        )?;
+        if metadata.name == Origin::Header && data == Serializer::Avro {
+            return Err(Error::CloudEvents(
+                "dataSchemaName:header with Avro data is not supported".into(),
+            ));
+        }
         let avro = serializer == Serializer::Avro || data == Serializer::Avro;
         let registry = match (apicurio, settings.registry) {
             (Some(registry), _) if avro => {
@@ -178,6 +211,7 @@ impl Cloud {
             extensions: flag(settings.extensions.as_deref(), true, "extension.attributes.enable")?,
             adjustment,
             name: settings.name,
+            metadata,
         })
     }
 }
@@ -253,6 +287,9 @@ impl Cloud {
             .field("time", text())
             .field("datacontenttype", text())
             .field("dataschema", text());
+        if self.metadata.trace.is_some() {
+            schema = schema.field("traceparent", text());
+        }
         if self.extensions {
             schema = schema.field("iodebeziumop", text());
             let sources = shape
@@ -278,7 +315,12 @@ impl Cloud {
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
                 let text = super::text::json_text(&data_schema)?;
-                (Data::JsonSchema(RawValue::from_string(text)?), None)
+                let name =
+                    format!(r#","name":"{}""#, data_schema.name.as_deref().unwrap_or_default());
+                let at =
+                    text.rfind(&name).ok_or(Error::CloudEvents("no data schema name".into()))?;
+                let name = at..at + name.len();
+                (Data::JsonSchema { text: RawValue::from_string(text)?, name }, None)
             }
             (Serializer::Json, _) => (Data::Json, None),
             (Serializer::Avro, Some((registry, _))) => {
@@ -299,6 +341,51 @@ impl Cloud {
             }
             (Serializer::Avro, None) => return Err(Error::NoRegistry("cloudevents")),
         };
-        Ok(CloudCodec { event, data, content_type: self.content_type(), data_schema })
+        let metadata = self.metadata;
+        Ok(CloudCodec { event, data, content_type: self.content_type(), data_schema, metadata })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Metadata, Origin, metadata};
+
+    fn parsed(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Box<str>> {
+        metadata(text, tracing, header_name).map_err(|error| match error {
+            Error::CloudEvents(text) => text,
+            other => other.to_string().into(),
+        })
+    }
+
+    #[test]
+    fn metadata_sources_follow_java() {
+        let default = "value,id:generate,type:generate,traceparent:header,dataSchemaName:generate";
+        let generated = Metadata {
+            id: Origin::Generate,
+            kind: Origin::Generate,
+            trace: None,
+            name: Origin::Generate,
+        };
+        assert_eq!(parsed(default, false, false), Ok(generated));
+        let traced = Metadata { trace: Some(Origin::Header), ..generated };
+        assert_eq!(parsed(default, true, false), Ok(traced));
+        let plain = Metadata {
+            id: Origin::Value,
+            kind: Origin::Header,
+            trace: Some(Origin::Value),
+            name: Origin::Generate,
+        };
+        assert_eq!(parsed("value,type:header,dataSchemaName:header", true, false), Ok(plain));
+        let named = Metadata { name: Origin::Header, ..plain };
+        assert_eq!(parsed("value,type:header,dataSchemaName:header", true, true), Ok(named));
+        for (text, error) in [
+            ("generate", "Global metadata source can't be GENERATE"),
+            ("value,id:value", "Field metadata source can't be VALUE"),
+            ("value,id:other", "Field source `other` is not valid"),
+            ("value,time:header", "Field `time` is not allowed to set custom source"),
+            ("header", "metadata.source with a header global source is not supported"),
+        ] {
+            assert_eq!(parsed(text, false, false), Err(error.into()));
+        }
     }
 }
