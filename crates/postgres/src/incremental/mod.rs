@@ -8,23 +8,23 @@ use arrayvec::ArrayVec;
 use chrono::{SecondsFormat, Utc};
 use pg_walstream::{CancellationToken, Lsn};
 use postgres_protocol::escape::escape_literal;
-use rivule_core::{Change, SnapshotRecord};
+use rivule_core::{Change, SnapshotRecord, java_hash};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
-use rivule_signal::{Action, Error as SignalError, Execute, Mark, Signal};
+use rivule_signal::{Action, Error as SignalError, Execute, Mark, Patterns, Signal};
 use serde_json::json;
 use tokio::time::sleep;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 use self::chunk::{Chunk, Filled};
 use self::queue::{Edge, Position, Request};
 use self::window::Window;
-use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect, table_name};
+use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect};
 use super::changes::Relations;
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
-use super::notice::{Completion, listed};
+use super::notice::{Completion, listed, table_ids};
 use super::offset::Offset;
 use super::pgoutput::{Datum, Tuple};
 use super::source::Source;
@@ -32,6 +32,8 @@ use super::stream::{Attendance, Progress, RowChange};
 use super::timescale;
 
 pub use self::queue::Queue;
+
+const STOP: &str = "stop-snapshot";
 
 #[derive(Default)]
 pub struct Incremental {
@@ -312,15 +314,29 @@ async fn read_next(
     Ok(None)
 }
 
-fn stopped(queue: &Queue, stops: impl Fn(&str) -> bool) -> String {
-    let current = queue.first().map(Request::name).filter(|name| stops(name));
-    let mut names = Vec::new();
-    for name in queue.tables.iter().skip(1).map(Request::name) {
-        if stops(&name) && Some(&name) != current.as_ref() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    listed(names.iter().chain(&current))
+fn known(tables: &[Row]) -> Vec<(&str, &str)> {
+    let mut known = tables.iter().map(|row| (row.get(1), row.get(2))).collect::<Vec<_>>();
+    known.sort_unstable();
+    let hashes = known.iter().map(|(schema, table)| java_hash(format_args!("{schema}.{table}")));
+    let hashes = hashes.map(Result::unwrap_or_default).collect::<Vec<_>>();
+    table_ids(&hashes).map(|at| known[at]).collect()
+}
+
+fn names(known: &[(&str, &str)]) -> Vec<String> {
+    known.iter().map(|(schema, table)| format!("{schema}.{table}")).collect()
+}
+
+fn stopped(queue: &Queue, tables: Option<&Patterns>, names: &[String]) -> String {
+    let stops = |name: &str| tables.is_none_or(|tables| tables.matches(name));
+    let current = queue.first().filter(|request| stops(&request.name()));
+    let selected =
+        tables.map_or_else(|| (0..names.len()).collect(), |tables| tables.select(names, |_| {}));
+    let waiting = |name: &&String| {
+        current.is_none_or(|current| !current.is(name))
+            && queue.tables.iter().skip(1).any(|request| request.is(name))
+    };
+    let names = selected.into_iter().map(|at| &names[at]).filter(waiting);
+    listed(names.map(String::as_str).chain(current.map(Request::name).as_deref()))
 }
 
 fn skipped(table: &str, error: &Error) {
@@ -465,31 +481,49 @@ impl Connector<'_, Positioned<'_>> {
     }
 
     pub(super) async fn obey(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
-        while let Some(signal) = self.state.saved.queue.signals.front() {
-            let action = signal.action();
-            if let Ok(Action::Execute(execute)) = &action
-                && !self.enqueue(progress.stop, execute).await?
-            {
-                return Ok(());
+        let mut at = 0;
+        while let Some(signal) = self.state.saved.queue.signals.get(at) {
+            let Incremental { window, paused, .. } = &progress.incremental;
+            if signal.kind == STOP && (window.is_some() || *paused) {
+                at += 1;
+                continue;
             }
+            let action = signal.action();
+            let idle = self.state.saved.queue.tables.is_empty();
+            let captured = match &action {
+                Ok(Action::Execute(execute))
+                    if !self.enqueue(progress.stop, execute, at).await? =>
+                {
+                    return Ok(());
+                }
+                Ok(Action::Stop(_)) if self.engine.notifies() && !idle => {
+                    let Some(tables) = self.known(progress.stop).await? else { return Ok(()) };
+                    Some(tables)
+                }
+                _ => None,
+            };
             let Self { engine, state, .. } = self;
             let queue = &mut state.saved.queue;
-            let Incremental { window, paused, scanned } = &mut progress.incremental;
+            let Incremental { paused, scanned, .. } = &mut progress.incremental;
             match action {
                 Ok(Action::Stop(tables)) => {
                     let stops =
                         |name: &str| tables.as_ref().is_none_or(|tables| tables.matches(name));
-                    let stopped =
-                        if engine.notifies() { stopped(queue, stops) } else { String::new() };
+                    let stopped = captured
+                        .map(|rows| names(&known(&rows)))
+                        .map(|names| stopped(queue, tables.as_ref(), &names));
                     let current = queue.first().map(Request::name);
                     if queue.remove(stops) {
                         if let Some(current) = current {
                             engine.meters().snapshot.finished(&current, *scanned);
                         }
-                        (*window, *scanned) = (None, 0);
+                        *scanned = 0;
                         if queue.tables.is_empty() {
                             engine.meters().snapshot.aborted();
-                            let data = [(Key::DataCollections, Value::Text(&stopped))];
+                            let data = [(
+                                Key::DataCollections,
+                                Value::Text(stopped.as_deref().unwrap_or_default()),
+                            )];
                             notify(engine, queue, Status::Aborted, &data).await?;
                             queue.correlation = None;
                         }
@@ -508,35 +542,41 @@ impl Connector<'_, Positioned<'_>> {
                 }
                 _ => {}
             }
-            queue.signals.pop_front();
-            queue.changed = true;
+            queue.signals.remove(at);
+            (queue.changed, at) = (true, 0);
         }
         Ok(())
+    }
+
+    async fn known(&mut self, stop: &CancellationToken) -> Result<Option<Vec<Row>>, Error> {
+        let Self { config, filters, client, state, .. } = self;
+        let tables = captured_tables(client, filters);
+        Self::attend(config, state, stop).unless_stopped(tables).await
     }
 
     async fn enqueue(
         &mut self,
         stop: &CancellationToken,
         execute: &Execute,
+        at: usize,
     ) -> Result<bool, Error> {
-        let Self { config, filters, client, engine, state, .. } = self;
-        if !config.read_only && config.signal_table().is_none() {
+        if !self.config.read_only && self.config.signal_table().is_none() {
             tracing::warn!("an incremental snapshot needs signal.data.collection");
             return Ok(true);
         }
-        let tables = captured_tables(client, filters);
-        let tables = Self::attend(config, state, stop).unless_stopped(tables).await;
-        let Some(tables) = tables? else { return Ok(false) };
-        let queue = &mut state.saved.queue;
-        let signal = queue.signals.front().map(|signal| &*signal.id).unwrap_or_default();
+        let Some(tables) = self.known(stop).await? else { return Ok(false) };
+        let Self { engine, state, .. } = self;
+        let (known, queue) = (known(&tables), &mut state.saved.queue);
+        let names = names(&known);
+        let signal = queue.signals.get(at).map(|signal| &*signal.id).unwrap_or_default();
         let started = queue.tables.is_empty();
         queue.correlation = Some(signal.into());
-        for at in execute.select(&tables, table_name) {
-            let row = &tables[at];
+        for found in execute.select(&names) {
+            let (schema, table) = known[found];
             queue.tables.push_back(Request {
-                schema: row.get::<_, &str>(1).into(),
-                table: row.get::<_, &str>(2).into(),
-                condition: execute.condition(&table_name(row)).map(Into::into),
+                schema: schema.into(),
+                table: table.into(),
+                condition: execute.condition(&names[found]).map(Into::into),
                 surrogate: execute.surrogate.as_deref().map(Into::into),
                 signal: signal.into(),
             });
@@ -549,5 +589,37 @@ impl Connector<'_, Positioned<'_>> {
             notify_listed(engine, queue, Status::DataCollectionsResolved).await?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_signal::{Action, Signal};
+
+    use super::{Queue, Request, stopped};
+
+    fn stop(data: &str) -> Action {
+        Signal::new("1", "stop-snapshot", data).and_then(|signal| signal.action()).expect("a stop")
+    }
+
+    #[test]
+    fn aborted_lists_tables_as_the_signal_expands_them_then_the_current_one() {
+        let mut queue = Queue::default();
+        for table in ["c", "a", "b", "d"] {
+            let (schema, table, signal) = ("s".into(), table.into(), "1".into());
+            let request = Request { schema, table, condition: None, surrogate: None, signal };
+            queue.tables.push_back(request);
+        }
+        let names = ["s.c", "s.b", "s.a", "s.d", "s.e"].map(String::from);
+        let Action::Stop(tables) = stop(r#"{"data-collections":["s.b","s\\.[a-c]"]}"#) else {
+            unreachable!()
+        };
+        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.b,s.a,s.c");
+        let Action::Stop(tables) = stop("") else { unreachable!() };
+        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.b,s.a,s.d,s.c");
+        let Action::Stop(tables) = stop(r#"{"data-collections":["s.d","s.e"]}"#) else {
+            unreachable!()
+        };
+        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.d");
     }
 }

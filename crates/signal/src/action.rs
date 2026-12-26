@@ -145,6 +145,22 @@ impl Patterns {
     pub fn matches(&self, table: &str) -> bool {
         self.0.iter().any(|pattern| pattern.0.is_match(table))
     }
+
+    pub fn select(&self, names: &[String], mut unmatched: impl FnMut(&str)) -> Vec<usize> {
+        let mut selected = Vec::new();
+        for Pattern(pattern) in &self.0 {
+            let mut found = (0..names.len()).filter(|&at| pattern.is_match(&names[at])).peekable();
+            if found.peek().is_none() {
+                unmatched(pattern.as_str());
+            }
+            for at in found {
+                if !selected.contains(&at) {
+                    selected.push(at);
+                }
+            }
+        }
+        selected
+    }
 }
 
 impl Blocking {
@@ -176,22 +192,9 @@ impl FromIterator<(String, String)> for Selects {
 }
 
 impl Execute {
-    pub fn select<T>(&self, tables: &[T], name: impl Fn(&T) -> String) -> Vec<usize> {
-        let names = tables.iter().map(name).collect::<Box<[_]>>();
-        let mut selected = Vec::new();
-        for pattern in &self.tables.0 {
-            let found = (0..names.len()).filter(|&at| pattern.0.is_match(&names[at]));
-            let found = found.collect::<Box<[_]>>();
-            if found.is_empty() {
-                tracing::warn!(pattern = pattern.0.as_str(), "no captured table matches");
-            }
-            for at in found {
-                if !selected.contains(&at) {
-                    selected.push(at);
-                }
-            }
-        }
-        selected
+    #[must_use]
+    pub fn select(&self, names: &[String]) -> Vec<usize> {
+        self.tables.select(names, |pattern| tracing::warn!(pattern, "no captured table matches"))
     }
 
     #[must_use]
@@ -291,8 +294,8 @@ mod tests {
         let data = r#"{"data-collections":["b\\.x"," a.* "],"type":"incremental",
             "additional-conditions":[{"data-collection":"A.Y","filter":"n>1"}],"surrogate-key":" "}"#;
         let Ok(Action::Execute(execute)) = act("execute-snapshot", data) else { unreachable!() };
-        let tables = ["a.x", "a.y", "b.x", "c.x"];
-        assert_eq!(execute.select(&tables, |name| (*name).into()), [2, 0, 1]);
+        let tables = ["a.x", "a.y", "b.x", "c.x"].map(String::from);
+        assert_eq!(execute.select(&tables), [2, 0, 1]);
         assert_eq!((execute.condition("a.y"), execute.condition("a.x")), (Some("n>1"), None));
         assert!(execute.surrogate.is_none());
     }
@@ -320,6 +323,15 @@ mod tests {
             unreachable!()
         };
         assert!(tables.matches("a.x") && !tables.matches("a.xy"));
+        let Ok(Action::Stop(Some(tables))) =
+            act("stop-snapshot", r#"{"data-collections":["a.y","a.*","b.z"]}"#)
+        else {
+            unreachable!()
+        };
+        let names = ["a.x", "a.y", "b.x"].map(String::from);
+        let mut unmatched = 0;
+        assert_eq!(tables.select(&names, |_| unmatched += 1), [1, 0]);
+        assert_eq!(unmatched, 1);
     }
 
     #[test]

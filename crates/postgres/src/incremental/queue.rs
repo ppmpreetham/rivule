@@ -39,6 +39,11 @@ impl Request {
     pub fn name(&self) -> String {
         self.to_string()
     }
+
+    pub fn is(&self, name: &str) -> bool {
+        let table = name.strip_prefix(&*self.schema).and_then(|rest| rest.strip_prefix('.'));
+        table == Some(&*self.table)
+    }
 }
 
 impl Display for Request {
