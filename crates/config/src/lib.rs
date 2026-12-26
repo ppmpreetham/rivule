@@ -96,6 +96,44 @@ pub fn java_split(text: &str, separator: char) -> impl Iterator<Item = &str> {
     kept.split(separator).filter(move |_| text.is_empty() || !kept.is_empty())
 }
 
+const SECRETS: [&str; 9] = [
+    "secret",
+    "password",
+    "token",
+    "sasl.jaas.config",
+    "basic.auth.user.info",
+    "credentials.json",
+    "connectionstring",
+    "connection.string",
+    "authorization",
+];
+
+#[must_use]
+pub fn is_secret(key: &str) -> bool {
+    let key = key.as_bytes();
+    SECRETS.iter().any(|end| {
+        key.len() >= end.len() && key[key.len() - end.len()..].eq_ignore_ascii_case(end.as_bytes())
+    })
+}
+
+pub struct Masked<F>(pub F);
+
+impl<'a, F, I> Display for Masked<F>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = (&'a str, &'a str)>,
+{
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Formatted {
+        formatter.write_str("{")?;
+        for (at, (key, value)) in (self.0)().enumerate() {
+            let value = if is_secret(key) { "********" } else { value };
+            let comma = if at == 0 { "" } else { ", " };
+            write!(formatter, "{comma}{key}={value}")?;
+        }
+        formatter.write_str("}")
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Entries<'t> {
     pub field: &'static str,
@@ -181,7 +219,26 @@ pub fn java_int<T: TryFrom<i32>>(text: &str) -> Option<T> {
 mod tests {
     use serde::Deserialize;
 
-    use super::{Properties, flag, int, items};
+    use super::{Masked, Properties, flag, int, is_secret, items};
+
+    #[test]
+    fn secrets_are_masked_like_configuration_with_masked_passwords() {
+        for key in [
+            "ssl.key.password",
+            "SASL.JAAS.CONFIG",
+            "a.Token",
+            "x.basic.auth.user.info",
+            "registry.auth.client-secret",
+        ] {
+            assert!(is_secret(key), "{key}");
+        }
+        for key in ["password.file", "tokens", "basic.auth.user.info.x", "bootstrap.servers"] {
+            assert!(!is_secret(key), "{key}");
+        }
+        let pairs = [("client.id", "h"), ("sasl.password", "p")];
+        let shown = Masked(|| pairs.iter().copied()).to_string();
+        assert_eq!(shown, "{client.id=h, sasl.password=********}");
+    }
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]
     #[serde(deny_unknown_fields)]

@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use chrono::Utc;
 use flate2::read::ZlibDecoder;
+use lz4_flex::frame::FrameDecoder;
 use rivule_client::rocket::{Answer, Field, Link, Login, RocketError, Route, Value, packed, route};
 use rivule_config::flag;
+use ruzstd::decoding::StreamingDecoder;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::time::{sleep, timeout};
@@ -32,7 +34,8 @@ const DEGRADED: [i32; 3] = [10, 11, 12];
 const READABLE: u32 = 4;
 const WRITABLE: u32 = 2;
 const ADMIN: Duration = Duration::from_secs(5);
-const BATCH: i64 = 32;
+const BATCH: i64 = 10;
+const LITE_PULL: i64 = 22;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +171,21 @@ fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
 fn skip(bytes: &mut &[u8], count: usize) -> Option<()> {
     *bytes = bytes.get(count..)?;
     Some(())
+}
+
+fn inflate(flags: i32, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    out.clear();
+    let read = match (flags & 0x700) >> 8 {
+        0 | 3 => ZlibDecoder::new(payload).read_to_end(out),
+        1 => FrameDecoder::new(payload).read_to_end(out),
+        2 => StreamingDecoder::new(payload)
+            .map_err(std::io::Error::other)
+            .and_then(|mut zstd| zstd.read_to_end(out)),
+        kind => {
+            return Err(Error::Store(format!("Unknown compress type value: {kind}").into()));
+        }
+    };
+    read.map(drop).map_err(|error| Error::Store(format!("{error}").into()))
 }
 
 fn message<'a>(bytes: &mut &'a [u8]) -> Option<Message<'a>> {
@@ -420,6 +438,7 @@ impl Store for RocketMq {
         let mut link =
             opened.map_err(|_| Error::Rocket(RocketError::TimedOut))?.map_err(Error::from)?;
         let mut inflated = Vec::new();
+        let version = Utc::now().timestamp_millis();
         loop {
             if attempts > self.settings.attempts {
                 return Err(Error::Store(
@@ -436,13 +455,13 @@ impl Store for RocketMq {
                 ("maxMsgNums", Value::Number(BATCH)),
                 ("queueId", Value::Number(QUEUE)),
                 ("queueOffset", Value::Number(next)),
-                ("subVersion", Value::Number(0)),
+                ("subVersion", Value::Number(version)),
                 ("subscription", Value::Text("*")),
                 (
                     "suspendTimeoutMillis",
                     Value::Number(i64::try_from(self.settings.poll).unwrap_or(i64::MAX)),
                 ),
-                ("sysFlag", Value::Number(6)),
+                ("sysFlag", Value::Number(LITE_PULL)),
                 ("topic", Value::Text(topic)),
             ];
             let pulled =
@@ -470,15 +489,8 @@ impl Store for RocketMq {
                     continue;
                 }
                 let payload = match payload {
-                    Some(_) if flags & 1 != 0 && !matches!((flags & 0x700) >> 8, 0 | 3) => {
-                        let kind = (flags & 0x700) >> 8;
-                        return Err(Error::Store(format!("RocketMQ sent a record compressed with type {kind}; only zlib is supported").into()).into());
-                    }
                     Some(payload) if flags & 1 != 0 => {
-                        inflated.clear();
-                        ZlibDecoder::new(payload)
-                            .read_to_end(&mut inflated)
-                            .map_err(|error| Error::Store(format!("{error}").into()))?;
+                        inflate(flags, payload, &mut inflated)?;
                         Some(&inflated[..])
                     }
                     payload => payload,
@@ -553,7 +565,33 @@ impl Store for RocketMq {
 
 #[cfg(test)]
 mod tests {
-    use super::standard;
+    use super::{inflate, standard};
+
+    const RECORD: &str = r#"{"source":{"server":"s"},"position":{"lsn":1},"ts_ms":5,"databaseName":"db","ddl":"CREATE TABLE t (id int)"}"#;
+
+    fn decoded(flags: i32, hex: &str) -> String {
+        let mut out = Vec::new();
+        inflate(flags, &hex::decode(hex).expect("hex"), &mut out).expect("inflate");
+        String::from_utf8(out).expect("utf-8")
+    }
+
+    #[test]
+    fn lz4_frames_from_the_java_producer_are_read() {
+        let java = "04224d186070736c0000807b22736f75726365223a7b22736572766572223a2273227d2c22706f736974696f6e223a7b226c736e223a317d2c2274735f6d73223a352c2264617461626173654e616d65223a226462222c2264646c223a22435245415445205441424c4520742028696420696e7429227d00000000";
+        assert_eq!(decoded(1 | 1 << 8, java), RECORD);
+    }
+
+    #[test]
+    fn zstd_frames_from_the_java_producer_are_read() {
+        let java = "28b52ffd0058fc0200c2c6161b704b3506a4408b43db7898cac0bb8c82af633a3d1b333d0a546108f1c063cbe8029867908170200621074214ce15d5cf899eab251dd4a624bda49f41be4b62df270a72b6ca30676dbdb56df189efb9530da776982b8563b41d0600010000";
+        assert_eq!(decoded(1 | 2 << 8, java), RECORD);
+    }
+
+    #[test]
+    fn unknown_compression_types_fail_like_java() {
+        let error = inflate(1 | 5 << 8, b"x", &mut Vec::new()).expect_err("type 5");
+        assert_eq!(error.to_string(), "Unknown compress type value: 5");
+    }
 
     #[test]
     fn numeric_keys_from_fastjson_are_quoted() {

@@ -217,7 +217,7 @@ impl RedisSettings {
     pub async fn connect_within(&self, name: &str, attempts: u32) -> RedisResult<RedisClient> {
         let delays =
             (Duration::from_millis(self.initial_delay), Duration::from_millis(self.max_delay));
-        within(attempts, delays, async || self.connect(name).await).await
+        within(attempts, delays, "Connection to Redis", async || self.connect(name).await).await
     }
 
     pub async fn connect(&self, name: &str) -> RedisResult<RedisClient> {
@@ -285,10 +285,10 @@ impl RedisClient {
     pub async fn run_within<T: FromRedisValue>(
         &mut self,
         pipeline: &Pipeline,
-        attempts: u32,
+        (attempts, description): (u32, &str),
     ) -> RedisResult<T> {
         let connection = &mut self.connection;
-        within(attempts, (self.initial_delay, self.max_delay), async || {
+        within(attempts, (self.initial_delay, self.max_delay), description, async || {
             connection.query(pipeline).await
         })
         .await
@@ -297,7 +297,7 @@ impl RedisClient {
     pub async fn write_within(
         &mut self,
         pipeline: &mut Pipeline,
-        attempts: u32,
+        attempts: (u32, &str),
     ) -> RedisResult<()> {
         let Some((timeout, retry)) = self.wait.as_ref().map(|wait| (wait.timeout, wait.retry))
         else {
@@ -306,11 +306,7 @@ impl RedisClient {
         pipeline.cmd("WAIT").arg(1).arg(timeout);
         loop {
             let (replicas,): (i64,) = self.run_within(pipeline, attempts).await?;
-            if replicas > 0 {
-                return Ok(());
-            }
-            tracing::warn!("no Redis replica confirmed the last write");
-            if !retry {
+            if confirmed(replicas, timeout, retry, self.wait_delay) {
                 return Ok(());
             }
             sleep(self.wait_delay).await;
@@ -320,7 +316,7 @@ impl RedisClient {
     pub async fn write(&mut self, pipeline: &Pipeline) -> RedisResult<()> {
         loop {
             self.run::<()>(pipeline).await?;
-            let Some(Wait { command, retry, .. }) = &self.wait else { return Ok(()) };
+            let Some(Wait { command, timeout, retry }) = &self.wait else { return Ok(()) };
             let replicas = match self.connection.query::<(i64,)>(command).await {
                 Ok((replicas,)) => replicas,
                 Err(error) => {
@@ -328,11 +324,7 @@ impl RedisClient {
                     continue;
                 }
             };
-            if replicas > 0 {
-                return Ok(());
-            }
-            tracing::warn!("no Redis replica confirmed the last write");
-            if !retry {
+            if confirmed(replicas, *timeout, *retry, self.wait_delay) {
                 return Ok(());
             }
             sleep(self.wait_delay).await;
@@ -351,17 +343,37 @@ impl RedisClient {
     }
 }
 
+fn confirmed(replicas: i64, timeout: u64, retry: bool, delay: Duration) -> bool {
+    if replicas == 1 {
+        return true;
+    }
+    if retry {
+        let delay = delay.as_millis();
+        tracing::error!(
+            "Failed to update 1 replica(s) in {timeout} millis. Retrying in {delay} millis..."
+        );
+    } else {
+        tracing::warn!("Failed to update 1 replica(s) in {timeout} millis.");
+    }
+    !retry
+}
+
 async fn within<T>(
     attempts: u32,
     (mut delay, longest): (Duration, Duration),
+    description: &str,
     mut work: impl AsyncFnMut() -> RedisResult<T>,
 ) -> RedisResult<T> {
     let mut failure = invalid("retry.max.attempts must be positive");
     for attempt in 1..=attempts {
         match work().await {
             Ok(value) => return Ok(value),
+            Err(error) if error.is_io_error() || error.is_connection_dropped() => {
+                tracing::warn!(%error, "Connection to Redis failed, will try to reconnect [attempt {attempt} of {attempts}]");
+                failure = error;
+            }
             Err(error) => {
-                tracing::warn!(%error, attempt, attempts, "the Redis command failed, trying again");
+                tracing::warn!(%error, "{description} failed, will retry");
                 failure = error;
             }
         }
@@ -393,7 +405,19 @@ async fn wait_if_transient(error: RedisError, delay: Duration) -> RedisResult<()
 mod tests {
     use redis::parse_redis_value;
 
-    use super::is_transient;
+    use std::time::Duration;
+
+    use super::{confirmed, is_transient};
+
+    #[test]
+    fn exactly_one_replica_confirms_a_write_like_jedis_wait() {
+        let delay = Duration::from_secs(1);
+        assert!(confirmed(1, 1000, true, delay));
+        assert!(!confirmed(0, 1000, true, delay));
+        assert!(!confirmed(2, 1000, true, delay));
+        assert!(confirmed(2, 1000, false, delay));
+        assert!(confirmed(0, 1000, false, delay));
+    }
 
     #[test]
     fn a_server_that_is_not_ready_is_waited_for() {

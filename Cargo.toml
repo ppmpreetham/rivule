@@ -48,6 +48,7 @@ itoa = "1"
 iso8601-duration = "0.2"
 java-properties = "2"
 jks = { version = "0.3", default-features = false, features = ["rand"] }
+lz4_flex = "0.14"
 lapin = { version = "4", default-features = false, features = ["rustls", "rustls-native-certs", "tokio"] }
 md-5 = "0.11"
 md2 = "0.11"
@@ -67,6 +68,7 @@ pravega-client-config = "0.3"
 pravega-client-shared = "0.3"
 prost = "0.14"
 rabbitmq-stream-client = "0.11"
+ruzstd = "0.9"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }
 regex = "1"

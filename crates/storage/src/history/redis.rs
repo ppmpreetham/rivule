@@ -65,17 +65,16 @@ fn after(id: &[u8]) -> Option<(u64, u64)> {
 impl Plan {
     pub fn new(properties: &Properties, prefix: &str) -> Result<Self, Error> {
         let own = properties.section_without(prefix, &RedisSettings::KEYS)?;
-        let settings: RedisSettings = properties.section(prefix)?;
-        if let Some(error) = settings.delay_error() {
-            return Err(Error::Store(error.into()));
-        }
-        Ok(Self(settings, own))
+        Ok(Self(properties.section(prefix)?, own))
     }
 }
 
 impl Redis {
     pub async fn start(Plan(settings, own): Plan) -> Result<Self, Error> {
         let Settings { key, attempts } = own;
+        if let Some(error) = settings.delay_error() {
+            return Err(Error::Store(error.into()));
+        }
         let client = settings
             .connect_within("debezium:schema_history", attempts)
             .await
@@ -91,7 +90,10 @@ impl Store for Redis {
         self.pipeline.clear();
         self.pipeline.cmd("XADD").arg(&*self.key).arg("*").arg("schema").arg(&self.line).ignore();
         self.client
-            .write_within(&mut self.pipeline, self.attempts)
+            .write_within(
+                &mut self.pipeline,
+                (self.attempts, "Writing to database schema history stream"),
+            )
             .await
             .map_err(failed(self.attempts))
     }
@@ -100,6 +102,19 @@ impl Store for Redis {
         &mut self,
         each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
+        const READING: &str = "Reading from database schema history stream";
+        self.pipeline.clear();
+        self.pipeline.cmd("XREVRANGE").arg(&*self.key).arg("+").arg("-").arg("COUNT").arg(1);
+        let (last,): (Value,) = self
+            .client
+            .run_within(&self.pipeline, (self.attempts, READING))
+            .await
+            .map_err(failed(self.attempts))?;
+        let Value::Array(last) = last else { return Err(odd(()).into()) };
+        let Some(Value::Array(last)) = last.first() else { return Ok(()) };
+        let mut end = ArrayString::<48>::new();
+        let id = last.first().and_then(text).and_then(|id| str::from_utf8(id).ok());
+        end.try_push_str(id.ok_or_else(|| odd(()))?).map_err(odd)?;
         let mut start = None;
         let mut first = ArrayString::<48>::new();
         loop {
@@ -113,12 +128,12 @@ impl Store for Redis {
                 .cmd("XRANGE")
                 .arg(&*self.key)
                 .arg(&*first)
-                .arg("+")
+                .arg(&*end)
                 .arg("COUNT")
                 .arg(PAGE);
             let (page,): (Value,) = self
                 .client
-                .run_within(&self.pipeline, self.attempts)
+                .run_within(&self.pipeline, (self.attempts, READING))
                 .await
                 .map_err(failed(self.attempts))?;
             let Value::Array(entries) = page else { return Err(odd(()).into()) };
@@ -156,7 +171,7 @@ impl Store for Redis {
         self.pipeline.cmd("XLEN").arg(&*self.key);
         let (length,): (u64,) = self
             .client
-            .run_within(&self.pipeline, self.attempts)
+            .run_within(&self.pipeline, (self.attempts, "Check if previous record exists"))
             .await
             .map_err(failed(self.attempts))?;
         Ok(length > 0)

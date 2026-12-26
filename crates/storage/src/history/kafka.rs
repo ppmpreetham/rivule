@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
@@ -8,7 +9,7 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::BaseRecord;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use rivule_client::KafkaProducer;
-use rivule_config::Properties;
+use rivule_config::{Masked, Properties};
 use serde::Deserialize;
 use tokio::task::{block_in_place, yield_now};
 use tokio::time::timeout;
@@ -32,20 +33,20 @@ struct Settings {
     #[serde(rename = "recovery.poll.interval.ms", default = "default_poll")]
     poll: u64,
     #[serde(rename = "recovery.attempts", default = "default_attempts")]
-    attempts: u32,
+    attempts: i32,
     #[serde(rename = "query.timeout.ms", default = "default_query")]
     query: u64,
     #[serde(rename = "create.timeout.ms", default = "default_create")]
     create: u64,
     #[serde(rename = "buffer.batch.size", default = "default_batch")]
-    batch: usize,
+    batch: NonZeroUsize,
 }
 
 const fn default_poll() -> u64 {
     100
 }
 
-const fn default_attempts() -> u32 {
+const fn default_attempts() -> i32 {
     100
 }
 
@@ -57,8 +58,8 @@ const fn default_create() -> u64 {
     30_000
 }
 
-const fn default_batch() -> usize {
-    1024
+const fn default_batch() -> NonZeroUsize {
+    NonZeroUsize::new(1024).expect("positive")
 }
 
 pub struct Plan {
@@ -104,7 +105,8 @@ fn config<'a>(
     defaults: &[(&'a str, &'a str)],
     own: &'a [(Box<str>, Box<str>)],
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
-    defaults.iter().copied().chain(own.iter().map(|(key, value)| (&**key, &**value)))
+    let kept = defaults.iter().filter(|(key, _)| !own.iter().any(|(set, _)| **set == **key));
+    kept.copied().chain(own.iter().map(|(key, value)| (&**key, &**value)))
 }
 
 fn owned((key, value): (&str, &str)) -> (String, String) {
@@ -132,6 +134,14 @@ impl Kafka {
             ("session.timeout.ms", "10000"),
             ("auto.offset.reset", "earliest"),
         ];
+        tracing::info!(
+            "KafkaSchemaHistory Consumer config: {}",
+            Masked(|| config(&consume, &consumer))
+        );
+        tracing::info!(
+            "KafkaSchemaHistory Producer config: {}",
+            Masked(|| config(&produce, &producer))
+        );
         let admin = config(&produce[..2], &producer).map(owned).collect();
         let check = format!("{name}-topic-check");
         let checking = config(&[produce[0], ("client.id", &check)], &producer).map(owned).collect();
@@ -237,7 +247,7 @@ impl Store for Kafka {
             .payload(&self.line);
         self.producer.send(sent).await?;
         match &mut self.buffered {
-            Some(pending) if *pending + 1 < self.settings.batch => *pending += 1,
+            Some(pending) if *pending + 1 < self.settings.batch.get() => *pending += 1,
             Some(pending) => {
                 *pending = 0;
                 self.producer.flush().await?;
