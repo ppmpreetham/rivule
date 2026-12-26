@@ -45,6 +45,29 @@ impl IfExists {
     }
 }
 
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(Box<str>);
+
+impl Secret {
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("********")
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Apicurio {
     pub group: Option<Box<str>>,
@@ -54,7 +77,7 @@ pub struct Apicurio {
     pub find_latest: bool,
     pub canonical: bool,
     pub global_id: bool,
-    pub auth: Option<(Box<str>, Option<Box<str>>)>,
+    pub auth: Option<(Box<str>, Option<Secret>)>,
     pub headers: Option<[Box<str>; 2]>,
     pub known: Mutex<HashMap<Box<str>, u32>>,
 }
@@ -136,7 +159,9 @@ impl Registry {
 
     fn send(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self.apicurio.as_ref().and_then(|apicurio| apicurio.auth.as_ref()) {
-            Some((user, password)) => request.basic_auth(user, password.as_deref()),
+            Some((user, password)) => {
+                request.basic_auth(user, password.as_ref().map(Secret::expose))
+            }
             None => request,
         }
     }

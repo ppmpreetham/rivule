@@ -51,7 +51,7 @@ pub struct Cloud {
 #[derive(Debug)]
 pub enum Data {
     Json,
-    JsonSchema { text: Box<RawValue>, name: Range<usize> },
+    JsonSchema { text: Box<RawValue>, name: Option<Range<usize>> },
     Avro(Codec),
 }
 
@@ -315,11 +315,17 @@ impl Cloud {
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
                 let text = super::text::json_text(&data_schema)?;
-                let name =
-                    format!(r#","name":"{}""#, data_schema.name.as_deref().unwrap_or_default());
-                let at =
-                    text.rfind(&name).ok_or(Error::CloudEvents("no data schema name".into()))?;
-                let name = at..at + name.len();
+                let name = match self.metadata.name {
+                    Origin::Header => {
+                        let named = data_schema.name.as_deref().unwrap_or_default();
+                        let needle = format!(r#","name":{}"#, super::text::json_text(&named)?);
+                        let at = text
+                            .rfind(&needle)
+                            .ok_or(Error::CloudEvents("no data schema name".into()))?;
+                        Some(at..at + needle.len())
+                    }
+                    Origin::Value | Origin::Generate => None,
+                };
                 (Data::JsonSchema { text: RawValue::from_string(text)?, name }, None)
             }
             (Serializer::Json, _) => (Data::Json, None),

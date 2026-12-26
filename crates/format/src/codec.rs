@@ -9,7 +9,7 @@ use super::avro::Names;
 use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
 use super::proto::Root;
 use super::protobuf;
-use super::registry::{Apicurio, IfExists, Registry, Role};
+use super::registry::{Apicurio, IfExists, Registry, Role, Secret};
 use super::text;
 use super::{DECIMAL, Error};
 
@@ -61,7 +61,7 @@ pub struct Settings {
     #[serde(rename = ".apicurio.registry.auth.username")]
     username: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.auth.password")]
-    password: Option<Box<str>>,
+    password: Option<Secret>,
     #[serde(rename = ".apicurio.registry.headers.enabled")]
     headers: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.headers.key.globalId.name")]
@@ -91,7 +91,7 @@ pub struct Settings {
     #[serde(rename = ".avro.apicurio.registry.auth.username")]
     ce_username: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.auth.password")]
-    ce_password: Option<Box<str>>,
+    ce_password: Option<Secret>,
     #[serde(rename = ".avro.apicurio.registry.headers.enabled")]
     ce_headers: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type")]
@@ -247,7 +247,7 @@ impl Settings {
             use_id: self.use_id.as_deref(),
             canonical: self.canonical.as_deref(),
             username: self.username.as_deref(),
-            password: self.password.as_deref(),
+            password: self.password.as_ref().map(Secret::expose),
             headers: self.headers.as_deref(),
             names: [
                 self.key_global.as_deref(),
@@ -260,10 +260,14 @@ impl Settings {
     }
 
     fn cloud_apicurio(&self) -> Result<Option<Registry>, Error> {
-        if self.ce_headers.is_some() {
-            tracing::warn!(
-                "avro.apicurio.registry.headers.enabled has no effect on CloudEvents, as in Debezium"
-            );
+        if self.ce_headers.as_deref().is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "avro.apicurio.registry.headers.enabled has no effect on CloudEvents, as in Debezium"
+                );
+            });
         }
         ApicurioText {
             url: self.ce_apicurio.as_deref(),
@@ -275,7 +279,7 @@ impl Settings {
             use_id: self.ce_use_id.as_deref(),
             canonical: self.ce_canonical.as_deref(),
             username: self.ce_username.as_deref(),
-            password: self.ce_password.as_deref(),
+            password: self.ce_password.as_ref().map(Secret::expose),
             headers: None,
             names: [None; 4],
         }
@@ -690,6 +694,10 @@ mod tests {
             text(Some("yes"), None).registry(),
             Err(Error::Apicurio("headers.enabled"))
         ));
+        let secret =
+            ApicurioText { username: Some("u"), password: Some("hunter2"), ..text(None, None) };
+        let shown = format!("{:?}", secret.registry()?.ok_or("no registry")?);
+        assert!(shown.contains("********") && !shown.contains("hunter2"), "{shown}");
         let exists = ApicurioText { if_exists: Some("SKIP"), ..text(None, None) };
         assert!(matches!(exists.registry(), Err(Error::Apicurio("auto-register.if-exists"))));
         Ok(())

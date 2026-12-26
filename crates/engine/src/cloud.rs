@@ -351,7 +351,7 @@ impl Found {
                 return Err(failed("Header `dataSchemaName` was not provided"));
             }
             let raw = payload("dataSchemaName", bytes)?;
-            if let CloudData::JsonSchema { text, name } = &codec.data {
+            if let CloudData::JsonSchema { text, name: Some(name) } = &codec.data {
                 let (text, start) = (text.get(), out.len());
                 out.extend_from_slice(&text.as_bytes()[..name.start]);
                 if let Some(raw) = raw {
@@ -497,7 +497,7 @@ mod tests {
             event: Codec::Json,
             data: CloudData::JsonSchema {
                 text: RawValue::from_string(SCHEMA.into())?,
-                name: at..SCHEMA.len() - 1,
+                name: Some(at..SCHEMA.len() - 1),
             },
             content_type: "application/json",
             data_schema: None,
