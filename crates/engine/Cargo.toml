@@ -26,6 +26,7 @@ opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
+fancy-regex.workspace = true
 rivule-config.workspace = true
 rivule-core.workspace = true
 rivule-format.workspace = true

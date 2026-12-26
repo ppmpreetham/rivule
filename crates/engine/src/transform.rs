@@ -530,10 +530,12 @@ impl Action {
                 Self::Outbox(Box::new(settings), topic)
             }
             "io.debezium.transforms.ByLogicalTableRouter" => {
-                Self::Route(Route::new(&read(properties, section)?, PHYSICAL_TABLE)?)
+                let raw = |key: &str| properties.get(&format!("{section}{key}"));
+                Self::Route(Route::new(&read(properties, section)?, PHYSICAL_TABLE, raw)?)
             }
             "io.debezium.transforms.ToLogicalTopicRouter" => {
-                Self::Route(Route::new(&read(properties, section)?, SOURCE_IDENTIFIER)?)
+                let raw = |key: &str| properties.get(&format!("{section}{key}"));
+                Self::Route(Route::new(&read(properties, section)?, SOURCE_IDENTIFIER, raw)?)
             }
             "org.apache.kafka.connect.transforms.RegexRouter" => {
                 Self::Route(read::<RegexSettings>(properties, section)?.try_into()?)
@@ -903,6 +905,28 @@ mod tests {
         assert_eq!(place.identity.as_ref().map(|(_, value)| &**value), Some("s.a.shard_1"));
         let other = plan(&transforms, "s.a.other", Input::Change).expect("kept").place;
         assert_eq!(other.topic, "s.a.other");
+    }
+
+    #[test]
+    fn logical_routes_keep_spaces_and_kafka_routes_trim_them() {
+        let text = "debezium.transforms=r,k\n\
+            debezium.transforms.r.type=io.debezium.transforms.ToLogicalTopicRouter\n\
+            debezium.transforms.r.topic.regex=(a|ab)(.*)\n\
+            debezium.transforms.r.topic.replacement=$1x $2 \n\
+            debezium.transforms.r.logical.destination.cache.size=4\n\
+            debezium.transforms.k.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.k.regex=(.*) \n\
+            debezium.transforms.k.replacement=$1y \n";
+        let properties = Properties::parse(text).expect("properties");
+        let transforms = Transforms::new(&properties).expect("transforms");
+        let place = plan(&transforms, "abc", Input::Change).expect("kept").place;
+        assert_eq!(place.topic, "ax bc y");
+        let text = "debezium.transforms=r\n\
+            debezium.transforms.r.type=io.debezium.transforms.ByLogicalTableRouter\n\
+            debezium.transforms.r.topic.regex=(.*)\n\
+            debezium.transforms.r.topic.replacement=x\n\
+            debezium.transforms.r.key.field.regex=(.*)\n";
+        assert!(Transforms::new(&Properties::parse(text).expect("properties")).is_err());
     }
 
     #[test]

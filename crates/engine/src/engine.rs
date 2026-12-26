@@ -32,7 +32,7 @@ use super::heartbeat::Heartbeat;
 use super::metrics::Meters;
 use super::neo4j::{CudValue, Verdict};
 use super::notification::{Notice, Notifier};
-use super::outbox::Value;
+use super::outbox::{Envelopes, Value};
 use super::settings::Settings;
 use super::span::{Carried, Tracer};
 use super::transaction::{self, Block, Part, Position, Status};
@@ -80,6 +80,7 @@ pub struct Engine {
     offset_key: Box<str>,
     arena: Bump,
     lookup: Vec<u8>,
+    envelopes: Envelopes,
     topics: HashMap<Box<str>, usize>,
     slots: Vec<Slot>,
     tombstones: bool,
@@ -223,6 +224,7 @@ impl Engine {
             layout,
             arena: Bump::new(),
             lookup: Vec::new(),
+            envelopes: Envelopes::default(),
             topics: HashMap::new(),
             slots: repeat_with(Slot::default).take(3).collect(),
             tracer: Tracer::from_env()?,
@@ -454,7 +456,7 @@ impl Engine {
         let stamp = &Stamp { transaction, ..Stamp::now(source, event.op) };
         self.meters.event(event.op, source.metadata(), stamp.ts_ms);
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
-        let Self { layout, slots, batch, arena, lookup, tracer, scratch, .. } = self;
+        let Self { layout, slots, batch, arena, lookup, envelopes, tracer, scratch, .. } = self;
         let paths = Slot::paths(slots, channel);
         let ask = |question| layout.answer(question, event, stamp);
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
@@ -519,8 +521,8 @@ impl Engine {
         };
         arena.reset();
         let routed = &outbox.read(row, arena)?;
-        let shape = routed.document.map(|document| document.shape);
-        let shape = shape.filter(|_| layout.value.depends_on_schema());
+        let named = outbox.envelope(envelopes, &channel.row, routed, scratch)?;
+        let shape = routed.document.map(|it| it.shape).filter(|_| layout.value.depends_on_schema());
         lookup.clear();
         serde_json::to_writer(&mut *lookup, &(routed.route, routed.version, routed.dead, shape))?;
         if routes.len() >= ROUTES && !routes.contains_key(lookup.as_slice()) {
@@ -534,7 +536,7 @@ impl Engine {
                 layout.transforms.test(step, &value)
             }
         };
-        let outlet = layout.outlet::<S>(outlets, outbox, &channel.row, routed, ask).await?;
+        let outlet = layout.outlet::<S>(outlets, outbox, &channel.row, routed, named, ask).await?;
         let Some(outlet) = outlet else { return Ok(()) };
         let mut draft = batch.draft(&outlet.topic);
         write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
@@ -1244,6 +1246,45 @@ mod tests {
         assert_eq!(engine.batch.len(), 1);
         let truncated = engine.emit(&channel, Change::<Line>::Truncate, Origin { name: "n" }, None);
         assert!(matches!(truncated.await, Err(Error::OutboxTruncate)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_envelopes_keep_the_name_of_the_first_route() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.key=at\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.table.field.event.schema.version=id\n\
+            debezium.transforms.o.table.fields.additional.placement=at:envelope\n\
+            debezium.transforms.o.table.expand.json.payload=true\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let table = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: Schema::logical(Type::Struct, "t.a.Value")
+                .field("id", Schema::from(Type::Int32).optional())
+                .field("text", Schema::from(Type::String))
+                .field("at", Schema::from(Type::String)),
+            chunk: None,
+        };
+        let channel = engine.define(table).await?;
+        for text in ["1", "2"] {
+            engine.emit(&channel, Change::Create(Line(text)), Origin { name: "n" }, None).await?;
+        }
+        engine.batch.seal();
+        let names = engine.batch.messages().map(|message| {
+            let value = message.value.map(String::from_utf8_lossy).unwrap_or_default();
+            value.contains(r#""name":"t.a.1.Value""#)
+        });
+        assert_eq!(names.collect::<Vec<_>>(), [true, true]);
+        let other = engine.emit(&channel, Change::Create(Line("{}")), Origin { name: "n" }, None);
+        assert!(matches!(other.await, Err(Error::OutboxVersion(None))));
         Ok(())
     }
 
