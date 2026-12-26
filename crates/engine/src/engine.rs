@@ -512,6 +512,7 @@ impl Engine {
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
+                (Operation::Truncate, _) => return Err(Error::OutboxTruncate),
                 _ => return Ok(()),
             },
             _ => return Ok(()),
@@ -1241,6 +1242,8 @@ mod tests {
         engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await?;
         engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None).await?;
         assert_eq!(engine.batch.len(), 1);
+        let truncated = engine.emit(&channel, Change::<Line>::Truncate, Origin { name: "n" }, None);
+        assert!(matches!(truncated.await, Err(Error::OutboxTruncate)));
         Ok(())
     }
 

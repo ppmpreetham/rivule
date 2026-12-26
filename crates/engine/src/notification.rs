@@ -303,6 +303,14 @@ fn ordered<'a>(
     order.order().map(|at| entries[at]).collect()
 }
 
+const VALIDATED_BUCKETS: u32 = 256;
+const VALIDATED: [&str; 4] = [
+    "notification.sink.topic.name",
+    "notification.http.url",
+    "notification.http.timeout.ms",
+    "notification.http.retries",
+];
+
 impl Notifier {
     pub async fn open(
         properties: &Properties,
@@ -310,6 +318,14 @@ impl Notifier {
         slot: usize,
     ) -> Result<Option<Self>, Error> {
         let settings = properties.section::<Settings>("debezium.source.")?;
+        let topic = settings.channels.contains(&Kind::Sink).then(|| {
+            settings.topic.filter(|topic| !topic.is_empty()).ok_or(Error::NotificationTopic)
+        });
+        let target = if settings.channels.contains(&Kind::Http) {
+            Some(Target::new(settings.url.as_deref(), settings.private).await)
+        } else {
+            None
+        };
         let timeout = settings
             .timeout
             .as_deref()
@@ -319,25 +335,37 @@ impl Notifier {
             .ok_or(Error::InvalidValue(
                 "notification.http.timeout.ms",
                 "A positive, non-zero integer value is expected",
-            ))?;
+            ));
         let retries = settings.retries.as_deref().map_or(Some(RETRIES), java_int).ok_or(
             Error::InvalidValue("notification.http.retries", "An non-negative integer is expected"),
-        )?;
+        );
+        let checked = (topic.transpose(), target.transpose(), timeout, retries);
+        let (topic, target, timeout, retries) = match checked {
+            (Ok(topic), Ok(target), Ok(timeout), Ok(retries)) => (topic, target, timeout, retries),
+            (topic, target, timeout, retries) => {
+                let target = target.err().map(Error::from);
+                let mut errors = [topic.err(), target, timeout.err(), retries.err()];
+                let mut order = JavaOrder::default();
+                let hashes = VALIDATED.iter().map(|name| java_hash(name).unwrap_or_default());
+                order.sort(VALIDATED_BUCKETS, hashes);
+                let errors = order.order().filter_map(|at| errors[at].take());
+                return Err(Error::Invalid(errors.collect()));
+            }
+        };
         if settings.channels.is_empty() {
             return Ok(None);
         }
-        let http = if settings.channels.contains(&Kind::Http) {
-            let target = Target::new(settings.url.as_deref(), settings.private).await?;
-            let hook =
-                Hook::new(target, timeout, settings.authorization.as_deref(), settings.private)?;
-            Some(Webhook::start(hook, retries))
-        } else {
-            None
+        let http = match target {
+            Some(target) => {
+                let authorization = settings.authorization.as_deref();
+                let hook = Hook::new(target, timeout, authorization, settings.private)?;
+                Some(Webhook::start(hook, retries))
+            }
+            None => None,
         };
-        let sink = if settings.channels.contains(&Kind::Sink) {
-            Some(sink(layout, slot, settings.topic).await?)
-        } else {
-            None
+        let sink = match topic {
+            Some(topic) => Some(sink(layout, slot, topic).await?),
+            None => None,
         };
         let log = settings.channels.contains(&Kind::Log);
         Ok(Some(Self { connector: settings.connector.into(), log, sink, http }))
@@ -367,9 +395,8 @@ impl Notifier {
     }
 }
 
-async fn sink(layout: &Layout, slot: usize, topic: Option<String>) -> Result<Channel, Error> {
-    let topic =
-        checked_topic(topic.filter(|topic| !topic.is_empty()).ok_or(Error::NotificationTopic)?)?;
+async fn sink(layout: &Layout, slot: usize, topic: String) -> Result<Channel, Error> {
+    let topic = checked_topic(topic)?;
     let text = || Schema::from(Type::String);
     let key = Schema::logical(Type::Struct, "io.debezium.connector.common.NotificationKey")
         .field("id", text());
@@ -567,6 +594,18 @@ mod tests {
                 Some(message)
             );
         }
+        let options = "debezium.source.notification.enabled.channels=sink,http\n\
+            debezium.source.notification.http.timeout.ms=0\n\
+            debezium.source.notification.http.retries=-1\n";
+        assert_eq!(
+            opened(options).await?.map(|error| error.to_string()).as_deref(),
+            Some(
+                "The 'notification.http.timeout.ms' value is invalid: A positive, non-zero integer value is expected \
+                The 'notification.http.url' value is invalid: HTTP notification URL must be provided when the 'http' notification channel is enabled \
+                The 'notification.sink.topic.name' value is invalid: Notification topic name must be provided when kafka notification channel is enabled \
+                The 'notification.http.retries' value is invalid: An non-negative integer is expected"
+            )
+        );
         let options = "debezium.source.notification.enabled.channels= log , http\n\
             debezium.source.notification.http.url=http://127.0.0.1:1/x\n\
             debezium.source.notification.http.allow.private.networks=TRUE\n";

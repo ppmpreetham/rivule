@@ -1,3 +1,5 @@
+use std::fmt::{Display, Formatter, Result as Formatted};
+
 use encoding_rs::UTF_8;
 use java_properties::PropertiesIter;
 use serde::de::value::StringDeserializer;
@@ -87,6 +89,49 @@ impl Properties {
 #[must_use]
 pub fn java_trim(text: &str) -> &str {
     text.trim_matches(|char| char <= ' ')
+}
+
+pub fn java_split(text: &str, separator: char) -> impl Iterator<Item = &str> {
+    let kept = text.trim_end_matches(separator);
+    kept.split(separator).filter(move |_| text.is_empty() || !kept.is_empty())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Entries<'t> {
+    pub field: &'static str,
+    pub text: &'t str,
+    pub separator: char,
+    pub valid: fn(&str) -> bool,
+    pub expecting: &'static str,
+}
+
+impl<'t> Entries<'t> {
+    fn invalid(self) -> impl Iterator<Item = &'t str> {
+        java_split(self.text, self.separator).filter(move |entry| !(self.valid)(entry))
+    }
+
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        !self.text.is_empty() && self.invalid().next().is_none()
+    }
+}
+
+impl Display for Entries<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Formatted {
+        let Self { field, expecting, .. } = *self;
+        let empty = self.text.is_empty();
+        if empty {
+            write!(formatter, "The '{field}' value is invalid: Must not be empty")?;
+        }
+        for (at, entry) in self.invalid().enumerate() {
+            let space = if at == 0 && !empty { "" } else { " " };
+            write!(
+                formatter,
+                "{space}The '{field}' value is invalid: {entry} has an invalid format (expecting '{expecting}')"
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn is_under(key: &str, name: &str) -> bool {
@@ -187,6 +232,32 @@ mod tests {
         let properties = Properties::parse("a=1\na=gr\u{f6}\u{df}e\n").expect("properties");
         assert_eq!(properties.get("a"), Some("gr\u{f6}\u{df}e"));
         assert_eq!(properties.pairs("").count(), 1);
+    }
+
+    #[test]
+    fn lists_split_like_java_and_name_every_invalid_entry() {
+        let split = |text| super::java_split(text, ';').collect::<Vec<_>>();
+        assert_eq!(split(""), [""]);
+        assert_eq!(super::java_split(";;", ';').next(), None);
+        assert_eq!(split(";a;;b;;"), ["", "a", "", "b"]);
+        assert_eq!(super::java_split("k=", '=').collect::<Vec<_>>(), ["k"]);
+        let entries = |text| super::Entries {
+            field: "f",
+            text,
+            separator: ';',
+            valid: |entry| entry.contains(':'),
+            expecting: "x:y",
+        };
+        assert!(entries("a:b;c:d").is_valid());
+        assert!(!entries("").is_valid());
+        assert_eq!(
+            entries("").to_string(),
+            "The 'f' value is invalid: Must not be empty The 'f' value is invalid:  has an invalid format (expecting 'x:y')"
+        );
+        assert_eq!(
+            entries("a;b:c; d").to_string(),
+            "The 'f' value is invalid: a has an invalid format (expecting 'x:y') The 'f' value is invalid:  d has an invalid format (expecting 'x:y')"
+        );
     }
 
     #[test]

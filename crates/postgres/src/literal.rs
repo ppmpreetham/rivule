@@ -4,8 +4,9 @@ use std::iter::from_fn;
 use std::mem::take;
 use std::sync::LazyLock;
 
+use arrayvec::{ArrayString, ArrayVec};
 use regex::Regex;
-use rivule_core::{JavaOrder, java_hash, serialize_text};
+use rivule_core::{JavaDecimal, JavaOrder, java_hash, serialize_text};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
@@ -46,9 +47,14 @@ impl Serialize for Unescaped<'_> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Money<'a>(pub &'a str);
+pub struct Money<'a> {
+    pub text: &'a str,
+    pub scale: Option<usize>,
+}
 
-impl Display for Money<'_> {
+struct Amount<'a>(&'a str);
+
+impl Display for Amount<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         if self.0.starts_with(['-', '(']) {
             f.write_char('-')?;
@@ -58,6 +64,58 @@ impl Display for Money<'_> {
             .filter(|char| char.is_ascii_digit() || *char == '.')
             .try_for_each(|char| f.write_char(char))
     }
+}
+
+impl Money<'_> {
+    pub fn amount(self) -> Option<ArrayString<48>> {
+        let mut amount = ArrayString::new();
+        write!(amount, "{}", Amount(self.text)).ok()?;
+        match self.scale {
+            Some(scale) => rounded(&amount, scale),
+            None => Some(amount),
+        }
+    }
+}
+
+impl Display for Money<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let amount = self.amount().ok_or(std::fmt::Error)?;
+        match self.scale {
+            Some(scale) => JavaDecimal { text: &amount, scale }.fmt(f),
+            None => f.write_str(&amount),
+        }
+    }
+}
+
+fn rounded(amount: &str, scale: usize) -> Option<ArrayString<48>> {
+    let (sign, number) = amount.strip_prefix('-').map_or(("", amount), |rest| ("-", rest));
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let kept = fraction.get(..scale).unwrap_or(fraction);
+    let up = fraction.as_bytes().get(scale).is_some_and(|&digit| digit >= b'5');
+    let mut digits = ArrayVec::<u8, 48>::new();
+    digits.try_extend_from_slice(whole.as_bytes()).ok()?;
+    digits.try_extend_from_slice(kept.as_bytes()).ok()?;
+    let nines = digits.iter().rev().take_while(|&&digit| digit == b'9').count();
+    if up {
+        let at = digits.len() - nines;
+        digits[at..].fill(b'0');
+        match at.checked_sub(1) {
+            Some(before) => digits[before] += 1,
+            None => digits.try_insert(0, b'1').ok()?,
+        }
+    }
+    let point = digits.len() - kept.len();
+    let (whole, fraction) = digits.split_at(point);
+    let mut text = ArrayString::new();
+    if digits.iter().any(|&digit| digit != b'0') {
+        text.try_push_str(sign).ok()?;
+    }
+    text.try_push_str(if whole.is_empty() { "0" } else { str::from_utf8(whole).ok()? }).ok()?;
+    if !fraction.is_empty() {
+        text.try_push('.').ok()?;
+        text.try_push_str(str::from_utf8(fraction).ok()?).ok()?;
+    }
+    Some(text)
 }
 
 impl Serialize for Money<'_> {
@@ -308,7 +366,34 @@ const fn supports_default(kind: Kind) -> bool {
 mod tests {
     use rivule_core::Structure;
 
-    use super::{Hstore, HstoreText, Kind, default_text};
+    use super::{Hstore, HstoreText, Kind, Money, default_text};
+
+    #[test]
+    fn money_is_scaled_like_big_decimal_set_scale_half_up() {
+        let money = |text, scale| Money { text, scale }.to_string();
+        assert_eq!(money("$1,234.56", None), "1234.56");
+        assert_eq!(money("($1.25)", None), "-1.25");
+        for (text, scale, java) in [
+            ("$12.34", 3, "12.340"),
+            ("$12.34", 1, "12.3"),
+            ("$12.35", 1, "12.4"),
+            ("$99.95", 1, "100.0"),
+            ("$9.50", 0, "10"),
+            ("-$0.40", 0, "0"),
+            ("-$0.45", 1, "-0.5"),
+            ("$0.00", 9, "0E-9"),
+            ("$1,000.00", 2, "1000.00"),
+            ("-$0.00", 3, "0.000"),
+            ("$12", 2, "12.00"),
+        ] {
+            assert_eq!(money(text, Some(scale)), java, "{text} {scale}");
+        }
+        let wide = format!("12.34{}", "0".repeat(98));
+        assert_eq!(money("$12.34", Some(100)), wide);
+        let amount = Money { text: "$12.34", scale: Some(100) }.amount();
+        assert_eq!(amount.as_deref(), Some("12.34"));
+        assert!(rivule_core::unscaled("12.34", 100).is_some());
+    }
 
     #[test]
     fn maps_print_in_java_hash_map_order() {

@@ -1,7 +1,7 @@
 use std::fmt::{Display, Formatter, Result as Formatted, Write as _};
 use std::io::Write;
 
-use rivule_config::java_trim;
+use rivule_config::{java_split, java_trim};
 
 use arrayvec::ArrayString;
 use num_bigint::BigInt;
@@ -144,14 +144,7 @@ struct End {
 }
 
 fn list(text: &str) -> Names {
-    if text.is_empty() {
-        return [Box::from("")].into();
-    }
-    let mut items = text.split(',').collect::<SmallVec<[&str; 8]>>();
-    while items.last().is_some_and(|item| item.is_empty()) {
-        items.pop();
-    }
-    items.into_iter().map(|item| item.trim().into()).collect()
+    java_split(text, ',').map(|item| item.trim().into()).collect()
 }
 
 fn invalid(name: &str, value: Option<&str>, message: &str) -> Error {

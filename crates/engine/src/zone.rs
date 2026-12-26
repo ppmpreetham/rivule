@@ -10,6 +10,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use regex::Regex;
+use rivule_config::java_split;
 use rivule_core::Schema;
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
@@ -117,15 +118,7 @@ enum Pick<'a> {
 }
 
 fn list(text: Option<&str>) -> Vec<&str> {
-    let Some(text) = text else { return Vec::new() };
-    if text.is_empty() {
-        return vec![""];
-    }
-    let mut items = text.split(',').collect::<Vec<_>>();
-    while items.last().is_some_and(|item| item.is_empty()) {
-        items.pop();
-    }
-    items.iter().map(|item| item.trim()).collect()
+    text.map_or_else(Vec::new, |text| java_split(text, ',').map(str::trim).collect())
 }
 
 fn valid(items: &[&str], name: &'static str) -> Result<(), Error> {

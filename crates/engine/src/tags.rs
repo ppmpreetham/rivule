@@ -1,4 +1,4 @@
-use rivule_config::java_trim;
+use rivule_config::{java_split, java_trim};
 
 use super::Error;
 
@@ -10,12 +10,6 @@ const RESERVED: [&str; 2] = ["type", "context"];
 pub struct Tags {
     properties: Box<str>,
     row: Box<str>,
-}
-
-fn java_split(text: &str, separator: char) -> impl Iterator<Item = &str> {
-    let kept = text.trim_end_matches(separator);
-    let kept = Some(kept).filter(|kept| !kept.is_empty() || text.is_empty());
-    kept.into_iter().flat_map(move |kept| kept.split(separator))
 }
 
 fn is_plain(value: &str) -> bool {
@@ -103,7 +97,7 @@ impl Tags {
 
 #[cfg(test)]
 mod tests {
-    use super::{Tags, java_split};
+    use super::Tags;
 
     fn tags(text: Option<&str>) -> Result<String, String> {
         Tags::new("srv", text)
@@ -141,14 +135,5 @@ mod tests {
         assert_eq!(Tags::new("srv", None)?.row(), "key");
         assert_eq!(Tags::new("srv", Some("key=x,key_=y"))?.row(), "key__");
         Ok(())
-    }
-
-    #[test]
-    fn splits_drop_trailing_empty_pieces_like_java() {
-        assert_eq!(java_split("a,b,,", ',').collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(java_split(",a", ',').collect::<Vec<_>>(), ["", "a"]);
-        assert_eq!(java_split("k=", '=').collect::<Vec<_>>(), ["k"]);
-        assert_eq!(java_split("", ',').collect::<Vec<_>>(), [""]);
-        assert!(java_split(",,", ',').next().is_none());
     }
 }

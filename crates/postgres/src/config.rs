@@ -1,9 +1,10 @@
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
-use rivule_config::{Properties, any_case, flag, java_trim};
+use rivule_config::{Entries, Properties, any_case, flag, java_split, java_trim};
 use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
 use rivule_engine::Engine;
 use rivule_signal::{Selects, Settings};
@@ -835,15 +836,8 @@ impl Config {
 }
 
 fn overrides(properties: &Properties, list: &str) -> Result<Selects, Error> {
-    let mut parts = list.split(',').collect::<Vec<_>>();
-    while parts.len() > 1 && parts.last() == Some(&"") {
-        parts.pop();
-    }
-    if parts == [""] && list.contains(',') {
-        parts.clear();
-    }
-    let mut selects = Vec::with_capacity(parts.len());
-    for table in parts.into_iter().map(java_trim) {
+    let mut selects = Vec::new();
+    for table in java_split(list, ',').map(java_trim) {
         let Some(statement) = properties.get(&format!("{SOURCE}{OVERRIDE}{table}")) else {
             tracing::warn!(
                 "Detected {OVERRIDES} for {OVERRIDE}{table} but no statement property {table} defined"
@@ -971,24 +965,27 @@ fn mappers(properties: &Properties) -> Vec<Mapper> {
     mappers
 }
 
-fn check_key_columns(list: &str) -> Result<(), Error> {
-    let pattern = Regex::new(KEY_COLUMNS)?;
-    if list.is_empty() {
-        return Err(Error::NoKeyColumns);
+pub(crate) fn key_entries(list: &str) -> Entries<'_> {
+    Entries {
+        field: "message.key.columns",
+        text: list,
+        separator: ';',
+        valid: |entry| KEY_PATTERN.is_match(entry),
+        expecting: r"^\s*([^:]+):([^:,]+(,[^:,]+)*)\s*$",
     }
-    let bad = segments(list).find(|segment| !pattern.is_match(segment));
-    bad.map_or(Ok(()), |segment| Err(Error::KeyColumns(segment.into())))
 }
 
-fn segments(list: &str) -> impl Iterator<Item = &str> {
-    let list = list.trim_end_matches(';');
-    list.split(';').filter(move |_| !list.is_empty())
+fn check_key_columns(list: &str) -> Result<(), Error> {
+    if key_entries(list).is_valid() { Ok(()) } else { Err(Error::KeyColumns(list.into())) }
 }
+
+static KEY_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(KEY_COLUMNS).expect("a valid pattern"));
 
 const KEY_COLUMNS: &str = r"^[\t\n\x0B\x0C\r ]*([^:]+):([^:,]+(,[^:,]+)*)[\t\n\x0B\x0C\r ]*$";
 
 fn key_patterns(list: &str) -> Result<Vec<RegexSet>, Error> {
-    let tables = segments(list).filter_map(|segment| segment.split_once(':'));
+    let tables = java_split(list, ';').filter_map(|segment| segment.split_once(':'));
     let columns = tables.flat_map(|(table, columns)| {
         let columns = columns.split(',');
         columns.map(move |column| format!("{table}.{}", java_trim(column)))
@@ -1274,13 +1271,19 @@ mod tests {
             assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
         }
         let error = |list: &str| super::check_key_columns(list).map_err(|error| error.to_string());
-        assert_eq!(
-            error("a:b; c"),
-            Err(r"The 'message.key.columns' value is invalid:  c has an invalid format (expecting '^\s*([^:]+):([^:,]+(,[^:,]+)*)\s*$')".into())
-        );
+        let invalid = |part: &str| {
+            format!(
+                "The 'message.key.columns' value is invalid: {part} has an invalid format (expecting '^\\s*([^:]+):([^:,]+(,[^:,]+)*)\\s*$')"
+            )
+        };
+        assert_eq!(error("a:b; c"), Err(invalid(" c")));
+        assert_eq!(error("x;a:b;y;"), Err(format!("{} {}", invalid("x"), invalid("y"))));
         assert_eq!(
             error(""),
-            Err("The 'message.key.columns' value is invalid: Must not be empty".into())
+            Err(format!(
+                "The 'message.key.columns' value is invalid: Must not be empty {}",
+                invalid("")
+            ))
         );
     }
 

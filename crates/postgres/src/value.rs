@@ -1,5 +1,4 @@
 use std::fmt::{self, Display, Formatter};
-use std::io::Write;
 use std::iter::from_fn;
 
 use arrayvec::ArrayVec;
@@ -445,19 +444,16 @@ impl<'a> Value<'a> {
     }
 
     fn money(text: &'a str, setup: Setup<'_>) -> Option<Self> {
-        let money = Money(text);
-        let mut buffer = [0; 32];
-        let mut rest = &mut buffer[..];
-        write!(rest, "{money}").ok()?;
-        let unused = rest.len();
-        let amount = str::from_utf8(&buffer[..buffer.len() - unused]).ok()?;
+        let scale = setup.config.money_fraction_digits;
+        let money = Money { text, scale: None };
         match setup.config.decimal {
             DecimalMode::Precise if !setup.form.is_java() => {
-                let bytes = unscaled(amount, setup.config.money_fraction_digits)?;
-                Some(Self::Blob(Blob { bytes, form: setup.form }))
+                let amount = Money { scale: Some(scale), ..money }.amount()?;
+                Some(Self::Blob(Blob { bytes: unscaled(&amount, scale)?, form: setup.form }))
             }
-            DecimalMode::Double => amount.parse().ok().map(Self::Double),
-            DecimalMode::Precise | DecimalMode::String => Some(Self::Money(money)),
+            DecimalMode::Double => money.amount()?.parse().ok().map(Self::Double),
+            DecimalMode::Precise => Some(Self::Money(Money { scale: Some(scale), ..money })),
+            DecimalMode::String => Some(Self::Money(money)),
         }
     }
 

@@ -1,4 +1,4 @@
-use rivule_config::java_trim;
+use rivule_config::{java_split, java_trim};
 use rivule_core::Adjustment;
 use rivule_core::{Row, Schema, Source, Type};
 use serde::ser::SerializeMap;
@@ -152,11 +152,7 @@ pub struct Available<'a> {
 }
 
 fn list<'a>(text: &'a str, name: &'static str) -> Result<Vec<&'a str>, Error> {
-    let mut items = text.split(',').collect::<Vec<_>>();
-    while items.last().is_some_and(|item| item.is_empty()) {
-        items.pop();
-    }
-    let items = items.into_iter().map(java_trim).collect::<Vec<_>>();
+    let items = java_split(text, ',').map(java_trim).collect::<Vec<_>>();
     if items.is_empty() || items.iter().any(|item| item.is_empty() || item.contains(' ')) {
         return Err(Error::Lift(name));
     }

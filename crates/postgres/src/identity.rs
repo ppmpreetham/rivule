@@ -3,6 +3,7 @@ use std::sync::LazyLock;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::Regex;
+use rivule_config::{Entries, java_split};
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
@@ -59,9 +60,14 @@ type Rule = (Regex, Identity);
 #[derive(Debug)]
 pub struct Identities(Result<Box<[Rule]>, Box<str>>);
 
-fn entries(text: &str) -> impl Iterator<Item = &str> {
-    let kept = text.trim_end_matches(',');
-    (!kept.is_empty()).then(|| kept.split(',')).into_iter().flatten()
+pub(crate) fn entries(text: &str) -> Entries<'_> {
+    Entries {
+        field: "replica.identity.autoset.values",
+        text,
+        separator: ',',
+        valid: |entry| PATTERN.is_match(entry),
+        expecting: ENTRY,
+    }
 }
 
 fn rule(table: &str, identity: &str, index: Option<&str>) -> Result<Rule, Box<str>> {
@@ -78,19 +84,17 @@ fn rule(table: &str, identity: &str, index: Option<&str>) -> Result<Rule, Box<st
 
 impl Identities {
     pub fn new(text: &str) -> Result<Self, Error> {
-        if text.is_empty() {
-            return Err(Error::Empty("replica.identity.autoset.values"));
+        if !entries(text).is_valid() {
+            return Err(Error::IdentityValues(text.into()));
         }
-        if let Some(bad) = entries(text).find(|entry| !PATTERN.is_match(entry)) {
-            return Err(Error::IdentityValues(bad.into(), ENTRY));
-        }
-        let rules = entries(text).filter_map(|entry| PATTERN.captures(entry)).map(|found| {
-            rule(
-                &found["table"],
-                &found["identity"],
-                found.name("index").map(|index| index.as_str()),
-            )
-        });
+        let rules =
+            java_split(text, ',').filter_map(|entry| PATTERN.captures(entry)).map(|found| {
+                rule(
+                    &found["table"],
+                    &found["identity"],
+                    found.name("index").map(|index| index.as_str()),
+                )
+            });
         Ok(Self(rules.collect()))
     }
 
@@ -187,7 +191,7 @@ async fn alter(client: &Client, statement: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Identities, Identity, statement};
+    use super::{ENTRY, Identities, Identity, statement};
 
     fn found(identities: &Identities, table: &str) -> Result<Option<String>, Box<str>> {
         identities.find(table).map(|found| found.map(ToString::to_string))
@@ -217,11 +221,23 @@ mod tests {
         assert_eq!(found(&identities, "s3.c"), Ok(None));
         let index = Identities::new(" s2.c:INDEX c_idx ").expect("valid");
         assert_eq!(found(&index, "s2.c"), Ok(Some("USING INDEX c_idx".into())));
-        assert!(
-            matches!(Identities::new("s1.a:FULL,s1.b"), Err(Error::IdentityValues(bad, _)) if &*bad == "s1.b")
+        let error = |text| Identities::new(text).map(|_| ()).map_err(|error| error.to_string());
+        let invalid = |entry: &str| {
+            format!(
+                "The 'replica.identity.autoset.values' value is invalid: {entry} has an invalid format (expecting '{ENTRY}')"
+            )
+        };
+        assert_eq!(
+            error("s1.b,s1.a:FULL,s1.c:INDEX"),
+            Err(format!("{} {}", invalid("s1.b"), invalid("s1.c:INDEX")))
         );
-        assert!(matches!(Identities::new("s1.a:INDEX"), Err(Error::IdentityValues(..))));
-        assert!(matches!(Identities::new(""), Err(Error::Empty(_))));
+        assert_eq!(
+            error(""),
+            Err(format!(
+                "The 'replica.identity.autoset.values' value is invalid: Must not be empty {}",
+                invalid("")
+            ))
+        );
         assert_eq!(found(&Identities::new(",,").expect("valid"), "s1.a"), Ok(None));
     }
 

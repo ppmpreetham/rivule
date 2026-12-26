@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::slice::Iter;
 
-use rivule_config::{Properties, any_case, flag, java_trim};
+use rivule_config::{Properties, any_case, flag, java_split, java_trim};
 use rivule_core::{Chunk, Namer, Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -304,10 +304,10 @@ fn timescale(properties: &Properties, section: &str) -> Action {
 }
 
 fn srids(text: &str) -> Result<Box<[i32]>, Error> {
-    let body = text.trim_end_matches(',');
-    let items = if body.is_empty() && text.contains(',') { 0 } else { usize::MAX };
-    let items = body.split(',').take(items).map(java_trim);
-    items.map(|item| item.parse().map_err(|_| Error::Option("srids"))).collect()
+    java_split(text, ',')
+        .map(java_trim)
+        .map(|item| item.parse().map_err(|_| Error::Option("srids")))
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]

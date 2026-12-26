@@ -87,12 +87,8 @@ pub enum Error {
     NoTables(Box<str>),
     #[error("unknown option {0}")]
     Option(Box<str>),
-    #[error(
-        "The 'message.key.columns' value is invalid: {0} has an invalid format (expecting '^\\s*([^:]+):([^:,]+(,[^:,]+)*)\\s*$')"
-    )]
+    #[error("{}", super::config::key_entries(.0))]
     KeyColumns(Box<str>),
-    #[error("The 'message.key.columns' value is invalid: Must not be empty")]
-    NoKeyColumns,
     #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
     Algorithm(Box<str>),
     #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
@@ -119,10 +115,8 @@ pub enum Error {
         "Unable to obtain valid replication slot. Make sure there are no long-running transactions running in parallel as they may hinder the allocation of the replication slot when starting this connector"
     )]
     NoValidSlot,
-    #[error("{0} must not be empty")]
-    Empty(&'static str),
-    #[error("replica.identity.autoset.values: {0} has an invalid format (expecting '{1}')")]
-    IdentityValues(Box<str>, &'static str),
+    #[error("{}", super::identity::entries(.0))]
+    IdentityValues(Box<str>),
     #[error(
         "Cannot seek to the last known offset '{0}' on replication slot '{1}'. Error from server: {2}"
     )]
