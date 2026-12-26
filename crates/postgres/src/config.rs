@@ -32,7 +32,7 @@ const NON_NEGATIVE_LONG: &str = "A non-negative long value is expected";
 const NON_NEGATIVE_INT: &str = "An non-negative integer is expected";
 const POSITIVE_INT: &str = "A positive, non-zero integer value is expected";
 const POSITIVE_LONG: &str = "A positive, non-zero long value is expected";
-pub const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
+const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
 const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
 const SYSTEM_SCHEMAS: [&str; 2] = ["pg_catalog", "information_schema"];
 
@@ -600,6 +600,7 @@ impl Config {
         {
             problems.report("message.key.columns", key_entries(list));
         }
+        let mut refused = None;
         let locking = match (config.locking, config.lock_name.as_str()) {
             (Locking::Custom, "") => {
                 problems.invalid(LOCK_NAME, EMPTY_LOCK_NAME);
@@ -607,11 +608,17 @@ impl Config {
             }
             (Locking::Custom, "shared") => Locking::Shared,
             (Locking::Custom, "none" | "no_locking_support") => Locking::None,
-            (Locking::Custom, name) => return Err(Error::LockMode(name.into())),
+            (Locking::Custom, name) => {
+                refused = Some(Error::LockMode(name.into()));
+                Locking::None
+            }
             (locking, _) => locking,
         };
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
-        let overrides = overrides.transpose()?;
+        let overrides = overrides.transpose().unwrap_or_else(|error| {
+            refused.get_or_insert(error);
+            None
+        });
         config.check_ranges(problems);
         let identities = config.identity_values.as_deref().map(Identities::new).transpose();
         let identities = problems.check("replica.identity.autoset.values", identities).flatten();
@@ -629,18 +636,6 @@ impl Config {
             Mismatch::from_seek,
         );
         mismatch.announce();
-        if config.slot_command_timeout < 0 {
-            return Err(Error::Range(
-                "internal.create.slot.command.timeout",
-                "a non-negative long",
-            ));
-        }
-        if config.search_warning_interval < 0 {
-            return Err(Error::Range(
-                "internal.wal.search.warning.interval.ms",
-                "a non-negative long",
-            ));
-        }
         let drain = drain(config.drain_timeout, flush, config.status_interval);
         let mappers = mappers(properties);
         let flag =
@@ -648,10 +643,10 @@ impl Config {
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
         let shutdown_on_completion = flag("debezium.shutdown.on.completion").unwrap_or(true);
         if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
-            return Err(Error::AfterSnapshot);
+            refused.get_or_insert(Error::AfterSnapshot);
         }
         if exit_after_snapshot && !shutdown_on_completion {
-            return Err(Error::AfterSnapshotCompletion);
+            refused.get_or_insert(Error::AfterSnapshotCompletion);
         }
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
@@ -676,7 +671,10 @@ impl Config {
         };
         config.fill_heartbeat(properties);
         config.check_lists(problems)?;
-        Ok(config)
+        match refused {
+            Some(error) if problems.is_empty() => Err(error),
+            _ => Ok(config),
+        }
     }
 
     fn check_ranges(&self, problems: &mut Problems) {
@@ -696,21 +694,40 @@ impl Config {
             ),
             ("database.shutdown.drain.timeout.ms", self.drain_timeout < 0, NON_NEGATIVE_LONG),
             (VALIDATION_TIMEOUT, self.validation_timeout < 1, POSITIVE_LONG),
+            (
+                "status.update.interval.ms",
+                !(1..=u64::from(i32::MAX.cast_unsigned())).contains(&self.status_interval),
+                POSITIVE_INT,
+            ),
         ];
         for (field, _, problem) in ranges.into_iter().filter(|(_, wrong, _)| *wrong) {
             problems.invalid(field, problem);
         }
+        let internal = [
+            ("internal.create.slot.command.timeout", self.slot_command_timeout),
+            ("internal.wal.search.warning.interval.ms", self.search_warning_interval),
+        ];
+        for (field, _) in internal.into_iter().filter(|(_, value)| *value < 0) {
+            problems.report(field, Error::Range(field, "a non-negative long"));
+        }
     }
 
     fn check_lists(&self, problems: &mut Problems) -> Result<(), Error> {
-        match self.filters() {
-            Err(Error::BothLists(name)) => {
+        let pairs = [
+            ("schema", &self.schema_include, &self.schema_exclude),
+            ("table", &self.table_include, &self.table_exclude),
+            ("column", &self.column_include, &self.column_exclude),
+            ("message.prefix", &self.message_include, &self.message_exclude),
+        ];
+        let mut clashed = false;
+        for (name, include, exclude) in pairs {
+            if given(include.as_deref()).is_some() && given(exclude.as_deref()).is_some() {
                 let (exclude, include) = lists(name);
                 problems.invalid(exclude, &format!("\"{include}\" is already specified"));
-                Ok(())
+                clashed = true;
             }
-            checked => checked.map(drop),
         }
+        if clashed { Ok(()) } else { self.filters().map(drop) }
     }
 
     #[must_use]
@@ -1088,8 +1105,7 @@ impl Filter {
         include: Option<&str>,
         exclude: Option<&str>,
     ) -> Result<Self, Error> {
-        let [include, exclude] =
-            [include, exclude].map(|list| list.filter(|list| !list.trim().is_empty()));
+        let [include, exclude] = [include, exclude].map(given);
         if include.is_some() && exclude.is_some() {
             return Err(Error::BothLists(name));
         }
@@ -1101,6 +1117,10 @@ impl Filter {
         self.include.as_ref().is_none_or(|set| set.is_match(name))
             && !self.exclude.as_ref().is_some_and(|set| set.is_match(name))
     }
+}
+
+fn given(list: Option<&str>) -> Option<&str> {
+    list.filter(|list| !list.trim().is_empty())
 }
 
 fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
@@ -1386,17 +1406,26 @@ mod tests {
     fn every_invalid_option_is_reported_in_one_error() {
         let text = format!(
             "{REQUIRED}snapshot.delay.ms=-1\nsnapshot.max.threads=0\nlsn.flush.timeout.ms=0\n\
-            table.include.list=a\ntable.exclude.list=b\nconnection.validation.timeout.ms=0"
+            table.include.list=a\ntable.exclude.list=b\nconnection.validation.timeout.ms=0\n\
+            schema.include.list=a\nschema.exclude.list=b\ncolumn.include.list=a\ncolumn.exclude.list=b\n\
+            message.prefix.include.list=a\nmessage.prefix.exclude.list=b\nstatus.update.interval.ms=0\n\
+            internal.create.slot.command.timeout=-1\nsnapshot.locking.mode=custom\n\
+            snapshot.locking.mode.custom.name=mine"
         );
         let error = parse(&text).err().map(|error| error.to_string());
         assert_eq!(
             error.as_deref(),
             Some(
                 "Connector configuration is not valid. \
+                internal.create.slot.command.timeout must be a non-negative long \
                 The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
                 The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
+                The 'schema.exclude.list' value is invalid: \"schema.include.list\" is already specified \
                 The 'snapshot.max.threads' value is invalid: A positive, non-zero integer value is expected \
                 The 'lsn.flush.timeout.ms' value is invalid: A positive, non-zero integer value is expected \
+                The 'status.update.interval.ms' value is invalid: A positive, non-zero integer value is expected \
+                The 'message.prefix.exclude.list' value is invalid: \"message.prefix.include.list\" is already specified \
+                The 'column.exclude.list' value is invalid: \"column.include.list\" is already specified \
                 The 'connection.validation.timeout.ms' value is invalid: A positive, non-zero long value is expected"
             )
         );
@@ -1421,6 +1450,13 @@ mod tests {
         };
         assert!(locks("shared") && !locks("none") && !locks("no_locking_support"));
         assert!(custom("snapshot.locking.mode.custom.name=Shared").is_some());
+        let both = custom("snapshot.locking.mode.custom.name=mine\nsnapshot.delay.ms=-1");
+        assert_eq!(
+            both.as_deref(),
+            Some(
+                "Connector configuration is not valid. The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected"
+            )
+        );
     }
 
     #[test]

@@ -91,6 +91,7 @@ pub enum Usage {
     General,
     DropSlot,
     Timescale,
+    Validate,
 }
 
 pub struct Endpoint<'a> {
@@ -109,12 +110,13 @@ impl Usage {
             Self::General => GENERAL,
             Self::DropSlot => "Debezium Drop Slot",
             Self::Timescale => "Debezium TimescaleDB metadata",
+            Self::Validate => "Debezium Validate Connection",
         }
     }
 
     const fn stopped(self) -> &'static str {
         match self {
-            Self::General | Self::DropSlot => "the catalog connection stopped",
+            Self::General | Self::DropSlot | Self::Validate => "the catalog connection stopped",
             Self::Timescale => "the TimescaleDB metadata connection stopped",
         }
     }

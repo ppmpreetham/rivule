@@ -12,7 +12,6 @@ use super::config::Config;
 use super::error::Error;
 
 const HOST: &str = "database.hostname";
-const SKIPPED: [&str; 3] = ["database.dbname", "slot.name", "plugin.name"];
 const READ_ONLY_VERSION: i32 = 13;
 const ROLES: &str = "SELECT r.rolcanlogin AS rolcanlogin, r.rolreplication AS rolreplication, \
     CAST(array_position(ARRAY(SELECT b.rolname FROM pg_catalog.pg_auth_members m \
@@ -86,7 +85,7 @@ impl Display for Cause<'_> {
 
 impl Config {
     pub async fn verify(&self, mut problems: Problems) -> Result<(), Error> {
-        if !problems.concerns(&SKIPPED) {
+        if problems.is_empty() {
             let millis = self.validation_timeout;
             let limit = Duration::from_millis(u64::try_from(millis).unwrap_or_default());
             match timeout(limit, self.test()).await {
@@ -127,7 +126,7 @@ impl Config {
     }
 
     async fn test(&self) -> Result<(), Failure> {
-        let (client, _shutdown) = catalog::connect(self, Usage::General).await?;
+        let (client, _shutdown) = catalog::connect(self, Usage::Validate).await?;
         client.simple_query("SELECT version()").await?;
         tracing::info!(
             "Successfully tested connection for {} with user '{}'",
@@ -167,12 +166,11 @@ mod tests {
             debezium.source.database.dbname=d\ndebezium.source.snapshot.delay.ms=-1\n";
         let mut problems = Problems::default();
         let config = Config::read(&mut Properties::parse(text)?, &mut problems)?;
-        problems.invalid("plugin.name", "x");
         let text = config.verify(problems).await.err().map(|error| error.to_string());
         assert_eq!(
             text.as_deref(),
             Some(
-                "Connector configuration is not valid. The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected The 'plugin.name' value is invalid: x"
+                "Connector configuration is not valid. The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected"
             )
         );
         Ok(())

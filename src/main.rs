@@ -30,8 +30,8 @@ impl Interrupts {
         ]))
     }
 
-    async fn next(self) -> u8 {
-        let Self([mut interrupt, mut terminate, mut hangup]) = self;
+    async fn next(&mut self) -> u8 {
+        let Self([interrupt, terminate, hangup]) = self;
         tokio::select! {
             _ = interrupt.recv() => INTERRUPT,
             _ = terminate.recv() => TERMINATE,
@@ -60,8 +60,8 @@ impl Interrupts {
         })
     }
 
-    async fn next(self) -> u8 {
-        let Self { mut interrupt, mut close, mut logoff, mut shutdown } = self;
+    async fn next(&mut self) -> u8 {
+        let Self { interrupt, close, logoff, shutdown } = self;
         tokio::select! {
             _ = interrupt.recv() => INTERRUPT,
             _ = close.recv() => TERMINATE,
@@ -90,10 +90,15 @@ async fn main() -> Result<ExitCode> {
     let exporter = Exporter::bind().await.into_diagnostic()?;
     let stop = CancellationToken::new();
     let signal = stop.child_token();
-    let interrupts = Interrupts::listen().into_diagnostic()?;
+    let mut interrupts = Interrupts::listen().into_diagnostic()?;
     let interrupted = tokio::spawn(async move {
         let code = interrupts.next().await;
         stop.cancel();
+        tokio::spawn(async move {
+            loop {
+                interrupts.next().await;
+            }
+        });
         code
     });
     let work = capture(&properties, &config, problems, meters, &signal);
@@ -143,6 +148,7 @@ async fn capture(
             "'debezium.shutdown.on.completion' is disabled; the process stays alive after the engine stopped"
         );
         signal.cancelled().await;
+        return Ok(());
     }
     finished.into_diagnostic()
 }

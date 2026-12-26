@@ -406,16 +406,20 @@ impl Meters {
         let settings = properties.section::<Settings>("debezium.source.")?;
         let capacity = queue_size(settings.queue.as_deref(), settings.batch);
         let capacity = problems.check(QUEUE_SIZE, capacity).unwrap_or(QUEUE);
-        if problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref())).unwrap_or(0) > 0 {
-            return Err(Error::Metrics(QUEUE_BYTES));
-        }
-        if settings.advanced {
-            return Err(Error::Metrics("advanced.metrics.enable"));
-        }
+        let bytes = problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref()));
+        let refused =
+            [(QUEUE_BYTES, bytes.unwrap_or(0) > 0), ("advanced.metrics.enable", settings.advanced)];
+        let refused = refused.into_iter().find_map(|(name, refused)| refused.then_some(name));
         let tags = match Tags::new(&settings.prefix, settings.tags.as_deref()) {
-            Err(reserved @ Error::ReservedTag(_)) => return Err(reserved),
+            Err(reserved @ Error::ReservedTag(_)) if problems.is_empty() && refused.is_none() => {
+                return Err(reserved);
+            }
+            Err(Error::ReservedTag(_)) => None,
             tags => problems.check(TAGS, tags),
         };
+        if let Some(name) = refused.filter(|_| problems.is_empty()) {
+            return Err(Error::Metrics(name));
+        }
         let tags = tags.map_or_else(|| Tags::new(&settings.prefix, None), Ok)?;
         Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, settings.statistics))))
     }
@@ -573,5 +577,11 @@ mod tests {
         assert!(open("debezium.source.advanced.metrics.enable=true").is_err());
         assert!(open("debezium.source.max.queue.size.in.bytes=10").is_err());
         assert!(open("debezium.source.custom.metric.tags=type=v").is_err());
+        assert_eq!(
+            open("debezium.source.max.queue.size.in.bytes=10\ndebezium.source.custom.metric.tags=k"),
+            Err("Connector configuration is not valid. \
+                The 'custom.metric.tags' value is invalid: A equivalent-separated map of valid key/value pairs is expected, for example: k1=v1,k2=v2"
+                .into())
+        );
     }
 }

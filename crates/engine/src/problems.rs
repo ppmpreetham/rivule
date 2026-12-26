@@ -28,8 +28,8 @@ impl Problems {
     }
 
     #[must_use]
-    pub fn concerns(&self, fields: &[&str]) -> bool {
-        self.0.iter().any(|(field, _)| fields.contains(field))
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
 
     pub fn finish(self) -> Result<(), Error> {
@@ -57,8 +57,7 @@ mod tests {
         problems.invalid("notification.http.retries", "An non-negative integer is expected");
         problems.report("database.hostname", "Error while validating connector config: x");
         problems.invalid("snapshot.delay.ms", "A non-negative long value is expected");
-        assert!(problems.concerns(&["database.hostname"]));
-        assert!(!problems.concerns(&["slot.name"]));
+        assert!(!problems.is_empty());
         let text = problems.finish().err().map(|error| error.to_string());
         assert_eq!(
             text.as_deref(),
@@ -66,6 +65,7 @@ mod tests {
                 "Connector configuration is not valid. The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected The 'notification.http.retries' value is invalid: An non-negative integer is expected Error while validating connector config: x"
             )
         );
+        assert!(Problems::default().is_empty());
         assert!(Problems::default().finish().is_ok());
     }
 }
