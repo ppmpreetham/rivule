@@ -13,6 +13,7 @@ use uuid::Uuid;
 use super::Error;
 use super::channel::{Channel, Layout};
 use super::heartbeat::checked_topic;
+use super::problems::Problems;
 use super::webhook::Webhook;
 
 const BUCKETS: u32 = 16;
@@ -303,13 +304,55 @@ fn ordered<'a>(
     order.order().map(|at| entries[at]).collect()
 }
 
-const VALIDATED_BUCKETS: u32 = 256;
-const VALIDATED: [&str; 4] = [
-    "notification.sink.topic.name",
-    "notification.http.url",
-    "notification.http.timeout.ms",
-    "notification.http.retries",
-];
+const TOPIC: &str = "notification.sink.topic.name";
+const URL: &str = "notification.http.url";
+const TIMEOUT_FIELD: &str = "notification.http.timeout.ms";
+const RETRIES_FIELD: &str = "notification.http.retries";
+
+struct Plan {
+    settings: Settings,
+    topic: Option<String>,
+    target: Option<Target>,
+    timeout: Duration,
+    retries: u32,
+}
+
+impl Plan {
+    async fn new(properties: &Properties, problems: &mut Problems) -> Result<Self, Error> {
+        let mut settings = properties.section::<Settings>("debezium.source.")?;
+        let topic = settings.topic.take().filter(|topic| !topic.is_empty());
+        let topic = match (settings.channels.contains(&Kind::Sink), topic) {
+            (true, None) => {
+                problems.report(TOPIC, Error::NotificationTopic);
+                None
+            }
+            (sinks, topic) => topic.filter(|_| sinks),
+        };
+        let target = if settings.channels.contains(&Kind::Http) {
+            problems.check(URL, Target::new(settings.url.as_deref(), settings.private).await)
+        } else {
+            None
+        };
+        let timeout = settings.timeout.as_deref().map_or(Some(TIMEOUT), java_int);
+        let timeout = timeout.filter(|&timeout| timeout > 0).map(Duration::from_millis);
+        if timeout.is_none() {
+            problems.invalid(TIMEOUT_FIELD, "A positive, non-zero integer value is expected");
+        }
+        let retries = settings.retries.as_deref().map_or(Some(RETRIES), java_int);
+        if retries.is_none() {
+            problems.invalid(RETRIES_FIELD, "An non-negative integer is expected");
+        }
+        let timeout = timeout.unwrap_or(Duration::from_millis(TIMEOUT));
+        Ok(Self { settings, topic, target, timeout, retries: retries.unwrap_or(RETRIES) })
+    }
+}
+
+pub async fn check_notifications(
+    properties: &Properties,
+    problems: &mut Problems,
+) -> Result<(), Error> {
+    Plan::new(properties, problems).await.map(drop)
+}
 
 impl Notifier {
     pub async fn open(
@@ -317,41 +360,10 @@ impl Notifier {
         layout: &Layout,
         slot: usize,
     ) -> Result<Option<Self>, Error> {
-        let settings = properties.section::<Settings>("debezium.source.")?;
-        let topic = settings.channels.contains(&Kind::Sink).then(|| {
-            settings.topic.filter(|topic| !topic.is_empty()).ok_or(Error::NotificationTopic)
-        });
-        let target = if settings.channels.contains(&Kind::Http) {
-            Some(Target::new(settings.url.as_deref(), settings.private).await)
-        } else {
-            None
-        };
-        let timeout = settings
-            .timeout
-            .as_deref()
-            .map_or(Some(TIMEOUT), java_int)
-            .filter(|&timeout| timeout > 0)
-            .map(Duration::from_millis)
-            .ok_or(Error::InvalidValue(
-                "notification.http.timeout.ms",
-                "A positive, non-zero integer value is expected",
-            ));
-        let retries = settings.retries.as_deref().map_or(Some(RETRIES), java_int).ok_or(
-            Error::InvalidValue("notification.http.retries", "An non-negative integer is expected"),
-        );
-        let checked = (topic.transpose(), target.transpose(), timeout, retries);
-        let (topic, target, timeout, retries) = match checked {
-            (Ok(topic), Ok(target), Ok(timeout), Ok(retries)) => (topic, target, timeout, retries),
-            (topic, target, timeout, retries) => {
-                let target = target.err().map(Error::from);
-                let mut errors = [topic.err(), target, timeout.err(), retries.err()];
-                let mut order = JavaOrder::default();
-                let hashes = VALIDATED.iter().map(|name| java_hash(name).unwrap_or_default());
-                order.sort(VALIDATED_BUCKETS, hashes);
-                let errors = order.order().filter_map(|at| errors[at].take());
-                return Err(Error::Invalid(errors.collect()));
-            }
-        };
+        let mut problems = Problems::default();
+        let plan = Plan::new(properties, &mut problems).await?;
+        problems.finish()?;
+        let Plan { settings, topic, target, timeout, retries } = plan;
         if settings.channels.is_empty() {
             return Ok(None);
         }
@@ -590,8 +602,8 @@ mod tests {
                 "debezium.source.notification.enabled.channels={channels}\ndebezium.source.notification.http.{option}\n"
             );
             assert_eq!(
-                opened(&options).await?.map(|error| error.to_string()).as_deref(),
-                Some(message)
+                opened(&options).await?.map(|error| error.to_string()),
+                Some(format!("Connector configuration is not valid. {message}"))
             );
         }
         let options = "debezium.source.notification.enabled.channels=sink,http\n\
@@ -600,7 +612,8 @@ mod tests {
         assert_eq!(
             opened(options).await?.map(|error| error.to_string()).as_deref(),
             Some(
-                "The 'notification.http.timeout.ms' value is invalid: A positive, non-zero integer value is expected \
+                "Connector configuration is not valid. \
+                The 'notification.http.timeout.ms' value is invalid: A positive, non-zero integer value is expected \
                 The 'notification.http.url' value is invalid: HTTP notification URL must be provided when the 'http' notification channel is enabled \
                 The 'notification.sink.topic.name' value is invalid: Notification topic name must be provided when kafka notification channel is enabled \
                 The 'notification.http.retries' value is invalid: An non-negative integer is expected"

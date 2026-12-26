@@ -87,18 +87,12 @@ pub enum Error {
     NoTables(Box<str>),
     #[error("unknown option {0}")]
     Option(Box<str>),
-    #[error("{}", super::config::key_entries(.0))]
-    KeyColumns(Box<str>),
     #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
     Algorithm(Box<str>),
     #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
     Documented(Box<str>),
     #[error("Cannot create field because of field name duplication {0}")]
     Duplicate(Box<str>),
-    #[error(
-        "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined"
-    )]
-    LockName,
     #[error("Unable to find {0} snapshot lock mode. Please check your configuration.")]
     LockMode(Box<str>),
     #[error(

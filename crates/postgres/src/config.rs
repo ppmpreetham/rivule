@@ -6,7 +6,7 @@ use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexSet};
 use rivule_config::{Entries, Properties, any_case, flag, java_split, java_trim};
 use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
-use rivule_engine::Engine;
+use rivule_engine::{Engine, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -26,6 +26,13 @@ const OVERRIDES: &str = "snapshot.select.statement.overrides";
 const OVERRIDE: &str = "snapshot.select.statement.overrides.";
 const HEARTBEAT: &str = "debezium.source.heartbeat.interval.ms";
 const METADATA: &str = "debezium.source.provide.transaction.metadata";
+const LOCK_NAME: &str = "snapshot.locking.mode.custom.name";
+const EMPTY_LOCK_NAME: &str = "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined";
+const NON_NEGATIVE_LONG: &str = "A non-negative long value is expected";
+const NON_NEGATIVE_INT: &str = "An non-negative integer is expected";
+const POSITIVE_INT: &str = "A positive, non-zero integer value is expected";
+const POSITIVE_LONG: &str = "A positive, non-zero long value is expected";
+pub const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
 const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
 const SYSTEM_SCHEMAS: [&str; 2] = ["pg_catalog", "information_schema"];
 
@@ -157,6 +164,8 @@ pub struct Config {
     pub mismatch: Mismatch,
     #[serde(rename = "database.shutdown.drain.timeout.ms", default)]
     drain_timeout: i64,
+    #[serde(rename = "connection.validation.timeout.ms", default = "default::validation_timeout")]
+    pub validation_timeout: i64,
     #[serde(skip)]
     pub drain: Option<Duration>,
     #[serde(rename = "slot.max.retries", default = "default::slot_retries")]
@@ -253,6 +262,10 @@ pub struct Config {
 
 mod default {
     use std::num::{NonZeroU32, NonZeroU64};
+
+    pub const fn validation_timeout() -> i64 {
+        60_000
+    }
 
     pub const fn chunk_size() -> NonZeroU32 {
         const { NonZeroU32::new(1024).expect("not zero") }
@@ -556,15 +569,27 @@ fn server_flag(text: &str) -> bool {
 
 impl Config {
     pub fn new(properties: &mut Properties) -> Result<Self, Error> {
+        let mut problems = Problems::default();
+        let config = Self::read(properties, &mut problems)?;
+        problems.finish()?;
+        Ok(config)
+    }
+
+    pub fn read(properties: &mut Properties, problems: &mut Problems) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
         let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE]].concat();
         shared.extend(tls_keys.iter().map(String::as_str));
         let config: Self = properties.section_without(SOURCE, &shared)?;
-        if let Some(list) = &config.key_columns {
-            check_key_columns(list)?;
+        if let Some(list) =
+            config.key_columns.as_deref().filter(|list| !key_entries(list).is_valid())
+        {
+            problems.report("message.key.columns", key_entries(list));
         }
         let locking = match (config.locking, config.lock_name.as_str()) {
-            (Locking::Custom, "") => return Err(Error::LockName),
+            (Locking::Custom, "") => {
+                problems.invalid(LOCK_NAME, EMPTY_LOCK_NAME);
+                Locking::None
+            }
             (Locking::Custom, "shared") => Locking::Shared,
             (Locking::Custom, "none" | "no_locking_support") => Locking::None,
             (Locking::Custom, name) => return Err(Error::LockMode(name.into())),
@@ -572,19 +597,9 @@ impl Config {
         };
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
         let overrides = overrides.transpose()?;
-        if config.snapshot_delay < 0 {
-            return Err(Error::Range("snapshot.delay.ms", "a non-negative long"));
-        }
-        if config.fetch_size.is_some_and(i32::is_negative) {
-            return Err(Error::Range("snapshot.fetch.size", "a non-negative integer"));
-        }
-        if config.max_threads < 1 {
-            return Err(Error::Range("snapshot.max.threads", "a positive integer"));
-        }
-        if config.xmin_interval < 0 {
-            return Err(Error::Range("xmin.fetch.interval.ms", "a non-negative long"));
-        }
-        let identities = config.identity_values.as_deref().map(Identities::new).transpose()?;
+        config.check_ranges(problems);
+        let identities = config.identity_values.as_deref().map(Identities::new).transpose();
+        let identities = problems.check("replica.identity.autoset.values", identities).flatten();
         let flush = deprecated(
             config.flush_mode,
             config.flushes_source,
@@ -599,9 +614,6 @@ impl Config {
             Mismatch::from_seek,
         );
         mismatch.announce();
-        if !(1..=i64::from(i32::MAX)).contains(&config.flush_timeout) {
-            return Err(Error::Range("lsn.flush.timeout.ms", "a positive integer"));
-        }
         if config.slot_command_timeout < 0 {
             return Err(Error::Range(
                 "internal.create.slot.command.timeout",
@@ -613,9 +625,6 @@ impl Config {
                 "internal.wal.search.warning.interval.ms",
                 "a non-negative long",
             ));
-        }
-        if config.drain_timeout < 0 {
-            return Err(Error::Range("database.shutdown.drain.timeout.ms", "a non-negative long"));
         }
         let drain = drain(config.drain_timeout, flush, config.status_interval);
         let mappers = mappers(properties);
@@ -651,8 +660,42 @@ impl Config {
             ..config
         };
         config.fill_heartbeat(properties);
-        config.filters()?;
+        config.check_lists(problems)?;
         Ok(config)
+    }
+
+    fn check_ranges(&self, problems: &mut Problems) {
+        let ranges = [
+            ("snapshot.delay.ms", self.snapshot_delay < 0, NON_NEGATIVE_LONG),
+            (
+                "snapshot.fetch.size",
+                self.fetch_size.is_some_and(i32::is_negative),
+                NON_NEGATIVE_INT,
+            ),
+            ("snapshot.max.threads", self.max_threads < 1, POSITIVE_INT),
+            ("xmin.fetch.interval.ms", self.xmin_interval < 0, NON_NEGATIVE_LONG),
+            (
+                "lsn.flush.timeout.ms",
+                !(1..=i64::from(i32::MAX)).contains(&self.flush_timeout),
+                POSITIVE_INT,
+            ),
+            ("database.shutdown.drain.timeout.ms", self.drain_timeout < 0, NON_NEGATIVE_LONG),
+            (VALIDATION_TIMEOUT, self.validation_timeout < 1, POSITIVE_LONG),
+        ];
+        for (field, _, problem) in ranges.into_iter().filter(|(_, wrong, _)| *wrong) {
+            problems.invalid(field, problem);
+        }
+    }
+
+    fn check_lists(&self, problems: &mut Problems) -> Result<(), Error> {
+        match self.filters() {
+            Err(Error::BothLists(name)) => {
+                let (exclude, include) = lists(name);
+                problems.invalid(exclude, &format!("\"{include}\" is already specified"));
+                Ok(())
+            }
+            checked => checked.map(drop),
+        }
     }
 
     #[must_use]
@@ -975,8 +1018,13 @@ pub(crate) fn key_entries(list: &str) -> Entries<'_> {
     }
 }
 
-fn check_key_columns(list: &str) -> Result<(), Error> {
-    if key_entries(list).is_valid() { Ok(()) } else { Err(Error::KeyColumns(list.into())) }
+fn lists(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "schema" => ("schema.exclude.list", "schema.include.list"),
+        "table" => ("table.exclude.list", "table.include.list"),
+        "column" => ("column.exclude.list", "column.include.list"),
+        _ => ("message.prefix.exclude.list", "message.prefix.include.list"),
+    }
 }
 
 static KEY_PATTERN: LazyLock<Regex> =
@@ -1270,21 +1318,18 @@ mod tests {
         for bad in ["public.t", "", "a:b;;c:d", "a:b,"] {
             assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
         }
-        let error = |list: &str| super::check_key_columns(list).map_err(|error| error.to_string());
+        let error = |list: &str| {
+            let text = format!("{REQUIRED}message.key.columns={list}");
+            parse(&text).map(drop).map_err(|error| error.to_string())
+        };
         let invalid = |part: &str| {
             format!(
-                "The 'message.key.columns' value is invalid: {part} has an invalid format (expecting '^\\s*([^:]+):([^:,]+(,[^:,]+)*)\\s*$')"
+                "Connector configuration is not valid. The 'message.key.columns' value is invalid: {part} has an invalid format (expecting '^\\s*([^:]+):([^:,]+(,[^:,]+)*)\\s*$')"
             )
         };
         assert_eq!(error("a:b; c"), Err(invalid(" c")));
-        assert_eq!(error("x;a:b;y;"), Err(format!("{} {}", invalid("x"), invalid("y"))));
-        assert_eq!(
-            error(""),
-            Err(format!(
-                "The 'message.key.columns' value is invalid: Must not be empty {}",
-                invalid("")
-            ))
-        );
+        let tail = invalid("y").replace("Connector configuration is not valid. ", "");
+        assert_eq!(error("x;a:b;y;"), Err(format!("{} {tail}", invalid("x"))));
     }
 
     #[test]
@@ -1323,12 +1368,32 @@ mod tests {
     }
 
     #[test]
+    fn every_invalid_option_is_reported_in_one_error() {
+        let text = format!(
+            "{REQUIRED}snapshot.delay.ms=-1\nsnapshot.max.threads=0\nlsn.flush.timeout.ms=0\n\
+            table.include.list=a\ntable.exclude.list=b\nconnection.validation.timeout.ms=0"
+        );
+        let error = parse(&text).err().map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some(
+                "Connector configuration is not valid. \
+                The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
+                The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
+                The 'snapshot.max.threads' value is invalid: A positive, non-zero integer value is expected \
+                The 'lsn.flush.timeout.ms' value is invalid: A positive, non-zero integer value is expected \
+                The 'connection.validation.timeout.ms' value is invalid: A positive, non-zero long value is expected"
+            )
+        );
+    }
+
+    #[test]
     fn custom_lock_modes_find_the_built_in_locks_only() {
         let custom = |name: &str| {
             let text = format!("{REQUIRED}snapshot.locking.mode=custom\n{name}");
             parse(&text).err().map(|error| error.to_string())
         };
-        let empty = "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined";
+        let empty = "Connector configuration is not valid. The 'snapshot.locking.mode.custom.name' value is invalid: snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined";
         assert_eq!(custom("").as_deref(), Some(empty));
         let missing = "Unable to find mine snapshot lock mode. Please check your configuration.";
         assert_eq!(custom("snapshot.locking.mode.custom.name=mine").as_deref(), Some(missing));

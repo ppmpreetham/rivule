@@ -145,14 +145,13 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
-ctrlc = { version = "3", features = ["termination"] }
 miette = { version = "7", features = ["fancy"] }
 pg_walstream.workspace = true
 rivule-config.workspace = true
 rivule-engine.workspace = true
 rivule-postgres.workspace = true
 rustls.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

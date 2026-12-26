@@ -9,9 +9,10 @@ use rivule_config::Properties;
 use rivule_core::{Metadata, Operation};
 
 use super::Error;
+use super::problems::Problems;
 use super::settings::Settings;
 use super::sketch::Sketch;
-use super::tags::Tags;
+use super::tags::{TAGS, Tags};
 
 const QUEUE: i32 = 8192;
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -36,14 +37,13 @@ fn queue_size(text: Option<&str>, batch: NonZeroUsize) -> Result<i32, Error> {
     Ok(size)
 }
 
-fn queue_bytes(text: Option<&str>) -> Result<(), Error> {
+fn queue_bytes(text: Option<&str>) -> Result<i64, Error> {
     let long = |text: &str| {
         text.parse().map_err(|_| Error::InvalidValue(QUEUE_BYTES, "A long value is expected"))
     };
-    match text.map_or(Ok(0_i64), long)? {
-        0 => Ok(()),
+    match text.map_or(Ok(0), long)? {
         ..0 => Err(Error::InvalidValue(QUEUE_BYTES, "A non-negative long value is expected")),
-        _ => Err(Error::Metrics(QUEUE_BYTES)),
+        bytes => Ok(bytes),
     }
 }
 
@@ -398,14 +398,25 @@ pub struct Meters {
 }
 
 impl Meters {
-    pub fn open(properties: &Properties, plugin: &'static str) -> Result<&'static Self, Error> {
+    pub fn open(
+        properties: &Properties,
+        plugin: &'static str,
+        problems: &mut Problems,
+    ) -> Result<&'static Self, Error> {
         let settings = properties.section::<Settings>("debezium.source.")?;
-        let capacity = queue_size(settings.queue.as_deref(), settings.batch)?;
-        queue_bytes(settings.bytes.as_deref())?;
+        let capacity = queue_size(settings.queue.as_deref(), settings.batch);
+        let capacity = problems.check(QUEUE_SIZE, capacity).unwrap_or(QUEUE);
+        if problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref())).unwrap_or(0) > 0 {
+            return Err(Error::Metrics(QUEUE_BYTES));
+        }
         if settings.advanced {
             return Err(Error::Metrics("advanced.metrics.enable"));
         }
-        let tags = Tags::new(&settings.prefix, settings.tags.as_deref())?;
+        let tags = match Tags::new(&settings.prefix, settings.tags.as_deref()) {
+            Err(reserved @ Error::ReservedTag(_)) => return Err(reserved),
+            tags => problems.check(TAGS, tags),
+        };
+        let tags = tags.map_or_else(|| Tags::new(&settings.prefix, None), Ok)?;
         Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, settings.statistics))))
     }
 
@@ -476,7 +487,7 @@ mod tests {
     use rivule_config::Properties;
     use rivule_core::{Metadata, Operation};
 
-    use super::{Count, Meters, Phase, leaked, now};
+    use super::{Count, Meters, Phase, Problems, leaked, now};
 
     #[test]
     fn events_count_by_operation_and_phase() {
@@ -542,16 +553,25 @@ mod tests {
         let open = |text: &str| {
             let properties = Properties::parse(&format!("debezium.source.topic.prefix=p\n{text}"))
                 .expect("properties");
-            Meters::open(&properties, "postgres")
-                .map(|meters| meters.capacity)
-                .map_err(|e| e.to_string())
+            let mut problems = Problems::default();
+            let meters = Meters::open(&properties, "postgres", &mut problems);
+            let meters = meters.map_err(|e| e.to_string())?;
+            problems.finish().map_err(|e| e.to_string())?;
+            Ok::<_, String>(meters.capacity)
         };
         assert_eq!(open(""), Ok(8192));
         assert_eq!(open("debezium.source.max.queue.size=3000"), Ok(3000));
-        assert!(open("debezium.source.max.queue.size=2048").is_err());
+        assert_eq!(
+            open("debezium.source.max.queue.size=2048\ndebezium.source.custom.metric.tags=k"),
+            Err("Connector configuration is not valid. \
+                The 'custom.metric.tags' value is invalid: A equivalent-separated map of valid key/value pairs is expected, for example: k1=v1,k2=v2 \
+                The 'max.queue.size' value is invalid: Must be larger than the maximum batch size"
+                .into())
+        );
         assert!(open("debezium.source.max.queue.size=0").is_err());
         assert!(open("debezium.source.statistics.metrics.enabled=false").is_ok());
         assert!(open("debezium.source.advanced.metrics.enable=true").is_err());
         assert!(open("debezium.source.max.queue.size.in.bytes=10").is_err());
+        assert!(open("debezium.source.custom.metric.tags=type=v").is_err());
     }
 }
