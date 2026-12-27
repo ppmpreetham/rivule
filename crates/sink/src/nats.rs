@@ -65,10 +65,31 @@ pub struct Settings {
     multiplier: f64,
     #[serde(rename = "auth.tls.keystore")]
     keystore: Option<String>,
-    #[serde(rename = "auth.tls.keystore.password", default)]
-    keystore_password: String,
-    #[serde(rename = "auth.tls.password", default)]
-    key_password: String,
+    #[serde(rename = "auth.tls.keystore.password")]
+    keystore_password: Option<String>,
+    #[serde(rename = "auth.tls.password")]
+    key_password: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Login<'a> {
+    Credentials { jwt: &'a str, seed: &'a str },
+    User { user: &'a str, password: &'a str },
+    Keystore { path: &'a str, password: &'a str, key: &'a str },
+    Anonymous,
+}
+
+impl Login<'_> {
+    const fn keys(&self) -> &'static [&'static str] {
+        match self {
+            Self::Credentials { .. } => &["auth.jwt", "auth.seed"],
+            Self::User { .. } => &["auth.user", "auth.password"],
+            Self::Keystore { .. } => {
+                &["auth.tls.keystore", "auth.tls.keystore.password", "auth.tls.password"]
+            }
+            Self::Anonymous => &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -147,32 +168,58 @@ fn is_temporary(error: &PublishError) -> bool {
     })
 }
 
+impl Settings {
+    fn login(&self) -> Login<'_> {
+        let login = match self {
+            Self { jwt: Some(jwt), seed: Some(seed), .. } => Login::Credentials { jwt, seed },
+            Self { user: Some(user), password: Some(password), .. } => {
+                Login::User { user, password }
+            }
+            Self {
+                keystore: Some(path),
+                keystore_password: Some(password),
+                key_password: Some(key),
+                ..
+            } => Login::Keystore { path, password, key },
+            _ => Login::Anonymous,
+        };
+        let given = [
+            ("auth.jwt", self.jwt.is_some()),
+            ("auth.seed", self.seed.is_some()),
+            ("auth.user", self.user.is_some()),
+            ("auth.password", self.password.is_some()),
+            ("auth.tls.keystore", self.keystore.is_some()),
+            ("auth.tls.keystore.password", self.keystore_password.is_some()),
+            ("auth.tls.password", self.key_password.is_some()),
+        ];
+        for (key, _) in given.into_iter().filter(|&(key, set)| set && !login.keys().contains(&key))
+        {
+            tracing::warn!(key, "the NATS JetStream option is ignored");
+        }
+        login
+    }
+}
+
 impl Nats {
     pub async fn connect(settings: Settings) -> Result<Self, Error> {
         let options = ConnectOptions::new();
-        let options = match (settings.user, settings.password, settings.jwt, settings.seed) {
-            (Some(user), Some(password), None, None) => options.user_and_password(user, password),
-            (None, None, Some(jwt), Some(seed)) => {
+        let options = match settings.login() {
+            Login::Credentials { jwt, seed } => {
                 let credentials = format!(
                     "-----BEGIN NATS USER JWT-----\n{jwt}\n------END NATS USER JWT------\n\
                      -----BEGIN USER NKEY SEED-----\n{seed}\n------END USER NKEY SEED------\n"
                 );
                 options.credentials(&credentials).map_err(Error::nats)?
             }
-            (None, None, None, None) => options,
-            _ => {
-                return Err(Error::nats(
-                    "set either auth.user and auth.password, or auth.jwt and auth.seed",
-                ));
+            Login::User { user, password } => {
+                options.user_and_password(user.into(), password.into())
             }
-        };
-        let options = match &settings.keystore {
-            Some(path) => {
-                let (password, key) = (&settings.keystore_password, &settings.key_password);
+            Login::Keystore { path, password, key } => {
                 let store = Keystore::read(path, password, key).map_err(Error::nats)?;
-                options.tls_client_config(store.tls().map_err(Error::nats)?).require_tls(true)
+                let tls = store.tls_without_name_check().map_err(Error::nats)?;
+                options.tls_client_config(tls).require_tls(true)
             }
-            None => options,
+            Login::Anonymous => options,
         };
         let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
         let (options, watched) = watched(options);
@@ -240,11 +287,34 @@ mod tests {
     use std::error::Error as StdError;
 
     use async_nats::ConnectOptions;
+    use rivule_config::Properties;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
     use tokio::net::TcpListener;
     use tokio::time::{Duration, sleep, timeout};
 
-    use super::watched;
+    use super::{Login, Settings, watched};
+
+    fn settings(options: &str) -> Result<Settings, Box<dyn StdError>> {
+        Ok(Properties::parse(&format!("url=nats://h\n{options}"))?.section("")?)
+    }
+
+    #[test]
+    fn the_login_is_chosen_in_debeziums_order() -> Result<(), Box<dyn StdError>> {
+        let all = settings(
+            "auth.jwt=j\nauth.seed=s\nauth.user=u\nauth.password=p\nauth.tls.keystore=k\n\
+             auth.tls.keystore.password=kp\nauth.tls.password=tp",
+        )?;
+        assert_eq!(all.login(), Login::Credentials { jwt: "j", seed: "s" });
+        let user = settings("auth.jwt=j\nauth.user=u\nauth.password=p\nauth.tls.keystore=k")?;
+        assert_eq!(user.login(), Login::User { user: "u", password: "p" });
+        let keystore = settings(
+            "auth.user=u\nauth.tls.keystore=k\nauth.tls.keystore.password=\nauth.tls.password=t",
+        )?;
+        assert_eq!(keystore.login(), Login::Keystore { path: "k", password: "", key: "t" });
+        let partial = settings("auth.tls.keystore=k\nauth.tls.keystore.password=kp")?;
+        assert_eq!(partial.login(), Login::Anonymous);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_lost_connection_is_not_used_again() -> Result<(), Box<dyn StdError>> {

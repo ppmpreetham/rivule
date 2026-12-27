@@ -1,8 +1,7 @@
 use std::time::Duration;
 
 use async_nats::{Client, ConnectOptions, Subject};
-use futures_util::stream::iter;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use prost::Message as _;
 use prost::encoding::encode_varint;
 use serde::Deserialize;
@@ -13,7 +12,6 @@ use super::error::Error;
 use super::nats::{Watched, watched};
 use super::retry::within;
 
-const IN_FLIGHT: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL: i32 = 1;
 const CLOSING: Duration = Duration::from_secs(2);
@@ -131,11 +129,9 @@ impl Stan {
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
         self.watched.iter().try_for_each(Watched::check)?;
-        iter(batch.messages().filter_map(|message| Some((message, message.value?))))
-            .map(|(message, value)| self.publish(message, value))
-            .buffered(IN_FLIGHT)
-            .try_collect::<()>()
-            .await?;
+        for (message, value) in batch.messages().filter_map(|of| Some((of, of.value?))) {
+            self.publish(message, value).await?;
+        }
         self.watched.iter().try_for_each(Watched::check)
     }
 
@@ -170,9 +166,97 @@ impl Stan {
 
 #[cfg(test)]
 mod tests {
-    use prost::Message as _;
+    use std::convert::Infallible;
+    use std::error::Error as StdError;
 
-    use super::{Close, Connected};
+    use async_nats::ConnectOptions;
+    use prost::Message as _;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufStream};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, Instant, timeout, timeout_at};
+
+    use super::{Batch, Close, Connected, Stan, watched};
+
+    const INFO: &[u8] = b"INFO {\"server_id\":\"s\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true}\r\n";
+
+    #[tokio::test]
+    async fn each_message_waits_for_its_acknowledgement() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufStream::new(socket);
+            socket.write_all(INFO).await?;
+            socket.flush().await?;
+            let (mut line, mut sid, mut published, mut overlapped) =
+                (String::new(), String::new(), 0, false);
+            while published < 2 {
+                line.clear();
+                if socket.read_line(&mut line).await? == 0 {
+                    break;
+                }
+                let words = line.split_whitespace().collect::<Vec<_>>();
+                match words.as_slice() {
+                    ["PING"] => socket.write_all(b"PONG\r\n").await?,
+                    ["SUB", _, id] => sid = (*id).to_owned(),
+                    ["PUB", "pub.t", reply, size] => {
+                        let (reply, size) = ((*reply).to_owned(), size.parse::<usize>()?);
+                        let mut payload = vec![0; size + 2];
+                        socket.read_exact(&mut payload).await?;
+                        published += 1;
+                        let deadline = Instant::now() + Duration::from_millis(300);
+                        while published == 1 && !overlapped {
+                            line.clear();
+                            let Ok(read) = timeout_at(deadline, socket.read_line(&mut line)).await
+                            else {
+                                break;
+                            };
+                            read?;
+                            overlapped = line.starts_with("PUB");
+                            if line.starts_with("PING") {
+                                socket.write_all(b"PONG\r\n").await?;
+                                socket.flush().await?;
+                            }
+                        }
+                        socket.write_all(format!("MSG {reply} {sid} 0\r\n\r\n").as_bytes()).await?;
+                    }
+                    _ => {}
+                }
+                socket.flush().await?;
+            }
+            line.clear();
+            while socket.read_line(&mut line).await? > 0 {
+                line.clear();
+            }
+            Ok::<_, Box<dyn StdError + Send + Sync>>((published, overlapped))
+        });
+        let (options, publishing) = watched(ConnectOptions::new());
+        let client = options.connect(address.to_string()).await?;
+        let (_, heartbeats) = watched(ConnectOptions::new());
+        let stan = Stan {
+            client,
+            watched: [publishing, heartbeats],
+            name: "c".into(),
+            connection: "n".into(),
+            prefix: "pub".into(),
+            close: "close".into(),
+        };
+        let mut batch = Batch::default();
+        for value in ["1", "2"] {
+            let mut draft = batch.draft("t");
+            draft.value(|out| {
+                out.extend_from_slice(value.as_bytes());
+                Ok::<_, Infallible>(())
+            })?;
+            draft.finish();
+        }
+        batch.seal();
+        timeout(Duration::from_secs(5), stan.write(&batch)).await??;
+        drop(stan);
+        let (published, overlapped) = server.await?.map_err(|error| error.to_string())?;
+        assert_eq!((published, overlapped), (2, false));
+        Ok(())
+    }
 
     #[test]
     fn the_close_subject_and_request_follow_the_streaming_protocol()

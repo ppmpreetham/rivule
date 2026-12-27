@@ -1,12 +1,16 @@
 use std::fs::read;
 
-use jks::KeyStore;
+use jks::{KeyStore, KeyStoreError as JksError};
 use p12_keystore::{KeyStore as Pkcs12, KeyStoreEntry, Pkcs12ImportPolicy};
 use pem::{Pem, encode, encode_many};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::aws_lc_rs::default_provider;
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::{Error as PemError, PemObject};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 use rustls_native_certs::load_native_certs;
 
 const JKS: [u8; 4] = [0xFE, 0xED, 0xFE, 0xED];
@@ -23,6 +27,56 @@ pub enum KeystoreError {
     Pem(#[from] PemError),
     #[error("the keystore cannot be used for TLS")]
     Tls(#[from] rustls::Error),
+}
+
+#[derive(Clone, Copy)]
+enum Names {
+    Checked,
+    Unchecked,
+}
+
+#[derive(Debug)]
+struct Chain {
+    roots: RootCertStore,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Chain {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let parsed = ParsedCertificate::try_from(end_entity)?;
+        let all = self.algorithms.all;
+        verify_server_cert_signed_by_trust_anchor(&parsed, &self.roots, intermediates, now, all)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 #[derive(Default)]
@@ -61,18 +115,32 @@ impl Found {
 
 impl Keystore {
     pub fn read(path: &str, password: &str, key_password: &str) -> Result<Self, KeystoreError> {
-        Self::parse(&read(path)?, password, key_password)
+        Self::parse(&read(path)?, Some(password), key_password)
     }
 
-    fn parse(bytes: &[u8], password: &str, key_password: &str) -> Result<Self, KeystoreError> {
+    pub fn read_without_password(path: &str) -> Result<Self, KeystoreError> {
+        Self::parse(&read(path)?, None, "")
+    }
+
+    fn parse(
+        bytes: &[u8],
+        password: Option<&str>,
+        key_password: &str,
+    ) -> Result<Self, KeystoreError> {
         let mut found = Found::default();
         if bytes.starts_with(&JKS) {
             let mut store = KeyStore::new();
-            store.load(bytes, password.as_bytes())?;
+            match store.load(bytes, password.unwrap_or_default().as_bytes()) {
+                Err(JksError::InvalidDigest) if password.is_none() => {}
+                loaded => loaded?,
+            }
             for alias in store.aliases() {
                 if store.is_trusted_certificate_entry(&alias) {
                     let entry = store.get_trusted_certificate_entry(&alias)?;
                     found.trusted.push(entry.certificate.content);
+                } else if password.is_none() {
+                    let chain = store.get_private_key_entry_certificate_chain(&alias)?;
+                    found.trusted.extend(chain.into_iter().take(1).map(|of| of.content));
                 } else {
                     let entry = store.get_private_key_entry(&alias, key_password.as_bytes())?;
                     let chain = entry.certificate_chain.into_iter();
@@ -81,6 +149,7 @@ impl Keystore {
                 }
             }
         } else {
+            let password = password.unwrap_or_default();
             let store = Pkcs12::from_pkcs12(bytes, password, Pkcs12ImportPolicy::Relaxed)?;
             for (_, entry) in store.entries() {
                 match entry {
@@ -97,14 +166,18 @@ impl Keystore {
     }
 
     pub fn tls(&self) -> Result<ClientConfig, KeystoreError> {
-        self.config(false)
+        self.config(false, Names::Checked)
+    }
+
+    pub fn tls_without_name_check(&self) -> Result<ClientConfig, KeystoreError> {
+        self.config(false, Names::Unchecked)
     }
 
     pub fn tls_or_system_roots(&self) -> Result<ClientConfig, KeystoreError> {
-        self.config(self.trusted.is_empty())
+        self.config(self.trusted.is_empty(), Names::Checked)
     }
 
-    fn config(&self, system: bool) -> Result<ClientConfig, KeystoreError> {
+    fn config(&self, system: bool, names: Names) -> Result<ClientConfig, KeystoreError> {
         let certificates = |text: &str| {
             CertificateDer::pem_slice_iter(text.as_bytes()).collect::<Result<Vec<_>, _>>()
         };
@@ -114,13 +187,80 @@ impl Keystore {
             roots.add_parsable_certificates(system_roots());
         }
 
-        let builder = ClientConfig::builder_with_provider(default_provider().into())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots);
+        let provider = default_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let builder = ClientConfig::builder_with_provider(provider.into())
+            .with_safe_default_protocol_versions()?;
+        let builder = match names {
+            Names::Checked => builder.with_root_certificates(roots),
+            Names::Unchecked => {
+                let verifier: Box<dyn ServerCertVerifier> = Box::new(Chain { roots, algorithms });
+                builder.dangerous().with_custom_certificate_verifier(verifier.into())
+            }
+        };
         if self.key.is_empty() {
             return Ok(builder.with_no_client_auth());
         }
         let key = PrivateKeyDer::from_pem_slice(self.key.as_bytes())?;
         Ok(builder.with_client_auth_cert(certificates(&self.chain)?, key)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::RootCertStore;
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::crypto::aws_lc_rs::default_provider;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+    use std::time::SystemTime;
+
+    use jks::{Certificate, KeyStore, PrivateKeyEntry, TrustedCertificateEntry};
+
+    use super::{Chain, Keystore};
+
+    #[test]
+    fn a_jks_truststore_without_password_is_read_unchecked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let certificate = |pem: &[u8]| -> Result<Certificate, Box<dyn std::error::Error>> {
+            let content = CertificateDer::from_pem_slice(pem)?.to_vec();
+            Ok(Certificate { cert_type: "X.509".into(), content })
+        };
+        let certificate_chain = vec![certificate(include_bytes!("testdata/server.crt"))?];
+        let creation_time = SystemTime::now();
+        let key = PrivateKeyEntry { creation_time, private_key: vec![1; 32], certificate_chain };
+        let ca = certificate(include_bytes!("testdata/ca.crt"))?;
+        let entry = TrustedCertificateEntry { creation_time, certificate: ca };
+        let mut store = KeyStore::new();
+        store.set_trusted_certificate_entry("ca", entry)?;
+        store.set_private_key_entry("server", key, b"secret")?;
+        let mut bytes = Vec::new();
+        store.store(&mut bytes, b"secret")?;
+        let unchecked = Keystore::parse(&bytes, None, "")?;
+        assert_eq!(unchecked.trusted.matches("-----BEGIN CERTIFICATE-----").count(), 2);
+        assert!(unchecked.key.is_empty());
+        assert!(Keystore::parse(&bytes, Some(""), "").is_err());
+        assert!(!Keystore::parse(&bytes, Some("secret"), "secret")?.key.is_empty());
+        Ok(())
+    }
+
+    fn verifies(root: &[u8], name: &str) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(root)?)?;
+        let algorithms = default_provider().signature_verification_algorithms;
+        let chain = Chain { roots, algorithms };
+        let server = CertificateDer::from_pem_slice(include_bytes!("testdata/server.crt"))?;
+        let name = ServerName::try_from(name)?;
+        Ok(chain.verify_server_cert(&server, &[], &name, &[], UnixTime::now()).is_ok())
+    }
+
+    #[test]
+    fn a_keystore_context_trusts_its_certificates_whatever_the_server_name()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(verifies(include_bytes!("testdata/ca.crt"), "localhost")?);
+        assert!(verifies(include_bytes!("testdata/ca.crt"), "nats.example.com")?);
+        assert!(!verifies(include_bytes!("testdata/self.crt"), "localhost")?);
+        Ok(())
     }
 }

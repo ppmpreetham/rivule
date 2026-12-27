@@ -1,19 +1,19 @@
 use std::time::Duration;
 
-use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::aio::MultiplexedConnection;
 use redis::cluster::{ClusterClient, ClusterClientBuilder};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::{
-    Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind, FromRedisValue,
-    IntoConnectionInfo, Pipeline, RedisConnectionInfo, RedisError, RedisResult, TlsCertificates,
-    cmd, from_redis_value,
+    AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind,
+    FromRedisValue, IntoConnectionInfo, Pipeline, RedisConnectionInfo, RedisError, RedisResult,
+    TlsCertificates, cmd, from_redis_value,
 };
 use rivule_config::flag;
 use serde::Deserialize;
 use tokio::time::sleep;
 
-use super::keystore::Keystore;
+use super::keystore::{Keystore, KeystoreError};
 
 const TRANSIENT: [&str; 5] = ["OOM", "LOADING", "BUSY", "TRYAGAIN", "CLUSTERDOWN"];
 
@@ -73,8 +73,15 @@ const fn default_wait() -> u64 {
 }
 
 enum Connection {
-    Single(Box<ConnectionManager>),
+    Single(Box<Single>),
     Cluster(ClusterConnection),
+}
+
+struct Single {
+    client: Client,
+    config: AsyncConnectionConfig,
+    name: &'static str,
+    open: Option<MultiplexedConnection>,
 }
 
 pub struct RedisClient {
@@ -89,6 +96,10 @@ struct Wait {
     command: Pipeline,
     timeout: u64,
     retry: bool,
+}
+
+fn given(path: &str) -> Option<&str> {
+    Some(path).filter(|path| !path.is_empty())
 }
 
 fn invalid(text: &'static str) -> RedisError {
@@ -138,17 +149,21 @@ impl RedisSettings {
     }
 
     fn certificates(&self) -> RedisResult<TlsCertificates> {
-        let read = |path: &str, password: &str| {
-            let store = (!path.is_empty()).then(|| Keystore::read(path, password, password));
-            store.transpose().map_err(|error| {
-                let text = "cannot read a keystore";
-                RedisError::from((ErrorKind::InvalidClientConfig, text, error.to_string()))
-            })
+        let failed = |error: KeystoreError| {
+            let text = "cannot read a keystore";
+            RedisError::from((ErrorKind::InvalidClientConfig, text, error.to_string()))
         };
-        let keys = read(&self.keystore, &self.keystore_password)?;
+        let keys = given(&self.keystore).map(|keystore| {
+            Keystore::read(keystore, &self.keystore_password, &self.keystore_password)
+        });
+        let keys = keys.transpose().map_err(failed)?;
+        let trusted = given(&self.truststore).map(|truststore| match &*self.truststore_password {
+            "" => Keystore::read_without_password(truststore),
+            password => Keystore::read(truststore, password, password),
+        });
+        let trusted = trusted.transpose().map_err(failed)?;
         Ok(TlsCertificates {
-            root_cert: read(&self.truststore, &self.truststore_password)?
-                .map(|store| store.trusted.into()),
+            root_cert: trusted.map(|store| store.trusted.into()),
             client_tls: keys.map(|store| ClientTlsConfig {
                 client_cert: store.chain.into(),
                 client_key: store.key.into(),
@@ -161,8 +176,8 @@ impl RedisSettings {
         Duration::from_millis(self.socket_timeout + wait)
     }
 
-    async fn single(&self, name: &str) -> RedisResult<Connection> {
-        let options = ConnectionManagerConfig::new()
+    async fn single(&self, name: &'static str) -> RedisResult<Connection> {
+        let config = AsyncConnectionConfig::new()
             .set_connection_timeout(Some(Duration::from_millis(self.connection_timeout)))
             .set_response_timeout(Some(self.answer()));
         let node = self.node(self.address.split(',').next().unwrap_or_default())?;
@@ -175,17 +190,9 @@ impl RedisSettings {
         } else {
             Client::open(node)?
         };
-        let mut connection = client.get_connection_manager_with_config(options).await?;
-        let named: RedisResult<()> =
-            redis::cmd("CLIENT").arg("SETNAME").arg(name).query_async(&mut connection).await;
-        match named {
-            Err(error) if error.code().is_some() => {
-                tracing::warn!(%error, "Failed to set client name");
-            }
-            Err(error) => return Err(error),
-            Ok(()) => {}
-        }
-        Ok(Connection::Single(Box::new(connection)))
+        let mut single = Single { client, config, name, open: None };
+        single.opened().await?;
+        Ok(Connection::Single(Box::new(single)))
     }
 
     async fn cluster(&self) -> RedisResult<Connection> {
@@ -214,13 +221,17 @@ impl RedisSettings {
         }
     }
 
-    pub async fn connect_within(&self, name: &str, attempts: u32) -> RedisResult<RedisClient> {
+    pub async fn connect_within(
+        &self,
+        name: &'static str,
+        attempts: u32,
+    ) -> RedisResult<RedisClient> {
         let delays =
             (Duration::from_millis(self.initial_delay), Duration::from_millis(self.max_delay));
         within(attempts, delays, "Connection to Redis", async || self.connect(name).await).await
     }
 
-    pub async fn connect(&self, name: &str) -> RedisResult<RedisClient> {
+    pub async fn connect(&self, name: &'static str) -> RedisResult<RedisClient> {
         if self.wait && self.wait_timeout == 0 {
             return Err(invalid("wait.timeout.ms must be positive"));
         }
@@ -244,10 +255,51 @@ impl RedisSettings {
     }
 }
 
+impl Single {
+    async fn opened(&mut self) -> RedisResult<&mut MultiplexedConnection> {
+        let connection = match self.open.take() {
+            Some(connection) => connection,
+            None => self.named().await?,
+        };
+        Ok(self.open.insert(connection))
+    }
+
+    async fn named(&self) -> RedisResult<MultiplexedConnection> {
+        let mut connection =
+            self.client.get_multiplexed_async_connection_with_config(&self.config).await?;
+        let named: RedisResult<()> =
+            cmd("CLIENT").arg("SETNAME").arg(self.name).query_async(&mut connection).await;
+        match named {
+            Err(error) if error.code().is_some() => {
+                tracing::warn!(%error, "Failed to set client name");
+            }
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+        Ok(connection)
+    }
+
+    async fn run<T>(
+        &mut self,
+        work: impl AsyncFnOnce(&mut MultiplexedConnection) -> RedisResult<T>,
+    ) -> RedisResult<T> {
+        let done = work(self.opened().await?).await;
+        let lost = |error: &RedisError| {
+            error.is_io_error() || error.is_connection_dropped() || error.is_unrecoverable_error()
+        };
+        if done.as_ref().is_err_and(lost) {
+            self.open = None;
+        }
+        done
+    }
+}
+
 impl Connection {
     async fn query<T: FromRedisValue>(&mut self, pipeline: &Pipeline) -> RedisResult<T> {
         match self {
-            Self::Single(connection) => pipeline.query_async(&mut **connection).await,
+            Self::Single(single) => {
+                single.run(async |connection| pipeline.query_async(connection).await).await
+            }
             Self::Cluster(connection) => pipeline.query_async(connection).await,
         }
     }
@@ -256,7 +308,9 @@ impl Connection {
         let mut info = cmd("INFO");
         info.arg("memory");
         match self {
-            Self::Single(connection) => info.query_async(&mut **connection).await,
+            Self::Single(single) => {
+                single.run(async |connection| info.query_async(connection).await).await
+            }
             Self::Cluster(connection) => {
                 let node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary);
                 Ok(from_redis_value(connection.route_command(info, node).await?)?)
@@ -403,11 +457,67 @@ async fn wait_if_transient(error: RedisError, delay: Duration) -> RedisResult<()
 
 #[cfg(test)]
 mod tests {
-    use redis::parse_redis_value;
-
+    use std::error::Error as StdError;
     use std::time::Duration;
 
-    use super::{confirmed, is_transient};
+    use redis::{Pipeline, parse_redis_value};
+    use rivule_config::Properties;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    use super::{RedisSettings, confirmed, is_transient};
+
+    async fn command(socket: &mut BufStream<TcpStream>) -> std::io::Result<Option<String>> {
+        let mut line = String::new();
+        if socket.read_line(&mut line).await? == 0 {
+            return Ok(None);
+        }
+        let count = line.trim_start_matches('*').trim().parse().unwrap_or(0);
+        let mut words = Vec::with_capacity(count);
+        for _ in 0..count * 2 {
+            line.clear();
+            socket.read_line(&mut line).await?;
+            words.push(line.trim_end().to_owned());
+        }
+        let words = words.into_iter().skip(1).step_by(2).collect::<Vec<_>>();
+        Ok(Some(words.join(" ")))
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_after_a_lost_one_is_named_again() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let mut named = Vec::new();
+            for connection in 0..2 {
+                let (socket, _) = listener.accept().await?;
+                let mut socket = BufStream::new(socket);
+                while let Some(command) = command(&mut socket).await? {
+                    if command.starts_with("CLIENT SETNAME") {
+                        named.push(connection);
+                    }
+                    if command == "PING" && connection == 0 {
+                        break;
+                    }
+                    socket.write_all(b"+OK\r\n").await?;
+                    socket.flush().await?;
+                    if command == "PING" {
+                        return Ok::<_, std::io::Error>(named);
+                    }
+                }
+            }
+            Ok(named)
+        });
+        let options = format!("address={address}\nretry.initial.delay.ms=10");
+        let settings: RedisSettings = Properties::parse(&options)?.section("")?;
+        let mut client = settings.connect("debezium:offsets").await?;
+        let mut ping = Pipeline::new();
+        ping.cmd("PING").ignore();
+        timeout(Duration::from_secs(5), client.run::<()>(&ping)).await??;
+        assert_eq!(server.await??, [0, 1]);
+        Ok(())
+    }
 
     #[test]
     fn exactly_one_replica_confirms_a_write_like_jedis_wait() {
