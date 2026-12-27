@@ -15,7 +15,7 @@ use super::enforce::{Claimable, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
-use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Routes};
+use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
 use super::route::{Destination, adjusted};
 use super::transform::{Deletes, Input, Plan, Reference, Start, Transforms, Unwrap};
@@ -72,7 +72,7 @@ pub struct Rerouted {
 pub enum Path {
     Routed(Box<Rerouted>),
     Table(Box<Table>),
-    Outbox(Box<Outbox>, Routes),
+    Outbox(Planned, Routes),
     Tombstone(Tombstone),
     Notice(Announcement),
 }
@@ -414,8 +414,8 @@ impl Layout {
         }
         if let Some((step, settings)) = plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
             let name = &plan.place.value_name;
-            let outbox = Outbox::new(settings, step, name, row, self).await?;
-            return Ok(Path::Outbox(outbox.into(), Routes::new()));
+            let outbox = Outbox::plan(settings, step, name, row, self).await?;
+            return Ok(Path::Outbox(outbox, Routes::new()));
         }
         let partition = self.router::<S>(plan, channel);
         Ok(Path::Table(Box::new(Table { partition, ..self.table::<S>(plan, channel).await? })))

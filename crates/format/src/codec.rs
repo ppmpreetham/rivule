@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use rivule_config::{any_case, flag};
+use rivule_config::{any_case, flag, java_trim};
 use rivule_core::{Form, Schema, Type};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
@@ -9,7 +9,7 @@ use super::avro::Names;
 use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
 use super::proto::Root;
 use super::protobuf;
-use super::registry::{Apicurio, IfExists, Registry, Role, Secret};
+use super::registry::{Apicurio, Auth, IfExists, Registry, Role, Secret, Token};
 use super::text;
 use super::{DECIMAL, Error};
 
@@ -62,6 +62,14 @@ pub struct Settings {
     username: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.auth.password")]
     password: Option<Secret>,
+    #[serde(rename = ".apicurio.registry.auth.service.token.endpoint")]
+    endpoint: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auth.client.id")]
+    client: Option<Box<str>>,
+    #[serde(rename = ".apicurio.registry.auth.client.secret")]
+    secret: Option<Secret>,
+    #[serde(rename = ".apicurio.registry.auth.client.scope")]
+    scope: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.headers.enabled")]
     headers: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.headers.key.globalId.name")]
@@ -92,8 +100,24 @@ pub struct Settings {
     ce_username: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.auth.password")]
     ce_password: Option<Secret>,
+    #[serde(rename = ".avro.apicurio.registry.auth.service.token.endpoint")]
+    ce_endpoint: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auth.client.id")]
+    ce_client: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.auth.client.secret")]
+    ce_secret: Option<Secret>,
+    #[serde(rename = ".avro.apicurio.registry.auth.client.scope")]
+    ce_scope: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.headers.enabled")]
     ce_headers: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.headers.key.globalId.name")]
+    ce_key_global: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.headers.value.globalId.name")]
+    ce_value_global: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.headers.key.contentId.name")]
+    ce_key_content: Option<Box<str>>,
+    #[serde(rename = ".avro.apicurio.registry.headers.value.contentId.name")]
+    ce_value_content: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type")]
     delegate: Option<String>,
     #[serde(
@@ -180,18 +204,54 @@ struct ApicurioText<'a> {
     canonical: Option<&'a str>,
     username: Option<&'a str>,
     password: Option<&'a str>,
+    token: [Option<&'a str>; 4],
     headers: Option<&'a str>,
     names: [Option<&'a str>; 4],
+}
+
+fn trimmed(text: Option<&str>) -> Option<&str> {
+    text.map(java_trim)
+}
+
+fn invalid_boolean(name: &str, value: &str) -> Error {
+    Error::ApicurioOption(
+        format!(
+            "Invalid configuration property value for 'apicurio.registry.{name}'. Expected a boolean-like value, but got a '{value}'."
+        )
+        .into(),
+    )
 }
 
 impl ApicurioText<'_> {
     fn registry(self) -> Result<Option<Registry>, Error> {
         let Some(url) = self.url else { return Ok(None) };
-        let flag = |value: Option<&str>, name: &'static str| match value.map(str::trim) {
+        let flag = |value: Option<&str>, name: &str| match value {
             None => Ok(false),
-            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-            Some(_) => Err(Error::Apicurio(name)),
+            Some(text) if java_trim(text).eq_ignore_ascii_case("true") => Ok(true),
+            Some(text) if java_trim(text).eq_ignore_ascii_case("false") => Ok(false),
+            Some(text) => Err(invalid_boolean(name, text)),
+        };
+        let missing = |text: &str| Error::ApicurioOption(text.into());
+        let [endpoint, id, secret, scope] = self.token.map(trimmed);
+        let auth = match ([endpoint, id, secret, scope], trimmed(self.username)) {
+            ([Some(endpoint), id, secret, scope], _) => {
+                let id = id.ok_or_else(|| {
+                    missing("Missing registry auth clientId, set apicurio.registry.auth.client.id")
+                })?;
+                let secret = secret.ok_or_else(|| {
+                    missing(
+                        "Missing registry auth secret, set apicurio.registry.auth.client.secret",
+                    )
+                })?;
+                Some(Auth::Token(Box::new(Token::new(endpoint, id, secret, scope))))
+            }
+            (_, Some(user)) => {
+                let password = trimmed(self.password).ok_or_else(|| {
+                    missing("Missing registry auth password, set apicurio.registry.auth.password")
+                })?;
+                Some(Auth::Basic(user.into(), password.into()))
+            }
+            _ => None,
         };
         let global_id = match self.use_id.map(str::trim) {
             None | Some("contentId") => false,
@@ -227,7 +287,7 @@ impl ApicurioText<'_> {
             find_latest: flag(self.find_latest, "find-latest")?,
             canonical: flag(self.canonical, "canonicalize")?,
             global_id,
-            auth: self.username.map(|user| (user.into(), self.password.map(Into::into))),
+            auth,
             headers,
             known: std::sync::Mutex::default(),
         };
@@ -248,6 +308,12 @@ impl Settings {
             canonical: self.canonical.as_deref(),
             username: self.username.as_deref(),
             password: self.password.as_ref().map(Secret::expose),
+            token: [
+                self.endpoint.as_deref(),
+                self.client.as_deref(),
+                self.secret.as_ref().map(Secret::expose),
+                self.scope.as_deref(),
+            ],
             headers: self.headers.as_deref(),
             names: [
                 self.key_global.as_deref(),
@@ -260,12 +326,22 @@ impl Settings {
     }
 
     fn cloud_apicurio(&self) -> Result<Option<Registry>, Error> {
-        if self.ce_headers.as_deref().is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        let named = [
+            &self.ce_key_global,
+            &self.ce_value_global,
+            &self.ce_key_content,
+            &self.ce_value_content,
+        ];
+        if self
+            .ce_headers
+            .as_deref()
+            .is_some_and(|value| java_trim(value).eq_ignore_ascii_case("true"))
+            || named.iter().any(|name| name.is_some())
         {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "avro.apicurio.registry.headers.enabled has no effect on CloudEvents, as in Debezium"
+                    "avro.apicurio.registry.headers.* has no effect on CloudEvents, as in Debezium"
                 );
             });
         }
@@ -280,6 +356,12 @@ impl Settings {
             canonical: self.ce_canonical.as_deref(),
             username: self.ce_username.as_deref(),
             password: self.ce_password.as_ref().map(Secret::expose),
+            token: [
+                self.ce_endpoint.as_deref(),
+                self.ce_client.as_deref(),
+                self.ce_secret.as_ref().map(Secret::expose),
+                self.ce_scope.as_deref(),
+            ],
             headers: None,
             names: [None; 4],
         }
@@ -675,6 +757,7 @@ mod tests {
             canonical: None,
             username: None,
             password: None,
+            token: [None; 4],
             headers,
             names: [None, Some("own"), None, None],
         }
@@ -690,14 +773,26 @@ mod tests {
         assert_eq!(names, (Some("apicurio.key.globalId"), Some("own")));
         let registry = text(None, None).registry()?.ok_or("no registry")?;
         assert_eq!(registry.id_header(Role::Value), None);
+        let invalid = "Invalid configuration property value for 'apicurio.registry.headers.enabled'. Expected a boolean-like value, but got a ' yes'.";
         assert!(matches!(
-            text(Some("yes"), None).registry(),
-            Err(Error::Apicurio("headers.enabled"))
+            text(Some(" yes"), None).registry(),
+            Err(Error::ApicurioOption(message)) if &*message == invalid
         ));
         let secret =
             ApicurioText { username: Some("u"), password: Some("hunter2"), ..text(None, None) };
         let shown = format!("{:?}", secret.registry()?.ok_or("no registry")?);
         assert!(shown.contains("********") && !shown.contains("hunter2"), "{shown}");
+        let unset = ApicurioText { username: Some("u"), ..text(None, None) };
+        let missing = "Missing registry auth password, set apicurio.registry.auth.password";
+        assert!(matches!(unset.registry(), Err(Error::ApicurioOption(text)) if &*text == missing));
+        let token = [Some("http://token"), None, Some("s"), None];
+        let client = ApicurioText { username: Some("u"), token, ..text(None, None) };
+        let missing = "Missing registry auth clientId, set apicurio.registry.auth.client.id";
+        assert!(matches!(client.registry(), Err(Error::ApicurioOption(text)) if &*text == missing));
+        let token = [Some("http://token"), Some("c"), Some("s"), None];
+        let both = ApicurioText { username: Some("u"), token, ..text(None, None) };
+        let shown = format!("{:?}", both.registry()?.ok_or("no registry")?);
+        assert!(shown.contains("Token(") && !shown.contains("Basic("), "{shown}");
         let exists = ApicurioText { if_exists: Some("SKIP"), ..text(None, None) };
         assert!(matches!(exists.registry(), Err(Error::Apicurio("auto-register.if-exists"))));
         Ok(())

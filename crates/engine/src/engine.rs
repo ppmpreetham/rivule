@@ -518,7 +518,7 @@ impl Engine {
                 };
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
-                (Operation::Read | Operation::Create, Some(row)) => (&**outbox, routes, row),
+                (Operation::Read | Operation::Create, Some(row)) => (outbox.ready()?, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
                 (Operation::Truncate, _) => return Err(Error::OutboxTruncate),
                 _ => return Ok(()),
@@ -1309,6 +1309,36 @@ mod tests {
         assert_eq!(engine.batch.len(), 1);
         let truncated = engine.emit(&channel, Change::<Line>::Truncate, Origin { name: "n" }, None);
         assert!(matches!(truncated.await, Err(Error::OutboxTruncate)));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_tables_missing_columns_fail_only_on_creates() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.table.op.invalid.behavior=fatal\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let table = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(table).await?;
+        let row = Line("x");
+        let updated =
+            engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None);
+        assert!(matches!(updated.await, Err(Error::OutboxUpdate)));
+        engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await?;
+        let created = engine.emit(&channel, Change::Create(row), Origin { name: "n" }, None);
+        assert!(
+            matches!(created.await, Err(Error::OutboxColumn(name)) if &*name == "aggregatetype")
+        );
+        assert_eq!(engine.batch.len(), 0);
         Ok(())
     }
 

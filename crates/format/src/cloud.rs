@@ -1,3 +1,4 @@
+use rivule_config::{java_split, java_trim};
 use rivule_core::{Adjustment, NameKind, Namer, Schema, Type};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -109,7 +110,11 @@ impl Origin {
 
 fn metadata(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Error> {
     let fail = |text: String| Err(Error::CloudEvents(text.into()));
-    let mut parts = text.split(',').map(str::trim);
+    let trimmed = java_trim(text);
+    if trimmed.is_empty() {
+        return fail("Index 0 out of bounds for length 0".into());
+    }
+    let mut parts = trimmed.split(',').map(java_trim);
     let global = parts.next().unwrap_or_default();
     let global = match Origin::parse(global) {
         Some(Origin::Value) => Origin::Value,
@@ -126,9 +131,11 @@ fn metadata(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Er
     };
     let mut custom = [None; 4];
     for part in parts {
-        let mut pieces = part.split(':');
-        let (field, source) =
-            (pieces.next().unwrap_or_default(), pieces.next().unwrap_or_default());
+        let mut pieces = java_split(part, ':');
+        let (Some(field), Some(source)) = (pieces.next(), pieces.next()) else {
+            let count = java_split(part, ':').count();
+            return fail(format!("Index {count} out of bounds for length {count}"));
+        };
         let origin = match Origin::parse(source) {
             None => return fail(format!("Field source `{source}` is not valid")),
             Some(Origin::Value) => return fail("Field metadata source can't be VALUE".into()),
@@ -390,6 +397,12 @@ mod tests {
             ("value,id:other", "Field source `other` is not valid"),
             ("value,time:header", "Field `time` is not allowed to set custom source"),
             ("header", "metadata.source with a header global source is not supported"),
+            (" ", "Index 0 out of bounds for length 0"),
+            ("value,id", "Index 1 out of bounds for length 1"),
+            ("value,id:", "Index 1 out of bounds for length 1"),
+            ("value, ,id:header", "Index 1 out of bounds for length 1"),
+            ("value,:", "Index 0 out of bounds for length 0"),
+            ("value,id:header:x,type:bad", "Field source `bad` is not valid"),
         ] {
             assert_eq!(parsed(text, false, false), Err(error.into()));
         }

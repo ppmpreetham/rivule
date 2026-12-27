@@ -42,4 +42,8 @@ pub enum Error {
     NoArtifact(Box<str>),
     #[error("apicurio.registry.{0} is not valid")]
     Apicurio(&'static str),
+    #[error("{0}")]
+    ApicurioOption(Box<str>),
+    #[error("{0}")]
+    Token(Box<str>),
 }
