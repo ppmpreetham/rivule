@@ -1,3 +1,4 @@
+use std::future::ready;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -55,11 +56,11 @@ impl Store for File {
         handle.flush().await.map_err(failed(&self.path))
     }
 
-    async fn recover<E: From<Error>>(
+    fn recover<E: From<Error>>(
         &mut self,
         each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
-    ) -> Result<(), E> {
-        each_line(&self.text, each)
+    ) -> impl Future<Output = Result<(), E>> {
+        ready(each_line(&self.text, each))
     }
 
     async fn exists(&mut self) -> Result<bool, Error> {
