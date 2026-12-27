@@ -304,6 +304,9 @@ impl Engine {
         if let Some(notifier) = self.notifier {
             notifier.close().await;
         }
+        if let Err(error) = self.sink.close().await {
+            tracing::warn!(error = %rivule_sink::Chain(&error), "the sink was not closed");
+        }
     }
 
     #[must_use]

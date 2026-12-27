@@ -78,6 +78,18 @@ pub enum Sink {
     Stan(Stan),
 }
 
+fn java_string(part: Option<&[u8]>, body: Body) -> Result<&str, Error> {
+    match (part, body) {
+        (None, _) => Err(Error::DataType("null")),
+        (Some(_), Body::Bytes) => Err(Error::DataType("[B")),
+        (Some(text), Body::Json | Body::Text) => Ok(str::from_utf8(text)?),
+    }
+}
+
+fn java_bytes(part: Option<&[u8]>) -> Result<&[u8], Error> {
+    part.ok_or(Error::DataType("null"))
+}
+
 fn java_hash(text: &str) -> i32 {
     text.encode_utf16().fold(0, |hash: i32, unit| hash.wrapping_mul(31).wrapping_add(unit.into()))
 }
@@ -110,7 +122,7 @@ impl Sink {
             "fluss" => Self::Fluss(Box::pin(fluss::Fluss::connect(properties)).await?.into()),
             #[cfg(not(feature = "fluss"))]
             "fluss" => return Err(Error::NotBuilt("fluss")),
-            "infinispan" => Self::Infinispan(Infinispan::new(properties, value)?),
+            "infinispan" => Self::Infinispan(Infinispan::new(properties, key, value)?),
             "kinesis" => Self::Kinesis(Kinesis::new(properties)?),
             "pubsub" => Self::PubSub(PubSub::new(properties)?.into()),
             "sns" => Self::Sns(Sns::new(properties)?),
@@ -136,10 +148,17 @@ impl Sink {
             "pulsar" => return Err(Error::NotBuilt("pulsar")),
             "rabbitmq" => Self::RabbitMq(RabbitMq::connect(properties).await?.into()),
             "rabbitmqstream" => Self::RabbitStream(RabbitStream::connect(properties).await?.into()),
-            "rocketmq" => Self::RocketMq(RocketMq::new(properties)?.into()),
+            "rocketmq" => Self::RocketMq(RocketMq::new(properties, key)?.into()),
             "redis" => Self::Redis(Box::new(Redis::connect(properties).await?)),
             other => return Err(Error::Unknown(other.into())),
         })
+    }
+
+    pub async fn close(&self) -> Result<(), Error> {
+        match self {
+            Self::Stan(sink) => sink.close().await,
+            _ => Ok(()),
+        }
     }
 
     pub async fn write(&mut self, batch: &mut Batch) -> Result<(), Error> {

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use bytes::Bytes;
 use diqwest::{DigestAuthSession, WithDigestAuth};
 use futures_util::stream::iter;
 use futures_util::{StreamExt, TryStreamExt};
@@ -11,10 +12,10 @@ use reqwest::redirect::Policy;
 use rivule_config::Properties;
 use serde::Deserialize;
 
-use super::Body;
-use super::batch::{Batch, Message};
+use super::batch::Batch;
 use super::error::Error;
 use super::retry::Retry;
+use super::{Body, java_string};
 
 const PREFIX: &str = "debezium.sink.infinispan.";
 const IN_FLIGHT: usize = 64;
@@ -41,11 +42,12 @@ pub struct Infinispan {
     client: Client,
     url: String,
     login: Option<DigestAuthSession>,
-    kind: &'static str,
+    key: Body,
+    value: Body,
 }
 
 impl Infinispan {
-    pub fn new(properties: &Properties, value: Body) -> Result<Self, Error> {
+    pub fn new(properties: &Properties, key: Body, value: Body) -> Result<Self, Error> {
         let Settings { host, port, cache, user, password } = properties.section(PREFIX)?;
         let cache = utf8_percent_encode(&cache, NON_ALPHANUMERIC);
         Ok(Self {
@@ -54,30 +56,33 @@ impl Infinispan {
             login: user
                 .zip(password)
                 .map(|(user, password)| DigestAuthSession::new(user, password)),
-            kind: if value == Body::Bytes { "application/octet-stream" } else { "text/plain" },
+            key,
+            value,
         })
     }
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
         let mut entries = HashMap::with_capacity(batch.len());
         for message in batch.messages().filter(|message| message.value.is_some()) {
-            entries.insert(message.key_text()?.ok_or(Error::NoKey)?, message);
+            let key = java_string(message.key, self.key)?;
+            let value = java_string(message.value, self.value)?;
+            entries.insert(key, message.share(value.as_bytes()));
         }
-        let puts = entries.iter().map(|(key, message)| {
-            RETRY.run(async || self.put(key, message).await, Error::is_remote)
-        });
+        let puts = entries
+            .iter()
+            .map(|(key, value)| RETRY.run(async || self.put(key, value).await, Error::is_remote));
         let in_flight = if self.login.is_some() { 1 } else { IN_FLIGHT };
         iter(puts).buffer_unordered(in_flight).try_collect().await
     }
 
-    async fn put(&self, key: &str, message: &Message<'_>) -> Result<(), Error> {
+    async fn put(&self, key: &str, value: &Bytes) -> Result<(), Error> {
         let url = format!("{}{}", self.url, utf8_percent_encode(key, NON_ALPHANUMERIC));
         let request = self
             .client
             .put(url)
-            .header(CONTENT_TYPE, self.kind)
+            .header(CONTENT_TYPE, "text/plain")
             .header("key-content-type", "text/plain")
-            .body(message.value.map(|value| message.share(value)).unwrap_or_default());
+            .body(value.slice(..));
         let answer = match &self.login {
             Some(login) => request.send_digest_auth(login).await?,
             None => request.send().await?,
@@ -87,5 +92,34 @@ impl Infinispan {
             return Ok(());
         }
         Err(Error::Refused(status, answer.text().await?.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use super::{Batch, Body, Infinispan, Properties};
+
+    #[tokio::test]
+    async fn keys_and_values_must_be_java_strings() -> Result<(), Box<dyn StdError>> {
+        let properties = Properties::parse(
+            "debezium.sink.infinispan.server.host=127.0.0.1\ndebezium.sink.infinispan.cache=c\n",
+        )?;
+        for (key, body, kind) in [(None, Body::Json, "null"), (Some("k"), Body::Bytes, "[B")] {
+            let sink = Infinispan::new(&properties, Body::Json, body)?;
+            let mut batch = Batch::default();
+            let mut draft = batch.draft("t");
+            if let Some(key) = key {
+                draft.key(|out| serde_json::to_writer(out, key))?;
+            }
+            draft.value(|out| serde_json::to_writer(out, "v"))?;
+            draft.finish();
+            batch.draft("t").finish();
+            batch.seal();
+            let failed = sink.write(&batch).await.map_err(|error| error.to_string());
+            assert_eq!(failed, Err(format!("Unexpected data type '{kind}'")));
+        }
+        Ok(())
     }
 }

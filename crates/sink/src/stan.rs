@@ -10,10 +10,13 @@ use uuid::Uuid;
 
 use super::batch::{Batch, Message};
 use super::error::Error;
+use super::nats::{Watched, watched};
+use super::retry::within;
 
 const IN_FLIGHT: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const PROTOCOL: i32 = 1;
+const CLOSING: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +44,21 @@ struct Connect {
 struct Connected {
     #[prost(string, tag = "1")]
     prefix: String,
+    #[prost(string, tag = "4")]
+    close: String,
     #[prost(string, tag = "5")]
+    error: String,
+}
+
+#[derive(prost::Message)]
+struct Close {
+    #[prost(string, tag = "1")]
+    client: String,
+}
+
+#[derive(prost::Message)]
+struct Closed {
+    #[prost(string, tag = "1")]
     error: String,
 }
 
@@ -53,9 +70,11 @@ struct Acknowledged {
 
 pub struct Stan {
     client: Client,
+    watched: [Watched; 2],
     name: Box<str>,
     connection: Box<str>,
     prefix: Box<str>,
+    close: Box<str>,
 }
 
 fn check(error: String) -> Result<(), Error> {
@@ -80,11 +99,12 @@ async fn answer_heartbeats(client: Client, inbox: String) -> Result<(), Error> {
 impl Stan {
     pub async fn connect(settings: Settings) -> Result<Self, Error> {
         let Settings { url, cluster, client: name } = settings;
-        let connect = async || {
-            let options = ConnectOptions::new().request_timeout(Some(TIMEOUT));
+        let connect = async |options: ConnectOptions| {
+            let options = options.request_timeout(Some(TIMEOUT));
             options.connect(url.as_str()).await.map_err(Error::nats)
         };
-        let client = connect().await?;
+        let (options, publishing) = watched(ConnectOptions::new());
+        let client = connect(options).await?;
         let (inbox, connection) = (client.new_inbox(), Uuid::now_v7().simple().to_string());
         let request = Connect {
             client: name.as_str().into(),
@@ -92,21 +112,38 @@ impl Stan {
             protocol: PROTOCOL,
             connection: connection.as_str().into(),
         };
-        answer_heartbeats(connect().await?, inbox).await?;
+        let (options, heartbeats) = watched(ConnectOptions::new());
+        answer_heartbeats(connect(options).await?, inbox).await?;
         let subject = format!("_STAN.discover.{cluster}");
         let answer = client.request(subject, request.encode_to_vec().into()).await;
         let answer = Connected::decode(answer.map_err(Error::nats)?.payload);
-        let Connected { prefix, error } = answer.map_err(Error::nats)?;
+        let Connected { prefix, close, error } = answer.map_err(Error::nats)?;
         check(error)?;
-        Ok(Self { client, name: name.into(), connection: connection.into(), prefix: prefix.into() })
+        Ok(Self {
+            client,
+            watched: [publishing, heartbeats],
+            name: name.into(),
+            connection: connection.into(),
+            prefix: prefix.into(),
+            close: close.into(),
+        })
     }
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
+        self.watched.iter().try_for_each(Watched::check)?;
         iter(batch.messages().filter_map(|message| Some((message, message.value?))))
             .map(|(message, value)| self.publish(message, value))
             .buffered(IN_FLIGHT)
-            .try_collect()
-            .await
+            .try_collect::<()>()
+            .await?;
+        self.watched.iter().try_for_each(Watched::check)
+    }
+
+    pub async fn close(&self) -> Result<(), Error> {
+        let request = Close { client: self.name.as_ref().into() }.encode_to_vec();
+        let answer = self.client.request(self.close.to_string(), request.into());
+        let answer = within(CLOSING, async { answer.await.map_err(Error::nats) }).await?;
+        check(Closed::decode(answer.payload).map_err(Error::nats)?.error)
     }
 
     async fn publish(&self, message: Message<'_>, value: &[u8]) -> Result<(), Error> {
@@ -128,5 +165,22 @@ impl Stan {
         let subject = Subject::from(format!("{}.{}", self.prefix, message.topic));
         let answer = self.client.request(subject, payload.into()).await.map_err(Error::nats)?;
         check(Acknowledged::decode(answer.payload).map_err(Error::nats)?.error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message as _;
+
+    use super::{Close, Connected};
+
+    #[test]
+    fn the_close_subject_and_request_follow_the_streaming_protocol()
+    -> Result<(), prost::DecodeError> {
+        let answer = b"\x0a\x03pub\x22\x05close\x2a\x00";
+        let Connected { prefix, close, error } = Connected::decode(&answer[..])?;
+        assert_eq!((&*prefix, &*close, &*error), ("pub", "close", ""));
+        assert_eq!(Close { client: "c".into() }.encode_to_vec(), b"\x0a\x01c");
+        Ok(())
     }
 }
