@@ -14,6 +14,7 @@ use crate::table::{Row, Table};
 pub struct Window {
     id: String,
     until: Option<Lsn>,
+    opened: bool,
     relation: u32,
     pub table: Table,
     rows: Vec<Option<SimpleQueryRow>>,
@@ -37,11 +38,16 @@ impl Window {
             places.insert_unique(*hash, at, |&at| hashes[at]);
         }
         let rows = rows.into_iter().map(Some).collect();
-        Self { id, until, relation, table, rows, end, places, hasher }
+        let opened = until.is_some();
+        Self { id, until, opened, relation, table, rows, end, places, hasher }
     }
 
-    pub fn closes_with(&self, id: &str) -> bool {
+    pub fn expects(&self, id: &str) -> bool {
         id.starts_with(&self.id)
+    }
+
+    pub const fn open(&mut self) {
+        self.opened = true;
     }
 
     pub fn closes_at(&self, lsn: Lsn) -> bool {
@@ -49,14 +55,10 @@ impl Window {
     }
 
     pub fn forget(&mut self, relation: u32, changed: Option<Row<'_>>) {
-        if self.relation != relation {
+        if !self.opened || self.relation != relation {
             return;
         }
-        let Some(changed) = changed else {
-            self.places.clear();
-            self.rows.clear();
-            return;
-        };
+        let Some(changed) = changed else { return };
         let Some(key) = changed.key() else { return };
         let Self { table, rows, places, hasher, .. } = self;
         let same = |at: &usize| {

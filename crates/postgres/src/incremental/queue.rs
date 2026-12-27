@@ -19,7 +19,6 @@ pub struct Queue {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Position {
-    pub keys: Box<[Box<str>]>,
     pub last: Option<Edge>,
     pub end: Edge,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,14 +65,30 @@ impl Queue {
         (self.position, self.changed) = (None, true);
     }
 
-    pub fn remove(&mut self, stops: impl Fn(&str) -> bool) -> bool {
-        let first = self.tables.front().is_some_and(|request| stops(&request.name()));
-        if first {
+    pub fn stop<'a>(&mut self, expanded: &[&'a str]) -> (Vec<&'a str>, bool) {
+        let mut current = false;
+        let mut stopped = Vec::with_capacity(expanded.len());
+        for &id in expanded {
+            if self.first().is_some_and(|request| request.is(id)) {
+                current = true;
+                continue;
+            }
+            let before = self.tables.len();
+            self.tables.retain(|request| !request.is(id));
+            if self.tables.len() < before {
+                tracing::info!("Removed '{id}' from incremental snapshot collection list.");
+                stopped.push(id);
+            } else {
+                tracing::warn!(
+                    "Could not remove '{id}', collection is not part of the incremental snapshot."
+                );
+            }
+        }
+        if current {
             self.skip();
         }
-        self.tables.retain(|request| !stops(&request.name()));
         self.changed = true;
-        first
+        (stopped, current)
     }
 }
 
@@ -82,7 +97,7 @@ mod tests {
     use super::{Position, Queue, Request};
 
     fn queue(tables: &[&str]) -> Queue {
-        let position = Position { keys: [].into(), last: None, end: [None].into(), rows: None };
+        let position = Position { last: None, end: [None].into(), rows: None };
         let mut queue = Queue { position: Some(position), ..Queue::default() };
         for &table in tables {
             let (schema, signal) = ("s".into(), "1".into());
@@ -98,18 +113,23 @@ mod tests {
         queue
     }
 
-    #[test]
-    fn stopping_a_waiting_table_keeps_the_current_position() {
-        let mut queue = queue(&["a", "b", "c"]);
-        assert!(!queue.remove(|name| name == "s.b"));
-        assert!(queue.position.is_some() && queue.tables.len() == 2);
+    fn names(queue: &Queue) -> Vec<&str> {
+        queue.tables.iter().map(|request| &*request.table).collect()
     }
 
     #[test]
-    fn stopping_the_current_table_starts_the_next_one_afresh() {
-        let mut queue = queue(&["a", "b", "a"]);
-        assert!(queue.remove(|name| name == "s.a"));
-        assert_eq!(queue.first().map(|request| &*request.table), Some("b"));
-        assert!(queue.position.is_none() && queue.tables.len() == 1);
+    fn stopping_a_waiting_table_keeps_the_current_position() {
+        let mut queue = queue(&["a", "b", "c", "b"]);
+        assert_eq!(queue.stop(&["s.b", "s.x"]), (vec!["s.b"], false));
+        assert!(queue.position.is_some());
+        assert_eq!(names(&queue), ["a", "c"]);
+    }
+
+    #[test]
+    fn stopping_the_current_table_removes_only_its_head_copy_like_java() {
+        let mut queue = queue(&["a", "b", "a", "c"]);
+        assert_eq!(queue.stop(&["s.a", "s.c"]), (vec!["s.c"], true));
+        assert!(queue.position.is_none());
+        assert_eq!(names(&queue), ["b", "a"]);
     }
 }

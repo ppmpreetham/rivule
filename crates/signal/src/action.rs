@@ -93,7 +93,7 @@ struct Condition {
 }
 
 #[derive(Debug)]
-struct Pattern<const ANY_CASE: bool>(Regex);
+struct Pattern<const ANY_CASE: bool>(Regex, Box<str>);
 
 #[derive(Debug, Deserialize)]
 struct Message {
@@ -112,9 +112,11 @@ impl<const ANY_CASE: bool> TryFrom<&str> for Pattern<ANY_CASE> {
     type Error = regex::Error;
 
     fn try_from(text: &str) -> Result<Self, regex::Error> {
+        let literal = java_trim(text).into();
         let text = text.trim();
         let pattern = format!("^(?:{text}|{})$", regex::escape(text));
-        RegexBuilder::new(&pattern).case_insensitive(ANY_CASE).build().map(Self)
+        let regex = RegexBuilder::new(&pattern).case_insensitive(ANY_CASE).build()?;
+        Ok(Self(regex, literal))
     }
 }
 
@@ -141,14 +143,9 @@ impl Mark {
 }
 
 impl Patterns {
-    #[must_use]
-    pub fn matches(&self, table: &str) -> bool {
-        self.0.iter().any(|pattern| pattern.0.is_match(table))
-    }
-
     pub fn select(&self, names: &[String], mut unmatched: impl FnMut(&str)) -> Vec<usize> {
         let mut selected = Vec::new();
-        for Pattern(pattern) in &self.0 {
+        for Pattern(pattern, _) in &self.0 {
             let mut found = (0..names.len()).filter(|&at| pattern.is_match(&names[at])).peekable();
             if found.peek().is_none() {
                 unmatched(pattern.as_str());
@@ -160,6 +157,15 @@ impl Patterns {
             }
         }
         selected
+    }
+
+    pub fn expand<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a str> {
+        self.0.iter().flat_map(|Pattern(pattern, literal)| {
+            let mut found =
+                names.iter().map(String::as_str).filter(|name| pattern.is_match(name)).peekable();
+            let literal = found.peek().is_none().then_some(&**literal);
+            found.chain(literal)
+        })
     }
 }
 
@@ -322,7 +328,8 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(tables.matches("a.x") && !tables.matches("a.xy"));
+        let names = ["a.x", "a.xy"].map(String::from);
+        assert!(tables.expand(&names).eq(["a.x"]));
         let Ok(Action::Stop(Some(tables))) =
             act("stop-snapshot", r#"{"data-collections":["a.y","a.*","b.z"]}"#)
         else {
@@ -332,6 +339,7 @@ mod tests {
         let mut unmatched = 0;
         assert_eq!(tables.select(&names, |_| unmatched += 1), [1, 0]);
         assert_eq!(unmatched, 1);
+        assert!(tables.expand(&names).eq(["a.y", "a.x", "a.y", "b.z"]));
     }
 
     #[test]

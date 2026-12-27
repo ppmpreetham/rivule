@@ -79,6 +79,8 @@ pub enum Error {
     NoTable,
     #[error("the table has no primary key, or the surrogate key is not one of its columns")]
     NoKey,
+    #[error("the stored chunk position has {0} values for {1} key columns")]
+    KeyLength(usize, usize),
     #[error("Column '{0}' not found in result set for table '{1}'")]
     NoColumn(Box<str>, Box<str>),
     #[error("a replication message is malformed")]
@@ -199,7 +201,7 @@ impl Error {
     }
 
     pub(super) fn skips_table(&self) -> bool {
-        matches!(self, Self::NoTable | Self::NoKey | Self::Watermark(..))
+        matches!(self, Self::NoTable | Self::NoKey | Self::KeyLength(..) | Self::Watermark(..))
             || matches!(self, Self::Query(_))
                 && self.code().is_some_and(|code| {
                     let lost = LOST.iter().any(|class| code.code().starts_with(class));

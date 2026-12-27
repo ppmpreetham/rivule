@@ -2,6 +2,8 @@ mod chunk;
 mod queue;
 mod window;
 
+use std::collections::VecDeque;
+use std::mem::take;
 use std::time::Duration;
 
 use arrayvec::ArrayVec;
@@ -39,6 +41,7 @@ const STOP: &str = "stop-snapshot";
 pub struct Incremental {
     pub window: Option<Window>,
     paused: bool,
+    closed: bool,
     scanned: u64,
 }
 
@@ -269,17 +272,19 @@ async fn read_first(
     let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let chunk = Chunk::describe(catalog, request).await?;
-    let keys = chunk.keys();
-    if position.as_ref().is_none_or(|position| position.keys != keys) {
+    if position.is_none() {
         relations.restore(|table| table.names() == (&request.schema, &request.table));
         let end = chunk.last_edge().await?;
         let rows = match &end {
             Some(end) if notifies => chunk.total(end).await,
             _ => None,
         };
-        (*position, *changed) = (end.map(|end| Position { keys, last: None, end, rows }), true);
+        (*position, *changed) = (end.map(|end| Position { last: None, end, rows }), true);
     }
     let Some(Position { last, end, .. }) = position else { return Ok(None) };
+    if last.is_some() {
+        chunk.fits(end)?;
+    }
     chunk.between(last.as_ref(), end).read(size).await
 }
 
@@ -326,17 +331,18 @@ fn names(known: &[(&str, &str)]) -> Vec<String> {
     known.iter().map(|(schema, table)| format!("{schema}.{table}")).collect()
 }
 
-fn stopped(queue: &Queue, tables: Option<&Patterns>, names: &[String]) -> String {
-    let stops = |name: &str| tables.is_none_or(|tables| tables.matches(name));
-    let current = queue.first().filter(|request| stops(&request.name()));
-    let selected =
-        tables.map_or_else(|| (0..names.len()).collect(), |tables| tables.select(names, |_| {}));
-    let waiting = |name: &&String| {
-        current.is_none_or(|current| !current.is(name))
-            && queue.tables.iter().skip(1).any(|request| request.is(name))
-    };
-    let names = selected.into_iter().map(|at| &names[at]).filter(waiting);
-    listed(names.map(String::as_str).chain(current.map(Request::name).as_deref()))
+fn expand<'a>(stops: &'a [Option<Patterns>], names: &'a [String]) -> Vec<&'a str> {
+    let mut expanded = Vec::new();
+    for tables in stops {
+        let all = tables.is_none().then(|| names.iter().map(String::as_str));
+        let found = tables.iter().flat_map(|tables| tables.expand(names));
+        for name in found.chain(all.into_iter().flatten()) {
+            if !expanded.contains(&name) {
+                expanded.push(name);
+            }
+        }
+    }
+    expanded
 }
 
 fn skipped(table: &str, error: &Error) {
@@ -417,6 +423,7 @@ impl Connector<'_, Positioned<'_>> {
         offset: &Offset,
     ) -> Result<bool, Error> {
         let Some(mut window) = progress.incremental.window.take() else { return Ok(true) };
+        progress.incremental.closed = true;
         let config = self.config;
         if window.rows(config).next().is_some() {
             let hypertables = self.hypertables.as_deref_mut();
@@ -449,7 +456,7 @@ impl Connector<'_, Positioned<'_>> {
         match signal.action() {
             Ok(Action::Window(Mark::Close)) => {
                 let window = progress.incremental.window.as_ref();
-                if window.is_some_and(|window| window.closes_with(&signal.id)) {
+                if window.is_some_and(|window| window.expects(&signal.id)) {
                     let released = self.release(progress, offset).await?;
                     if released {
                         self.advance(progress).await?;
@@ -457,7 +464,12 @@ impl Connector<'_, Positioned<'_>> {
                     return Ok(released);
                 }
             }
-            Ok(Action::Window(Mark::Open)) => {}
+            Ok(Action::Window(Mark::Open)) => {
+                let window = progress.incremental.window.as_mut();
+                if let Some(window) = window.filter(|window| window.expects(&signal.id)) {
+                    window.open();
+                }
+            }
             Ok(Action::Block(blocking)) => progress.blocking.push(blocking),
             Ok(Action::Log(message)) => tracing::info!(?offset, "{message}"),
             Ok(Action::Changes) => self.change_schema(progress, &signal).await?,
@@ -483,53 +495,28 @@ impl Connector<'_, Positioned<'_>> {
     pub(super) async fn obey(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         let mut at = 0;
         while let Some(signal) = self.state.saved.queue.signals.get(at) {
-            let Incremental { window, paused, .. } = &progress.incremental;
-            if signal.kind == STOP && (window.is_some() || *paused) {
-                at += 1;
+            let Incremental { window, paused, closed, .. } = &progress.incremental;
+            if signal.kind == STOP {
+                if window.is_some() || (*paused && !*closed) {
+                    at += 1;
+                    continue;
+                }
+                if !self.stop(progress).await? {
+                    return Ok(());
+                }
+                at = 0;
                 continue;
             }
             let action = signal.action();
-            let idle = self.state.saved.queue.tables.is_empty();
-            let captured = match &action {
-                Ok(Action::Execute(execute))
-                    if !self.enqueue(progress.stop, execute, at).await? =>
-                {
-                    return Ok(());
-                }
-                Ok(Action::Stop(_)) if self.engine.notifies() && !idle => {
-                    let Some(tables) = self.known(progress.stop).await? else { return Ok(()) };
-                    Some(tables)
-                }
-                _ => None,
-            };
+            if let Ok(Action::Execute(execute)) = &action
+                && !self.enqueue(progress.stop, execute, at).await?
+            {
+                return Ok(());
+            }
             let Self { engine, state, .. } = self;
             let queue = &mut state.saved.queue;
-            let Incremental { paused, scanned, .. } = &mut progress.incremental;
+            let paused = &mut progress.incremental.paused;
             match action {
-                Ok(Action::Stop(tables)) => {
-                    let stops =
-                        |name: &str| tables.as_ref().is_none_or(|tables| tables.matches(name));
-                    let stopped = captured
-                        .map(|rows| names(&known(&rows)))
-                        .map(|names| stopped(queue, tables.as_ref(), &names));
-                    let current = queue.first().map(Request::name);
-                    if queue.remove(stops) {
-                        if let Some(current) = current {
-                            engine.meters().snapshot.finished(&current, *scanned);
-                        }
-                        *scanned = 0;
-                        if queue.tables.is_empty() {
-                            engine.meters().snapshot.aborted();
-                            let data = [(
-                                Key::DataCollections,
-                                Value::Text(stopped.as_deref().unwrap_or_default()),
-                            )];
-                            notify(engine, queue, Status::Aborted, &data).await?;
-                            queue.correlation = None;
-                        }
-                    }
-                    *paused &= !queue.tables.is_empty();
-                }
                 Ok(Action::Pause) if !*paused && !queue.tables.is_empty() => {
                     *paused = true;
                     engine.meters().snapshot.paused();
@@ -545,7 +532,62 @@ impl Connector<'_, Positioned<'_>> {
             queue.signals.remove(at);
             (queue.changed, at) = (true, 0);
         }
+        progress.incremental.closed = false;
         Ok(())
+    }
+
+    async fn stop(&mut self, progress: &mut Progress<'_>) -> Result<bool, Error> {
+        let captured = if self.state.saved.queue.tables.is_empty() {
+            None
+        } else {
+            let Some(tables) = self.known(progress.stop).await? else { return Ok(false) };
+            Some(tables)
+        };
+        let Self { engine, state, .. } = self;
+        let queue = &mut state.saved.queue;
+        let signals = take(&mut queue.signals).into_iter();
+        let (stops, kept): (VecDeque<_>, _) = signals.partition(|signal| signal.kind == STOP);
+        (queue.signals, queue.changed) = (kept, true);
+        let Some(captured) = captured else { return Ok(true) };
+        let names = names(&known(&captured));
+        let stops = stops.iter().filter_map(|signal| match signal.action() {
+            Ok(Action::Stop(tables)) => Some(tables),
+            _ => None,
+        });
+        let stops = stops.collect::<Vec<_>>();
+        let expanded = expand(&stops, &names);
+        tracing::info!("Removing '{}' collections from incremental snapshot", listed(&expanded));
+        let current = queue.first().map(Request::name);
+        let (mut stopped, removed) = queue.stop(&expanded);
+        let Incremental { paused, scanned, .. } = &mut progress.incremental;
+        if let Some(current) = current.as_deref().filter(|_| removed) {
+            tracing::info!(
+                "Removed current collection '{current}' from incremental snapshot collection list."
+            );
+            engine.meters().snapshot.finished(current, *scanned);
+            *scanned = 0;
+            stopped.push(current);
+            if queue.tables.is_empty() {
+                tracing::info!("Incremental snapshot has stopped.");
+                engine.meters().snapshot.aborted();
+                let names = listed(&stopped);
+                notify(
+                    engine,
+                    queue,
+                    Status::Aborted,
+                    &[(Key::DataCollections, Value::Text(&names))],
+                )
+                .await?;
+                queue.correlation = None;
+            } else {
+                tracing::info!(
+                    "Advancing to next available collection in the incremental snapshot."
+                );
+            }
+        }
+        tracing::info!("Removed collections from incremental snapshot: '{}'", listed(&stopped));
+        *paused &= !queue.tables.is_empty();
+        Ok(true)
     }
 
     async fn known(&mut self, stop: &CancellationToken) -> Result<Option<Vec<Row>>, Error> {
@@ -596,30 +638,22 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_signal::{Action, Signal};
 
-    use super::{Queue, Request, stopped};
+    use super::expand;
 
-    fn stop(data: &str) -> Action {
-        Signal::new("1", "stop-snapshot", data).and_then(|signal| signal.action()).expect("a stop")
+    fn stop(data: &str) -> Option<rivule_signal::Patterns> {
+        let action = Signal::new("1", "stop-snapshot", data).and_then(|signal| signal.action());
+        let Ok(Action::Stop(tables)) = action else { unreachable!() };
+        tables
     }
 
     #[test]
-    fn aborted_lists_tables_as_the_signal_expands_them_then_the_current_one() {
-        let mut queue = Queue::default();
-        for table in ["c", "a", "b", "d"] {
-            let (schema, table, signal) = ("s".into(), table.into(), "1".into());
-            let request = Request { schema, table, condition: None, surrogate: None, signal };
-            queue.tables.push_back(request);
-        }
-        let names = ["s.c", "s.b", "s.a", "s.d", "s.e"].map(String::from);
-        let Action::Stop(tables) = stop(r#"{"data-collections":["s.b","s\\.[a-c]"]}"#) else {
-            unreachable!()
-        };
-        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.b,s.a,s.c");
-        let Action::Stop(tables) = stop("") else { unreachable!() };
-        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.b,s.a,s.d,s.c");
-        let Action::Stop(tables) = stop(r#"{"data-collections":["s.d","s.e"]}"#) else {
-            unreachable!()
-        };
-        assert_eq!(stopped(&queue, tables.as_ref(), &names), "s.d");
+    fn drained_stops_expand_to_known_tables_once_or_to_their_literal_name() {
+        let names = ["s.c", "s.b", "s.a", "s.d"].map(String::from);
+        let stops = [
+            stop(r#"{"data-collections":["s.b","s\\.[a-c]"," s.x "]}"#),
+            stop(r#"{"data-collections":["s.d","s.b"]}"#),
+        ];
+        assert_eq!(expand(&stops, &names), ["s.b", "s.c", "s.a", "s.x", "s.d"]);
+        assert_eq!(expand(&[stop(""), stop("")], &names), ["s.c", "s.b", "s.a", "s.d"]);
     }
 }
