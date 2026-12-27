@@ -289,36 +289,35 @@ impl Store for Kafka {
                 Ok(Ok(message)) => Some(message).filter(|message| message.offset() > last),
                 Err(_) => None,
             };
-            match received {
-                None => {
+            let read = received.as_ref().map(|of| (of.offset(), of.payload().map(Record::parse)));
+            let processed = match read {
+                None => Some(false),
+                Some((offset, Some(Err(error)))) => {
+                    tracing::error!(%error, topic, offset, "Error while deserializing history record");
+                    None
+                }
+                Some((offset, None)) => {
+                    tracing::warn!(topic, offset, "skipping a null schema history record");
+                    last = offset;
+                    Some(true)
+                }
+                Some((offset, Some(Ok(record)))) => {
+                    if record.is_valid() {
+                        each(record)?;
+                    } else {
+                        tracing::warn!(topic, offset, "skipping an invalid schema history record");
+                    }
+                    last = offset;
+                    Some(true)
+                }
+            };
+            match processed {
+                Some(true) => attempts = 0,
+                Some(false) => {
                     attempts += 1;
                     end = self.end(&consumer, Some(end))?;
                 }
-                Some(message) => {
-                    attempts = 0;
-                    {
-                        let offset = message.offset();
-                        match message.payload().map(Record::parse) {
-                            None => tracing::warn!(
-                                topic,
-                                offset,
-                                "skipping a null schema history record"
-                            ),
-                            Some(Err(error)) => {
-                                tracing::error!(%error, topic, offset, "cannot read a schema history record, it is skipped");
-                            }
-                            Some(Ok(record)) if !record.is_valid() => {
-                                tracing::warn!(
-                                    topic,
-                                    offset,
-                                    "skipping an invalid schema history record"
-                                );
-                            }
-                            Some(Ok(record)) => each(record)?,
-                        }
-                        last = offset;
-                    }
-                }
+                None => {}
             }
             if last >= end - 1 {
                 break;
@@ -383,5 +382,50 @@ impl Store for Kafka {
                 tracing::info!(%error, "could not check the settings of the schema history topic");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use rdkafka::mocking::MockCluster;
+    use rdkafka::producer::{BaseProducer, Producer};
+
+    use super::{BaseRecord, ClientConfig, Duration, Kafka, Plan, Properties, Store};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_record_is_not_passed_over_like_java() -> Result<(), Box<dyn StdError>> {
+        let cluster = MockCluster::new(1)?;
+        let servers = cluster.bootstrap_servers();
+        let good = r#"{"source":{},"position":{"p":1},"ddl":"x"}"#;
+        for (topic, values) in [("broken", ["{", good, "{"]), ("mended", [good, "{", good])] {
+            cluster.create_topic(topic, 1, 1)?;
+            let producer =
+                ClientConfig::new().set("bootstrap.servers", &servers).create::<BaseProducer>()?;
+            for value in values {
+                producer
+                    .send(BaseRecord::<(), str>::to(topic).payload(value))
+                    .map_err(|(error, _)| error)?;
+            }
+            producer.flush(Duration::from_secs(10))?;
+            let text = format!(
+                "debezium.source.schema.history.internal.kafka.topic={topic}\n\
+                 debezium.source.schema.history.internal.kafka.bootstrap.servers={servers}\n\
+                 debezium.source.schema.history.internal.kafka.recovery.attempts=3\n\
+                 debezium.source.schema.history.internal.kafka.recovery.poll.interval.ms=200\n"
+            );
+            let mut store = Kafka::start(Plan::new(&Properties::parse(&text)?, Some("n"))?)?;
+            let mut seen = 0;
+            let recovered = store
+                .recover(&mut |_| {
+                    seen += 1;
+                    Ok::<_, super::Error>(())
+                })
+                .await;
+            assert_eq!((topic, recovered.is_ok()), (topic, topic == "mended"));
+            assert_eq!(seen, if topic == "mended" { 2 } else { 1 });
+        }
+        Ok(())
     }
 }

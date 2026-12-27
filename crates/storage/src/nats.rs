@@ -1,21 +1,31 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_nats::jetstream::context::Context;
-use async_nats::jetstream::object_store::{Config, GetErrorKind, ObjectStore};
-use async_nats::{ConnectOptions, jetstream};
-use base64::Engine;
+use async_nats::jetstream::object_store::{Config, ObjectStore};
+use async_nats::{ClientError, ConnectOptions, Event, jetstream};
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use base64::{Engine, alphabet};
+use futures_util::StreamExt;
+use futures_util::future::ready;
 use rivule_client::{Keystore, KeystoreError};
 use rivule_config::flag;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use super::Error;
 
 const LONGEST_NAME: usize = 255;
-const READ: Duration = Duration::from_secs(10);
+const LONG: &str = "long:";
+const WARM_UP: &str = "__dbz_os_warmup__";
+const URL_SAFE_LENIENT: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -104,7 +114,9 @@ impl Connection {
         Ok(options.tls_client_config(store.tls_or_system_roots()?))
     }
 
-    pub async fn connect(self) -> Result<Context, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn connect(
+        &self,
+    ) -> Result<(Context, watch::Receiver<bool>), Box<dyn std::error::Error + Send + Sync>> {
         let wait = Duration::from_millis(self.reconnect_wait);
         let servers = self.url.split(',').map(str::trim).collect::<Vec<_>>();
         let most = usize::try_from(self.reconnects).ok();
@@ -112,16 +124,24 @@ impl Connection {
             .connection_timeout(Duration::from_millis(self.timeout))
             .max_reconnects(most.map(|most| most.saturating_add(1).saturating_mul(servers.len())))
             .reconnect_delay_callback(move |tries| if tries > 1 { wait } else { Duration::ZERO });
+        let (gave_up, closed) = watch::channel(false);
+        options = options.event_callback(move |event| {
+            if matches!(event, Event::ClientError(ClientError::MaxReconnects)) {
+                gave_up.send_replace(true);
+            }
+            ready(())
+        });
         options = self.secured(options)?;
         if !self.user.is_empty() {
-            options = options.user_and_password(self.user, self.password);
+            options =
+                options.user_and_password(self.user.as_str().into(), self.password.as_str().into());
         }
         if !self.token.is_empty() {
-            options = options.token(self.token);
+            options = options.token(self.token.as_str().into());
         }
         let mut context = jetstream::new(options.connect(servers).await?);
         context.set_timeout(Duration::from_millis(self.timeout));
-        Ok(context)
+        Ok((context, closed))
     }
 }
 
@@ -150,11 +170,14 @@ impl Settings {
 }
 
 pub struct Nats {
+    connection: Connection,
     context: Context,
+    closed: watch::Receiver<bool>,
     bucket: ObjectStore,
     name: Box<str>,
     retries: u32,
     delay: Duration,
+    offsets: HashMap<Box<str>, Box<[u8]>>,
 }
 
 struct Object {
@@ -182,18 +205,31 @@ impl From<&str> for Object {
         }
         let length = (key.len() as u32).to_be_bytes();
         Self {
-            name: format!("long:{}", hex::encode(Sha256::digest(key))),
+            name: format!("{LONG}{}", hex::encode(Sha256::digest(key))),
             prefix: [&length, key.as_bytes()].concat(),
         }
     }
 }
 
+fn entry(name: &str, payload: &[u8]) -> Option<(Box<str>, Box<[u8]>)> {
+    let (key, value) = match name.strip_prefix(LONG) {
+        Some(_) => {
+            let (length, rest) = payload.split_first_chunk::<4>()?;
+            rest.split_at_checked(usize::try_from(u32::from_be_bytes(*length)).ok()?)?
+        }
+        None => (&*URL_SAFE_LENIENT.decode(name).ok()?, payload),
+    };
+    Some((str::from_utf8(key).ok()?.into(), value.into()))
+}
+
 impl Nats {
     pub async fn open(connection: Connection, settings: Settings) -> Result<Self, Error> {
-        let context = connection.connect().await.map_err(Error::Nats)?;
-        Ok(Self {
+        let (context, closed) = connection.connect().await.map_err(Error::Nats)?;
+        let mut store = Self {
             bucket: bucket(&context, &settings.bucket).await?,
+            connection,
             context,
+            closed,
             name: settings.bucket.into(),
             retries: if settings.retry {
                 settings.retries.try_into().unwrap_or(u32::MAX)
@@ -201,43 +237,86 @@ impl Nats {
                 0
             },
             delay: Duration::from_millis(settings.delay),
-        })
-    }
-
-    pub async fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        let Object { name, prefix } = key.into();
-        for _ in 0..self.retries {
-            if let Ok(loaded) = timeout(READ, self.get(&name, &prefix)).await {
-                return loaded;
-            }
-            tracing::warn!("reading the offset from NATS took too long, trying again");
-        }
-        timeout(READ, self.get(&name, &prefix)).await.map_err(failed)?
-    }
-
-    async fn get(&self, name: &str, prefix: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        let mut object = match self.bucket.get(name).await {
-            Ok(object) if object.info().size > prefix.len() => object,
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == GetErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(failed(error)),
+            offsets: HashMap::new(),
         };
-        let mut value = Vec::with_capacity(object.info().size);
-        object.read_to_end(&mut value).await?;
-        Ok(Some(value.split_off(prefix.len())))
+        store.read_all().await?;
+        Ok(store)
+    }
+
+    async fn read_all(&mut self) -> Result<(), Error> {
+        let listing = |error: Box<dyn std::error::Error + Send + Sync>| {
+            let text =
+                format!("Failed to list objects in NATS Object Store bucket '{}'", self.name);
+            Error::Failed(text.into(), error)
+        };
+        let mut objects = self.bucket.list().await.map_err(|error| listing(error.into()))?;
+        let (mut payload, wait) = (Vec::new(), Duration::from_millis(self.connection.timeout));
+        while let Some(info) =
+            timeout(wait, objects.next()).await.map_err(|error| listing(error.into()))?
+        {
+            let info = info.map_err(|error| listing(error.into()))?;
+            if info.name == WARM_UP {
+                continue;
+            }
+            let reading = |error: Error| {
+                let text = format!(
+                    "Failed to read offset object '{}' from NATS Object Store bucket '{}'",
+                    info.name, self.name
+                );
+                Error::Failed(text.into(), error.into())
+            };
+            payload.clear();
+            let read = async {
+                let mut object = self.bucket.get(&info.name).await.map_err(failed)?;
+                object.read_to_end(&mut payload).await.map_err(Error::Io)
+            };
+            timeout(wait, read).await.map_err(failed).flatten().map_err(reading)?;
+            let (key, value) = entry(&info.name, &payload)
+                .ok_or_else(|| reading(failed("the object is not a stored offset")))?;
+            if value.is_empty() {
+                self.offsets.remove(&key);
+            } else {
+                self.offsets.insert(key, value);
+            }
+        }
+        tracing::info!("Loaded {} offsets from NATS Object Store", self.offsets.len());
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn load(&self, key: &str) -> Option<Vec<u8>> {
+        self.offsets.get(key).map(|value| value.to_vec())
     }
 
     pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
-        let Object { name, prefix } = key.into();
-        for _ in 0..self.retries {
-            let Err(error) = self.put(&name, &prefix, value).await else { return Ok(()) };
-            tracing::warn!(%error, "cannot save the offset in NATS, trying again");
-            sleep(self.delay).await;
-            if let Ok(bucket) = bucket(&self.context, &self.name).await {
-                self.bucket = bucket;
-            }
+        if value.is_empty() {
+            self.offsets.remove(key);
+        } else {
+            self.offsets.insert(key.into(), value.as_bytes().into());
         }
-        self.put(&name, &prefix, value).await
+        let Object { name, prefix } = key.into();
+        let mut left = self.retries;
+        loop {
+            let Err(error) = self.put(&name, &prefix, value).await else { return Ok(()) };
+            if left == 0 {
+                tracing::error!(%error, "Failed to save offsets to NATS Object Store");
+                return Err(Error::Failed("Failed to save offsets".into(), error.into()));
+            }
+            left -= 1;
+            tracing::warn!(%error, "cannot save the offset in NATS, trying again");
+            if let Err(error) = self.reopen().await {
+                tracing::debug!(%error, "the NATS offset bucket was not opened again");
+            }
+            sleep(self.delay).await;
+        }
+    }
+
+    async fn reopen(&mut self) -> Result<(), Error> {
+        if *self.closed.borrow() {
+            (self.context, self.closed) = self.connection.connect().await.map_err(Error::Nats)?;
+        }
+        self.bucket = bucket(&self.context, &self.name).await?;
+        Ok(())
     }
 
     async fn put(&self, name: &str, prefix: &[u8], value: &str) -> Result<(), Error> {
@@ -248,7 +327,24 @@ impl Nats {
 
 #[cfg(test)]
 mod tests {
-    use super::{LONGEST_NAME, Object};
+    use super::{LONGEST_NAME, Object, entry};
+
+    #[test]
+    fn stored_objects_are_read_back_like_java() {
+        let short = Object::from(r#"["a"]"#);
+        let found = |name: &str, payload: &[u8]| {
+            entry(name, payload).map(|(key, value)| (key.into_string(), value.into_vec()))
+        };
+        assert_eq!(found(&short.name, b"{}"), Some((r#"["a"]"#.into(), b"{}".to_vec())));
+        assert_eq!(found("WyJhIl0=", b"1"), Some((r#"["a"]"#.into(), b"1".to_vec())));
+        assert_eq!(
+            found("long:ab", b"\0\0\0\x03keyvalue"),
+            Some(("key".into(), b"value".to_vec()))
+        );
+        assert_eq!(found("long:ab", b"\0\0\0\x09key"), None);
+        assert_eq!(found("long:ab", b"\0\0"), None);
+        assert_eq!(found("not base64!", b"1"), None);
+    }
 
     #[test]
     fn long_keys_are_stored_under_a_hash_with_the_key_in_front() {

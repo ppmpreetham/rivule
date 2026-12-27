@@ -74,6 +74,8 @@ pub enum Error {
     SuperStream(#[from] rabbitmq_stream_client::error::SuperStreamProducerPublishError),
     #[error("this sink needs a key for each message")]
     NoKey,
+    #[error("Unexpected data type '{0}'")]
+    DataType(&'static str),
     #[error("RocketMQ answered {0}: {1}")]
     Rocket(i32, Box<str>),
     #[error("no RocketMQ name server is set")]
@@ -130,6 +132,7 @@ impl Error {
                 | Self::Json(_)
                 | Self::Request(_)
                 | Self::NoKey
+                | Self::DataType(_)
                 | Self::NoPartition(_)
                 | Self::PartitionKey(_)
         )

@@ -160,7 +160,7 @@ const fn milliseconds(value: i64) -> Duration {
 
 impl Nats {
     pub async fn start(Plan(connection, settings): Plan) -> Result<Self, Error> {
-        let context = connection.connect().await.map_err(Error::Nats)?;
+        let (context, _) = connection.connect().await.map_err(Error::Nats)?;
         Ok(Self { context, settings, line: Vec::new() })
     }
 

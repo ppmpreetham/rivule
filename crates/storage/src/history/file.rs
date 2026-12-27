@@ -2,8 +2,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tokio::fs::{File as Handle, OpenOptions, create_dir_all, metadata, try_exists};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::fs::{OpenOptions, create_dir_all, metadata, read, try_exists};
+use tokio::io::AsyncWriteExt;
 
 use super::{Error, NEWLINE, Record, Store, each_line};
 
@@ -16,6 +16,7 @@ pub struct Settings {
 pub struct File {
     path: Box<Path>,
     line: Vec<u8>,
+    text: Vec<u8>,
 }
 
 fn failed(path: &Path) -> impl FnOnce(std::io::Error) -> Error {
@@ -36,7 +37,9 @@ impl File {
         if !try_exists(&path).await.map_err(failed(&path))? {
             initialize(&path).await?;
         }
-        Ok(Self { path, line: Vec::new() })
+        let text = read(&path).await.map_err(failed(&path))?;
+        each_line(&text, &mut |_| Ok::<_, Error>(()))?;
+        Ok(Self { path, line: Vec::new(), text })
     }
 }
 
@@ -45,6 +48,7 @@ impl Store for File {
         self.line.clear();
         record.compact(&mut self.line);
         self.line.extend_from_slice(NEWLINE);
+        self.text.extend_from_slice(&self.line);
         let mut handle =
             OpenOptions::new().append(true).open(&self.path).await.map_err(failed(&self.path))?;
         handle.write_all(&self.line).await.map_err(failed(&self.path))?;
@@ -55,16 +59,7 @@ impl Store for File {
         &mut self,
         each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        let handle = Handle::open(&self.path).await.map_err(failed(&self.path))?;
-        let mut reader = BufReader::new(handle);
-        loop {
-            self.line.clear();
-            match reader.read_until(b'\n', &mut self.line).await {
-                Ok(0) => return Ok(()),
-                Ok(_) => each_line(&self.line, each)?,
-                Err(error) => return Err(failed(&self.path)(error).into()),
-            }
-        }
+        each_line(&self.text, each)
     }
 
     async fn exists(&mut self) -> Result<bool, Error> {
@@ -126,6 +121,31 @@ mod tests {
         assert!(text.starts_with(
             r#"{"source":{"server":"s"},"position":{},"ddl":"CREATE TABLE a (x INT)"}"#
         ));
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bad_line_fails_the_start_and_later_writes_are_recovered_from_memory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let folder =
+            std::env::temp_dir().join(format!("rivule-history-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join("history.dat");
+        std::fs::write(&path, "{\"ddl\":\"a\"}\n{oops\n")?;
+        let started = File::start(Settings { filename: folder.join("history.dat") }).await;
+        assert!(matches!(started, Err(super::Error::Json(_))));
+        std::fs::write(&path, "{\"ddl\":\"a\"}\n")?;
+        let mut file = File::start(Settings { filename: folder.join("history.dat") }).await?;
+        std::fs::write(&path, "{\"ddl\":\"changed\"}\n")?;
+        file.record(&Record { ddl: Some("b".into()), ..Record::default() }).await?;
+        let mut seen = Vec::new();
+        file.recover(&mut |record: Record<'_>| {
+            seen.push(record.ddl.unwrap_or_default().into_owned());
+            Ok::<_, super::Error>(())
+        })
+        .await?;
+        assert_eq!(seen, ["a", "b"]);
         std::fs::remove_dir_all(folder)?;
         Ok(())
     }

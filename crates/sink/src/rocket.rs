@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::batch::{Batch, Message};
 use super::error::Error;
-use super::java_hash;
 use super::retry::{Retry, within};
+use super::{Body, java_bytes, java_hash, java_string};
 
 const PREFIX: &str = "debezium.sink.rocketmq.";
 const DEFAULT_TOPIC: &str = "TBW102";
@@ -66,6 +66,7 @@ struct Pending {
 
 pub struct RocketMq {
     settings: Settings,
+    key: Body,
     links: HashMap<Box<str>, Pending>,
     topics: HashMap<Box<str>, Box<[Queue]>>,
     properties: String,
@@ -134,6 +135,7 @@ impl Settings {
     fn fields<'a>(
         &'a self,
         message: &Message<'a>,
+        key: &str,
         queue: &'a Queue,
         properties: &'a mut String,
         flag: i64,
@@ -142,7 +144,7 @@ impl Settings {
         for (name, value) in message.unique_headers() {
             property(properties, name, str::from_utf8(value)?);
         }
-        property(properties, "KEYS", message.key_text()?.ok_or(Error::NoKey)?);
+        property(properties, "KEYS", key);
         property(properties, "UNIQ_KEY", Uuid::now_v7().simple());
         property(properties, "WAIT", true);
         Ok([
@@ -164,13 +166,14 @@ impl Settings {
 }
 
 impl RocketMq {
-    pub fn new(properties: &Properties) -> Result<Self, Error> {
+    pub fn new(properties: &Properties, key: Body) -> Result<Self, Error> {
         let settings = properties.section::<Settings>(PREFIX)?;
         if settings.acl && (settings.access_key.is_empty() || settings.secret_key.is_empty()) {
             return Err(Error::NoAccessKey);
         }
         Ok(Self {
             settings,
+            key,
             links: HashMap::new(),
             topics: HashMap::new(),
             properties: String::new(),
@@ -180,7 +183,11 @@ impl RocketMq {
     }
 
     pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
-        let mut pending = batch.messages().filter(|of| of.value.is_some()).collect::<Vec<_>>();
+        for message in batch.messages() {
+            java_string(message.key, self.key)?;
+            java_bytes(message.value)?;
+        }
+        let mut pending = batch.messages().collect::<Vec<_>>();
         if let Some(large) =
             pending.iter().filter_map(|of| of.value).find(|value| value.len() > self.settings.size)
         {
@@ -211,14 +218,15 @@ impl RocketMq {
     }
 
     async fn send(&mut self, pending: &mut Vec<Message<'_>>) -> Result<(), Error> {
-        let Self { settings, links, topics, properties, packing, .. } = self;
+        let Self { settings, key, links, topics, properties, packing, .. } = self;
         let limit = settings.limit();
         for (at, message) in pending.iter().enumerate() {
             if !topics.contains_key(message.topic) {
                 topics.insert(message.topic.into(), settings.queues(message.topic).await?);
             }
             let queues = &topics[message.topic];
-            let hash = java_hash(message.key_text()?.ok_or(Error::NoKey)?);
+            let text = java_string(message.key, *key)?;
+            let hash = java_hash(text);
             let queue = &queues[(hash % queues.len() as i32).unsigned_abs() as usize];
             if !links.contains_key(&queue.address) {
                 let link =
@@ -231,7 +239,7 @@ impl RocketMq {
             }
             let Some(Pending { link, waiting }) = links.get_mut(&queue.address) else { continue };
             let (body, flag) = packed(message.value.unwrap_or_default(), packing);
-            let fields = settings.fields(message, queue, properties, flag)?;
+            let fields = settings.fields(message, text, queue, properties, flag)?;
             let send =
                 async { Ok::<_, Error>(link.send(settings.login(), SEND, &fields, body).await?) };
             waiting.insert(within(limit, send).await?, at);
@@ -312,7 +320,7 @@ mod tests {
         let address = listener.local_addr()?;
         let server = tokio::spawn(serve(listener));
         let text = format!("{PREFIX}producer.name.srv.addr={address}\n{PREFIX}producer.group=g\n");
-        let mut sink = RocketMq::new(&Properties::parse(&text)?)?;
+        let mut sink = RocketMq::new(&Properties::parse(&text)?, Body::Json)?;
         let mut batch = Batch::default();
         for value in 1..=3 {
             let mut draft = batch.draft("t");
@@ -324,6 +332,36 @@ mod tests {
         sink.write(&batch).await?;
         drop(sink);
         assert_eq!(server.await??, b"1323");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_message_without_a_key_or_value_or_with_a_binary_key_stops_like_java()
+    -> Result<(), Box<dyn StdError + Send + Sync>> {
+        let text =
+            format!("{PREFIX}producer.name.srv.addr=127.0.0.1:1\n{PREFIX}producer.group=g\n");
+        for (key, value, body, kind) in [
+            (Some("k"), None, Body::Json, "null"),
+            (None, Some("1"), Body::Json, "null"),
+            (Some("k"), Some("1"), Body::Bytes, "[B"),
+        ] {
+            let mut sink = RocketMq::new(&Properties::parse(&text)?, body)?;
+            let mut batch = Batch::default();
+            let mut draft = batch.draft("t");
+            if let Some(key) = key {
+                draft.key(|out| to_writer(out, key))?;
+            }
+            if let Some(value) = value {
+                draft.value(|out| to_writer(out, value))?;
+            }
+            draft.finish();
+            batch.seal();
+            let failed = sink.write(&batch).await;
+            assert_eq!(
+                failed.map_err(|error| error.to_string()),
+                Err(format!("Unexpected data type '{kind}'"))
+            );
+        }
         Ok(())
     }
 

@@ -224,9 +224,16 @@ fn each_line<E: From<Error>>(
 impl Configured {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let mut recovery: Recovery = properties.section_without(PREFIX, &STORES)?;
+        let prefix = properties.get("debezium.source.topic.prefix").map(str::trim);
         if recovery.name.is_none() {
-            let prefix = properties.get("debezium.source.topic.prefix").map(str::trim);
             recovery.name = prefix.map(|prefix| format!("{prefix}-schemahistory").into());
+        }
+        if recovery.connector_class.is_none() {
+            recovery.connector_class =
+                properties.get("debezium.source.connector.class").map(|class| class.trim().into());
+        }
+        if recovery.connector_id.is_none() {
+            recovery.connector_id = prefix.map(Into::into);
         }
         let recovery_name = recovery.name.as_deref();
         let plan = match properties.get(CLASS).map_or(KAFKA, str::trim) {
@@ -319,5 +326,36 @@ impl SchemaHistory {
 
     pub async fn check_settings(&mut self) {
         dispatch!(&mut self.backend, store => store.check_settings().await);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_config::Properties;
+
+    use super::Configured;
+
+    #[test]
+    fn the_connector_class_and_id_default_like_java() -> Result<(), Box<dyn std::error::Error>> {
+        let memory = "debezium.source.schema.history.internal=io.debezium.relational.history.MemorySchemaHistory\n";
+        let text = format!(
+            "{memory}debezium.source.topic.prefix=p\ndebezium.source.connector.class=io.debezium.connector.postgresql.PostgresConnector\n"
+        );
+        let recovery = Configured::new(&Properties::parse(&text)?)?.recovery;
+        assert_eq!(recovery.name.as_deref(), Some("p-schemahistory"));
+        assert_eq!(
+            recovery.connector_class.as_deref(),
+            Some("io.debezium.connector.postgresql.PostgresConnector")
+        );
+        assert_eq!(recovery.connector_id.as_deref(), Some("p"));
+        let set = format!(
+            "{text}debezium.source.schema.history.internal.connector.class=c\ndebezium.source.schema.history.internal.connector.id=i\n"
+        );
+        let recovery = Configured::new(&Properties::parse(&set)?)?.recovery;
+        assert_eq!(
+            (recovery.connector_class.as_deref(), recovery.connector_id.as_deref()),
+            (Some("c"), Some("i"))
+        );
+        Ok(())
     }
 }

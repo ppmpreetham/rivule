@@ -3,12 +3,13 @@ use std::time::Duration;
 use async_nats::jetstream::context::{Context, ContextBuilder, PublishAckFuture, PublishError};
 use async_nats::jetstream::stream::{Config, StorageType};
 use async_nats::jetstream::{Error as ApiError, ErrorCode};
-use async_nats::{ConnectOptions, HeaderMap};
+use async_nats::{ConnectOptions, Event, HeaderMap};
 use futures_util::future::ready;
 use futures_util::stream::iter;
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
 use rivule_client::Keystore;
 use serde::Deserialize;
+use tokio::sync::watch;
 
 use super::batch::{Batch, Message};
 use super::error::Error;
@@ -114,8 +115,28 @@ mod default {
 
 pub struct Nats {
     context: Context,
+    watched: Watched,
     sync: Option<Retry>,
     wait: Duration,
+}
+
+pub struct Watched(watch::Receiver<bool>);
+
+pub fn watched(options: ConnectOptions) -> (ConnectOptions, Watched) {
+    let (lost, watch) = watch::channel(false);
+    let options = options.event_callback(move |event| {
+        if matches!(event, Event::Disconnected) {
+            lost.send_replace(true);
+        }
+        ready(())
+    });
+    (options, Watched(watch))
+}
+
+impl Watched {
+    pub fn check(&self) -> Result<(), Error> {
+        if *self.0.borrow() { Err(Error::nats("Connection is Closed")) } else { Ok(()) }
+    }
 }
 
 fn is_temporary(error: &PublishError) -> bool {
@@ -154,6 +175,7 @@ impl Nats {
             None => options,
         };
         let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
+        let (options, watched) = watched(options);
         let client = options.connect(servers).await.map_err(Error::nats)?;
         let timeout = Duration::from_millis(settings.timeout);
         let context = ContextBuilder::new().timeout(timeout).ack_timeout(timeout).build(client);
@@ -169,6 +191,7 @@ impl Nats {
         }
         Ok(Self {
             context,
+            watched,
             wait: timeout,
             sync: (!settings.concurrent).then_some(Retry {
                 attempts: settings.retries,
@@ -180,6 +203,12 @@ impl Nats {
     }
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
+        self.watched.check()?;
+        self.send(batch).await?;
+        self.watched.check()
+    }
+
+    async fn send(&self, batch: &Batch) -> Result<(), Error> {
         let messages = batch.messages().filter(|message| message.value.is_some());
         let Some(retry) = &self.sync else {
             let published = iter(messages)
@@ -203,5 +232,50 @@ impl Nats {
         }
         let payload = message.value.map(|value| message.share(value)).unwrap_or_default();
         self.context.publish_with_headers(message.topic.to_owned(), headers, payload).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use async_nats::ConnectOptions;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
+    use tokio::net::TcpListener;
+    use tokio::time::{Duration, sleep, timeout};
+
+    use super::watched;
+
+    #[tokio::test]
+    async fn a_lost_connection_is_not_used_again() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut socket = BufStream::new(socket);
+            socket.write_all(b"INFO {\"server_id\":\"s\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true}\r\n").await?;
+            socket.flush().await?;
+            let mut line = String::new();
+            while socket.read_line(&mut line).await? > 0 && !line.ends_with("PING\r\n") {}
+            socket.write_all(b"PONG\r\n").await?;
+            socket.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let (options, watched) = watched(ConnectOptions::new());
+        let client = options.connect(address.to_string()).await?;
+        assert!(watched.check().is_ok());
+        server.await??;
+        timeout(Duration::from_secs(5), async {
+            while watched.check().is_ok() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(
+            watched.check().map_err(|error| error.to_string()),
+            Err("NATS did not accept the messages".into())
+        );
+        drop(client);
+        Ok(())
     }
 }
