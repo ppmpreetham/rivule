@@ -176,7 +176,7 @@ impl Field {
         match fault {
             Fault::Interval => Settled::Stop(Fault::Interval),
             _ if key => Settled::Stop(Fault::Convert),
-            Fault::Unexpected if self.lenient(config) => Settled::Null,
+            Fault::Unexpected | Fault::Binary if self.lenient(config) => Settled::Null,
             _ if config.converting == Converting::Fail => Settled::Stop(Fault::Convert),
             _ if self.lenient(config) => Settled::Null,
             _ if self.default.is_some() => Settled::Default,
@@ -212,7 +212,9 @@ impl Field {
         let config = site.setup.config;
         let settled = self.settle(fault, config, key);
         match (fault, &settled) {
-            (Fault::Unexpected, Settled::Null) => tracing::warn!("{}", failed(fault)),
+            (Fault::Unexpected | Fault::Binary, Settled::Null) => {
+                tracing::warn!("{}", failed(fault));
+            }
             (Fault::Interval, _) => {}
             _ if key => {}
             _ => match config.converting {
@@ -410,7 +412,7 @@ mod tests {
     use super::super::config::sample;
     use super::super::kind::{Calendar, Kind, Spatial, Vector, Width};
     use super::super::pgoutput::{Datum, Frame, Message};
-    use super::super::value::{Setup, Site};
+    use super::super::value::{Failed, Setup, Site, Value};
     use super::{Column, Field, Row, Table};
 
     fn column(name: &str, field: Field) -> Column {
@@ -577,6 +579,15 @@ mod tests {
             Ok(Json::Null)
         );
         assert_eq!(converted(base64, &bytes(true), Datum::Unchanged), required("STRING"));
+        let config = sample(base64);
+        let site =
+            Site { table: "s.t", column: "c", setup: Setup { config: &config, form: Form::Text } };
+        let fault = Value::unchanged(Kind::Unknown, false, site.setup).expect_err("a fault");
+        let warning = Failed { field: &bytes(false), site, fault }.to_string();
+        assert!(
+            warning.starts_with("Unexpected JDBC BINARY value for field c with schema Schema{STRING}: class=class java.lang.Object, value=java.lang.Object@"),
+            "{warning}"
+        );
     }
 
     #[test]

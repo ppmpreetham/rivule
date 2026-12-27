@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{
-    ColumnDefinition, Description, JavaText, Schema, TableDefinition, Type as Connect,
+    ColumnDefinition, Description, Form, JavaText, Schema, TableDefinition, Type as Connect,
 };
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
@@ -14,11 +14,13 @@ use tokio_postgres::{Client, Config as ClientConfig, Row};
 use super::config::{Action, Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
 use super::kind::Kind;
+use super::literal::struct_default;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
 use super::timescale::Hypertables;
 use super::tls;
+use super::value::{Setup, Value};
 
 macro_rules! labels {
     () => {
@@ -65,11 +67,16 @@ const COLUMNS: &str = concat!(
         ON true ORDER BY b.attnum"
 );
 const TYPES: &str = concat!(
-    "SELECT t.oid, t.typname, t.typtype, e.oid, e.typname, e.typtype, ",
+    "WITH RECURSIVE base AS ( \
+    SELECT t.oid AS declared, t.oid, -1 AS modifier FROM pg_type t WHERE t.oid = ANY($1) \
+    UNION ALL \
+    SELECT b.declared, t.typbasetype, CASE WHEN b.modifier = -1 THEN t.typtypmod ELSE b.modifier END \
+    FROM base b JOIN pg_type t ON t.oid = b.oid WHERE t.typtype = 'd') \
+    SELECT b.declared, t.typname, t.typtype, e.oid, e.typname, e.typtype, ",
     labels!(),
-    " FROM pg_type t ",
-    element!(),
-    " WHERE t.oid = ANY($1)"
+    ", t.oid, b.modifier, (SELECT typname FROM pg_type WHERE oid = b.declared) \
+    FROM base b JOIN pg_type t ON t.oid = b.oid AND t.typtype <> 'd' ",
+    element!()
 );
 
 pub struct Shutdown(Option<oneshot::Receiver<()>>);
@@ -372,19 +379,30 @@ impl Catalog<'_> {
     pub async fn relation(&mut self, relation: &Relation<'_>) -> Result<Table, Error> {
         let Relation { id, schema, name, .. } = *relation;
         let rows = self.client.query(COLUMNS, &[&id]).await?;
-        let columns = relation.columns().map(|column| {
-            let column = column?;
-            let row = rows.iter().find(|row| row.get::<_, &str>(0) == column.name);
+        let columns = relation.columns().collect::<Result<Vec<_>, Error>>()?;
+        let row = |column: &RelationColumn<'_>| {
+            rows.iter().find(|row| row.get::<_, &str>(0) == column.name)
+        };
+        let uncataloged = columns
+            .iter()
+            .filter(|column| row(column).is_none_or(|row| row.get::<_, u32>(1) != column.oid));
+        let types = self.types(uncataloged.map(|column| column.oid)).await?;
+        let of = columns.iter().map(|&column| {
             let catalog = |row| Definition::from(row).noted(self.config.comments);
-            Ok(match row {
+            match row(&column) {
                 Some(row) if row.get::<_, u32>(1) == column.oid => {
                     catalog(row).streamed(column.modifier)
                 }
-                Some(row) => catalog(row).retyped(column),
-                None => Definition::from(column),
-            })
+                Some(row) => catalog(row).retyped(column, &types),
+                None => Definition::related(column, &types),
+            }
         });
-        self.assemble(schema, name, &columns.collect::<Result<Vec<_>, Error>>()?).await
+        self.assemble(schema, name, &of.collect::<Vec<_>>()).await
+    }
+
+    async fn types(&self, oids: impl Iterator<Item = u32>) -> Result<Vec<Row>, Error> {
+        let oids = oids.filter(|&oid| Type::from_oid(oid).is_none()).collect::<Vec<u32>>();
+        Ok(if oids.is_empty() { Vec::new() } else { self.client.query(TYPES, &[&oids]).await? })
     }
 
     pub async fn listed(
@@ -395,9 +413,7 @@ impl Catalog<'_> {
     ) -> Result<Table, Error> {
         let columns = table.columns.iter();
         let oids = columns.filter_map(|column| column.native_type?.try_into().ok());
-        let oids = oids.filter(|&oid| Type::from_oid(oid).is_none()).collect::<Vec<u32>>();
-        let types =
-            if oids.is_empty() { Vec::new() } else { self.client.query(TYPES, &[&oids]).await? };
+        let types = self.types(oids).await?;
         let columns = table.columns.iter().enumerate();
         let of = columns.map(|(at, column)| Definition::listed(column, table.key(at), &types));
         self.assemble(schema, name, &of.collect::<Vec<_>>()).await
@@ -508,6 +524,17 @@ impl Definition<'_> {
         let field = kind.map(|kind| Field::new(kind, optional, self.type_name(), config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
+        }
+        let setup = Setup { config, form: Form::Text };
+        let declared = |(kind, array), expression| {
+            let text = struct_default(kind, array, expression)?;
+            Value::declared(kind, array, &text, setup).map(|_| ())
+        };
+        if kind.zip(self.default).and_then(|(kind, default)| declared(kind, default)).is_some() {
+            tracing::warn!(
+                "Struct can't be used as default value for column '{}', will use null instead.",
+                self.name
+            );
         }
         let visible = visible(self.name);
         Column { name: self.name.into(), label: None, visible, field, mapping: None }
@@ -663,28 +690,29 @@ impl Definition<'_> {
 }
 
 impl<'a> Definition<'a> {
-    fn retyped(self, column: RelationColumn<'a>) -> Self {
+    fn retyped(self, column: RelationColumn<'a>, types: &'a [Row]) -> Self {
         let Self { required, default, key, comment, .. } = self;
-        let streamed = Self::from(column);
+        let streamed = Self::related(column, types);
         let declared = serial(streamed.declared, default);
         Self { required, default, key, declared, comment, ..streamed }
+    }
+
+    fn related(column: RelationColumn<'a>, types: &'a [Row]) -> Self {
+        let streamed = Self::from(column);
+        let Some(row) = registered(types, column.oid) else { return streamed };
+        let (base, element, allowed) = described(row);
+        let modifier = if column.modifier == UNSET { row.get(8) } else { column.modifier };
+        let declared = Cow::Borrowed(row.get(9));
+        Self { base, element, modifier, allowed, declared, ..streamed }
     }
 
     fn listed(column: &'a ColumnDefinition<'a>, key: Option<usize>, types: &'a [Row]) -> Self {
         let oid = column.native_type.and_then(|oid| u32::try_from(oid).ok()).unwrap_or_default();
         let builtin = Type::from_oid(oid);
-        let found = types.iter().find(|row| builtin.is_none() && row.get::<_, u32>(0) == oid);
+        let found = registered(types, oid).filter(|_| builtin.is_none());
         let (base, element, allowed) = match (&builtin, found) {
             (Some(builtin), _) => (TypeName { oid, name: "", class: BASE }, element(builtin), None),
-            (None, Some(row)) => (
-                TypeName { oid, name: row.get(1), class: row.get(2) },
-                row.get::<_, Option<u32>>(3).map(|oid| TypeName {
-                    oid,
-                    name: row.get(4),
-                    class: row.get(5),
-                }),
-                row.get(6),
-            ),
+            (None, Some(row)) => described(row),
             (None, None) => (TypeName { oid, name: "", class: BASE }, None, None),
         };
         let (length, scale) = (column.length.unwrap_or(UNSET), column.scale.unwrap_or(UNSET));
@@ -747,6 +775,20 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
                 .map_or(Cow::Borrowed(""), |builtin| builtin.name().to_owned().into()),
         }
     }
+}
+
+fn registered(types: &[Row], oid: u32) -> Option<&Row> {
+    types.iter().find(|row| row.get::<_, u32>(0) == oid)
+}
+
+fn described(row: &Row) -> (TypeName<'_>, Option<TypeName<'_>>, Option<&str>) {
+    let base = TypeName { oid: row.get(7), name: row.get(1), class: row.get(2) };
+    let element = row.get::<_, Option<u32>>(3).map(|oid| TypeName {
+        oid,
+        name: row.get(4),
+        class: row.get(5),
+    });
+    (base, element, row.get(6))
 }
 
 fn element(builtin: &Type) -> Option<TypeName<'static>> {

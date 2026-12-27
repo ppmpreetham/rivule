@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use arrayvec::{ArrayString, ArrayVec};
 use regex::Regex;
-use rivule_core::{JavaDecimal, JavaOrder, java_hash, serialize_text};
+use rivule_core::{JavaDecimal, JavaOrder, Structure, java_hash, serialize_text};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
@@ -313,7 +313,16 @@ impl Serialize for HstoreText<'_> {
 
 pub fn default_text(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
     let supported = if array { kind == Kind::Text(Text::Plain) } else { supports_default(kind) };
-    if !supported || expression.starts_with("NULL::") {
+    supported.then(|| literal(kind, array, expression)).flatten()
+}
+
+pub fn struct_default(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
+    let structured = matches!(kind, Kind::Structured(structure) if !matches!(structure, Structure::ZonedTime(_)));
+    (structured && !array).then(|| literal(kind, false, expression)).flatten()
+}
+
+fn literal(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
+    if expression.starts_with("NULL::") {
         return None;
     }
     if GENERATED.is_match(expression) {
@@ -366,7 +375,21 @@ const fn supports_default(kind: Kind) -> bool {
 mod tests {
     use rivule_core::Structure;
 
-    use super::{Hstore, HstoreText, Kind, Money, default_text};
+    use super::{Hstore, HstoreText, Kind, Money, default_text, struct_default};
+
+    #[test]
+    fn struct_defaults_are_the_parsed_temporal_literals() {
+        let date = Kind::Structured(Structure::Date);
+        let stamp = Kind::Structured(Structure::Timestamp(6));
+        let zoned = Kind::Structured(Structure::ZonedTime(6));
+        let found = |kind, array, expression| struct_default(kind, array, expression);
+        assert_eq!(found(date, false, "'2020-01-02'::date").as_deref(), Some("2020-01-02"));
+        assert_eq!(found(stamp, false, "now()").as_deref(), Some("1970-01-01"));
+        assert_eq!(found(date, false, "NULL::date"), None);
+        assert_eq!(found(date, true, "'{2020-01-02}'::date[]"), None);
+        assert_eq!(found(zoned, false, "'01:02:03+00'::time with time zone"), None);
+        assert_eq!(found(Kind::Interval, false, "'1 day'::interval"), None);
+    }
 
     #[test]
     fn money_is_scaled_like_big_decimal_set_scale_half_up() {

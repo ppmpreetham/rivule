@@ -8,8 +8,8 @@ use chrono::{NaiveDateTime, NaiveTime, Timelike};
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal,
-    Line, Point, Reshape, Shape, Span, Structure, Structured, bits, parse_date, parse_time,
-    parse_timestamp, serialize_text, skipped_ewkb, unscaled,
+    Line, Point, Reshape, Shape, Span, Structure, Structured, bits, java_hash, parse_date,
+    parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
 };
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -55,6 +55,7 @@ pub struct Site<'a> {
 pub enum Fault {
     Convert,
     Unexpected,
+    Binary,
     Required,
     Interval,
 }
@@ -105,6 +106,11 @@ impl Display for Failed<'_> {
                 f,
                 "Unexpected value for JDBC type {} and column '{table}.{column}', it is written as null",
                 self.field.type_name()
+            ),
+            Fault::Binary => write!(
+                f,
+                "Unexpected JDBC BINARY value for field {column} with schema Schema{{STRING}}: class=class java.lang.Object, value=java.lang.Object@{:x}",
+                java_hash(table).unwrap_or_default() & i32::MAX
             ),
             Fault::Interval => {
                 f.write_str("org.postgresql.util.PSQLException: Conversion of interval failed")
@@ -418,7 +424,7 @@ impl<'a> Value<'a> {
             (Kind::Bytes | Kind::Unknown, false) => match setup.config.binary {
                 BinaryMode::Bytes => Self::Single(Marker::Bytes(text, setup.form)),
                 BinaryMode::Hex => Self::Text(text),
-                BinaryMode::Base64 => return Err(Fault::Unexpected),
+                BinaryMode::Base64 => return Err(Fault::Binary),
             },
             (Kind::Text(_), false) => Self::Text(text),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
