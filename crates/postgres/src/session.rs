@@ -9,6 +9,7 @@ use super::config::Config;
 use super::connector::Connector;
 use super::error::Error;
 use super::offset::Saved;
+use super::snapshot::interrupted;
 
 const SAVE: Duration = Duration::from_secs(5);
 
@@ -103,6 +104,10 @@ async fn work(
             Ok(())
         }
         None => {
+            let meters = engine.meters();
+            if meters.is_registered() && meters.snapshot.is_running() {
+                interrupted(engine, false).await;
+            }
             save(engine, last.as_ref()).await;
             Ok(())
         }

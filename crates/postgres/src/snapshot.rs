@@ -200,6 +200,33 @@ async fn release(
     send(engine, config, offset, &table, tuple(&row, &picks), snapshot).await
 }
 
+fn not_completed(requested: bool) {
+    if requested {
+        tracing::warn!("Snapshot was not completed successfully");
+    } else {
+        tracing::warn!(
+            "Snapshot was not completed successfully , it will be re-executed upon connector restart"
+        );
+    }
+}
+
+const NOTIFY: Duration = Duration::from_secs(5);
+
+pub(super) async fn interrupted(engine: &mut Engine, requested: bool) {
+    tracing::warn!("Snapshot was interrupted before completion");
+    tracing::info!("Snapshot - Final stage");
+    not_completed(requested);
+    engine.meters().snapshot.aborted();
+    match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[])).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let cause: &dyn std::error::Error = &error;
+            tracing::warn!(error = cause, "the snapshot ABORTED notification was not sent");
+        }
+        Err(_) => tracing::warn!("the snapshot ABORTED notification was not sent in time"),
+    }
+}
+
 async fn initial(
     engine: &mut Engine,
     status: Status,
@@ -365,12 +392,7 @@ impl Catalog<'_> {
             snapshot.completed();
             Status::Completed
         } else {
-            match scope {
-                Scope::Requested(..) => tracing::warn!("Snapshot was not completed successfully"),
-                Scope::Captured(..) => tracing::warn!(
-                    "Snapshot was not completed successfully , it will be re-executed upon connector restart"
-                ),
-            }
+            not_completed(matches!(scope, Scope::Requested(..)));
             snapshot.aborted();
             Status::Aborted
         };
@@ -588,12 +610,18 @@ impl Connector<'_, Positioned<'_>> {
             pause(config.snapshot_delay()).await;
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
+            let running = engine.meters().snapshot.is_running();
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset);
             let attendance = Attendance::new(config, link, progress.stop);
             match attendance.unless_stopped(Box::pin(read)).await {
                 Ok(Some(())) => {}
-                Ok(None) => return Ok(()),
+                Ok(None) => {
+                    if !running && engine.meters().snapshot.is_running() {
+                        interrupted(engine, true).await;
+                    }
+                    return Ok(());
+                }
                 Err(error @ (Error::Engine(_) | Error::Stopped)) => return Err(error),
                 Err(error) => {
                     let cause: &dyn std::error::Error = &error;
