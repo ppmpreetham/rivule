@@ -11,9 +11,9 @@ use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
+use tokio_postgres::{Client, Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
 use super::catalog::{
     Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
@@ -140,6 +140,28 @@ fn unselected(select: Select<'_>, row: &Found) -> bool {
     skipped
 }
 
+fn first_rows_limit(query_timeout: u32) -> Option<Duration> {
+    let seconds = Duration::from_secs(u64::from(query_timeout / 1000));
+    (!seconds.is_zero()).then_some(seconds)
+}
+
+fn locking<'t>(timeout: i64, tables: impl Iterator<Item = &'t String>) -> String {
+    let locks = tables.map(|table| format!("LOCK TABLE {table} IN ACCESS SHARE MODE;\n"));
+    iter::once(format!("SET lock_timeout = {timeout};\n")).chain(locks).collect()
+}
+
+async fn cancel(client: &Client, config: &Config) {
+    let connector = config.tls.load().and_then(|session| session.connector(&config.host));
+    let sent = match connector {
+        Ok(tls) => client.cancel_token().cancel_query(tls).await.map_err(Error::from),
+        Err(error) => Err(Error::from(error)),
+    };
+    if let Err(error) = sent {
+        let cause: &dyn std::error::Error = &error;
+        tracing::warn!(error = cause, "the timed out snapshot query could not be cancelled");
+    }
+}
+
 async fn pause(delay: u64) {
     let end = Instant::now() + Duration::from_millis(delay);
     loop {
@@ -197,8 +219,13 @@ impl<'c> Connector<'c, Connected> {
         let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
-            if reads != Reads::Never && !(resumes && saved.is_some()) {
-                let fresh = slot::state(&self.client, &self.config.slot).await?.is_none();
+            let fresh = if reads != Reads::Never && !(resumes && saved.is_some()) {
+                Some(slot::state(&self.client, &self.config.slot).await?.is_none())
+            } else {
+                None
+            };
+            self.engine.meters().register();
+            if let Some(fresh) = fresh {
                 self.first_offset(&Slot { start: None, exported: None, fresh }).await?;
             } else {
                 self.skipped().await?;
@@ -230,6 +257,7 @@ impl<'c> Connector<'c, Connected> {
             Some(_) => None,
             None => Some(self.create_slot(&mut replication).await.map_err(Error::setup)?),
         };
+        self.engine.meters().register();
         let offset = match (saved, &created) {
             (Some(offset), _) => {
                 self.skipped().await?;
@@ -315,7 +343,7 @@ impl Catalog<'_> {
         snapshot.started();
         initial(self.engine, Status::Started, &[]).await?;
         let read = match self.read_tables(begin, scope, offset).await {
-            Ok(()) => self.client.batch_execute("COMMIT").await.map_err(Error::from),
+            Ok(()) => self.client.batch_execute("ROLLBACK").await.map_err(Error::from),
             Err(error) => {
                 if let Err(cause) = self.client.batch_execute("ROLLBACK").await {
                     tracing::warn!(%cause, "the snapshot transaction was not rolled back");
@@ -451,11 +479,7 @@ impl Catalog<'_> {
         }
         let quoted = tables.iter().map(|row| qualified(row.get(1), row.get(2))).collect::<Vec<_>>();
         let timeout = self.config.lock_timeout;
-        let locks = java_order(&quoted, GROWING)
-            .map(|table| format!("\nLOCK TABLE {table} IN ACCESS SHARE MODE;"));
-        let statements = iter::once(format!("SET LOCAL lock_timeout = {timeout};"))
-            .chain(locks)
-            .collect::<String>();
+        let statements = locking(timeout, java_order(&quoted, GROWING));
         let seconds = timeout.div_euclid(1000);
         tracing::info!("Waiting a maximum of '{seconds}' seconds for each table lock");
         Ok(self.client.batch_execute(&statements).await?)
@@ -504,8 +528,16 @@ impl Catalog<'_> {
         );
         let (mut scanned, mut picks, mut kept) = (0, None, None);
         let mut due = Instant::now() + PROGRESS;
-        while let Some(message) = rows.try_next().await? {
-            let last = rows.as_mut().peek().await.is_none();
+        let mut deadline =
+            first_rows_limit(config.query_timeout).map(|limit| Instant::now() + limit);
+        loop {
+            if let Some(at) = deadline
+                && timeout_at(at, rows.as_mut().peek()).await.is_err()
+            {
+                deadline = None;
+                cancel(client, config).await;
+            }
+            let Some(message) = rows.try_next().await? else { break };
             let row = match message {
                 SimpleQueryMessage::RowDescription(columns)
                     if matches!(select, Select::Statement(_)) =>
@@ -519,6 +551,8 @@ impl Catalog<'_> {
                 SimpleQueryMessage::Row(row) => row,
                 _ => continue,
             };
+            deadline = None;
+            let last = rows.as_mut().peek().await.is_none();
             scanned += 1;
             if Instant::now() >= due {
                 engine.meters().snapshot.scanned(&table.id, scanned);
@@ -580,7 +614,26 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_core::SnapshotRecord;
 
-    use super::{Column, Place, marker, pick, short};
+    use std::time::Duration;
+
+    use super::{Column, Place, first_rows_limit, locking, marker, pick, short};
+
+    #[test]
+    fn the_query_timeout_counts_whole_seconds_like_jdbc() {
+        assert_eq!(first_rows_limit(600_000), Some(Duration::from_secs(600)));
+        assert_eq!(first_rows_limit(1_999), Some(Duration::from_secs(1)));
+        assert_eq!(first_rows_limit(999), None);
+        assert_eq!(first_rows_limit(0), None);
+    }
+
+    #[test]
+    fn locks_are_one_statement_per_line_after_the_session_lock_timeout() {
+        let tables = [String::from("\"s\".\"a\""), String::from("\"s\".\"b\"")];
+        assert_eq!(
+            locking(10_000, tables.iter()),
+            "SET lock_timeout = 10000;\nLOCK TABLE \"s\".\"a\" IN ACCESS SHARE MODE;\nLOCK TABLE \"s\".\"b\" IN ACCESS SHARE MODE;\n"
+        );
+    }
 
     fn column(name: &str) -> Column {
         Column { name: name.into(), label: None, visible: true, field: None, mapping: None }
