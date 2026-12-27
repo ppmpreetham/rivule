@@ -14,12 +14,9 @@ use super::view::{Changes, Single};
 pub struct Settings {
     #[serde(rename = "type")]
     _type: String,
-    #[serde(default)]
-    headers: String,
-    #[serde(default)]
-    fields: String,
-    #[serde(default)]
-    operation: String,
+    headers: Option<String>,
+    fields: Option<String>,
+    operation: Option<String>,
 }
 
 #[derive(Debug)]
@@ -151,10 +148,29 @@ pub struct Available<'a> {
     pub lists: &'a [(&'a str, bool)],
 }
 
-fn list<'a>(text: &'a str, name: &'static str) -> Result<Vec<&'a str>, Error> {
+fn invalid(name: &str, value: Option<&str>, problem: &str) -> Error {
+    let value = value.unwrap_or("null");
+    let message = format!(
+        "Invalid value {value} for configuration {name}: The '{name}' value is invalid: {problem}"
+    );
+    Error::Invalid(message.into())
+}
+
+fn required<'a>(value: Option<&'a str>, name: &str) -> Result<&'a str, Error> {
+    match value {
+        Some(text) if !java_trim(text).is_empty() => Ok(text),
+        _ => Err(invalid(name, value, "A value is required")),
+    }
+}
+
+fn list<'a>(value: Option<&'a str>, name: &str) -> Result<Vec<&'a str>, Error> {
+    let text = required(value, name)?;
     let items = java_split(text, ',').map(java_trim).collect::<Vec<_>>();
-    if items.is_empty() || items.iter().any(|item| item.is_empty() || item.contains(' ')) {
-        return Err(Error::Lift(name));
+    if items.contains(&"") {
+        return Err(invalid(name, value, "Empty string element(s) not permitted"));
+    }
+    if items.iter().any(|item| item.contains(' ')) {
+        return Err(invalid(name, value, "Element(s) containing space not permitted"));
     }
     Ok(items)
 }
@@ -176,15 +192,21 @@ impl Lift {
 
 impl HeaderToValue {
     pub fn new(settings: &Settings) -> Result<Self, Error> {
-        let headers = list(&settings.headers, "headers")?;
-        let fields = list(&settings.fields, "fields")?;
-        let moves = match settings.operation.trim().to_ascii_lowercase().as_str() {
+        let headers = list(settings.headers.as_deref(), "headers")?;
+        let fields = list(settings.fields.as_deref(), "fields")?;
+        let operation = required(settings.operation.as_deref(), "operation")?;
+        let moves = match java_trim(operation).to_lowercase().as_str() {
             "move" => true,
             "copy" => false,
-            _ => return Err(Error::Lift("operation")),
+            _ => {
+                let problem = "Value must be one of move, copy";
+                return Err(invalid("operation", Some(operation), problem));
+            }
         };
         if headers.len() != fields.len() {
-            return Err(Error::Lift("fields with as many elements as headers"));
+            let message =
+                "'fields' config must have the same number of elements as 'headers' config.";
+            return Err(Error::Invalid(message.into()));
         }
         let pairs =
             headers.into_iter().zip(fields).map(|(header, field)| (header.into(), field.into()));
@@ -270,5 +292,74 @@ impl Lifts {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{HeaderToValue, Settings};
+
+    fn refusal(headers: Option<&str>, fields: Option<&str>, operation: Option<&str>) -> String {
+        let settings = json!({"type": "HeaderToValue", "headers": headers, "fields": fields, "operation": operation});
+        let settings = serde_json::from_value::<Settings>(settings);
+        let made = settings.map(|settings| HeaderToValue::new(&settings).map(drop));
+        made.map_or_else(
+            |error| error.to_string(),
+            |made| made.err().map(|error| error.to_string()).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn config_errors_follow_kafka_and_the_hash_map_order() {
+        let invalid = |value: &str, name: &str, problem: &str| {
+            format!(
+                "Invalid value {value} for configuration {name}: The '{name}' value is invalid: {problem}"
+            )
+        };
+        let cases = [
+            (None, None, None, invalid("null", "headers", "A value is required")),
+            (Some("a"), None, Some("x"), invalid("null", "fields", "A value is required")),
+            (
+                Some("a,,b"),
+                Some("c d"),
+                None,
+                invalid("a,,b", "headers", "Empty string element(s) not permitted"),
+            ),
+            (Some(" "), Some("x"), Some("copy"), invalid(" ", "headers", "A value is required")),
+            (
+                Some("a b,,c"),
+                Some("x"),
+                Some("copy"),
+                invalid("a b,,c", "headers", "Empty string element(s) not permitted"),
+            ),
+            (Some("a"), Some("x"), Some(""), invalid("", "operation", "A value is required")),
+            (
+                Some("a"),
+                Some("x, y z"),
+                Some("move"),
+                invalid("x, y z", "fields", "Element(s) containing space not permitted"),
+            ),
+            (
+                Some("a"),
+                Some("x"),
+                Some(" Moved "),
+                invalid(" Moved ", "operation", "Value must be one of move, copy"),
+            ),
+            (Some("a"), Some("x"), None, invalid("null", "operation", "A value is required")),
+            (
+                Some("a,b"),
+                Some("x"),
+                Some("copy"),
+                "'fields' config must have the same number of elements as 'headers' config."
+                    .to_owned(),
+            ),
+            (Some(" a ,b,"), Some("x,y"), Some(" MOVE "), String::new()),
+            (Some(","), Some(","), Some("copy"), String::new()),
+        ];
+        for (headers, fields, operation, expected) in cases {
+            assert_eq!(refusal(headers, fields, operation), expected);
+        }
     }
 }

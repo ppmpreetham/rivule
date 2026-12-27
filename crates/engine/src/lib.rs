@@ -120,8 +120,6 @@ pub enum Error {
     ShapeAfterEdit,
     #[error("TimezoneConverter needs a valid {0}")]
     Timezone(&'static str),
-    #[error("HeaderToValue needs valid {0}")]
-    Lift(&'static str),
     #[error("HeaderToValue cannot add the field {0}: nested or already there")]
     LiftField(Box<str>),
     #[error("the tracing span context column {0} is not text")]

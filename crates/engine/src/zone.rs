@@ -53,7 +53,21 @@ pub struct Settings {
 pub enum Zone {
     Fixed(FixedOffset),
     Named(Tz),
-    Unusable,
+    Unusable(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("Unknown time-zone ID: {0}")]
+    Unknown(&'static str),
+    #[error("Zone offset hours not in valid range: value {0} is not in the range -18 to 18")]
+    Hours(i32),
+    #[error("Zone offset minutes not in valid range: value {0} is not in the range -59 to 59")]
+    Minutes(i32),
+    #[error("Zone offset seconds not in valid range: value {0} is not in the range -59 to 59")]
+    Seconds(i32),
+    #[error("Zone offset not in valid range: -18:00 to +18:00")]
+    Range,
 }
 
 const LEGACY: [&str; 28] = [
@@ -139,20 +153,27 @@ impl Zone {
             let mut parts = text[1..].split(':').map(|part| part.parse::<i32>().unwrap_or(0));
             let (hours, minutes) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
             let seconds = parts.next().unwrap_or(0);
-            let total = hours * 3600 + minutes * 60 + seconds;
-            if hours > 18 || minutes > 59 || seconds > 59 || total > 18 * 3600 {
-                return Some(Self::Unusable);
+            let refusal = match (hours, minutes, seconds) {
+                (19.., _, _) => Some(Refusal::Hours(sign * hours)),
+                (_, 60.., _) => Some(Refusal::Minutes(sign * minutes)),
+                (_, _, 60..) => Some(Refusal::Seconds(sign * seconds)),
+                (18, 1.., _) | (18, _, 1..) => Some(Refusal::Range),
+                _ => None,
+            };
+            if let Some(refusal) = refusal {
+                return Some(Self::Unusable(refusal));
             }
+            let total = hours * 3600 + minutes * 60 + seconds;
             return FixedOffset::east_opt(sign * total).map(Self::Fixed);
         }
-        if LEGACY.contains(&text) {
-            return Some(Self::Unusable);
+        if let Some(&legacy) = LEGACY.iter().find(|&&legacy| legacy == text) {
+            return Some(Self::Unusable(Refusal::Unknown(legacy)));
         }
         Tz::from_str(text).ok().map(Self::Named)
     }
 
-    fn local(self, local: NaiveDateTime) -> Option<i64> {
-        Some(match self {
+    fn local(self, local: NaiveDateTime) -> Result<i64, Refusal> {
+        Ok(match self {
             Self::Fixed(offset) => offset.local_minus_utc().into(),
             Self::Named(zone) => match zone.offset_from_local_datetime(&local) {
                 LocalResult::Single(offset) | LocalResult::Ambiguous(offset, _) => {
@@ -164,15 +185,15 @@ impl Zone {
                     .local_minus_utc()
                     .into(),
             },
-            Self::Unusable => return None,
+            Self::Unusable(refusal) => return Err(refusal),
         })
     }
 
-    fn instant(self, at: NaiveDateTime) -> Option<i64> {
-        Some(match self {
+    fn instant(self, at: NaiveDateTime) -> Result<i64, Refusal> {
+        Ok(match self {
             Self::Fixed(offset) => offset.local_minus_utc().into(),
             Self::Named(zone) => zone.offset_from_utc_datetime(&at).fix().local_minus_utc().into(),
-            Self::Unusable => return None,
+            Self::Unusable(refusal) => return Err(refusal),
         })
     }
 }
@@ -495,10 +516,11 @@ impl Shift {
         let failed = || S::Error::custom("TimezoneConverter cannot convert a value");
         match (self.unit, captured) {
             (_, Captured::Nothing) => serializer.serialize_none(),
+            _ if let Zone::Unusable(refusal) = self.zone => Err(S::Error::custom(refusal)),
             (Unit::Zoned, Captured::Text(text)) => {
                 let text = str::from_utf8(&text).map_err(|_| failed())?;
                 let moment = DateTime::<FixedOffset>::from_str(text).map_err(|_| failed())?;
-                let seconds = self.zone.local(moment.naive_local()).ok_or_else(failed)?;
+                let seconds = self.zone.local(moment.naive_local()).map_err(S::Error::custom)?;
                 let target = FixedOffset::east_opt(i32::try_from(seconds).map_err(|_| failed())?)
                     .ok_or_else(failed)?;
                 serializer.collect_str(&Moment(moment.with_timezone(&target)))
@@ -506,7 +528,7 @@ impl Shift {
             (Unit::ZonedTime, Captured::Text(text)) => {
                 let text = str::from_utf8(&text).map_err(|_| failed())?;
                 let (time, original) = parse_time(text).ok_or_else(failed)?;
-                let now = self.zone.instant(Utc::now().naive_utc()).ok_or_else(failed)?;
+                let now = self.zone.instant(Utc::now().naive_utc()).map_err(S::Error::custom)?;
                 let now = i32::try_from(now).map_err(|_| failed())?;
                 let shifted =
                     time.overflowing_add_signed(Duration::seconds(i64::from(now - original))).0;
@@ -524,10 +546,11 @@ impl Shift {
                 let at = DateTime::from_timestamp(seconds, 0).ok_or_else(failed)?.naive_utc();
                 let shifted = match unit {
                     Unit::EpochMilli | Unit::EpochMicro | Unit::EpochNano => value.wrapping_add(
-                        self.zone.instant(at).ok_or_else(failed)?.wrapping_mul(scale),
+                        self.zone.instant(at).map_err(S::Error::custom)?.wrapping_mul(scale),
                     ),
-                    _ => value
-                        .wrapping_sub(self.zone.local(at).ok_or_else(failed)?.wrapping_mul(scale)),
+                    _ => value.wrapping_sub(
+                        self.zone.local(at).map_err(S::Error::custom)?.wrapping_mul(scale),
+                    ),
                 };
                 serializer.serialize_i64(shifted)
             }
@@ -558,11 +581,37 @@ mod tests {
     #[test]
     fn zones_only_java_knows_fail_when_used() {
         let at = chrono::NaiveDateTime::default();
-        assert_eq!(Zone::parse("PST"), Some(Zone::Unusable));
-        assert_eq!(Zone::parse("+19:00"), Some(Zone::Unusable));
-        assert_eq!(Zone::parse("PST").and_then(|zone| zone.local(at)), None);
-        assert_eq!(Zone::parse("+02:00").and_then(|zone| zone.local(at)), Some(7200));
-        assert_eq!(Zone::parse("EST"), Some(Zone::Unusable));
+        let refused = |text: &str| match Zone::parse(text) {
+            Some(Zone::Unusable(refusal)) => Some(refusal.to_string()),
+            _ => None,
+        };
+        let cases = [
+            ("PST", "Unknown time-zone ID: PST"),
+            ("EST", "Unknown time-zone ID: EST"),
+            (
+                "+19:00",
+                "Zone offset hours not in valid range: value 19 is not in the range -18 to 18",
+            ),
+            (
+                "-99:00",
+                "Zone offset hours not in valid range: value -99 is not in the range -18 to 18",
+            ),
+            (
+                "-05:60",
+                "Zone offset minutes not in valid range: value -60 is not in the range -59 to 59",
+            ),
+            (
+                "+05:00:75",
+                "Zone offset seconds not in valid range: value 75 is not in the range -59 to 59",
+            ),
+            ("+18:00:01", "Zone offset not in valid range: -18:00 to +18:00"),
+            ("-18:30", "Zone offset not in valid range: -18:00 to +18:00"),
+        ];
+        for (text, message) in cases {
+            assert_eq!(refused(text).as_deref(), Some(message), "{text}");
+        }
+        assert_eq!(Zone::parse("-18:00").map(|zone| zone.local(at)), Some(Ok(-64800)));
+        assert_eq!(Zone::parse("+02:00").map(|zone| zone.local(at)), Some(Ok(7200)));
         assert_eq!(Zone::parse("Nowhere/Else"), None);
     }
 }

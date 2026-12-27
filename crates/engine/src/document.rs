@@ -1,7 +1,10 @@
+use std::fmt::{Debug, Formatter, Result as Formatted};
+use std::hash::BuildHasher as _;
 use std::mem::take;
 
 use bumpalo::Bump;
 use bumpalo::collections::{String, Vec};
+use hashbrown::{DefaultHashBuilder, HashTable};
 use hifijson::escape::{Error as Escape, Lex as _};
 use hifijson::num::LexWrite as _;
 use hifijson::str::Error::{Escape as Escaped, Utf8};
@@ -12,6 +15,7 @@ use rivule_core::{Namer, Schema, Type};
 use serde::{Deserialize, Serialize, Serializer};
 
 const DEPTH: usize = 128;
+const SCAN: usize = 16;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +48,84 @@ enum Node<'a> {
     Double(f64),
     Text(&'a str),
     Array(&'a [Self]),
-    Object(&'a [(&'a str, Self)]),
+    Object(&'a [(&'a str, Self)], Option<&'a Index<'a>>),
+}
+
+#[derive(Clone, Copy)]
+struct Arena<'a> {
+    bump: &'a Bump,
+    hashing: &'a DefaultHashBuilder,
+}
+
+struct Index<'a> {
+    table: HashTable<usize, &'a Bump>,
+    hashing: &'a DefaultHashBuilder,
+}
+
+impl Debug for Index<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        f.debug_struct("Index").field("keys", &self.table.len()).finish_non_exhaustive()
+    }
+}
+
+fn position<T>(index: Option<&Index<'_>>, list: &[(&str, T)], name: &str) -> Option<usize> {
+    let same = |at: usize| list.get(at).is_some_and(|&(known, _)| known == name);
+    match index {
+        Some(index) => index.table.find(index.hashing.hash_one(name), |&at| same(at)).copied(),
+        None => list.iter().position(|&(known, _)| known == name),
+    }
+}
+
+fn near<T>(index: Option<&Index<'_>>, list: &[(&str, T)], at: usize, name: &str) -> Option<usize> {
+    let here = list.get(at).is_some_and(|&(known, _)| known == name);
+    if here { Some(at) } else { position(index, list, name) }
+}
+
+struct Entries<'a, T> {
+    list: Vec<'a, (&'a str, T)>,
+    index: Option<Index<'a>>,
+    arena: Arena<'a>,
+}
+
+impl<'a, T: Copy> Entries<'a, T> {
+    fn new(arena: Arena<'a>, capacity: usize) -> Self {
+        Self { list: Vec::with_capacity_in(capacity, arena.bump), index: None, arena }
+    }
+
+    fn position(&self, name: &str) -> Option<usize> {
+        position(self.index.as_ref(), &self.list, name)
+    }
+
+    fn get(&self, name: &str) -> Option<T> {
+        self.position(name).and_then(|at| self.list.get(at)).map(|&(_, value)| value)
+    }
+
+    fn push(&mut self, name: &'a str, value: T) {
+        let Arena { bump, hashing } = self.arena;
+        let at = self.list.len();
+        self.list.push((name, value));
+        let list = &self.list;
+        let rehash = |&at: &usize| list.get(at).map_or(0, |&(known, _)| hashing.hash_one(known));
+        match &mut self.index {
+            Some(index) => {
+                index.table.insert_unique(hashing.hash_one(name), at, rehash);
+            }
+            None if list.len() > SCAN => {
+                let mut table = HashTable::with_capacity_in(list.len() * 2, bump);
+                for (at, &(known, _)) in list.iter().enumerate() {
+                    table.insert_unique(hashing.hash_one(known), at, rehash);
+                }
+                self.index = Some(Index { table, hashing });
+            }
+            None => {}
+        }
+    }
+
+    fn finish(self) -> (&'a [(&'a str, T)], Option<&'a Index<'a>>) {
+        let bump = self.arena.bump;
+        let index = self.index.map(|index| &*bump.alloc(index));
+        (self.list.into_bump_slice(), index)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -92,13 +173,13 @@ impl From<Expect> for Invalid {
 
 #[derive(Clone, Copy)]
 struct Parser<'a> {
-    arena: &'a Bump,
+    arena: Arena<'a>,
     depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn text(self, lexer: &mut SliceLexer<'a>) -> Result<&'a str, Error> {
-        let joined = String::new_in(self.arena);
+        let joined = String::new_in(self.arena.bump);
         let (plain, joined) = lexer.discarded().str_fold(
             ("", joined),
             |bytes, (plain, joined)| {
@@ -143,7 +224,7 @@ impl<'a> Parser<'a> {
             b'"' => Node::Text(self.text(lexer)?),
             b'[' => {
                 let inner = inner()?;
-                let mut items = Vec::new_in(self.arena);
+                let mut items = Vec::new_in(self.arena.bump);
                 lexer.discarded().seq(b']', Lex::ws_peek, |next, lexer| {
                     items.push(inner.node(next, lexer)?);
                     Ok::<_, Invalid>(())
@@ -152,7 +233,7 @@ impl<'a> Parser<'a> {
             }
             b'{' => {
                 let inner = inner()?;
-                let mut fields = Vec::<(&str, Node<'_>)>::new_in(self.arena);
+                let mut fields = Entries::new(self.arena, 0);
                 lexer.discarded().seq(b'}', Lex::ws_peek, |next, lexer| {
                     if next != b'"' {
                         return Err(Expect::String.into());
@@ -161,13 +242,14 @@ impl<'a> Parser<'a> {
                     lexer.expect(Lex::ws_peek, b':').ok_or(Expect::Colon)?;
                     let next = lexer.ws_peek().ok_or(Expect::Value)?;
                     let node = inner.node(next, lexer)?;
-                    match fields.iter_mut().find(|(known, _)| *known == name) {
+                    match fields.position(name).and_then(|at| fields.list.get_mut(at)) {
                         Some((_, known)) => *known = node,
-                        None => fields.push((name, node)),
+                        None => fields.push(name, node),
                     }
                     Ok::<_, Invalid>(())
                 })?;
-                Node::Object(fields.into_bump_slice())
+                let (fields, index) = fields.finish();
+                Node::Object(fields, index)
             }
             _ => return Err(Expect::Value.into()),
         })
@@ -175,17 +257,18 @@ impl<'a> Parser<'a> {
 }
 
 impl Expansion {
-    pub fn parse<'a>(self, text: &'a str, arena: &'a Bump) -> Result<Document<'a>, Invalid> {
+    pub fn parse<'a>(self, text: &'a str, bump: &'a Bump) -> Result<Document<'a>, Invalid> {
         if !text.starts_with('{') {
             return Err(Invalid::NotAnObject);
         }
+        let arena = Arena { bump, hashing: bump.alloc(DefaultHashBuilder::default()) };
         let node =
             Parser { arena, depth: DEPTH }.node(b'{', &mut SliceLexer::new(text.as_bytes()))?;
         let shape = self.shape(node, arena)?.ok_or(Invalid::Unknown)?;
         Ok(Document { node, shape })
     }
 
-    fn shape<'a>(self, node: Node<'a>, arena: &'a Bump) -> Result<Option<Shape<'a>>, Invalid> {
+    fn shape<'a>(self, node: Node<'a>, arena: Arena<'a>) -> Result<Option<Shape<'a>>, Invalid> {
         Ok(Some(match node {
             Node::Null => return Ok((self.nulls != Nulls::Ignore).then_some(Shape::Bytes)),
             Node::Bool(_) => Shape::Bool,
@@ -205,24 +288,25 @@ impl Expansion {
                     })
                 })?;
                 let item = merged.ok_or(Invalid::Unknown)?;
-                Shape::Array(arena.alloc(item))
+                Shape::Array(arena.bump.alloc(item))
             }
-            Node::Object(fields) => {
-                let mut shapes = Vec::with_capacity_in(fields.len(), arena);
+            Node::Object(fields, _) => {
+                let mut shapes = Entries::new(arena, fields.len());
+                let mut firsts = Entries::new(arena, self.names.map_or(0, |_| fields.len()));
                 for &(original, node) in fields {
                     let name = match self.names.filter(|names| !names.is_valid(original)) {
                         Some(names) => {
-                            let mut adjusted = String::new_in(arena);
+                            let mut adjusted = String::new_in(arena.bump);
                             names.write(original, &mut adjusted).map_err(|_| Invalid::Unknown)?;
                             adjusted.into_bump_str()
                         }
                         None => original,
                     };
-                    if shapes.iter().any(|&(known, _)| known == name) {
-                        let first = fields.iter().find(|&&(other, _)| {
-                            self.names.is_some_and(|names| names.adjust(other) == name)
-                        });
-                        let first = first.map_or(name, |&(other, _)| other);
+                    if self.names.is_some() && firsts.position(name).is_none() {
+                        firsts.push(name, original);
+                    }
+                    if shapes.position(name).is_some() {
+                        let first = firsts.get(name).unwrap_or(name);
                         if name != original && first != name && first != original {
                             return Err(Invalid::Conflict(
                                 original.into(),
@@ -232,23 +316,18 @@ impl Expansion {
                         }
                         continue;
                     }
-                    shapes.extend(self.shape(node, arena)?.map(|shape| (name, shape)));
+                    if let Some(shape) = self.shape(node, arena)? {
+                        shapes.push(name, shape);
+                    }
                 }
-                Shape::Object(shapes.into_bump_slice())
+                Shape::Object(shapes.finish().0)
             }
         }))
     }
 }
 
-fn find<'a, T: Copy>(fields: &[(&'a str, T)], at: usize, name: &str) -> Option<(usize, T)> {
-    let same = |&(_, (known, _)): &(usize, &(&'a str, T))| *known == name;
-    let mut all = fields.iter().enumerate();
-    let near = fields.get(at).map(|field| (at, field)).filter(same);
-    near.or_else(|| all.find(same)).map(|(at, &(_, found))| (at, found))
-}
-
 impl<'a> Shape<'a> {
-    fn merge(self, other: Self, arena: &'a Bump) -> Result<Self, Invalid> {
+    fn merge(self, other: Self, arena: Arena<'a>) -> Result<Self, Invalid> {
         Ok(match (self, other) {
             (Self::Bytes, known)
             | (known, Self::Bytes)
@@ -256,17 +335,21 @@ impl<'a> Shape<'a> {
             | (known @ Self::Array(_), Self::EmptyArray) => known,
             (left, right) if left == right => left,
             (Self::Array(left), Self::Array(right)) => {
-                Self::Array(arena.alloc(left.merge(*right, arena)?))
+                Self::Array(arena.bump.alloc(left.merge(*right, arena)?))
             }
             (Self::Object(left), Self::Object(right)) => {
-                let mut fields = Vec::from_iter_in(left.iter().copied(), arena);
+                let mut fields = Entries::new(arena, left.len() + right.len());
+                for &(name, shape) in left {
+                    fields.push(name, shape);
+                }
                 for (at, &(name, shape)) in right.iter().enumerate() {
-                    match find(&fields, at, name) {
-                        Some((at, known)) => fields[at].1 = known.merge(shape, arena)?,
-                        None => fields.push((name, shape)),
+                    let found = near(fields.index.as_ref(), &fields.list, at, name);
+                    match found.and_then(|at| fields.list.get_mut(at)) {
+                        Some((_, known)) => *known = known.merge(shape, arena)?,
+                        None => fields.push(name, shape),
                     }
                 }
-                Self::Object(fields.into_bump_slice())
+                Self::Object(fields.finish().0)
             }
             _ => return Err(Invalid::Mixed),
         })
@@ -309,20 +392,24 @@ impl Serialize for Document<'_> {
                 serializer.collect_seq(items.iter().map(|&node| Self { node, shape }))
             }
             (Node::Array(_), _) => serializer.collect_seq([(); 0]),
-            (Node::Object(fields), Shape::Object(shapes)) => {
+            (Node::Object(fields, index), Shape::Object(shapes)) => {
                 serializer.collect_map(shapes.iter().enumerate().map(|(at, &(name, shape))| {
-                    let node = find(fields, at, name).map_or(Node::Null, |(_, node)| node);
+                    let found = near(index, fields, at, name).and_then(|at| fields.get(at));
+                    let node = found.map_or(Node::Null, |&(_, node)| node);
                     (name, Self { node, shape })
                 }))
             }
-            (Node::Null | Node::Object(_), _) => serializer.serialize_none(),
+            (Node::Null | Node::Object(..), _) => serializer.serialize_none(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use allocation_counter::measure;
+    use rivule_core::{Adjustment, NameKind as Kind, Namer};
 
     use super::{Bump, EmptyArrays, Expansion, Nulls};
 
@@ -333,6 +420,13 @@ mod tests {
         empty_arrays: EmptyArrays::OptionalString,
         names: None,
     };
+
+    fn keys(prefix: char, range: impl Iterator<Item = usize>) -> String {
+        range.fold(String::new(), |mut text, at| {
+            let _ = write!(text, r#""{prefix}{at}":{at},"#);
+            text
+        })
+    }
 
     fn expand(rules: Expansion, text: &str) -> Option<String> {
         let arena = Bump::new();
@@ -396,12 +490,52 @@ mod tests {
     }
 
     #[test]
+    fn many_keys_keep_jackson_order_and_last_value() {
+        let count = 40_000;
+        let (wide, reversed) = (keys('k', 0..count), keys('b', (0..count).rev()));
+        let text =
+            format!(r#"{{{wide}"k7":"x","n":null,"a":[{{"b0":1}},{{{reversed}"z":true}}]}}"#);
+        let out = expand(DROP, &text).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+        let fields = parsed.as_object().map_or(0, serde_json::Map::len);
+        assert_eq!(fields, count + 1);
+        assert!(
+            out.starts_with(r#"{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":"x","k8":8"#)
+        );
+        let items = parsed.get("a").and_then(serde_json::Value::as_array);
+        let first = items.and_then(|items| items.first()).and_then(serde_json::Value::as_object);
+        let names = first.map(|item| item.keys().take(3).collect::<Vec<_>>()).unwrap_or_default();
+        assert_eq!(names, ["b0", "b39999", "b39998"]);
+        assert_eq!(first.and_then(|item| item.get("z")), Some(&serde_json::Value::Null));
+        let second = items.and_then(|items| items.get(1)).and_then(|item| item.get("b5"));
+        assert_eq!(second, Some(&serde_json::Value::from(5)));
+    }
+
+    #[test]
+    fn adjusted_names_conflict_with_the_first_original() {
+        let names = Some(Namer { adjustment: Adjustment::Avro, kind: Kind::Field });
+        let rules = Expansion { names, ..DROP };
+        let filler = keys('f', 0..20);
+        let cases = [
+            (format!(r#"{{{filler}"a_b":1,"a-b":2}}"#), true),
+            (format!(r#"{{{filler}"a.b":1,"a-b":2}}"#), false),
+            (format!(r#"{{{filler}"a.b":null,"a_b":1,"a-b":2}}"#), false),
+        ];
+        for (text, expands) in cases {
+            assert_eq!(expand(rules, &text).is_some(), expands, "{text}");
+        }
+    }
+
+    #[test]
     fn expansion_uses_no_heap_once_the_arena_has_grown() {
-        let text = r#"{"a":[{"x":1,"t":"q\"\u00e9"},{"y":[true,null]}],"b":{"c":1.5}}"#;
-        let (mut arena, mut out) = (Bump::new(), Vec::with_capacity(256));
+        let wide = keys('w', 0..40);
+        let text = format!(
+            r#"{{{wide}"a":[{{"x":1,"t":"q\"\u00e9"}},{{"y":[true,null]}}],"b":{{"c":1.5}},"w3":0}}"#
+        );
+        let (mut arena, mut out) = (Bump::new(), Vec::with_capacity(1024));
         let mut write = |arena: &Bump| {
             out.clear();
-            KEEP.parse(text, arena).is_ok_and(|of| serde_json::to_writer(&mut out, &of).is_ok())
+            KEEP.parse(&text, arena).is_ok_and(|of| serde_json::to_writer(&mut out, &of).is_ok())
         };
         for _ in 0..3 {
             assert!(write(&arena));
