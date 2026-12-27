@@ -239,9 +239,9 @@ mod tests {
         store.store(&mut bytes, b"secret")?;
         let unchecked = Keystore::parse(&bytes, None, "")?;
         assert_eq!(unchecked.trusted.matches("-----BEGIN CERTIFICATE-----").count(), 2);
-        assert!(unchecked.key.is_empty());
+        assert_eq!(unchecked.key, "");
         assert!(Keystore::parse(&bytes, Some(""), "").is_err());
-        assert!(!Keystore::parse(&bytes, Some("secret"), "secret")?.key.is_empty());
+        assert_ne!(Keystore::parse(&bytes, Some("secret"), "secret")?.key, "");
         Ok(())
     }
 
