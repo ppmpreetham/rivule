@@ -13,10 +13,22 @@ struct JavaText {
     name: SmallVec<[u8; 64]>,
     naming: bool,
     begun: u128,
+    bare: bool,
+    depth: usize,
 }
+
+pub const NULL_HEADER: &[u8] = b"\xFF";
 
 pub fn encode(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {
     Ok(value.serialize(&mut Serializer::with_formatter(out, JavaText::default()))?)
+}
+
+pub fn encode_header(
+    value: &impl Serialize,
+    out: &mut impl Write,
+) -> std::result::Result<(), Error> {
+    let text = JavaText { bare: true, ..JavaText::default() };
+    Ok(value.serialize(&mut Serializer::with_formatter(out, text))?)
 }
 
 impl JavaText {
@@ -93,7 +105,11 @@ impl Formatter for JavaText {
 
     fn write_null<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
         if self.name.is_empty() {
-            return writer.write_all(b"null");
+            return writer.write_all(if self.bare && self.depth == 0 {
+                NULL_HEADER
+            } else {
+                b"null"
+            });
         }
         self.name.clear();
         Ok(())
@@ -152,7 +168,13 @@ impl Formatter for JavaText {
 
     fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
         self.start(writer)?;
+        self.depth += 1;
         writer.write_all(b"[")
+    }
+
+    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.depth -= 1;
+        writer.write_all(b"]")
     }
 
     fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> Result<()> {
@@ -162,11 +184,13 @@ impl Formatter for JavaText {
     fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
         self.start(writer)?;
         self.begun <<= 1;
+        self.depth += 1;
         writer.write_all(b"Struct{")
     }
 
     fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
         self.begun >>= 1;
+        self.depth -= 1;
         writer.write_all(b"}")
     }
 
@@ -192,7 +216,7 @@ mod tests {
     use allocation_counter::measure;
     use serde::Serialize;
 
-    use super::encode;
+    use super::{NULL_HEADER, encode, encode_header};
 
     #[derive(Serialize)]
     struct Event<'a> {
@@ -227,6 +251,27 @@ mod tests {
         let heap = measure(|| result = encode(&event, &mut out));
         result?;
         assert_eq!((str::from_utf8(&out)?, heap.count_total), (expected, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn headers_mark_a_null_value_apart_from_the_text_null() -> Result<(), Box<dyn StdError>> {
+        let mut out = Vec::new();
+        encode_header(&None::<&str>, &mut out)?;
+        assert_eq!(out, NULL_HEADER);
+        assert!(String::from_utf8(NULL_HEADER.to_vec()).is_err());
+        out.clear();
+        encode_header(&Some("null"), &mut out)?;
+        assert_eq!(out, b"null");
+        out.clear();
+        encode_header(&Inner { none: None, ok: false }, &mut out)?;
+        assert_eq!(out, b"Struct{ok=false}");
+        out.clear();
+        encode_header(&[Some(1), None], &mut out)?;
+        assert_eq!(out, b"[1, null]");
+        out.clear();
+        encode(&None::<&str>, &mut out)?;
+        assert_eq!(out, b"null");
         Ok(())
     }
 }

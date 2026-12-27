@@ -90,7 +90,7 @@ impl Kinesis {
         for messages in messages.chunk_by(|left, right| left.topic == right.topic) {
             for messages in messages.chunks(self.settings.batch.get()) {
                 pending.extend_from_slice(messages);
-                retry.run(async || self.put(&mut pending).await, Error::is_remote).await?;
+                retry.run(async || self.put(&mut pending).await, Error::is_service).await?;
             }
         }
         Ok(())
@@ -110,5 +110,65 @@ impl Kinesis {
         let mut outcomes = serde_json::from_slice::<Answer>(&answer)?.records.into_iter();
         pending.retain(|_| outcomes.next().is_none_or(|outcome| outcome.error_code.is_some()));
         Error::rejected(pending.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::error::Error as StdError;
+
+    use rivule_config::Properties;
+
+    use super::{Error, Kinesis, PREFIX};
+    use crate::batch::Batch;
+    use crate::cloud::mock::Server;
+
+    const STORED: &str =
+        r#"{"FailedRecordCount":0,"Records":[{"SequenceNumber":"1","ShardId":"s"}]}"#;
+    const MISSING: &str = r#"{"__type":"ResourceNotFoundException","message":"no stream"}"#;
+
+    async fn put(server: &Server) -> Result<Result<(), Error>, Box<dyn StdError>> {
+        let text = format!(
+            "{PREFIX}region=eu-west-1\n{PREFIX}endpoint={}\n{PREFIX}default.retries=2",
+            server.url
+        );
+        let mut sink = Kinesis::new(&Properties::parse(&text)?)?;
+        sink.aws.signer = None;
+        let mut batch = Batch::default();
+        let mut draft = batch.draft("t");
+        draft.value(|out| {
+            out.extend_from_slice(b"{}");
+            Ok::<_, Infallible>(())
+        })?;
+        draft.finish();
+        batch.seal();
+        Ok(sink.write(&batch).await)
+    }
+
+    #[tokio::test]
+    async fn the_sdk_retries_server_errors_within_one_attempt() -> Result<(), Box<dyn StdError>> {
+        let server = Server::start(&[(500, ""), (503, ""), (200, STORED)]).await?;
+        put(&server).await??;
+        assert_eq!(server.calls(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_errors_are_tried_again_by_the_sink() -> Result<(), Box<dyn StdError>> {
+        let server = Server::start(&[(400, MISSING), (400, MISSING)]).await?;
+        let failed = put(&server).await?;
+        assert!(matches!(failed, Err(Error::Refused(status, _)) if status == 400));
+        assert_eq!(server.calls(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_exchanges_stop_after_the_sdk_retries() -> Result<(), Box<dyn StdError>> {
+        let server = Server::start(&[]).await?;
+        let failed = put(&server).await?;
+        assert!(matches!(failed, Err(Error::Http(_))));
+        assert_eq!(server.calls(), 4);
+        Ok(())
     }
 }
