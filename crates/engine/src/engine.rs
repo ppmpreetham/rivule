@@ -828,9 +828,10 @@ fn write<R: Row, S: Source>(
         let mut carried = Carried::new();
         for trace in &table.traces {
             let Some(settings) = layout.transforms.activate(trace.step) else { continue };
-            let text = event.after.as_ref().zip(trace.column).map(|(row, at)| row.scalar(at));
-            let text = match text {
-                Some(Scalar::Text(text)) => Some(text),
+            let scalar = event.after.as_ref().zip(trace.column).map(|(row, at)| row.scalar(at));
+            let text = match &scalar {
+                Some(Scalar::Text(text)) => Some(*text),
+                Some(Scalar::Hashed(hex)) => Some(hex.as_str()),
                 _ if settings.required() => continue,
                 _ => None,
             };

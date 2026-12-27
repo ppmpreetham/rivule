@@ -4,12 +4,12 @@ use std::iter::from_fn;
 use arrayvec::ArrayVec;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{NaiveDateTime, NaiveTime, Timelike};
+use chrono::NaiveTime;
 use md5::{Digest, Md5};
 use rivule_core::{
-    Blob, Circle, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate, JavaDecimal,
-    Line, Point, Reshape, Shape, Span, Structure, Structured, bits, java_hash, parse_date,
-    parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
+    Blob, Circle, Civil, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate,
+    JavaDecimal, Line, Point, Reshape, Shape, Span, Structure, Structured, bits, java_hash,
+    parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
 };
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -572,7 +572,7 @@ fn infinity(text: &str) -> Option<usize> {
 fn days(text: &str) -> Option<i64> {
     match infinity(text) {
         Some(at) => Some(INFINITE_DAYS[at]),
-        None => parse_date(text).map(|date| i64::from(date.to_epoch_days())),
+        None => parse_date(text).map(Civil::epoch_days),
     }
 }
 
@@ -588,17 +588,10 @@ fn epoch(text: &str, unit: Unit) -> Option<i64> {
     match (infinity(text), unit) {
         (Some(at), Unit::Millis) => Some(INFINITE_MILLIS[at]),
         (Some(at), _) => Some([i64::MAX, i64::MIN][at]),
-        (None, Unit::Millis) => Some(parse_timestamp(text)?.and_utc().timestamp_millis()),
-        (None, Unit::Micros) => Some(parse_timestamp(text)?.and_utc().timestamp_micros()),
-        (None, Unit::Nanos) => nanos(parse_timestamp(text)?),
+        (None, Unit::Millis) => parse_timestamp(text)?.epoch_millis(),
+        (None, Unit::Micros) => Some(parse_timestamp(text)?.epoch_micros()),
+        (None, Unit::Nanos) => parse_timestamp(text)?.epoch_nanos(),
     }
-}
-
-fn nanos(moment: NaiveDateTime) -> Option<i64> {
-    let time = moment.time();
-    let clock = i64::from(time.num_seconds_from_midnight()) * 1_000_000_000;
-    let days = i64::from(moment.date().to_epoch_days()).checked_mul(DAY_NANOS)?;
-    days.checked_add(clock + i64::from(time.nanosecond()))
 }
 
 #[cfg(test)]
@@ -744,6 +737,37 @@ mod tests {
             "offsetSeconds": 19800, "precision": 2});
         assert_eq!(text, Some(expected));
         assert_eq!(converted("structured", Type::TIME.oid(), -1, "24:00:00", Form::Text), None);
+    }
+
+    #[test]
+    fn years_past_chrono_convert_as_in_java() {
+        let (date, stamp, zoned) =
+            (Type::DATE.oid(), Type::TIMESTAMP.oid(), Type::TIMESTAMPTZ.oid());
+        let last = "294276-12-31 23:59:59.999999";
+        for (mode, oid, text, expected) in [
+            ("isostring", date, "5874897-12-31", json!("+5874897-12-31Z")),
+            ("adaptive", date, "5874897-12-31", json!(2_145_042_905)),
+            ("connect", date, "262144-03-01", json!(95_026_662)),
+            ("isostring", stamp, last, json!("+294276-12-31T23:59:59.999999Z")),
+            (
+                "isostring",
+                zoned,
+                "294276-12-31 23:59:59.999999+00",
+                json!("+294276-12-31T23:59:59.999999Z"),
+            ),
+            ("connect", stamp, "294276-12-31 23:59:59.999", json!(9_224_318_015_999_999_i64)),
+            ("microseconds", stamp, last, json!(-9_223_372_036_853_775_810_i64)),
+            (
+                "structured",
+                date,
+                "300000-02-29",
+                json!({"year": 300_000, "month": 2, "day": 29, "specialValue": null}),
+            ),
+        ] {
+            assert_eq!(converted(mode, oid, 6, text, Form::Text), Some(expected), "{mode} {text}");
+        }
+        assert_eq!(converted("nanoseconds", stamp, -1, last, Form::Text), None);
+        assert_eq!(converted("isostring", date, -1, "300001-02-29", Form::Text), None);
     }
 
     #[test]
