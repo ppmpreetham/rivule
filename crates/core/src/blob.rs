@@ -42,8 +42,7 @@ impl Serialize for RawBytes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.1 {
             Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
-            Form::Binary | Form::Java => serializer.serialize_bytes(self.0),
-            Form::String => serializer.collect_str(&JavaBytes::new(self.0.iter().copied())),
+            Form::Binary | Form::Java | Form::String => serializer.serialize_bytes(self.0),
         }
     }
 }

@@ -317,7 +317,7 @@ impl Layout {
     }
 
     pub async fn key_codec(&self, topic: &str, schema: &Schema<'_>) -> Result<Codec, Error> {
-        self.codec(self.demands.raw_text.then_some(&TEXT), &self.key, topic, Role::Key, schema)
+        self.codec(self.demands.raw_text.then_some(&HEADER), &self.key, topic, Role::Key, schema)
             .await
     }
 

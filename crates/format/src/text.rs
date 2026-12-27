@@ -1,6 +1,6 @@
 use std::io::{Result, Write};
 
-use rivule_core::JavaReal;
+use rivule_core::{JavaBytes, JavaReal};
 use serde::Serialize;
 use serde_json::Serializer;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
@@ -123,6 +123,20 @@ impl Formatter for JavaText {
         self.real(writer, value)
     }
 
+    fn write_byte_array<W: Write + ?Sized>(&mut self, writer: &mut W, value: &[u8]) -> Result<()> {
+        self.start(writer)?;
+        if !self.bare || self.depth > 0 {
+            return write!(writer, "{}", JavaBytes::new(value.iter().copied()));
+        }
+        value.utf8_chunks().try_for_each(|chunk| {
+            writer.write_all(chunk.valid().as_bytes())?;
+            if chunk.invalid().is_empty() {
+                return Ok(());
+            }
+            writer.write_all(char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]).as_bytes())
+        })
+    }
+
     fn begin_string<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
         if self.naming { Ok(()) } else { self.start(writer) }
     }
@@ -214,6 +228,7 @@ mod tests {
     use std::error::Error as StdError;
 
     use allocation_counter::measure;
+    use rivule_core::{Form, RawBytes};
     use serde::Serialize;
 
     use super::{NULL_HEADER, encode, encode_header};
@@ -226,6 +241,11 @@ mod tests {
         list: [Option<f64>; 4],
         inner: Inner,
         last: f32,
+    }
+
+    #[derive(Serialize)]
+    struct Holder<'a> {
+        bits: RawBytes<'a>,
     }
 
     #[derive(Serialize)]
@@ -272,6 +292,24 @@ mod tests {
         out.clear();
         encode(&None::<&str>, &mut out)?;
         assert_eq!(out, b"null");
+        Ok(())
+    }
+
+    #[test]
+    fn raw_headers_read_a_top_level_byte_array_as_utf8() -> Result<(), Box<dyn StdError>> {
+        let bytes = RawBytes(b"a\xF0\x90\x80b\xFF\xC3\xA9", Form::String);
+        let mut out = Vec::new();
+        encode_header(&bytes, &mut out)?;
+        assert_eq!(str::from_utf8(&out)?, "a\u{FFFD}b\u{FFFD}\u{e9}");
+        out.clear();
+        encode_header(&[bytes], &mut out)?;
+        assert_eq!(str::from_utf8(&out)?, "[[B@dc34b643]");
+        out.clear();
+        encode(&bytes, &mut out)?;
+        assert_eq!(str::from_utf8(&out)?, "[B@dc34b643");
+        out.clear();
+        encode_header(&Holder { bits: bytes }, &mut out)?;
+        assert_eq!(str::from_utf8(&out)?, "Struct{bits=[B@dc34b643}");
         Ok(())
     }
 }

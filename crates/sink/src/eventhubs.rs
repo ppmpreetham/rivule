@@ -6,14 +6,18 @@ use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::delivery::Sendable;
 use fe2o3_amqp::sasl_profile::SaslProfile;
 use fe2o3_amqp::session::SessionHandle;
+use fe2o3_amqp::types::messaging::ApplicationProperties;
 use fe2o3_amqp::types::messaging::message::__private::Serializable;
 use fe2o3_amqp::types::messaging::{
     Batch as Sections, Body, Data, Message as Event, MessageAnnotations, Outcome,
 };
+use fe2o3_amqp::types::primitives::Timestamp;
 use fe2o3_amqp::types::primitives::{Binary, Value};
 use fe2o3_amqp::{Connection, Sender, Session};
-use fe2o3_amqp_management::MgmtClient;
-use fe2o3_amqp_management::operations::ReadRequest;
+use fe2o3_amqp_management::error::Error as ManagementError;
+use fe2o3_amqp_management::mgmt_ext::AmqpMessageManagementExt;
+use fe2o3_amqp_management::operations::ReadResponse;
+use fe2o3_amqp_management::{MgmtClient, Request, Response};
 use indexmap::IndexMap;
 use rivule_config::{Properties, any_case};
 use serde::Deserialize;
@@ -30,6 +34,9 @@ const BATCH_FORMAT: u32 = 0x8001_3700;
 const LARGEST_KEY: usize = 128;
 const OVERHEAD: usize = 8;
 const SMALLEST_LIMIT: u64 = 256 * 1024;
+const CBS: &str = "$cbs";
+const SAS_TOKEN: &str = "servicebus.windows.net:sastoken";
+const HUB_TYPE: &str = "com.microsoft:eventhub";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY: Retry = Retry {
     attempts: 4,
@@ -90,17 +97,118 @@ struct Parcel {
     size: usize,
 }
 
+enum Login {
+    Key { user: String, key: String },
+    Signature(String),
+}
+
 struct Server {
     url: String,
-    user: String,
-    key: String,
+    host: String,
+    login: Login,
 }
 
 struct Link {
     _connection: ConnectionHandle<()>,
     session: SessionHandle<()>,
+    cbs: Option<Cbs>,
     senders: HashMap<Option<usize>, Sender>,
     partitions: Box<[String]>,
+}
+
+struct Cbs {
+    client: MgmtClient,
+    host: String,
+    token: String,
+}
+
+struct PutToken<'a> {
+    audience: &'a str,
+    token: &'a str,
+}
+
+struct HubRead<'a> {
+    hub: &'a str,
+    token: Option<&'a str>,
+}
+
+impl Request for HubRead<'_> {
+    const OPERATION: &'static str = "READ";
+    type Response = ReadResponse;
+    type Body = ();
+
+    fn manageable_entity_type(&mut self) -> Option<String> {
+        Some(HUB_TYPE.into())
+    }
+
+    fn encode_application_properties(&mut self) -> Option<ApplicationProperties> {
+        let properties = ApplicationProperties::builder().insert("name", self.hub);
+        let properties = match self.token {
+            Some(token) => properties.insert("security_token", token),
+            None => properties,
+        };
+        Some(properties.build())
+    }
+
+    fn encode_body(self) {}
+}
+
+fn expiration(token: &str) -> Option<Timestamp> {
+    let fields = token.strip_prefix("SharedAccessSignature").unwrap_or(token).split('&');
+    let seconds =
+        fields.filter_map(|field| field.trim().split_once('=')).find(|(name, _)| *name == "se");
+    let seconds = seconds?.1.parse::<i64>().ok()?;
+    Some(Timestamp::from_milliseconds(seconds.checked_mul(1000)?))
+}
+
+struct Authorized;
+
+impl Request for PutToken<'_> {
+    const OPERATION: &'static str = "put-token";
+    type Response = Authorized;
+    type Body = String;
+
+    fn encode_application_properties(&mut self) -> Option<ApplicationProperties> {
+        let properties = ApplicationProperties::builder()
+            .insert("type", SAS_TOKEN)
+            .insert("name", self.audience.to_owned());
+        let properties = match expiration(self.token) {
+            Some(expiration) => properties.insert("expiration", expiration),
+            None => properties,
+        };
+        Some(properties.build())
+    }
+
+    fn encode_body(self) -> String {
+        self.token.to_owned()
+    }
+}
+
+impl Response for Authorized {
+    const STATUS_CODE: u16 = 202;
+    type Body = Value;
+    type Error = ManagementError;
+
+    fn decode_message(_: Event<Value>) -> Result<Self, ManagementError> {
+        Ok(Self)
+    }
+
+    fn from_message(mut message: Event<Value>) -> Result<Self, ManagementError> {
+        let code = message.status_code().and_then(Result::ok);
+        if code.is_some_and(|code| code.0.get() == 200) {
+            return Ok(Self);
+        }
+        Self::verify_status_code(&mut message).map(|_| Self)
+    }
+}
+
+impl Cbs {
+    async fn authorize(&mut self, address: &str) -> Result<(), Error> {
+        let audience = format!("amqp://{}/{address}", self.host);
+        let request = PutToken { audience: &audience, token: &self.token };
+        self.client.call(request).await.map_err(Error::events)?;
+        Ok(())
+    }
 }
 
 pub struct EventHubs {
@@ -120,6 +228,18 @@ impl std::str::FromStr for Server {
                 .map(|(_, of)| of.trim())
         };
         let needed = |name| part(name).ok_or(Error::ConnectionString(name));
+        let login = match (
+            part("SharedAccessSignature"),
+            part("SharedAccessKeyName"),
+            part("SharedAccessKey"),
+        ) {
+            (Some(_), Some(_), _) | (Some(_), _, Some(_)) => return Err(Error::MixedLogin),
+            (Some(signature), None, None) => Login::Signature(signature.into()),
+            (None, user, key) => Login::Key {
+                user: user.ok_or(Error::ConnectionString("SharedAccessKeyName"))?.into(),
+                key: key.ok_or(Error::ConnectionString("SharedAccessKey"))?.into(),
+            },
+        };
         let local =
             part("UseDevelopmentEmulator").is_some_and(|of| of.eq_ignore_ascii_case("true"));
         let endpoint = needed("Endpoint")?;
@@ -132,8 +252,8 @@ impl std::str::FromStr for Server {
             } else {
                 format!("{scheme}://{host}:{port}")
             },
-            user: needed("SharedAccessKeyName")?.into(),
-            key: needed("SharedAccessKey")?.into(),
+            host: host.rsplit_once(':').map_or(host, |(name, _)| name).into(),
+            login,
         })
     }
 }
@@ -252,19 +372,35 @@ impl Settings {
 
 impl Link {
     async fn open(server: &Server, hub: &str) -> Result<Self, Error> {
-        let login = SaslProfile::Plain {
-            username: server.user.as_str().into(),
-            password: server.key.as_str().into(),
+        let profile = match &server.login {
+            Login::Key { user, key } => {
+                SaslProfile::Plain { username: user.as_str().into(), password: key.as_str().into() }
+            }
+            Login::Signature(_) => SaslProfile::Anonymous,
         };
         let connection = Connection::builder()
             .container_id(Uuid::now_v7().to_string())
-            .sasl_profile(login)
+            .sasl_profile(profile)
             .open(server.url.as_str());
         let mut connection = connection.await.map_err(Error::events)?;
         let mut session = Session::begin(&mut connection).await.map_err(Error::events)?;
+        let cbs = match &server.login {
+            Login::Key { .. } => None,
+            Login::Signature(token) => {
+                let client = MgmtClient::builder().management_node_address(CBS);
+                let client = client.client_node_addr("rivule-cbs").attach(&mut session).await;
+                let client = client.map_err(Error::events)?;
+                Some(Cbs {
+                    client,
+                    host: server.host.as_str().into(),
+                    token: token.as_str().into(),
+                })
+            }
+        };
         let mut manager =
             MgmtClient::attach(&mut session, "rivule").await.map_err(Error::events)?;
-        let read = ReadRequest::name(hub, "com.microsoft:eventhub", None);
+        let token = cbs.as_ref().map(|cbs| cbs.token.as_str());
+        let read = HubRead { hub, token };
         let answer = manager.call(read).await.map_err(Error::events)?;
         manager.close().await.map_err(Error::events)?;
         let mut attributes = answer.entity_attributes.into_iter();
@@ -278,7 +414,7 @@ impl Link {
             }
             _ => Box::default(),
         };
-        Ok(Self { _connection: connection, session, senders: HashMap::new(), partitions })
+        Ok(Self { _connection: connection, session, cbs, senders: HashMap::new(), partitions })
     }
 
     async fn sender(&mut self, hub: &str, partition: Option<usize>) -> Result<&mut Sender, Error> {
@@ -293,6 +429,9 @@ impl Link {
                 }
                 None => hub.into(),
             };
+            if let Some(cbs) = &mut self.cbs {
+                cbs.authorize(&address).await?;
+            }
             let name = format!("rivule-{}", Uuid::now_v7().simple());
             let sender = Sender::attach(&mut self.session, name, address).await;
             self.senders.insert(partition, sender.map_err(Error::events)?);
@@ -395,11 +534,14 @@ mod tests {
     use std::error::Error as StdError;
 
     use fe2o3_amqp::acceptor::{
-        ConnectionAcceptor, LinkAcceptor, LinkEndpoint, SaslPlainMechanism, SessionAcceptor,
+        ConnectionAcceptor, LinkAcceptor, LinkEndpoint, SaslAnonymousMechanism, SaslPlainMechanism,
+        SessionAcceptor,
     };
     use fe2o3_amqp::types::messaging::message::__private::Deserializable;
-    use fe2o3_amqp::types::messaging::{ApplicationProperties, Properties as Head};
+    use fe2o3_amqp::types::messaging::{AmqpValue, MessageId, Properties as Head};
+    use fe2o3_amqp::types::primitives::SimpleValue;
     use fe2o3_amqp::types::primitives::{Array, OrderedMap};
+    use fe2o3_amqp::{Receiver, Sender};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
@@ -411,26 +553,117 @@ mod tests {
         annotations?.0.into_iter().find_map(|(_, value)| value.try_into().ok())
     }
 
+    fn answer(id: Option<MessageId>, status: (&str, i32)) -> Event<AmqpValue<Value>> {
+        Event::builder()
+            .properties(Head { correlation_id: id, ..Head::default() })
+            .application_properties(
+                ApplicationProperties::builder().insert(status.0, status.1).build(),
+            )
+            .value(Value::Null)
+            .build()
+    }
+
+    async fn authorize(
+        mut requests: Receiver,
+        mut replies: Sender,
+        audiences: UnboundedSender<String>,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        loop {
+            let request = requests.recv::<Body<Value>>().await?;
+            requests.accept(&request).await?;
+            let message = request.into_message();
+            let property = |name: &str| {
+                let properties = message.application_properties.as_ref()?;
+                match properties.get(name)? {
+                    SimpleValue::String(text) => Some(text.as_str()),
+                    _ => None,
+                }
+            };
+            let fine = property("operation") == Some("put-token")
+                && property("type") == Some(SAS_TOKEN)
+                && matches!(&message.body, Body::Value(AmqpValue(Value::String(token))) if token == TOKEN)
+                && message.application_properties.as_ref().and_then(|of| of.get("expiration"))
+                    == Some(&SimpleValue::Timestamp(Timestamp::from_milliseconds(
+                        1_700_000_000_000,
+                    )));
+            audiences.send(property("name").unwrap_or_default().to_owned())?;
+            let id = message.properties.and_then(|of| of.message_id);
+            let status = if fine { ("status-code", 202) } else { ("status-code", 401) };
+            replies.send(answer(id, status)).await?;
+        }
+    }
+
+    async fn manage(
+        receiver: &mut Receiver,
+        sender: &mut Sender,
+        signed: bool,
+    ) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        let request = receiver.recv::<Body<Value>>().await?;
+        receiver.accept(&request).await?;
+        let request = request.into_message();
+        let token = request.application_properties.as_ref().and_then(|of| of.get("security_token"));
+        let token = match token {
+            Some(SimpleValue::String(token)) => Some(token.as_str()),
+            _ => None,
+        };
+        let id = request.properties.and_then(|of| of.message_id);
+        if token != signed.then_some(TOKEN) {
+            sender.send(answer(id, ("statusCode", 401))).await?;
+            return Ok(());
+        }
+        let ids = Array::from(["0", "1", "2"].map(|id| Value::String(id.into())).to_vec());
+        let mut attributes = OrderedMap::new();
+        attributes.insert("partition_ids".to_owned(), Value::Array(ids));
+        let answer = Event::builder()
+            .properties(Head { correlation_id: id, ..Head::default() })
+            .application_properties(
+                ApplicationProperties::builder().insert("statusCode", 200).build(),
+            )
+            .value(attributes)
+            .build();
+        sender.send(answer).await?;
+        Ok(())
+    }
+
     async fn serve(
         listener: TcpListener,
         out: UnboundedSender<Received>,
+        mut audiences: Option<UnboundedSender<String>>,
     ) -> Result<(), Box<dyn StdError + Send + Sync>> {
         let (socket, _) = listener.accept().await?;
-        let acceptor = ConnectionAcceptor::builder()
-            .container_id("hub")
-            .sasl_acceptor(SaslPlainMechanism::new("user", "key"))
-            .build();
-        let mut connection = acceptor.accept(socket).await?;
+        let signed = audiences.is_some();
+        let mut connection = if signed {
+            let acceptor = ConnectionAcceptor::builder()
+                .container_id("hub")
+                .sasl_acceptor(SaslAnonymousMechanism::new());
+            acceptor.build().accept(socket).await?
+        } else {
+            let acceptor = ConnectionAcceptor::builder()
+                .container_id("hub")
+                .sasl_acceptor(SaslPlainMechanism::new("user", "key"));
+            acceptor.build().accept(socket).await?
+        };
         let mut session = SessionAcceptor::new().accept(&mut connection).await?;
         let mut replies = None;
         let mut requests = None;
+        let mut cbs = (None, None);
         loop {
             match LinkAcceptor::new().accept(&mut session).await? {
-                LinkEndpoint::Sender(link) => replies = Some(link),
+                LinkEndpoint::Sender(link) => {
+                    if link.source().as_ref().and_then(|of| of.address.as_deref()) == Some(CBS) {
+                        cbs.1 = Some(link);
+                    } else {
+                        replies = Some(link);
+                    }
+                }
                 LinkEndpoint::Receiver(mut link) => {
                     let address = link.target().as_ref().and_then(|of| of.address.as_deref());
                     if address == Some("$management") {
                         requests = Some(link);
+                        continue;
+                    }
+                    if address == Some(CBS) {
+                        cbs.0 = Some(link);
                         continue;
                     }
                     let address = address.map(ToOwned::to_owned);
@@ -463,35 +696,39 @@ mod tests {
                     });
                 }
             }
+            if let (Some(_), Some(_)) = &cbs
+                && let (Some(requests), Some(replies), Some(audiences)) =
+                    (cbs.0.take(), cbs.1.take(), audiences.take())
+            {
+                tokio::spawn(authorize(requests, replies, audiences));
+            }
             if let (Some(sender), Some(receiver)) = (&mut replies, &mut requests) {
-                let request = receiver.recv::<Body<Value>>().await?;
-                receiver.accept(&request).await?;
-                let id = request.into_message().properties.and_then(|of| of.message_id);
-                let ids = Array::from(["0", "1", "2"].map(|id| Value::String(id.into())).to_vec());
-                let mut attributes = OrderedMap::new();
-                attributes.insert("partition_ids".to_owned(), Value::Array(ids));
-                let answer = Event::builder()
-                    .properties(Head { correlation_id: id, ..Head::default() })
-                    .application_properties(
-                        ApplicationProperties::builder().insert("statusCode", 200).build(),
-                    )
-                    .value(attributes)
-                    .build();
-                sender.send(answer).await?;
+                manage(receiver, sender, signed).await?;
                 (replies, requests) = (None, None);
             }
         }
     }
 
+    const KEY: &str = "SharedAccessKeyName=user;SharedAccessKey=key";
+    const TOKEN: &str = "SharedAccessSignature sr=hub&sig=s&se=1700000000";
+
     async fn publish(options: &str) -> Result<Vec<Received>, Box<dyn StdError>> {
+        publish_with(KEY, None, options).await
+    }
+
+    async fn publish_with(
+        login: &str,
+        audiences: Option<UnboundedSender<String>>,
+        options: &str,
+    ) -> Result<Vec<Received>, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let text = format!(
-            "{PREFIX}connectionstring=Endpoint=sb://{}/;SharedAccessKeyName=user;\
-             SharedAccessKey=key;UseDevelopmentEmulator=true\n{PREFIX}hubname=hub\n{options}",
+            "{PREFIX}connectionstring=Endpoint=sb://{}/;{login};\
+             UseDevelopmentEmulator=true\n{PREFIX}hubname=hub\n{options}",
             listener.local_addr()?
         );
         let (sender, mut receiver) = unbounded_channel();
-        let server = tokio::spawn(serve(listener, sender));
+        let server = tokio::spawn(serve(listener, sender, audiences));
         let mut sink = EventHubs::connect(&Properties::parse(&text)?).await?;
         let mut batch = Batch::default();
         for (key, value) in [(Some("a"), "1"), (Some("b"), "2"), (None, "3"), (Some("a"), "4")] {
@@ -551,6 +788,54 @@ mod tests {
         let long = format!("{PREFIX}partitionkey={}\n", "k".repeat(129));
         assert!(publish(&long).await.is_err());
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shared_access_signature_is_put_to_the_cbs_node() -> Result<(), Box<dyn StdError>> {
+        let signature = format!("SharedAccessSignature={TOKEN}");
+        let (sender, mut audiences) = unbounded_channel();
+        let partition = format!("{PREFIX}partitionid=1\n");
+        let fixed = publish_with(&signature, Some(sender), &partition).await?;
+        assert_eq!((fixed.len(), fixed[0].0.as_deref()), (1, Some("hub/Partitions/1")));
+        let mut names = Vec::new();
+        while let Ok(name) = audiences.try_recv() {
+            names.push(name);
+        }
+        assert_eq!(names, ["amqp://127.0.0.1/hub/Partitions/1"]);
+        let (sender, _audiences) = unbounded_channel();
+        let wrong = "SharedAccessSignature=SharedAccessSignature sr=hub&sig=x&se=1700000000";
+        assert!(publish_with(wrong, Some(sender), &partition).await.is_err());
+        let (sender, _audiences) = unbounded_channel();
+        assert!(publish_with(KEY, Some(sender), "").await.is_err());
+        assert_eq!(expiration(TOKEN), Some(Timestamp::from_milliseconds(1_700_000_000_000)));
+        assert_eq!(expiration("SharedAccessSignature sr=hub&sig=s"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn connection_strings_hold_a_key_or_a_signature() {
+        let parse = |login: &str| {
+            format!("Endpoint=sb://ns.servicebus.windows.net/;{login}").parse::<Server>()
+        };
+        let signed = parse("SharedAccessSignature=SharedAccessSignature sr=a&sig=b&se=1");
+        assert!(matches!(
+            signed.map(|server| (server.url, server.host, server.login)),
+            Ok((url, host, Login::Signature(token)))
+                if url == "amqps://ns.servicebus.windows.net:5671"
+                    && host == "ns.servicebus.windows.net"
+                    && token == "SharedAccessSignature sr=a&sig=b&se=1"
+        ));
+        let both = parse("SharedAccessSignature=s;SharedAccessKey=k");
+        assert!(matches!(both, Err(Error::MixedLogin)));
+        assert!(matches!(
+            parse("SharedAccessKey=k"),
+            Err(Error::ConnectionString("SharedAccessKeyName"))
+        ));
+        assert!(matches!(
+            parse("SharedAccessKeyName=n"),
+            Err(Error::ConnectionString("SharedAccessKey"))
+        ));
+        assert!(matches!(parse(""), Err(Error::ConnectionString("SharedAccessKeyName"))));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use rivule_client::{Keystore, KeystoreError};
 use rivule_config::flag;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
@@ -185,6 +185,15 @@ struct Object {
     prefix: Vec<u8>,
 }
 
+async fn read_chunks(
+    mut object: impl AsyncRead + Unpin,
+    wait: Duration,
+    payload: &mut Vec<u8>,
+) -> Result<(), Error> {
+    while timeout(wait, object.read_buf(payload)).await.map_err(failed)?.map_err(Error::Io)? > 0 {}
+    Ok(())
+}
+
 fn failed(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
     Error::Nats(error.into())
 }
@@ -267,10 +276,10 @@ impl Nats {
             };
             payload.clear();
             let read = async {
-                let mut object = self.bucket.get(&info.name).await.map_err(failed)?;
-                object.read_to_end(&mut payload).await.map_err(Error::Io)
+                let object = timeout(wait, self.bucket.get(&info.name)).await.map_err(failed)?;
+                read_chunks(object.map_err(failed)?, wait, &mut payload).await
             };
-            timeout(wait, read).await.map_err(failed).flatten().map_err(reading)?;
+            read.await.map_err(reading)?;
             let (key, value) = entry(&info.name, &payload)
                 .ok_or_else(|| reading(failed("the object is not a stored offset")))?;
             if value.is_empty() {
@@ -327,7 +336,30 @@ impl Nats {
 
 #[cfg(test)]
 mod tests {
-    use super::{LONGEST_NAME, Object, entry};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncWriteExt, duplex};
+    use tokio::time::sleep;
+
+    use super::{LONGEST_NAME, Object, entry, read_chunks};
+
+    #[tokio::test]
+    async fn each_chunk_has_its_own_wait() {
+        let wait = Duration::from_millis(300);
+        let slow = async |pause| {
+            let (mut writer, reader) = duplex(16);
+            tokio::spawn(async move {
+                for chunk in [b"abc", b"def", b"ghi"] {
+                    sleep(pause).await;
+                    let _ = writer.write_all(chunk).await;
+                }
+            });
+            let mut payload = Vec::new();
+            read_chunks(reader, wait, &mut payload).await.map(|()| payload)
+        };
+        assert_eq!(slow(Duration::from_millis(150)).await.ok().as_deref(), Some(&b"abcdefghi"[..]));
+        assert!(slow(Duration::from_millis(600)).await.is_err());
+    }
 
     #[test]
     fn stored_objects_are_read_back_like_java() {
