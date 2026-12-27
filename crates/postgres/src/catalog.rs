@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+use std::error::Error as StdError;
+use std::io;
 
 use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
@@ -7,9 +9,11 @@ use rivule_core::{
 };
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
+use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Kind as TypeKind, Type};
-use tokio_postgres::{Client, Config as ClientConfig, Row};
+use tokio_postgres::{Client, Config as ClientConfig, Error as PgError, NoTls, Row, Socket};
 
 use super::config::{Action, Autocreate, Config, Filters, SESSION_OPTIONS};
 use super::error::Error;
@@ -19,7 +23,7 @@ use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
 use super::timescale::Hypertables;
-use super::tls;
+use super::tls::{self, Fallback};
 use super::value::{Setup, Value};
 
 macro_rules! labels {
@@ -151,7 +155,62 @@ pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
         client.options(SESSION_OPTIONS);
     }
     let usage = to.usage;
-    let (client, connection) = client.connect(session.connector(to.host)?).await?;
+    let fallback = session.fallback();
+    let first = match fallback {
+        Fallback::Encrypted => start(&client, NoTls, usage).await,
+        Fallback::Never | Fallback::Plain => {
+            start(&client, session.connector(to.host)?, usage).await
+        }
+    };
+    let error = match first {
+        Ok(connected) => return Ok(connected),
+        Err(error) => error,
+    };
+    let retried = match fallback {
+        Fallback::Encrypted if refused(&error) || failed_io(&error) => {
+            upgraded(&mut client, to, usage).await
+        }
+        Fallback::Plain if refused(&error) => {
+            client.ssl_mode(SslMode::Disable).ssl_negotiation(SslNegotiation::Postgres);
+            start(&client, NoTls, usage).await.map_err(Error::from)
+        }
+        _ => return Err(error.into()),
+    };
+    retried.map_err(|retry| {
+        let retry: &dyn StdError = &retry;
+        tracing::warn!(error = retry, "the connection failed again with the other TLS mode");
+        error.into()
+    })
+}
+
+async fn upgraded(
+    client: &mut ClientConfig,
+    to: &Endpoint<'_>,
+    usage: Usage,
+) -> Result<(Client, Shutdown), Error> {
+    let session = to.tls.encrypted()?;
+    client.ssl_mode(SslMode::Require).ssl_negotiation(session.negotiation());
+    Ok(start(client, session.connector(to.host)?, usage).await?)
+}
+
+fn refused(error: &PgError) -> bool {
+    error.code() == Some(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
+}
+
+fn failed_io(error: &PgError) -> bool {
+    error.is_closed() || StdError::source(error).is_some_and(<dyn StdError>::is::<io::Error>)
+}
+
+async fn start<T>(
+    client: &ClientConfig,
+    tls: T,
+    usage: Usage,
+) -> Result<(Client, Shutdown), PgError>
+where
+    T: MakeTlsConnect<Socket>,
+    T::Stream: Send + 'static,
+{
+    let (client, connection) = client.connect(tls).await?;
     let (shut, shutdown) = oneshot::channel();
     tokio::spawn(async move {
         if let Err(error) = connection.await {

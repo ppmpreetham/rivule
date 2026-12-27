@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter, Write};
+use std::mem::take;
 
 use regex::{Captures, Regex};
 use rivule_core::JavaReal;
@@ -284,7 +285,7 @@ impl Exposition {
             .filter(|point| !point.name.is_empty())
     }
 
-    fn scrape(&self, meters: &Meters, now: i64) -> Vec<Point> {
+    fn points(&self, meters: &Meters, now: i64) -> Vec<Point> {
         let mut points = Vec::new();
         for bean in [Bean::Streaming, Bean::Snapshot] {
             let name = bean_name(meters, bean.context(), None);
@@ -306,14 +307,32 @@ impl Exposition {
         points
     }
 
-    pub fn render(&self, meters: &Meters) -> String {
-        let mut out = String::new();
+    pub fn scrape(&self, meters: &Meters, wanted: impl Fn(&str) -> bool) -> Scrape {
         if !meters.is_registered() {
-            return out;
+            return Scrape(Vec::new());
         }
-        let mut points = self.scrape(meters, now());
+        let mut points = self.points(meters, now());
+        points.retain(|point| wanted(&point.name));
         points.sort_by(|left, right| left.name.cmp(&right.name));
         for family in points.chunk_by_mut(|left, right| left.name == right.name) {
+            let help = take(&mut family[0].help);
+            family.sort_by(compare);
+            family[0].help = help;
+        }
+        Scrape(points)
+    }
+}
+
+pub struct Scrape(Vec<Point>);
+
+impl Scrape {
+    fn families(&self) -> impl Iterator<Item = &[Point]> {
+        self.0.chunk_by(|left, right| left.name == right.name)
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        for family in self.families() {
             let first = &family[0];
             out.push_str("# HELP ");
             out.push_str(&first.name);
@@ -322,11 +341,122 @@ impl Exposition {
             out.push_str("\n# TYPE ");
             out.push_str(&first.name);
             out.push_str(" gauge\n");
-            family.sort_by(compare);
             family.iter().for_each(|point| write_point(point, &mut out));
         }
         out
     }
+
+    pub fn open_metrics(&self) -> String {
+        let mut out = String::new();
+        for family in self.families() {
+            let first = &family[0];
+            out.push_str("# TYPE ");
+            out.push_str(&first.name);
+            out.push_str(" gauge\n# HELP ");
+            out.push_str(&first.name);
+            out.push(' ');
+            escaped(&first.help, true, &mut out);
+            out.push('\n');
+            family.iter().for_each(|point| write_point(point, &mut out));
+        }
+        out.push_str("# EOF\n");
+        out
+    }
+
+    pub fn protobuf(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (mut family, mut metric, mut part) = (Vec::new(), Vec::new(), Vec::new());
+        for points in self.families() {
+            family.clear();
+            let first = &points[0];
+            field(1, first.name.as_bytes(), &mut family);
+            field(2, first.help.as_bytes(), &mut family);
+            family.extend_from_slice(&[3 << 3, GAUGE]);
+            for point in points {
+                metric.clear();
+                for (name, value) in &point.labels {
+                    part.clear();
+                    field(1, name.as_bytes(), &mut part);
+                    field(2, value.as_bytes(), &mut part);
+                    field(1, &part, &mut metric);
+                }
+                part.clear();
+                part.push(1 << 3 | 1);
+                part.extend_from_slice(&point.value.to_le_bytes());
+                field(2, &part, &mut metric);
+                field(4, &metric, &mut family);
+            }
+            varint(family.len(), &mut out);
+            out.extend_from_slice(&family);
+        }
+        out
+    }
+
+    pub fn protobuf_text(&self) -> String {
+        let mut out = String::new();
+        for points in self.families() {
+            let first = &points[0];
+            quoted("name", &first.name, "", &mut out);
+            quoted("help", &first.help, "", &mut out);
+            out.push_str("type: GAUGE\n");
+            for point in points {
+                out.push_str("metric {\n");
+                for (name, value) in &point.labels {
+                    out.push_str("  label {\n");
+                    quoted("name", name, "    ", &mut out);
+                    quoted("value", value, "    ", &mut out);
+                    out.push_str("  }\n");
+                }
+                let written =
+                    write!(out, "  gauge {{\n    value: {}\n  }}\n}}\n", JavaReal(point.value));
+                debug_assert!(written.is_ok(), "writing into a string does not fail");
+            }
+        }
+        out
+    }
+}
+
+const GAUGE: u8 = 1;
+
+fn varint(value: usize, out: &mut Vec<u8>) {
+    let mut value = value as u64;
+    while value >= 0x80 {
+        out.push((value & 0x7f) as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn field(number: u8, bytes: &[u8], out: &mut Vec<u8>) {
+    out.push(number << 3 | 2);
+    varint(bytes.len(), out);
+    out.extend_from_slice(bytes);
+}
+
+fn quoted(name: &str, text: &str, indent: &str, out: &mut String) {
+    out.push_str(indent);
+    out.push_str(name);
+    out.push_str(": \"");
+    for &byte in text.as_bytes() {
+        match byte {
+            0x07 => out.push_str("\\a"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x0b => out.push_str("\\v"),
+            b'\\' => out.push_str("\\\\"),
+            b'\'' => out.push_str("\\'"),
+            b'"' => out.push_str("\\\""),
+            0x20..=0x7e => out.push(char::from(byte)),
+            _ => {
+                let written = write!(out, "\\{byte:03o}");
+                debug_assert!(written.is_ok(), "writing into a string does not fail");
+            }
+        }
+    }
+    out.push_str("\"\n");
 }
 
 fn bean_name(meters: &Meters, context: &str, key: Option<&str>) -> String {
@@ -379,7 +509,10 @@ mod tests {
 
     #[test]
     fn unregistered_meters_render_nothing() -> Result<(), Box<dyn StdError>> {
-        assert_eq!(Exposition::new()?.render(leaked()), "");
+        let scrape = Exposition::new()?.scrape(leaked(), |_| true);
+        assert_eq!(scrape.text(), "");
+        assert_eq!(scrape.open_metrics(), "# EOF\n");
+        assert_eq!(scrape.protobuf(), b"");
         Ok(())
     }
 
@@ -397,7 +530,7 @@ mod tests {
             Metadata { millis: Some(at - 5), transaction: Some(9), incremental: false },
             at,
         );
-        let text = Exposition::new()?.render(meters);
+        let text = Exposition::new()?.scrape(meters, |_| true).text();
         let rows = "# HELP debezium_metrics_RowsScanned java.util.Map<java.lang.String, java.lang.Long> \
             (debezium.test<type=connector-metrics, context=snapshot, server=srv, key=s1.b><>RowsScanned)\n\
             # TYPE debezium_metrics_RowsScanned gauge\n\
@@ -428,11 +561,49 @@ mod tests {
     }
 
     #[test]
+    fn open_metrics_and_protobuf_carry_the_same_families() -> Result<(), Box<dyn StdError>> {
+        let meters = leaked();
+        meters.register();
+        meters.snapshot.determined(["s1.a"]);
+        let family = "debezium_metrics_TotalTableCount";
+        let scrape = Exposition::new()?.scrape(meters, |name| name == family);
+        let help = "TotalTableCount (debezium.test<type=connector-metrics, context=snapshot, server=srv><>TotalTableCount)";
+        assert_eq!(
+            scrape.open_metrics(),
+            format!(
+                "# TYPE {family} gauge\n# HELP {family} {help}\n{family}{{context=\"snapshot\",name=\"srv\",plugin=\"test\"}} 1.0\n# EOF\n"
+            )
+        );
+        let bytes = scrape.protobuf();
+        let length = usize::from(bytes[0] & 0x7f) | usize::from(bytes[1]) << 7;
+        assert_eq!(length, bytes.len() - 2);
+        let mut start = vec![0x0a, 32];
+        start.extend_from_slice(family.as_bytes());
+        start.extend_from_slice(&[0x12, 102]);
+        start.extend_from_slice(help.as_bytes());
+        start.extend_from_slice(&[0x18, 1, 0x22]);
+        assert!(bytes[2..].starts_with(&start));
+        let mut gauge = vec![0x12, 9, 0x09];
+        gauge.extend_from_slice(&1.0_f64.to_le_bytes());
+        assert!(bytes.ends_with(&gauge));
+        let label = [&[0x0a, 0x13, 0x0a, 7][..], b"context", &[0x12, 8], b"snapshot"].concat();
+        assert!(bytes.windows(label.len()).any(|part| part == label));
+        Ok(())
+    }
+
+    #[test]
+    fn protobuf_text_escapes_like_text_format() {
+        let mut out = String::new();
+        super::quoted("help", "a\"b'\\\u{e9}\n", "  ", &mut out);
+        assert_eq!(out, "  help: \"a\\\"b\\'\\\\\\303\\251\\n\"\n");
+    }
+
+    #[test]
     fn custom_tags_shift_the_matching_rule() -> Result<(), Box<dyn StdError>> {
         let meters = tagged(Some("task=0"));
         meters.register();
         meters.snapshot.finished("s1.a", 1);
-        let text = Exposition::new()?.render(meters);
+        let text = Exposition::new()?.scrape(meters, |_| true).text();
         let line = "debezium_metrics_Connected{context=\"streaming\",name=\"srv\",plugin=\"test\",task=\"0\"} 0.0\n";
         assert!(text.contains(line), "{text}");
         let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",task=\"0, key=s1.a\"} 1.0\n";
@@ -445,7 +616,7 @@ mod tests {
         let meters = tagged(Some("key=x"));
         meters.register();
         meters.snapshot.finished("s1.a", 2);
-        let text = Exposition::new()?.render(meters);
+        let text = Exposition::new()?.scrape(meters, |_| true).text();
         let help = "(debezium.test<type=connector-metrics, context=snapshot, server=srv, key=x, key_=s1.a><>RowsScanned)";
         let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",table=\"x, key_=s1.a\"} 2.0\n";
         assert!(text.contains(help) && text.contains(rows), "{text}");

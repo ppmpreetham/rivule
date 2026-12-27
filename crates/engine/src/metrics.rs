@@ -230,6 +230,10 @@ impl Snapshot {
         self.phase.load(Relaxed) == phase as u8
     }
 
+    pub fn is_running(&self) -> bool {
+        self.is(Phase::Running)
+    }
+
     pub fn is_skipped(&self) -> bool {
         self.skipped.load(Relaxed)
     }

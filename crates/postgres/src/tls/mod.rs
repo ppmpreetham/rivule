@@ -33,6 +33,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
 pub use error::Error;
+
 pub use settings::{Raw, Settings, keys};
 
 use settings::{Factory, TlsMode};
@@ -47,8 +48,16 @@ pub struct Identity {
     key: Secret,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fallback {
+    Never,
+    Encrypted,
+    Plain,
+}
+
 pub struct Session {
     mode: TlsMode,
+    fallback: Fallback,
     direct: bool,
     roots: Option<Vec<CertificateDer<'static>>>,
     identity: Option<Identity>,
@@ -63,11 +72,24 @@ pub struct Files {
 
 impl Settings {
     pub fn load(&self) -> Result<Session, Error> {
+        self.load_as(self.mode)
+    }
+
+    pub fn encrypted(&self) -> Result<Session, Error> {
+        self.load_as(TlsMode::Require)
+    }
+
+    fn load_as(&self, requested: TlsMode) -> Result<Session, Error> {
         let mode =
-            if self.direct && self.mode == TlsMode::Prefer { TlsMode::Require } else { self.mode };
+            if self.direct && requested == TlsMode::Prefer { TlsMode::Require } else { requested };
         let direct = self.direct && mode >= TlsMode::Require;
+        let fallback = match requested {
+            TlsMode::Allow => Fallback::Encrypted,
+            TlsMode::Prefer => Fallback::Plain,
+            _ => Fallback::Never,
+        };
         if mode == TlsMode::Disable {
-            return Ok(Session { mode, direct, roots: None, identity: None });
+            return Ok(Session { mode, fallback, direct, roots: None, identity: None });
         }
         let roots = match &self.factory {
             Factory::LibPq(settings) if mode.verifies() => {
@@ -84,17 +106,21 @@ impl Settings {
             Factory::LibPq(settings) => key::identity(settings, &files::directory())?,
             _ => None,
         };
-        Ok(Session { mode, direct, roots, identity })
+        Ok(Session { mode, fallback, direct, roots, identity })
     }
 }
 
 impl Session {
     pub const fn ssl_mode(&self) -> SslMode {
         match self.mode {
-            TlsMode::Disable => SslMode::Disable,
-            TlsMode::Allow | TlsMode::Prefer => SslMode::Prefer,
+            TlsMode::Disable | TlsMode::Allow => SslMode::Disable,
+            TlsMode::Prefer => SslMode::Prefer,
             TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull => SslMode::Require,
         }
+    }
+
+    pub const fn fallback(&self) -> Fallback {
+        self.fallback
     }
 
     pub const fn negotiation(&self) -> SslNegotiation {
@@ -201,6 +227,9 @@ fn private(path: &Path, text: &str) -> io::Result<()> {
 mod tests {
     use std::fs::read_to_string;
 
+    use tokio_postgres::config::SslMode;
+
+    use super::Fallback;
     use super::settings::{Factory, LibPq, Settings, Source, TlsMode};
 
     const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tls/testdata/");
@@ -215,6 +244,20 @@ mod tests {
         let paths =
             files.paths().map(|(option, path)| (option, read_to_string(path).expect("file")));
         (files.mode, paths.collect())
+    }
+
+    #[test]
+    fn allow_starts_plain_and_prefer_falls_back_like_pgjdbc() {
+        let session = |mode, direct| {
+            let session = Settings { mode, direct, factory: Factory::NonValidating }.load();
+            let session = session.expect("session");
+            (session.ssl_mode(), session.fallback())
+        };
+        assert_eq!(session(TlsMode::Allow, false), (SslMode::Disable, Fallback::Encrypted));
+        assert_eq!(session(TlsMode::Prefer, false), (SslMode::Prefer, Fallback::Plain));
+        assert_eq!(session(TlsMode::Prefer, true), (SslMode::Require, Fallback::Plain));
+        assert_eq!(session(TlsMode::Require, false), (SslMode::Require, Fallback::Never));
+        assert_eq!(session(TlsMode::Disable, false), (SslMode::Disable, Fallback::Never));
     }
 
     #[test]
