@@ -1,6 +1,7 @@
 mod error;
 mod files;
 mod key;
+mod pbe;
 mod settings;
 mod verifier;
 mod x509;

@@ -6,9 +6,12 @@ rust-version.workspace = true
 license-file.workspace = true
 
 [dependencies]
+aes.workspace = true
 arrayvec.workspace = true
 base64.workspace = true
 bytes.workspace = true
+cbc.workspace = true
+des.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
 hashbrown.workspace = true
@@ -18,9 +21,13 @@ md-5.workspace = true
 md2.workspace = true
 p12-keystore.workspace = true
 pem.workspace = true
+pbkdf2.workspace = true
 pg_walstream.workspace = true
+pkcs12.workspace = true
 pkcs8.workspace = true
 postgres-protocol.workspace = true
+rc2.workspace = true
+rc4.workspace = true
 regex.workspace = true
 rivule-client.workspace = true
 rivule-core.workspace = true
