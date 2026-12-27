@@ -212,6 +212,10 @@ impl Field {
             return Ok(());
         }
         let fault = match (self.convert(datum, site.setup), datum) {
+            (Err(fault), Datum::Text(text)) => {
+                Array::unparsed(self.kind, self.array, text);
+                fault
+            }
             (Err(fault), _) => fault,
             (Ok(_), Datum::Text(text))
                 if Array::unexpected(self.kind, self.array, text, site.setup) =>
