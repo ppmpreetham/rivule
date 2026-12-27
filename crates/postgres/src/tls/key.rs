@@ -10,13 +10,14 @@ use std::path::Path;
 use base64::Engine;
 use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy, PrivateKeyChain};
 use pkcs8::der::Decode;
-use pkcs8::{EncryptedPrivateKeyInfoRef, ObjectIdentifier, PrivateKeyInfoRef};
+use pkcs8::{ObjectIdentifier, PrivateKeyInfoRef};
 use rivule_config::java_trim;
 use rustls::pki_types::CertificateDer;
 use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use super::error::Error;
+use super::pbe;
 use super::settings::{LibPq, ends_with};
 use super::x509::{JAVA, certificates};
 use super::{Identity, Secret};
@@ -140,11 +141,8 @@ fn encrypted(
     password: Option<&str>,
     algorithm: ObjectIdentifier,
 ) -> Result<Secret, Error> {
-    let info =
-        EncryptedPrivateKeyInfoRef::from_der(data).map_err(|_| Error::ReadKey(path.into()))?;
-    let document = info.decrypt(password.ok_or(Error::NoPassword)?);
-    let document = document.map_err(|_| Error::DecryptKey(path.into()))?;
-    plain(document.as_bytes(), &[algorithm]).ok_or_else(|| Error::DecryptKey(path.into()))
+    let document = pbe::decrypt(data, path, password)?;
+    plain(&document, &[algorithm]).ok_or_else(|| Error::DecryptKey(path.into()))
 }
 
 fn pem(
@@ -236,7 +234,7 @@ mod tests {
         fn new(names: &[&str]) -> Self {
             let folder = tempdir().expect("folder");
             for name in names {
-                let target = folder.path().join(name);
+                let target = folder.path().join(Path::new(name).file_name().expect("name"));
                 copy(Path::new(DATA).join(name), &target).expect("copy");
                 #[cfg(unix)]
                 set_permissions(&target, Permissions::from_mode(0o600)).expect("mode");
@@ -310,6 +308,15 @@ mod tests {
         assert!(matches!(load(None), Err(Error::NoPassword)));
         assert!(matches!(load(Some("wrong")), Err(Error::DecryptKey(_))));
         assert!(loaded(load(Some("secret"))));
+    }
+
+    #[test]
+    fn java_pbe_keys_are_checked_after_decryption() {
+        let files = Files::new(&["rsa.crt", "pbe/sha1-rc4-40.pk8", "pbe/sha1-2des.pk8"]);
+        let load = |name, password| files.load("rsa.crt", name, password);
+        assert!(loaded(load("sha1-rc4-40.pk8", Some("secret"))));
+        assert!(matches!(load("sha1-rc4-40.pk8", Some("wrong")), Err(Error::DecryptKey(_))));
+        assert!(matches!(load("sha1-2des.pk8", None), Err(Error::Algorithm(_))));
     }
 
     #[test]

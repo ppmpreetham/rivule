@@ -17,14 +17,17 @@ rivule-postgres = { path = "crates/postgres" }
 rivule-signal = { path = "crates/signal" }
 rivule-sink = { path = "crates/sink" }
 rivule-storage = { path = "crates/storage" }
+aes = "0.9"
 arrayvec = "0.7"
 async-nats = { version = "0.53", default-features = false, features = ["jetstream", "nkeys", "object-store", "ring"] }
 base64 = "0.22"
 bigdecimal = "0.4"
 bumpalo = { version = "3", features = ["collections"] }
 bytes = "1"
+cbc = { version = "0.2", features = ["block-padding"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 chrono-tz = "0.10"
+des = "0.9"
 diqwest = "3"
 encoding_rs = "0.8"
 envy = "0.4"
@@ -61,13 +64,17 @@ parking_lot = "0.12"
 pem = "3"
 percent-encoding = "2"
 pg_walstream = "0.11"
-pkcs8 = { version = "0.11", features = ["3des", "des-insecure", "sha1-insecure"] }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+pkcs12 = { version = "=0.2.0-rc.0", default-features = false, features = ["kdf"] }
+pkcs8 = "0.11"
 postgres-protocol = "0.6"
 pravega-client = "0.3"
 pravega-client-config = "0.3"
 pravega-client-shared = "0.3"
 prost = "0.14"
 rabbitmq-stream-client = "0.11"
+rc2 = "0.9"
+rc4 = "0.2"
 ruzstd = "0.9"
 rdkafka = { version = "0.40", features = ["cmake-build"] }
 redis = { version = "1", default-features = false, features = ["cluster-async", "connection-manager", "tls-rustls-insecure", "tokio-rustls-comp"] }

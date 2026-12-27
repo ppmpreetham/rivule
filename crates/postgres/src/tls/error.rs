@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io;
 
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +37,10 @@ pub enum Error {
     ReadKey(Box<str>),
     #[error("Could not decrypt SSL key file {0}.")]
     DecryptKey(Box<str>),
+    #[error(
+        "Could not find a java cryptographic algorithm: Cannot find any provider supporting {0}."
+    )]
+    Algorithm(Cow<'static, str>),
     #[error("Could not read password for SSL key file, console is not available.")]
     NoPassword,
     #[error("Could not load the private key")]
