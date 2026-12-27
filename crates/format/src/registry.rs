@@ -473,7 +473,7 @@ impl Version {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::error::Error as StdError;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -481,7 +481,7 @@ mod tests {
 
     use super::{Apicurio, Auth, Registry, Role, Token};
 
-    fn serve(listener: &TcpListener, replies: &[&str]) -> Result<Vec<String>, std::io::Error> {
+    pub fn serve(listener: &TcpListener, replies: &[&str]) -> Result<Vec<String>, std::io::Error> {
         let mut seen = Vec::new();
         for reply in replies {
             let (stream, _) = listener.accept()?;

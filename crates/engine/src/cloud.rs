@@ -2,22 +2,33 @@ use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::ops::Range;
 
-use arrayvec::ArrayVec;
+use arrayvec::{ArrayString, ArrayVec};
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Datelike, Timelike};
+use hifijson::escape::{Error as Escape, Lex as _};
+use hifijson::str::Error::{Escape as Escaped, Utf8};
+use hifijson::str::LexWrite as _;
+use hifijson::token::Lex as _;
+use hifijson::{Read as _, SliceLexer};
 use rivule_core::{Form, Row, Schema, Source, Type, serialize_text};
-use rivule_format::{CloudCodec, CloudData, CloudOrigin, extension_name, write_java, write_json};
-use serde::de::{DeserializeSeed, IgnoredAny, Visitor};
+use rivule_format::{
+    CloudCodec, CloudData, CloudOrigin, Codec, extension_name, write_java, write_json,
+};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::error::Category;
 use serde_json::value::RawValue;
 
 use super::context::Stamp;
 use super::edit::Edited;
 use super::header::Plain;
 use super::transaction::FIELDS;
-use super::view::Extra;
+use super::transform::Unwrap;
+use super::view::{Event as Record, Extra, View};
+
+const SOURCE_FIELDS: usize = 64;
 
 pub struct Extension {
     field: Box<str>,
@@ -25,19 +36,30 @@ pub struct Extension {
     text: bool,
 }
 
+pub struct Named {
+    codec: Codec,
+    schema: Box<str>,
+}
+
+pub struct Unregistered(pub Option<Box<str>>);
+
 pub struct Clouded {
     pub codec: CloudCodec,
     extensions: Option<Box<[Extension]>>,
     transaction: [Box<str>; 3],
+    connector: Box<str>,
+    id: &'static [&'static str],
+    named_event: bool,
+    names: hashbrown::HashMap<Box<str>, Named>,
+    anonymous: Option<Named>,
+}
+
+fn label(field: &str) -> Box<str> {
+    extension_name(field).collect()
 }
 
 impl Clouded {
-    pub fn new<S: Source>(codec: CloudCodec, extensions: bool) -> Self {
-        let named = |field: &str| {
-            let mut name = String::new();
-            extension_name(field, &mut name);
-            name.into_boxed_str()
-        };
+    pub fn new<S: Source>(codec: CloudCodec, extensions: bool, named_event: bool) -> Self {
         let extensions = extensions.then(|| {
             S::schema()
                 .fields
@@ -45,13 +67,38 @@ impl Clouded {
                 .flatten()
                 .map(|field| Extension {
                     field: field.name.as_ref().into(),
-                    name: named(&field.name),
+                    name: label(&field.name),
                     text: field.schema.as_ref().r#type == Type::Int64,
                 })
                 .collect()
         });
-        let transaction = FIELDS.map(|field| named(&format!("tx{field}")));
-        Self { codec, extensions, transaction }
+        let transaction = FIELDS.map(|field| label(&format!("tx{field}")));
+        let connector = connector(&S::schema()).into();
+        let (names, anonymous) = (hashbrown::HashMap::new(), None);
+        let id = S::CLOUD_ID;
+        Self { codec, extensions, transaction, connector, id, named_event, names, anonymous }
+    }
+
+    const fn whole(&self) -> bool {
+        matches!(self.codec.metadata.global, CloudOrigin::Header)
+    }
+
+    #[must_use]
+    pub fn named(&self, name: Option<&str>) -> Option<&Named> {
+        match name {
+            Some(name) => self.names.get(name),
+            None => self.anonymous.as_ref(),
+        }
+    }
+
+    pub fn remember(&mut self, name: Option<Box<str>>, (codec, schema): (Codec, Box<str>)) {
+        let named = Named { codec, schema };
+        match name {
+            Some(name) => {
+                self.names.insert(name, named);
+            }
+            None => self.anonymous = Some(named),
+        }
     }
 }
 
@@ -116,15 +163,121 @@ impl SerializeMap for Values<'_, '_> {
     }
 }
 
-struct Field<'a, S>(&'a S, &'a str);
+#[derive(Debug, PartialEq)]
+enum Scalar<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(&'a str),
+    Nested,
+}
 
-impl<S: Source> Display for Field<'_, S> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        self.0.write_field(self.1, "", &mut Values(f)).map_err(|_| fmt::Error)
+impl<'a> Scalar<'a> {
+    fn parse(raw: &'a RawValue) -> Result<Self, rivule_format::Error> {
+        let text = raw.get();
+        Ok(match text.as_bytes().first() {
+            Some(b'n') => Self::Null,
+            Some(b't') => Self::Bool(true),
+            Some(b'f') => Self::Bool(false),
+            Some(b'"') => Self::Text(text),
+            Some(b'{' | b'[') => Self::Nested,
+            _ => match serde_json::from_str(text) {
+                Ok(number) => Self::Int(number),
+                Err(_) => Self::Float(serde_json::from_str(text)?),
+            },
+        })
     }
 }
 
-struct Id<'a, S>(&'a S);
+impl Serialize for Scalar<'_> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        match self {
+            Self::Null => serializer.serialize_none(),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Int(value) => serializer.serialize_i64(*value),
+            Self::Float(value) => serializer.serialize_f64(*value),
+            Self::Text(raw) => match raw.get(1..raw.len() - 1) {
+                Some(plain) if !plain.contains('\\') => serializer.serialize_str(plain),
+                _ => serializer.collect_str(&Unescaped(raw)),
+            },
+            Self::Nested => Err(Z::Error::custom("A header struct field is not a primitive")),
+        }
+    }
+}
+
+impl Scalar<'_> {
+    fn is(&self, text: &str) -> bool {
+        let Self::Text(raw) = self else { return false };
+        let mut rest = text;
+        let mut same = true;
+        let folded = unescaped(raw, |part| match rest.strip_prefix(part) {
+            Some(tail) if same => rest = tail,
+            _ => same = false,
+        });
+        folded.is_ok() && same && rest.is_empty()
+    }
+}
+
+struct Unescaped<'a>(&'a str);
+
+impl Display for Unescaped<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut written = Ok(());
+        unescaped(self.0, |part| {
+            if written.is_ok() {
+                written = f.write_str(part);
+            }
+        })
+        .map_err(|_| fmt::Error)?;
+        written
+    }
+}
+
+struct Entry<'a> {
+    name: &'a str,
+    kind: &'a str,
+    value: Scalar<'a>,
+}
+
+pub struct Carried<'a>(ArrayVec<Entry<'a>, SOURCE_FIELDS>);
+
+impl Carried<'_> {
+    fn get(&self, field: &str) -> Option<&Scalar<'_>> {
+        self.0.iter().find(|entry| entry.name == field).map(|entry| &entry.value)
+    }
+
+    fn put<M: SerializeMap>(&self, field: &str, name: &str, map: &mut M) -> Result<(), M::Error> {
+        match self.get(field) {
+            Some(value) => map.serialize_entry(name, value),
+            None => Err(M::Error::custom(format!("{field} is not a valid field name"))),
+        }
+    }
+}
+
+enum Origin<'a, S> {
+    Stamp(&'a S),
+    Header(&'a Carried<'a>),
+}
+
+impl<S: Source> Origin<'_, S> {
+    fn put<M: SerializeMap>(&self, field: &str, name: &str, map: &mut M) -> Result<(), M::Error> {
+        match self {
+            Self::Stamp(source) => source.write_field(field, name, map),
+            Self::Header(carried) => carried.put(field, name, map),
+        }
+    }
+}
+
+struct Field<'a, S>(&'a Origin<'a, S>, &'a str);
+
+impl<S: Source> Display for Field<'_, S> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.0.put(self.1, "", &mut Values(f)).map_err(|_| fmt::Error)
+    }
+}
+
+struct Id<'a, S>(&'a Origin<'a, S>);
 
 impl<S: Source> Display for Id<'_, S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -136,7 +289,7 @@ impl<S: Source> Display for Id<'_, S> {
     }
 }
 
-struct Time<'a, S>(&'a S);
+struct Time<'a, S>(&'a Origin<'a, S>);
 
 impl<S: Source> Display for Time<'_, S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -206,6 +359,23 @@ impl<M: SerializeMap> SerializeMap for Extended<'_, M> {
     }
 }
 
+struct Attribute<'a> {
+    kind: &'a str,
+    value: &'a Scalar<'a>,
+}
+
+impl Serialize for Attribute<'_> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        match (self.kind, self.value) {
+            ("int64", Scalar::Int(value)) => serialize_text(value, serializer),
+            ("int8" | "int16" | "int32", Scalar::Int(value)) => {
+                serializer.serialize_i32(i32::try_from(*value).map_err(Z::Error::custom)?)
+            }
+            (_, value) => value.serialize(serializer),
+        }
+    }
+}
+
 struct Rows<'a, R> {
     before: Option<R>,
     after: Option<R>,
@@ -225,6 +395,20 @@ impl<R: Row> Serialize for Rows<'_, R> {
     }
 }
 
+enum Payload<'a, R, S> {
+    Rows(Rows<'a, R>),
+    Whole(View<'a, R, S>),
+}
+
+impl<R: Row, S: Source> Serialize for Payload<'_, R, S> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        match self {
+            Self::Rows(rows) => rows.serialize(serializer),
+            Self::Whole(view) => view.serialize(serializer),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Described<'a, T> {
     schema: &'a RawValue,
@@ -232,38 +416,110 @@ struct Described<'a, T> {
 }
 
 const ENVELOPE: &str = "JsonConverter with schemas.enable requires \"schema\" and \"payload\" fields and may not contain additional fields. If you are trying to deserialize plain JSON data, set schemas.enable=false in your converter configuration.";
+const SERIALIZATION: &str =
+    "Converting byte[] to Kafka Connect data failed due to serialization error: ";
 const TRACE_FROM_VALUE: &str = "Value for `traceparent` CloudEvents field currently can't be obtained from a record value and can only be obtained from a record header";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Enveloped<'a> {
-    #[serde(rename = "schema")]
-    _schema: IgnoredAny,
+struct Enveloped<'a, T> {
+    schema: T,
     #[serde(borrow)]
     payload: &'a RawValue,
 }
 
-struct Unescape<'v>(&'v mut Vec<u8>);
+#[derive(Deserialize)]
+struct Shape<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<&'a str>,
+    #[serde(default, borrow)]
+    fields: Listed<'a>,
+}
 
-impl<'de> DeserializeSeed<'de> for Unescape<'_> {
-    type Value = ();
+#[derive(Deserialize)]
+struct Typed<'a> {
+    #[serde(default, borrow)]
+    field: &'a str,
+    #[serde(rename = "type", default, borrow)]
+    kind: &'a str,
+}
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_str(self)
+#[derive(Default)]
+struct Listed<'a>(ArrayVec<Typed<'a>, SOURCE_FIELDS>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Listed<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(ListedVisitor)
     }
 }
 
-impl Visitor<'_> for Unescape<'_> {
-    type Value = ();
+struct ListedVisitor;
+
+impl<'de> Visitor<'de> for ListedVisitor {
+    type Value = Listed<'de>;
 
     fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str("a string")
+        f.write_str("a list of fields")
     }
 
-    fn visit_str<E>(self, text: &str) -> Result<(), E> {
-        self.0.extend_from_slice(text.as_bytes());
-        Ok(())
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Listed<'de>, A::Error> {
+        let mut listed = Listed::default();
+        while let Some(field) = seq.next_element()? {
+            listed.0.try_push(field).map_err(serde::de::Error::custom)?;
+        }
+        Ok(listed)
     }
+}
+
+struct Entries<'a>(ArrayVec<(&'a str, &'a RawValue), SOURCE_FIELDS>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Entries<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(EntriesVisitor)
+    }
+}
+
+struct EntriesVisitor;
+
+impl<'de> Visitor<'de> for EntriesVisitor {
+    type Value = Entries<'de>;
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("a struct")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<'de>, A::Error> {
+        let mut entries = Entries(ArrayVec::new());
+        while let Some(entry) = map.next_entry()? {
+            entries.0.try_push(entry).map_err(serde::de::Error::custom)?;
+        }
+        Ok(entries)
+    }
+}
+
+fn unescaped(raw: &str, put: impl FnMut(&str)) -> Result<(), hifijson::Error> {
+    let mut lexer = SliceLexer::new(raw.as_bytes());
+    lexer
+        .discarded()
+        .str_fold(
+            put,
+            |bytes, put| {
+                put(str::from_utf8(bytes).map_err(Utf8)?);
+                Ok::<_, hifijson::Error>(())
+            },
+            |lexer, put| {
+                let kind = lexer.take_next().ok_or(Escape::Eof).map_err(Escaped)?;
+                let letter = lexer.escape(kind).map_err(Escaped)?;
+                put(letter.encode_utf8(&mut [0; 4]));
+                Ok(())
+            },
+        )
+        .map(drop)
+}
+
+fn unescape(raw: &RawValue, out: &mut Vec<u8>) -> Result<(), rivule_format::Error> {
+    unescaped(raw.get(), |part| out.extend_from_slice(part.as_bytes()))
+        .map_err(|_| failed(SERIALIZATION))
 }
 
 struct Rewrite<'v>(&'v mut Vec<u8>);
@@ -296,15 +552,21 @@ fn required(field: &str) -> rivule_format::Error {
     failed(format!("Invalid value: null used for required field: \"{field}\", schema type: STRING"))
 }
 
+fn enveloped<'h, T: Deserialize<'h>>(
+    bytes: &'h [u8],
+) -> Result<Enveloped<'h, T>, rivule_format::Error> {
+    serde_json::from_slice(bytes).map_err(|error| match error.classify() {
+        Category::Data => failed(ENVELOPE),
+        Category::Io | Category::Syntax | Category::Eof => failed(SERIALIZATION),
+    })
+}
+
 fn payload<'h>(
     name: &str,
     header: Option<&'h [u8]>,
 ) -> Result<Option<&'h RawValue>, rivule_format::Error> {
     let Some(bytes) = header else { return Ok(None) };
-    serde_json::from_slice::<IgnoredAny>(bytes).map_err(|_| {
-        failed("Converting byte[] to Kafka Connect data failed due to serialization error: ")
-    })?;
-    let Enveloped { payload, .. } = serde_json::from_slice(bytes).map_err(|_| failed(ENVELOPE))?;
+    let Enveloped::<IgnoredAny> { payload, .. } = enveloped(bytes)?;
     if payload.get() == "null" {
         return Ok(None);
     }
@@ -312,6 +574,42 @@ fn payload<'h>(
         return Err(failed(format!("Header `{name}` is not a string")));
     }
     Ok(Some(payload))
+}
+
+fn structure<'h>(
+    name: &str,
+    bytes: &'h [u8],
+) -> Result<Option<(Listed<'h>, Entries<'h>)>, rivule_format::Error> {
+    let Enveloped::<Option<Shape<'h>>> { schema, payload } = enveloped(bytes)?;
+    if payload.get() == "null" {
+        return Ok(None);
+    }
+    let not_struct = || failed(format!("Header `{name}` is not a struct"));
+    let shape = schema.filter(|shape| shape.kind == Some("struct")).ok_or_else(not_struct)?;
+    if !payload.get().starts_with('{') {
+        return Err(not_struct());
+    }
+    Ok(Some((shape.fields, serde_json::from_str(payload.get())?)))
+}
+
+fn carried<'h>(
+    fields: &Listed<'h>,
+    entries: &Entries<'h>,
+) -> Result<Carried<'h>, rivule_format::Error> {
+    let mut carried = Carried(ArrayVec::new());
+    for field in &fields.0 {
+        let raw = entries.0.iter().find(|(name, _)| *name == field.field).map(|(_, raw)| *raw);
+        let value = raw.map(Scalar::parse).transpose()?.unwrap_or(Scalar::Null);
+        let entry = Entry { name: field.field, kind: field.kind, value };
+        carried.0.try_push(entry).map_err(|_| failed("the header struct has too many fields"))?;
+    }
+    Ok(carried)
+}
+
+fn copy(bytes: &[u8], out: &mut Vec<u8>) -> Range<usize> {
+    let start = out.len();
+    out.extend_from_slice(bytes);
+    start..out.len()
 }
 
 fn text(
@@ -326,31 +624,23 @@ fn text(
     }
     let raw = payload(name, header)?.ok_or_else(|| required(field))?;
     let start = out.len();
-    Unescape(out).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?;
+    unescape(raw, out)?;
     Ok(start..out.len())
 }
 
-fn schema_name(
-    codec: &CloudCodec,
-    bytes: Option<&[u8]>,
-    out: &mut Vec<u8>,
-) -> Result<Option<Range<usize>>, rivule_format::Error> {
-    if codec.metadata.name != CloudOrigin::Header {
-        return Ok(None);
+#[derive(Debug, PartialEq, Eq)]
+pub enum Naming<T> {
+    Anonymous,
+    Named(T),
+}
+
+impl<T> Naming<T> {
+    pub fn named(self) -> Option<T> {
+        match self {
+            Self::Anonymous => None,
+            Self::Named(name) => Some(name),
+        }
     }
-    if bytes.is_none() {
-        return Err(failed("Header `dataSchemaName` was not provided"));
-    }
-    let raw = payload("dataSchemaName", bytes)?;
-    let CloudData::JsonSchema { text, name: Some(name) } = &codec.data else { return Ok(None) };
-    let (text, start) = (text.get(), out.len());
-    out.extend_from_slice(&text.as_bytes()[..name.start]);
-    if let Some(raw) = raw {
-        out.extend_from_slice(br#","name":"#);
-        Rewrite(out).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?;
-    }
-    out.extend_from_slice(&text.as_bytes()[name.end..]);
-    Ok(Some(start..out.len()))
 }
 
 #[derive(Default)]
@@ -359,6 +649,16 @@ pub struct Found {
     kind: Option<Range<usize>>,
     trace: Option<Range<usize>>,
     schema: Option<Range<usize>>,
+    name: Option<Naming<Range<usize>>>,
+    source: Option<Range<usize>>,
+    op: Option<Range<usize>>,
+    transaction: Option<Range<usize>>,
+}
+
+pub struct Headed<'a> {
+    source: Carried<'a>,
+    op: Option<Scalar<'a>>,
+    transaction: Option<Carried<'a>>,
 }
 
 pub struct Meta<'a> {
@@ -366,6 +666,18 @@ pub struct Meta<'a> {
     kind: Option<&'a str>,
     trace: Option<&'a str>,
     schema: Option<&'a RawValue>,
+    data_schema: Option<&'a str>,
+    header: Option<Headed<'a>>,
+}
+
+fn slice<'o>(
+    out: &'o [u8],
+    range: Option<&Range<usize>>,
+) -> Result<Option<&'o str>, rivule_format::Error> {
+    range
+        .map(|range| str::from_utf8(&out[range.start..range.end]))
+        .transpose()
+        .map_err(|_| failed("a header is not UTF-8"))
 }
 
 impl Found {
@@ -373,9 +685,17 @@ impl Found {
         codec: &CloudCodec,
         header: impl Fn(&str) -> Option<&'h [u8]>,
         out: &mut Vec<u8>,
-    ) -> Result<Self, rivule_format::Error> {
+    ) -> Result<Option<Self>, rivule_format::Error> {
         let metadata = codec.metadata;
         let mut found = Self::default();
+        if metadata.global == CloudOrigin::Header {
+            let (Some(source), Some(op)) = (header("source"), header("op")) else {
+                return Ok(None);
+            };
+            found.source = Some(copy(source, out));
+            found.op = Some(copy(op, out));
+            found.transaction = header("transaction").map(|bytes| copy(bytes, out));
+        }
         let named = |origin, name, field, out: &mut Vec<u8>| match origin {
             CloudOrigin::Generate => Ok(None),
             CloudOrigin::Value => Err(required(field)),
@@ -383,7 +703,7 @@ impl Found {
         };
         let early = !matches!(codec.data, CloudData::JsonSchema { .. });
         if early {
-            found.schema = schema_name(codec, header("dataSchemaName"), out)?;
+            found.schema_name(codec, header("dataSchemaName"), out)?;
         }
         found.id = named(metadata.id, "id", "id", out)?;
         found.kind = named(metadata.kind, "type", "type", out)?;
@@ -395,120 +715,298 @@ impl Found {
             Some(_) => return Err(failed(TRACE_FROM_VALUE)),
         };
         if !early {
-            found.schema = schema_name(codec, header("dataSchemaName"), out)?;
+            found.schema_name(codec, header("dataSchemaName"), out)?;
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
-    pub fn meta<'a>(&self, out: &'a [u8]) -> Result<Meta<'a>, rivule_format::Error> {
-        let text = |range: &Option<Range<usize>>| {
-            range
-                .as_ref()
-                .map(|range| str::from_utf8(&out[range.start..range.end]))
-                .transpose()
-                .map_err(|_| failed("a header is not UTF-8"))
-        };
+    fn schema_name(
+        &mut self,
+        codec: &CloudCodec,
+        bytes: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), rivule_format::Error> {
+        if codec.metadata.name != CloudOrigin::Header {
+            return Ok(());
+        }
+        if bytes.is_none() {
+            return Err(failed("Header `dataSchemaName` was not provided"));
+        }
+        let raw = payload("dataSchemaName", bytes)?;
+        match &codec.data {
+            CloudData::JsonSchema { text, name: Some(name) } => {
+                let (text, start) = (text.get(), out.len());
+                out.extend_from_slice(&text.as_bytes()[..name.start]);
+                if let Some(raw) = raw {
+                    out.extend_from_slice(br#","name":"#);
+                    Rewrite(out).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?;
+                }
+                out.extend_from_slice(&text.as_bytes()[name.end..]);
+                self.schema = Some(start..out.len());
+            }
+            CloudData::Named { .. } => {
+                self.name = Some(match raw {
+                    Some(raw) => {
+                        let start = out.len();
+                        unescape(raw, out)?;
+                        Naming::Named(start..out.len())
+                    }
+                    None => Naming::Anonymous,
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn name<'o>(&self, out: &'o [u8]) -> Result<Option<Naming<&'o str>>, rivule_format::Error> {
+        Ok(match &self.name {
+            None => None,
+            Some(Naming::Anonymous) => Some(Naming::Anonymous),
+            Some(Naming::Named(range)) => slice(out, Some(range))?.map(Naming::Named),
+        })
+    }
+
+    pub fn meta<'a>(
+        &self,
+        out: &'a [u8],
+        cloud: &'a Clouded,
+        named: Option<&'a Named>,
+    ) -> Result<Meta<'a>, rivule_format::Error> {
+        let text = |range: &Option<Range<usize>>| slice(out, range.as_ref());
         let schema = text(&self.schema)?.map(serde_json::from_str).transpose()?;
-        Ok(Meta { id: text(&self.id)?, kind: text(&self.kind)?, trace: text(&self.trace)?, schema })
+        let data_schema = named.map(|named| &*named.schema);
+        let data_schema = data_schema.or(cloud.codec.data_schema.as_deref());
+        let header = match &self.source {
+            Some(source) => Some(self.headed(&out[source.start..source.end], out, cloud)?),
+            None => None,
+        };
+        Ok(Meta {
+            id: text(&self.id)?,
+            kind: text(&self.kind)?,
+            trace: text(&self.trace)?,
+            schema,
+            data_schema,
+            header,
+        })
+    }
+
+    fn present<'f>(
+        source: &Carried<'_>,
+        fields: impl IntoIterator<Item = &'f str>,
+    ) -> Result<(), rivule_format::Error> {
+        match fields.into_iter().find(|field| source.get(field).is_none()) {
+            Some(field) => Err(failed(format!("{field} is not a valid field name"))),
+            None => Ok(()),
+        }
+    }
+
+    fn headed<'a>(
+        &self,
+        source: &'a [u8],
+        out: &'a [u8],
+        cloud: &Clouded,
+    ) -> Result<Headed<'a>, rivule_format::Error> {
+        let (fields, entries) = structure("source", source)?
+            .ok_or_else(|| failed("Header `source` holds no struct"))?;
+        let source = carried(&fields, &entries)?;
+        let connector = source.get("connector");
+        if !connector.is_some_and(|connector| connector.is(&cloud.connector)) {
+            let unusable = |name: &dyn Display| {
+                failed(format!("No usable CloudEvents converters for connector type \"{name}\""))
+            };
+            return Err(match connector {
+                None => failed("connector is not a valid field name"),
+                Some(Scalar::Null) => unusable(&"null"),
+                Some(Scalar::Text(raw)) => unusable(&Unescaped(raw)),
+                Some(_) => failed("connector is not a STRING field"),
+            });
+        }
+        let transaction = match &self.transaction {
+            Some(range) => structure("transaction", &out[range.start..range.end])?
+                .map(|(fields, entries)| carried(&fields, &entries))
+                .transpose()?,
+            None => None,
+        };
+        let named = (!cloud.named_event).then_some(["name", "db"]).into_iter().flatten();
+        Self::present(&source, named)?;
+        if cloud.extensions.is_some() {
+            for Entry { kind, .. } in &source.0 {
+                if !matches!(*kind, "boolean" | "int8" | "int16" | "int32" | "int64" | "string") {
+                    return Err(failed(format!(
+                        "Source field of type {} cannot be converted into CloudEvents extension attribute.",
+                        kind.to_ascii_uppercase()
+                    )));
+                }
+            }
+        }
+        let generated = cloud.codec.metadata.id == CloudOrigin::Generate;
+        Self::present(&source, cloud.id.iter().copied().filter(|_| generated))?;
+        Self::present(&source, ["name", "ts_ms"])?;
+        if !matches!(source.get("ts_ms"), Some(Scalar::Int(_))) {
+            return Err(failed("ts_ms of the `source` header is not a number"));
+        }
+        let op = match (&cloud.extensions, &self.op) {
+            (Some(_), Some(range)) => {
+                let raw = payload("op", Some(&out[range.start..range.end]))?;
+                Some(Scalar::parse(raw.ok_or_else(|| required("iodebeziumop"))?)?)
+            }
+            _ => None,
+        };
+        Ok(Headed { source, op, transaction })
     }
 }
 
-pub struct Data<'a, R> {
-    rows: Rows<'a, R>,
+pub struct Body<'a, R: Row, S> {
+    pub event: &'a Record<R>,
+    pub unwrap: Option<&'a Unwrap>,
+    pub stamp: &'a Stamp<S>,
+    pub extra: Extra<'a>,
+}
+
+impl<'a, R: Row, S: Source> Body<'a, R, S> {
+    fn payload(&self, whole: bool, form: Form) -> Option<Payload<'a, R, S>> {
+        if whole {
+            return View::new(self.event, self.unwrap, self.stamp, form, self.extra)
+                .map(Payload::Whole);
+        }
+        let (before, after, extra) = (self.event.before, self.event.after, self.extra);
+        Some(Payload::Rows(Rows { before, after, form, extra }))
+    }
+
+    pub fn empty(&self, cloud: &Clouded) -> bool {
+        self.payload(cloud.whole(), Form::Java).is_none()
+    }
+
+    pub fn encode_data(
+        &self,
+        cloud: &Clouded,
+        named: Option<&Named>,
+        out: &mut Vec<u8>,
+    ) -> Result<Range<usize>, rivule_format::Error> {
+        let start = out.len();
+        let codec = match (&cloud.codec.data, named) {
+            (CloudData::Avro(codec), _) => codec,
+            (CloudData::Named { .. }, Some(named)) => &named.codec,
+            _ => return Ok(start..start),
+        };
+        codec.encode(|form| self.payload(cloud.whole(), form), out)?;
+        Ok(start..out.len())
+    }
+}
+
+struct Data<'a, R: Row, S> {
+    payload: Option<Payload<'a, R, S>>,
     format: &'a CloudData,
+    form: Form,
     encoded: &'a [u8],
     schema: Option<&'a RawValue>,
 }
 
-impl<R: Row> Serialize for Data<'_, R> {
+impl<R: Row, S: Source> Serialize for Data<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         match self.format {
-            CloudData::Json => self.rows.serialize(serializer),
+            CloudData::Json => self.payload.serialize(serializer),
             CloudData::JsonSchema { text, .. } => {
                 let schema = self.schema.unwrap_or(text);
-                Described { schema, payload: &self.rows }.serialize(serializer)
+                Described { schema, payload: &self.payload }.serialize(serializer)
             }
-            CloudData::Avro(_) if self.rows.form == Form::Text => {
+            CloudData::Avro(_) | CloudData::Named { .. } if self.form == Form::Text => {
                 serializer.collect_str(&Base64Display::new(self.encoded, &STANDARD))
             }
-            CloudData::Avro(_) => serializer.serialize_bytes(self.encoded),
+            CloudData::Avro(_) | CloudData::Named { .. } => {
+                serializer.serialize_bytes(self.encoded)
+            }
         }
     }
 }
 
-pub struct Event<'a, R, S> {
+pub struct Event<'a, R: Row, S> {
     pub cloud: &'a Clouded,
-    pub before: Option<R>,
-    pub after: Option<R>,
-    pub stamp: &'a Stamp<S>,
+    pub body: Body<'a, R, S>,
     pub form: Form,
-    pub extra: Extra<'a>,
     pub encoded: &'a [u8],
     pub meta: &'a Meta<'a>,
 }
 
-impl<'a, R: Row, S: Source> Event<'a, R, S> {
-    pub fn encode_data(
-        cloud: &Clouded,
-        before: Option<R>,
-        after: Option<R>,
-        extra: Extra<'a>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), rivule_format::Error> {
-        out.clear();
-        let CloudData::Avro(codec) = &cloud.codec.data else { return Ok(()) };
-        codec.encode(|form| Rows { before, after, form, extra }, out)
+impl<R: Row, S: Source> Event<'_, R, S> {
+    fn extensions<M: SerializeMap>(&self, map: &mut M) -> Result<(), M::Error> {
+        let Some(extensions) = &self.cloud.extensions else { return Ok(()) };
+        let [id, total, order] = &self.cloud.transaction;
+        let Some(header) = &self.meta.header else {
+            let stamp = self.body.stamp;
+            map.serialize_entry("iodebeziumop", &stamp.op)?;
+            for Extension { field, name, text } in extensions {
+                let extended = &mut Extended { map: &mut *map, text: *text };
+                stamp.source.write_field(field, name, extended)?;
+            }
+            let block = stamp.transaction.as_ref();
+            map.serialize_entry(&**id, &block.map(|block| block.id.as_str()))?;
+            map.serialize_entry(&**total, &block.map(|block| Texted(block.total_order)))?;
+            return map.serialize_entry(
+                &**order,
+                &block.map(|block| Texted(block.data_collection_order)),
+            );
+        };
+        map.serialize_entry("iodebeziumop", &header.op)?;
+        for Entry { name, kind, value } in &header.source.0 {
+            let mut label = ArrayString::<256>::new();
+            for letter in extension_name(name) {
+                label.try_push(letter).map_err(M::Error::custom)?;
+            }
+            map.serialize_entry(label.as_str(), &Attribute { kind, value })?;
+        }
+        let carried = header.transaction.as_ref();
+        for (label, field, kind) in [
+            (id, "id", "string"),
+            (total, "total_order", "int64"),
+            (order, "data_collection_order", "int64"),
+        ] {
+            let value = carried.and_then(|carried| carried.get(field)).unwrap_or(&Scalar::Null);
+            map.serialize_entry(&**label, &Attribute { kind, value })?;
+        }
+        Ok(())
     }
 }
 
 impl<R: Row, S: Source> Serialize for Event<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        let source = &self.stamp.source;
-        let connector = &Field(source, "connector");
-        let mut map = serializer.serialize_map(None)?;
         let meta = self.meta;
+        let origin = &match &meta.header {
+            Some(header) => Origin::Header(&header.source),
+            None => Origin::Stamp(&self.body.stamp.source),
+        };
+        let connector = &Field(origin, "connector");
+        let mut map = serializer.serialize_map(None)?;
         match meta.id {
             Some(id) => map.serialize_entry("id", id)?,
-            None => map.serialize_entry("id", &Texted(Id(source)))?,
+            None => map.serialize_entry("id", &Texted(Id(origin)))?,
         }
-        let origin = format_args!("/debezium/{connector}/{}", Field(source, "name"));
-        map.serialize_entry("source", &Texted(origin))?;
+        let source = format_args!("/debezium/{connector}/{}", Field(origin, "name"));
+        map.serialize_entry("source", &Texted(source))?;
         map.serialize_entry("specversion", "1.0")?;
         let kind = format_args!("io.debezium.connector.{connector}.DataChangeEvent");
         match meta.kind {
             Some(kind) => map.serialize_entry("type", kind)?,
             None => map.serialize_entry("type", &Texted(kind))?,
         }
-        map.serialize_entry("time", &Texted(Time(source)))?;
+        map.serialize_entry("time", &Texted(Time(origin)))?;
         map.serialize_entry("datacontenttype", self.cloud.codec.content_type)?;
-        if let Some(schema) = &self.cloud.codec.data_schema {
+        if let Some(schema) = meta.data_schema {
             map.serialize_entry("dataschema", schema)?;
         }
         if let Some(trace) = meta.trace {
             map.serialize_entry("traceparent", trace)?;
         }
-        if let Some(extensions) = &self.cloud.extensions {
-            map.serialize_entry("iodebeziumop", &self.stamp.op)?;
-            for Extension { field, name, text } in extensions {
-                source.write_field(field, name, &mut Extended { map: &mut map, text: *text })?;
-            }
-            let block = self.stamp.transaction.as_ref();
-            let [id, total, order] = &self.cloud.transaction;
-            map.serialize_entry(&**id, &block.map(|block| block.id.as_str()))?;
-            map.serialize_entry(&**total, &block.map(|block| Texted(block.total_order)))?;
-            map.serialize_entry(&**order, &block.map(|block| Texted(block.data_collection_order)))?;
-        }
-        let rows =
-            Rows { before: self.before, after: self.after, form: self.form, extra: self.extra };
-        map.serialize_entry(
-            "data",
-            &Data {
-                rows,
-                format: &self.cloud.codec.data,
-                encoded: self.encoded,
-                schema: meta.schema,
-            },
-        )?;
+        self.extensions(&mut map)?;
+        let data = Data {
+            payload: self.body.payload(self.cloud.whole(), self.form),
+            format: &self.cloud.codec.data,
+            form: self.form,
+            encoded: self.encoded,
+            schema: meta.schema,
+        };
+        map.serialize_entry("data", &data)?;
         map.end()
     }
 }
@@ -520,11 +1018,15 @@ mod tests {
     use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin, Codec};
     use serde_json::value::RawValue;
 
-    use super::Found;
+    use super::{Clouded, Found, Meta, Scalar, label};
+    use crate::transaction::FIELDS;
 
     const SCHEMA: &str = r#"{"type":"struct","fields":[],"optional":false,"name":"io.debezium.connector.test.Data"}"#;
     const TRACE: &[u8] = br#"{"schema":{"type":"string","optional":false},"payload":"00-a-b-01"}"#;
     const NAME: &[u8] = br#"{"schema":{"type":"string","optional":false},"payload":"my.Data"}"#;
+    const OP: &[u8] = br#"{"schema":{"type":"string","optional":false},"payload":"c"}"#;
+    const SOURCE: &[u8] = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"},{"type":"string","optional":false,"field":"name"},{"type":"string","optional":false,"field":"db"},{"type":"int64","optional":false,"field":"ts_ms"},{"type":"boolean","optional":true,"field":"last"}],"optional":false,"name":"io.debezium.connector.test.Source"},"payload":{"connector":"test","name":"n\"1","db":"d","ts_ms":12,"last":null}}"#;
+    const TRANSACTION: &[u8] = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"id"},{"type":"int64","optional":false,"field":"total_order"},{"type":"int64","optional":false,"field":"data_collection_order"}],"optional":true},"payload":{"id":"7:1","total_order":2,"data_collection_order":1}}"#;
 
     fn codec(metadata: CloudMetadata) -> Result<CloudCodec, Box<dyn StdError>> {
         let at = SCHEMA.rfind(r#","name""#).ok_or("no name")?;
@@ -540,29 +1042,52 @@ mod tests {
         })
     }
 
+    fn clouded(codec: CloudCodec, extensions: bool) -> Clouded {
+        Clouded {
+            codec,
+            extensions: extensions.then(Box::default),
+            transaction: FIELDS.map(|field| label(&format!("tx{field}"))),
+            connector: "test".into(),
+            id: &["name", "lsn"],
+            named_event: false,
+            names: hashbrown::HashMap::new(),
+            anonymous: None,
+        }
+    }
+
     const GENERATED: CloudMetadata = CloudMetadata {
+        global: CloudOrigin::Value,
         id: CloudOrigin::Generate,
         kind: CloudOrigin::Generate,
         trace: None,
         name: CloudOrigin::Generate,
     };
 
-    fn read(
-        metadata: CloudMetadata,
-        headers: &[(&str, &'static [u8])],
-    ) -> Result<(Vec<u8>, Found), String> {
-        let codec = codec(metadata).map_err(|error| error.to_string())?;
+    const HEADED: CloudMetadata = CloudMetadata { global: CloudOrigin::Header, ..GENERATED };
+
+    type Headers<'a> = &'a [(&'a str, &'static [u8])];
+
+    fn found(codec: &CloudCodec, headers: Headers<'_>) -> Result<(Vec<u8>, Found), String> {
         let mut out = Vec::new();
         let header = |name: &str| {
             headers.iter().rev().find(|(key, _)| *key == name).map(|(_, value)| *value)
         };
-        let found = Found::read(&codec, header, &mut out).map_err(|error| error.to_string())?;
-        Ok((out, found))
+        let found = Found::read(codec, header, &mut out).map_err(|error| error.to_string())?;
+        Ok((out, found.ok_or("no event")?))
+    }
+
+    fn read(metadata: CloudMetadata, headers: Headers<'_>) -> Result<(Vec<u8>, Found), String> {
+        found(&codec(metadata).map_err(|error| error.to_string())?, headers)
+    }
+
+    fn meta<'a>(cloud: &'a Clouded, out: &'a [u8], found: &Found) -> Result<Meta<'a>, String> {
+        found.meta(out, cloud, None).map_err(|error| error.to_string())
     }
 
     #[test]
     fn header_sources_fill_the_metadata() -> Result<(), Box<dyn StdError>> {
         let metadata = CloudMetadata {
+            global: CloudOrigin::Value,
             id: CloudOrigin::Header,
             kind: CloudOrigin::Header,
             trace: Some(CloudOrigin::Header),
@@ -572,7 +1097,8 @@ mod tests {
         let headers =
             [("id", &id[..]), ("type", NAME), ("traceparent", TRACE), ("dataSchemaName", NAME)];
         let (out, found) = read(metadata, &headers)?;
-        let meta = found.meta(&out)?;
+        let cloud = clouded(codec(metadata)?, false);
+        let meta = meta(&cloud, &out, &found)?;
         assert_eq!(
             (meta.id, meta.kind, meta.trace),
             (Some("a\"b"), Some("my.Data"), Some("00-a-b-01"))
@@ -580,9 +1106,28 @@ mod tests {
         let schema = meta.schema.ok_or("no schema")?.get();
         assert_eq!(schema, r#"{"type":"struct","fields":[],"optional":false,"name":"my.Data"}"#);
         let (out, found) = read(GENERATED, &[])?;
-        let meta = found.meta(&out)?;
+        let cloud = clouded(codec(GENERATED)?, false);
+        let meta = super::Found::meta(&found, &out, &cloud, None)?;
         assert!(meta.id.is_none() && meta.kind.is_none() && meta.trace.is_none());
-        assert!(meta.schema.is_none());
+        assert!(meta.schema.is_none() && meta.header.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn escaped_header_texts_use_no_heap() -> Result<(), Box<dyn StdError>> {
+        use allocation_counter::measure;
+        let metadata = CloudMetadata { id: CloudOrigin::Header, ..GENERATED };
+        let codec = codec(metadata)?;
+        let id =
+            br#"{"schema":{"type":"string","optional":false},"payload":"a\"\u00e9\ud83d\ude00\n"}"#;
+        let header = |name: &str| (name == "id").then_some(&id[..]);
+        let mut out = Vec::with_capacity(256);
+        let mut found = None;
+        let heap = measure(|| found = Found::read(&codec, header, &mut out).ok().flatten());
+        assert_eq!(heap.count_total, 0);
+        let found = found.ok_or("no event")?;
+        let cloud = clouded(codec, false);
+        assert_eq!(meta(&cloud, &out, &found)?.id, Some("a\"é😀\n"));
         Ok(())
     }
 
@@ -592,8 +1137,27 @@ mod tests {
         let name =
             br#"{"schema":{"type":"string","optional":false},"payload":"caf\u00e9\u001f\/"}"#;
         let (out, found) = read(metadata, &[("dataSchemaName", &name[..])])?;
-        let schema = found.meta(&out)?.schema.ok_or("no schema")?.get().to_owned();
+        let cloud = clouded(codec(metadata)?, false);
+        let schema = meta(&cloud, &out, &found)?.schema.ok_or("no schema")?.get().to_owned();
         assert!(schema.ends_with(r#""name":"café\u001F/"}"#), "{schema}");
+        Ok(())
+    }
+
+    #[test]
+    fn avro_data_names_come_unescaped_from_the_header() -> Result<(), Box<dyn StdError>> {
+        let metadata = CloudMetadata { name: CloudOrigin::Header, ..GENERATED };
+        let mut codec = codec(metadata)?;
+        codec.data = CloudData::Named { template: "{}".into(), subject: "t-data".into() };
+        let name = br#"{"schema":{"type":"string","optional":true},"payload":"my.D\u0061ta"}"#;
+        let (out, named) = found(&codec, &[("dataSchemaName", &name[..])])?;
+        assert_eq!(named.name(&out)?, Some(super::Naming::Named("my.Data")));
+        let none = br#"{"schema":{"type":"string","optional":true},"payload":null}"#;
+        let (out, named) = found(&codec, &[("dataSchemaName", &none[..])])?;
+        assert_eq!(named.name(&out)?, Some(super::Naming::Anonymous));
+        let (out, plain) = read(metadata, &[("dataSchemaName", NAME)])?;
+        assert_eq!(plain.name(&out)?, None);
+        let missing = found(&codec, &[]).err();
+        assert_eq!(missing.as_deref(), Some("Header `dataSchemaName` was not provided"));
         Ok(())
     }
 
@@ -617,7 +1181,7 @@ mod tests {
         let traced = CloudMetadata { trace: Some(CloudOrigin::Header), ..GENERATED };
         let required =
             "Invalid value: null used for required field: \"traceparent\", schema type: STRING";
-        let failure = |metadata, headers: &[(&str, &'static [u8])]| read(metadata, headers).err();
+        let failure = |metadata, headers: Headers<'_>| read(metadata, headers).err();
         assert_eq!(failure(traced, &[]).as_deref(), Some(required));
         let valued = CloudMetadata { trace: Some(CloudOrigin::Generate), ..GENERATED };
         assert!(
@@ -634,5 +1198,63 @@ mod tests {
         let value = CloudMetadata { kind: CloudOrigin::Value, ..GENERATED };
         let missing = "Invalid value: null used for required field: \"type\", schema type: STRING";
         assert_eq!(failure(value, &[]).as_deref(), Some(missing));
+    }
+
+    #[test]
+    fn a_header_global_source_needs_source_and_op_headers() -> Result<(), Box<dyn StdError>> {
+        let codec = codec(HEADED)?;
+        let mut out = Vec::new();
+        for headers in [&[][..], &[("source", SOURCE)], &[("op", OP)]] {
+            let header = |name: &str| {
+                headers.iter().find(|(key, _)| *key == name).map(|(_, value): &(_, &[u8])| *value)
+            };
+            assert!(Found::read(&codec, header, &mut out)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_global_sources_are_read_from_the_headers() -> Result<(), Box<dyn StdError>> {
+        let headed = codec(HEADED)?;
+        let headers = [("source", SOURCE), ("op", OP), ("transaction", TRANSACTION)];
+        let (out, found) = found(&headed, &headers)?;
+        let cloud = clouded(codec(HEADED)?, true);
+        let failure = meta(&cloud, &out, &found).err();
+        assert_eq!(failure.as_deref(), Some("lsn is not a valid field name"));
+        let cloud = Clouded { id: &["name"], ..cloud };
+        let meta = meta(&cloud, &out, &found)?;
+        let header = meta.header.ok_or("no header")?;
+        assert!(header.op.is_some_and(|op| op.is("c")));
+        assert!(header.source.get("name").is_some_and(|name| name.is("n\"1")));
+        assert!(header.source.get("name").is_some_and(|name| !name.is("n\"")));
+        assert_eq!(header.source.get("ts_ms"), Some(&Scalar::Int(12)));
+        assert_eq!(header.source.get("last"), Some(&Scalar::Null));
+        let transaction = header.transaction.ok_or("no transaction")?;
+        assert_eq!(transaction.get("total_order"), Some(&Scalar::Int(2)));
+        Ok(())
+    }
+
+    #[test]
+    fn bad_header_global_sources_fail() -> Result<(), Box<dyn StdError>> {
+        let headed = codec(HEADED)?;
+        let cloud = Clouded { id: &[], ..clouded(codec(HEADED)?, true) };
+        let failure = |source: &'static [u8], op: &'static [u8]| {
+            let (out, found) = found(&headed, &[("source", source), ("op", op)])?;
+            meta(&cloud, &out, &found).map(|_| ())
+        };
+        let text = br#"{"schema":{"type":"string","optional":true},"payload":"x"}"#;
+        assert_eq!(failure(text, OP).err().as_deref(), Some("Header `source` is not a struct"));
+        let other = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"}]},"payload":{"connector":"mysql"}}"#;
+        let expected = "No usable CloudEvents converters for connector type \"mysql\"";
+        assert_eq!(failure(other, OP).err().as_deref(), Some(expected));
+        let null = br#"{"schema":{"type":"string","optional":true},"payload":null}"#;
+        let expected =
+            "Invalid value: null used for required field: \"iodebeziumop\", schema type: STRING";
+        assert_eq!(failure(SOURCE, null).err().as_deref(), Some(expected));
+        let nested = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"},{"type":"string","optional":false,"field":"name"},{"type":"string","optional":false,"field":"db"},{"type":"int64","optional":false,"field":"ts_ms"},{"type":"array","optional":true,"field":"list"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":1}}"#;
+        let expected =
+            "Source field of type ARRAY cannot be converted into CloudEvents extension attribute.";
+        assert_eq!(failure(nested, OP).err().as_deref(), Some(expected));
+        Ok(())
     }
 }

@@ -602,11 +602,10 @@ impl Layout {
             .and_then(|step| self.transforms.cud(step))
             .and_then(|cud| cud.compile(table?, &row))
             .map(Box::new);
-        let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), &row, database).await?;
-        let value = match self.transforms.unwrap(*unwrap_at) {
+        let schema = match self.transforms.unwrap(*unwrap_at) {
             _ if cud.is_some() => {
                 lifts = Lifts::default();
-                self.value.codec(&place.topic, Role::Value, &Schema::from(Type::String)).await?
+                Schema::from(Type::String)
             }
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
@@ -616,8 +615,7 @@ impl Layout {
                     let schema = lifted::<S>(schema, &lifts, true);
                     bare = Some(self.value.codec(&place.topic, Role::Value, &schema).await?);
                 }
-                let schema = lifted::<S>(schema, &lifts, false);
-                self.value.codec(&place.topic, Role::Value, &schema).await?
+                lifted::<S>(schema, &lifts, false)
             }
             Some(unwrap) => {
                 for header in &unwrap.headers {
@@ -631,10 +629,12 @@ impl Layout {
                 }
                 let schema = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
                 lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
-                let schema = lifted::<S>(schema, &lifts, false);
-                self.value.codec(&place.topic, Role::Value, &schema).await?
+                lifted::<S>(schema, &lifts, false)
             }
         };
+        let shapes = (&schema, bare.is_some());
+        let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), shapes, database).await?;
+        let value = self.value.codec(&place.topic, Role::Value, &schema).await?;
         let mut lists = Vec::new();
         for (step, names) in
             changed.iter().filter_map(|&at| Some((at, self.transforms.changed(at)?)))
@@ -676,12 +676,18 @@ impl Layout {
         &self,
         plan: &Plan,
         (cud, dropping, edits): (&Option<Box<CudTable>>, &Option<Box<Dropping>>, &Edits),
-        row: &Schema<'_>,
+        (value, bare): (&Schema<'_>, bool),
         database: Option<&str>,
     ) -> Result<Option<Box<Clouded>>, Error> {
         let Format::CloudEvents(cloud) = &self.value else { return Ok(None) };
-        if self.transforms.unwrap(plan.unwrap).is_some() {
+        let headed = cloud.headed();
+        if self.transforms.unwrap(plan.unwrap).is_some() && !headed {
             return Ok(None);
+        }
+        if headed && bare {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "cloudevents with a header global metadata source after a HeaderToValue that describes the value is not supported".into(),
+            )));
         }
         if cud.is_some() || dropping.is_some() || edits.shifts_source() {
             return Err(Error::Format(rivule_format::Error::CloudEvents(
@@ -700,10 +706,10 @@ impl Layout {
             database: database.unwrap_or_default(),
             source: &source,
             transaction: &transaction,
-            row,
+            value,
         };
         let codec = cloud.codec(&plan.place.topic, &shape).await?;
-        Ok(Some(Box::new(Clouded::new::<S>(codec, cloud.extensions))))
+        Ok(Some(Box::new(Clouded::new::<S>(codec, cloud.extensions, cloud.names_events()))))
     }
 
     fn traces(&self, plan: &Plan, row: &Schema<'_>) -> Result<Box<[Trace]>, Error> {
