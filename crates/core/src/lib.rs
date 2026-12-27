@@ -25,7 +25,7 @@ pub use java::{
     JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, java_compare,
     java_hash,
 };
-pub use moment::{Iso, IsoDate, Span, parse_date, parse_time, parse_timestamp};
+pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, Kind as NameKind, Namer};
 pub use schema::{DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Type};
 pub use structured::{Moment, Structure, Structured, TimeOfDay};

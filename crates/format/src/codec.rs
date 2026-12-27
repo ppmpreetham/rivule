@@ -720,7 +720,7 @@ mod tests {
         assert!(text.contains(r#"{"name":"month","type":["null",{"type":"int","connect.type":"int8"}],"default":null}"#), "{text}");
         let date = NaiveDate::from_ymd_opt(2020, 1, 2).ok_or("date")?;
         let event = || Dated {
-            d: Some(Structured { structure: Structure::Date, moment: Moment::Date(date) }),
+            d: Some(Structured { structure: Structure::Date, moment: Moment::Date(date.into()) }),
         };
         let avro = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
         let root = Root::try_from(&schema)?;

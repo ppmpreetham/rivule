@@ -1,5 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 
+use arrayvec::ArrayString;
 use serde::Serialize;
 use serde::ser::SerializeMap;
 
@@ -64,6 +65,7 @@ pub enum Scalar<'a> {
     Null,
     Int(i64),
     Text(&'a str),
+    Hashed(ArrayString<128>),
     Other,
 }
 

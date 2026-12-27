@@ -338,32 +338,36 @@ impl Outbox {
         stamp: &Stamp<S>,
     ) -> Result<Carried, Error> {
         let Trace { at, encoding, operation, required } = &self.trace;
-        match at.map(|at| row.scalar(at)) {
+        match &at.map(|at| row.scalar(at)) {
             Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
+            Some(Scalar::Hashed(hex)) => tracer.record(stamp, operation, Some(hex), *encoding),
             _ if *required => Ok(Carried::new()),
             _ => tracer.record(stamp, operation, None, *encoding),
         }
     }
 
     pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
-        let Scalar::Text(route) = row.scalar(self.route) else { return Err(Error::OutboxRoute) };
+        let text = |scalar| match scalar {
+            Scalar::Text(text) => Some(text),
+            Scalar::Hashed(hex) => Some(&*arena.alloc_str(&hex)),
+            _ => None,
+        };
+        let route = text(row.scalar(self.route)).ok_or(Error::OutboxRoute)?;
         let number = |at: Option<usize>| match row.scalar(at?) {
             Scalar::Int(value) => value.try_into().ok(),
             _ => None,
         };
         let payload = row.scalar(self.payload);
-        let blank = match payload {
-            Scalar::Null => true,
-            Scalar::Text(text) => text.bytes().all(|byte| byte <= b' '),
-            _ => false,
-        };
+        let null = payload == Scalar::Null;
+        let payload = text(payload);
+        let blank = null || payload.is_some_and(|text| text.bytes().all(|byte| byte <= b' '));
         let document = self.expansion.and_then(|expansion| match payload {
-            Scalar::Text(text) => expansion
+            Some(text) => expansion
                 .parse(text, arena)
                 .inspect_err(|error| tracing::warn!(%error, "an outbox payload stays text"))
                 .ok(),
-            Scalar::Null => None,
-            _ => {
+            None if null => None,
+            None => {
                 tracing::warn!("an outbox payload is not text, so it was not expanded");
                 None
             }
@@ -375,7 +379,7 @@ impl Outbox {
             partition: number(self.partition),
             document,
             tombstone: blank && self.tombstones,
-            dead: blank && self.tombstones || self.fields.is_none() && payload == Scalar::Null,
+            dead: blank && self.tombstones || self.fields.is_none() && null,
         })
     }
 

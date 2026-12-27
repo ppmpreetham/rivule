@@ -1,18 +1,117 @@
 use std::fmt::{Display, Formatter, Result};
 
-use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Serialize, Serializer};
 
 use super::serialize_text;
 
 const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
+const CYCLE_YEARS: i32 = 400;
+const CYCLE_DAYS: i64 = 146_097;
+const MAX_YEAR: i32 = 999_999_999;
+const DAY_SECONDS: i64 = 86_400;
 
-fn civil(date: &str, before_christ: bool) -> Option<NaiveDate> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Civil {
+    cycles: i32,
+    date: NaiveDate,
+}
+
+impl Civil {
+    #[must_use]
+    pub fn new(year: i32, month: u32, day: u32) -> Option<Self> {
+        (-MAX_YEAR..=MAX_YEAR).contains(&year).then_some(())?;
+        let cycles = year.div_euclid(CYCLE_YEARS);
+        let date = NaiveDate::from_ymd_opt(year.rem_euclid(CYCLE_YEARS), month, day)?;
+        Some(Self { cycles, date })
+    }
+
+    #[must_use]
+    pub fn year(self) -> i32 {
+        self.date.year() + self.cycles * CYCLE_YEARS
+    }
+
+    #[must_use]
+    pub fn month(self) -> u32 {
+        self.date.month()
+    }
+
+    #[must_use]
+    pub fn day(self) -> u32 {
+        self.date.day()
+    }
+
+    #[must_use]
+    pub fn epoch_days(self) -> i64 {
+        i64::from(self.date.to_epoch_days()) + i64::from(self.cycles) * CYCLE_DAYS
+    }
+}
+
+impl From<NaiveDate> for Civil {
+    fn from(date: NaiveDate) -> Self {
+        Self { cycles: 0, date }
+    }
+}
+
+impl Display for Civil {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        match self.year() {
+            year @ 10_000.. => write!(f, "+{year}")?,
+            year @ ..0 => write!(f, "-{:04}", year.unsigned_abs())?,
+            year => write!(f, "{year:04}")?,
+        }
+        write!(f, "-{:02}-{:02}", self.month(), self.day())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stamp {
+    cycles: i32,
+    at: NaiveDateTime,
+}
+
+impl Stamp {
+    #[must_use]
+    pub const fn date(self) -> Civil {
+        Civil { cycles: self.cycles, date: self.at.date() }
+    }
+
+    #[must_use]
+    pub const fn time(self) -> NaiveTime {
+        self.at.time()
+    }
+
+    fn epoch_seconds(self) -> i64 {
+        self.date().epoch_days() * DAY_SECONDS + i64::from(self.time().num_seconds_from_midnight())
+    }
+
+    #[must_use]
+    pub fn epoch_millis(self) -> Option<i64> {
+        let millis = i64::from(self.time().nanosecond() / 1_000_000);
+        self.epoch_seconds().checked_mul(1000)?.checked_add(millis)
+    }
+
+    #[must_use]
+    pub fn epoch_micros(self) -> i64 {
+        let micros = i64::from(self.time().nanosecond() / 1000);
+        self.epoch_seconds().saturating_mul(1_000_000).wrapping_add(micros)
+    }
+
+    #[must_use]
+    pub fn epoch_nanos(self) -> Option<i64> {
+        let time = self.time();
+        let clock = i64::from(time.num_seconds_from_midnight()) * 1_000_000_000
+            + i64::from(time.nanosecond());
+        self.date().epoch_days().checked_mul(DAY_SECONDS * 1_000_000_000)?.checked_add(clock)
+    }
+}
+
+fn civil(date: &str, before_christ: bool) -> Option<Civil> {
     let mut parts = date.splitn(3, '-');
     let year = parts.next()?.parse::<i32>().ok()?;
     let month = parts.next()?.parse().ok()?;
     let day = parts.next()?.parse().ok()?;
-    NaiveDate::from_ymd_opt(if before_christ { 1 - year } else { year }, month, day)
+    Civil::new(if before_christ { 1_i32.checked_sub(year)? } else { year }, month, day)
 }
 
 fn split_era(text: &str) -> (&str, bool) {
@@ -20,7 +119,7 @@ fn split_era(text: &str) -> (&str, bool) {
 }
 
 #[must_use]
-pub fn parse_date(text: &str) -> Option<NaiveDate> {
+pub fn parse_date(text: &str) -> Option<Civil> {
     let (date, before_christ) = split_era(text);
     civil(date, before_christ)
 }
@@ -40,16 +139,19 @@ pub fn parse_time(text: &str) -> Option<(NaiveTime, FixedOffset)> {
 }
 
 #[must_use]
-pub fn parse_timestamp(text: &str) -> Option<NaiveDateTime> {
+pub fn parse_timestamp(text: &str) -> Option<Stamp> {
     let (text, before_christ) = split_era(text);
     let (date, time) = text.split_once(' ').unwrap_or((text, "00:00:00"));
     let (time, offset) = parse_time(time)?;
-    civil(date, before_christ)?.and_time(time).checked_sub_offset(offset)
+    let Civil { cycles, date } = civil(date, before_christ)?;
+    let at = date.and_time(time).checked_sub_offset(offset)?;
+    let carry = at.year().div_euclid(CYCLE_YEARS);
+    Some(Stamp { cycles: cycles + carry, at: at.with_year(at.year() - carry * CYCLE_YEARS)? })
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Iso {
-    pub date: Option<NaiveDate>,
+    pub date: Option<Civil>,
     pub time: NaiveTime,
     pub width: Option<usize>,
 }
@@ -61,7 +163,7 @@ impl Display for Iso {
             (fraction, width) = (fraction / 10, width - 1);
         }
         if let Some(date) = self.date {
-            write!(f, "{date:?}T")?;
+            write!(f, "{date}T")?;
         }
         let (hour, minute, second) = (self.time.hour(), self.time.minute(), self.time.second());
         write!(f, "{hour:02}:{minute:02}:{second:02}")?;
@@ -79,11 +181,11 @@ impl Serialize for Iso {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct IsoDate(pub NaiveDate);
+pub struct IsoDate(pub Civil);
 
 impl Display for IsoDate {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(f, "{:?}Z", self.0)
+        write!(f, "{}Z", self.0)
     }
 }
 
@@ -175,7 +277,7 @@ impl Serialize for Span {
 
 #[cfg(test)]
 mod tests {
-    use super::{Iso, Span, parse_date, parse_timestamp};
+    use super::{Civil, Iso, Span, Stamp, parse_date, parse_timestamp};
 
     fn iso(text: &str, width: Option<usize>) -> String {
         let moment = parse_timestamp(text).expect(text);
@@ -195,6 +297,15 @@ mod tests {
         assert_eq!(iso("0044-03-15 12:00:00+00 BC", None), "-0043-03-15T12:00:00Z");
         assert!(parse_date("0001-02-29 BC").is_some());
         assert!(parse_date("2023-02-29").is_none());
+        assert_eq!(iso("294276-12-31 23:59:59.999999+00", None), "+294276-12-31T23:59:59.999999Z");
+        assert_eq!(iso("262143-12-31 23:00:00-02", Some(0)), "+262144-01-01T01:00:00Z");
+        assert_eq!(parse_date("5874897-12-31").map(Civil::epoch_days), Some(2_145_042_905));
+        let crossed = parse_timestamp("0400-01-01 01:00:00+02").map(Stamp::date);
+        assert_eq!(crossed, parse_date("0399-12-31"));
+        assert_eq!(
+            parse_date("4713-01-01 BC").map(|date| date.to_string()).as_deref(),
+            Some("-4712-01-01")
+        );
     }
 
     #[test]

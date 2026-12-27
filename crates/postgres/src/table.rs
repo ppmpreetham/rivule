@@ -77,13 +77,21 @@ impl Column {
             Mapped::Plain(Value::Text(text)) => Some(text),
             _ => None,
         };
+        let hashed = |datum| match self.value(field, datum, site) {
+            Mapped::Hashed(text, hash) => hash.hex(text).ok(),
+            _ => None,
+        };
         match &self.mapping {
             Some(Mapping::Mask(_)) => false,
             Some(Mapping::Truncate(_)) => match (text(new), text(old)) {
                 (Some(new), Some(old)) => new != old,
                 _ => new != old,
             },
-            Some(Mapping::Hash(_)) | None => new != old,
+            Some(Mapping::Hash(_)) => match (hashed(new), hashed(old)) {
+                (Some(new), Some(old)) => new != old,
+                _ => new != old,
+            },
+            None => new != old,
         }
     }
 }
@@ -349,6 +357,7 @@ impl<'a> Record for Row<'a> {
             Mapped::Plain(Value::Null) => Scalar::Null,
             Mapped::Plain(Value::Int(value)) => Scalar::Int(value),
             Mapped::Plain(Value::Text(text)) => Scalar::Text(text),
+            Mapped::Hashed(text, hash) => hash.hex(text).map_or(Scalar::Other, Scalar::Hashed),
             _ => Scalar::Other,
         }
     }
@@ -409,8 +418,9 @@ mod tests {
     use rivule_engine::Channel;
     use serde_json::{Value as Json, json, to_value};
 
-    use super::super::config::sample;
-    use super::super::kind::{Calendar, Kind, Spatial, Vector, Width};
+    use super::super::config::{Action, Hashing, sample};
+    use super::super::kind::{Calendar, Kind, Spatial, Text, Vector, Width};
+    use super::super::mapping::Mapping;
     use super::super::pgoutput::{Datum, Frame, Message};
     use super::super::value::{Failed, Setup, Site, Value};
     use super::{Column, Field, Row, Table};
@@ -638,5 +648,35 @@ mod tests {
         let row = Row { table: &table, config: &config, tuple: new, old: None };
         let scalars = [0, 1, 2].map(|at| row.scalar(at));
         assert_eq!(scalars, [Scalar::Int(5), Scalar::Int(0), Scalar::Null]);
+    }
+
+    #[test]
+    fn a_hashed_column_reads_as_its_hash_text() {
+        let config = sample("");
+        let hashing = Hashing { algorithm: "SHA-256".into(), salt: "salt".into(), v2: true };
+        let text = Field::new((Kind::Text(Text::Plain), false), (true, None), "", &config);
+        let mapping = Mapping::new(Action::Hash(&hashing), true, 10).expect("a known algorithm");
+        let table = table([Column { mapping, ..column("a", text) }].into());
+        let bytes =
+            [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"I\0\0\0\x09N\0\x01t\0\0\0\x05hello"];
+        let bytes = bytes.concat();
+        let Ok(Frame::Wal { message: Message::Insert { new, .. }, .. }) =
+            Frame::try_from(bytes.as_slice())
+        else {
+            unreachable!()
+        };
+        let row = Row { table: &table, config: &config, tuple: new, old: None };
+        let Scalar::Hashed(hex) = row.scalar(0) else { unreachable!() };
+        assert_eq!(hex.as_str(), "cd31b3b98e");
+        let text = Field::new((Kind::Text(Text::Plain), false), (true, None), "", &config);
+        let mapping = Mapping::new(Action::Hash(&hashing), true, 1).expect("a known algorithm");
+        let column = Column { mapping, ..column("a", text) };
+        let setup = Setup { config: &config, form: Form::Text };
+        let Some(field) = &column.field else { unreachable!() };
+        let changed = |new, old| {
+            column.changed(field, [Datum::Text(new), Datum::Text(old)], column.site("t", setup))
+        };
+        assert!(!changed("hello", "a"));
+        assert!(changed("hello", "b"));
     }
 }

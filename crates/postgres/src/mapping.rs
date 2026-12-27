@@ -157,9 +157,7 @@ impl Serialize for Mapped<'_> {
         let (value, limit) = match self {
             Self::Plain(value) => return value.serialize(serializer),
             Self::Hashed(text, hash) => {
-                let mut hex = ArrayString::<128>::new();
-                hash.write(text, &mut hex).map_err(S::Error::custom)?;
-                return serializer.serialize_str(cut(&hex, hash.length.unwrap_or(usize::MAX)));
+                return serializer.serialize_str(&hash.hex(text).map_err(S::Error::custom)?);
             }
             Self::Cut(value, limit) => (value, *limit),
         };
@@ -220,6 +218,13 @@ impl Hash {
             v2: hashing.v2,
             length: usize::try_from(length).ok().filter(|&length| length > 0),
         })
+    }
+
+    pub fn hex(&self, text: &str) -> Result<ArrayString<128>, fmt::Error> {
+        let mut hex = ArrayString::new();
+        self.write(text, &mut hex)?;
+        hex.truncate(cut(&hex, self.length.unwrap_or(usize::MAX)).len());
+        Ok(hex)
     }
 
     fn write(&self, text: &str, hex: &mut ArrayString<128>) -> fmt::Result {
@@ -284,7 +289,6 @@ fn serialized(text: &str, mut update: impl FnMut(&[u8])) {
 
 #[cfg(test)]
 mod tests {
-    use arrayvec::ArrayString;
 
     use rivule_core::Form;
     use serde_json::{Value as Json, json, to_value};
@@ -305,9 +309,7 @@ mod tests {
     fn hashed(algorithm: &str, salt: &str, v2: bool, length: i32, text: &str) -> String {
         let hashing = Hashing { algorithm: algorithm.into(), salt: salt.into(), v2 };
         let hash = Hash::new(&hashing, length).expect("a known algorithm");
-        let mut hex = ArrayString::<128>::new();
-        hash.write(text, &mut hex).expect("room for the digest");
-        cut(&hex, hash.length.unwrap_or(usize::MAX)).to_owned()
+        hash.hex(text).expect("room for the digest").to_string()
     }
 
     #[test]

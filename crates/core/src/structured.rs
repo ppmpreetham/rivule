@@ -1,8 +1,8 @@
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use chrono::{NaiveTime, Timelike};
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
-use super::moment::Span;
+use super::moment::{Civil, Span, Stamp};
 use super::schema::{Schema, Type};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,9 +152,9 @@ impl From<NaiveTime> for TimeOfDay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
     Infinite { positive: bool },
-    Date(NaiveDate),
+    Date(Civil),
     Time { clock: TimeOfDay, offset: i32 },
-    Stamp { at: NaiveDateTime, offset: i32, zone: Option<&'static str> },
+    Stamp { at: Stamp, offset: i32, zone: Option<&'static str> },
     Span(Span),
 }
 
@@ -185,7 +185,7 @@ impl Serialize for Slot {
 }
 
 impl Structured {
-    const fn date(&self) -> Option<NaiveDate> {
+    const fn date(&self) -> Option<Civil> {
         match self.moment {
             Moment::Date(date) => Some(date),
             Moment::Stamp { at, .. } => Some(at.date()),
@@ -246,11 +246,10 @@ impl Serialize for Structured {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{NaiveDate, NaiveTime};
     use serde_json::{json, to_value};
 
     use super::{Moment, Structure, Structured, TimeOfDay};
-    use crate::Span;
+    use crate::{Span, parse_date, parse_timestamp};
 
     fn value(structure: Structure, moment: Moment) -> serde_json::Value {
         to_value(Structured { structure, moment }).expect("json")
@@ -273,9 +272,12 @@ mod tests {
 
     #[test]
     fn values_print_every_field_in_order() {
-        let date = NaiveDate::from_ymd_opt(-43, 3, 15).expect("date");
+        let date = parse_date("0044-03-15 BC").expect("date");
         let expected = json!({"year": -43, "month": 3, "day": 15, "specialValue": null});
         assert_eq!(value(Structure::Date, Moment::Date(date)), expected);
+        let far = parse_date("5874897-12-31").expect("date");
+        let expected = json!({"year": 5_874_897, "month": 12, "day": 31, "specialValue": null});
+        assert_eq!(value(Structure::Date, Moment::Date(far)), expected);
         let infinite = value(Structure::Timestamp(3), Moment::Infinite { positive: false });
         assert_eq!(infinite["specialValue"], "NEGATIVE_INFINITY");
         assert_eq!(infinite["precision"], 3);
@@ -285,7 +287,7 @@ mod tests {
         let expected = json!({"hour": 24, "minute": 0, "second": 0, "nanos": 0,
             "offsetSeconds": -28800, "precision": 6});
         assert_eq!(zoned, expected);
-        let at = date.and_time(NaiveTime::from_hms_micro_opt(1, 2, 3, 4).expect("time"));
+        let at = parse_timestamp("0044-03-15 01:02:03.000004 BC").expect("stamp");
         let stamp = Moment::Stamp { at, offset: 0, zone: Some("Z") };
         let stamped = value(Structure::ZonedTimestamp(6), stamp);
         assert_eq!(stamped["nanos"], 4000);
