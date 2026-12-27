@@ -88,6 +88,11 @@ pub enum Error {
     Events(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("the Event Hubs connection string has no {0}")]
     ConnectionString(&'static str),
+    #[error(
+        "the Event Hubs connection string cannot include both a SharedAccessSignature and a \
+         SharedAccessKeyName or SharedAccessKey"
+    )]
+    MixedLogin,
     #[error("Event Hubs has no partition {0}")]
     NoPartition(Box<str>),
     #[error("a partition key has {0} characters, Event Hubs takes 128")]

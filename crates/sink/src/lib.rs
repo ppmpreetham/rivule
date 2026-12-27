@@ -124,7 +124,7 @@ impl Sink {
             "fluss" => return Err(Error::NotBuilt("fluss")),
             "infinispan" => Self::Infinispan(Infinispan::new(properties, key, value)?),
             "kinesis" => Self::Kinesis(Kinesis::new(properties)?),
-            "pubsub" => Self::PubSub(PubSub::new(properties)?.into()),
+            "pubsub" => Self::PubSub(PubSub::new(properties).await?.into()),
             "sns" => Self::Sns(Sns::new(properties)?),
             "sqs" => Self::Sqs(Sqs::new(properties)?),
             "kafka" => Self::Kafka(Kafka::new(properties)?),

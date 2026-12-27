@@ -16,6 +16,9 @@ use crate::retry::Retry;
 const PREFIX: &str = "debezium.sink.pubsub.";
 const MOST: usize = 1000;
 const OVERHEAD: usize = 64;
+const METADATA: &str = "http://metadata.google.internal";
+const PROJECT_PATH: &str = "/computeMetadata/v1/project/project-id";
+const FLAVOR: &str = "Metadata-Flavor";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,16 +134,64 @@ impl Serialize for Attributes<'_> {
     }
 }
 
-fn default_project() -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    AppEngine,
+    Compute,
+}
+
+async fn default_project(metadata: &str) -> Option<String> {
     let from_env = |name| var(name).ok();
-    from_env("GOOGLE_CLOUD_PROJECT")
-        .or_else(|| from_env("GCLOUD_PROJECT"))
-        .or_else(|| {
-            let file = std::fs::read(var("GOOGLE_APPLICATION_CREDENTIALS").ok()?).ok()?;
-            let key: serde_json::Value = serde_json::from_slice(&file).ok()?;
-            key.get("project_id")?.as_str().map(ToOwned::to_owned)
-        })
-        .or_else(gcloud_project)
+    if let Some(project) = from_env("GOOGLE_CLOUD_PROJECT").or_else(|| from_env("GCLOUD_PROJECT")) {
+        return Some(project);
+    }
+    if let Some(project) = metadata_project(metadata, Asked::AppEngine).await {
+        return Some(project);
+    }
+    let local = service_account_project().or_else(gcloud_project);
+    if local.is_some() {
+        return local;
+    }
+    let host = var("GCE_METADATA_HOST").ok().map(|host| format!("http://{host}"));
+    metadata_project(host.as_deref().unwrap_or(metadata), Asked::Compute).await
+}
+
+async fn metadata_project(metadata: &str, asked: Asked) -> Option<String> {
+    let wait = Duration::from_millis(if asked == Asked::AppEngine { 500 } else { 5000 });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(wait)
+        .read_timeout(wait)
+        .build()
+        .ok()?;
+    let answer = client
+        .get(format!("{metadata}{PROJECT_PATH}"))
+        .header(FLAVOR, "Google")
+        .send()
+        .await
+        .ok()?;
+    let flavored = answer.headers().get(FLAVOR).is_some_and(|flavor| flavor == "Google");
+    let accepted = match asked {
+        Asked::AppEngine => answer.status().is_success() && flavored,
+        Asked::Compute => answer.status() == reqwest::StatusCode::OK,
+    };
+    if !accepted {
+        return None;
+    }
+    let text = answer.text().await.ok()?;
+    match asked {
+        Asked::AppEngine => Some(text),
+        Asked::Compute => {
+            let line = text.split(['\r', '\n']).next().unwrap_or_default();
+            (!text.is_empty()).then(|| line.to_owned())
+        }
+    }
+}
+
+fn service_account_project() -> Option<String> {
+    let file = std::fs::read(var("GOOGLE_APPLICATION_CREDENTIALS").ok()?).ok()?;
+    let key: serde_json::Value = serde_json::from_slice(&file).ok()?;
+    key.get("project_id")?.as_str().map(ToOwned::to_owned)
 }
 
 fn gcloud_project() -> Option<String> {
@@ -176,10 +227,12 @@ pub struct PubSub {
 }
 
 impl PubSub {
-    pub fn new(properties: &Properties) -> Result<Self, Error> {
+    pub async fn new(properties: &Properties) -> Result<Self, Error> {
         let settings = properties.section::<Settings>(PREFIX)?;
-        let project = settings.project.as_deref().map(ToOwned::to_owned);
-        let project = project.or_else(default_project).ok_or(Error::NoProject)?;
+        let project = match &settings.project {
+            Some(project) => project.as_str().into(),
+            None => default_project(METADATA).await.ok_or(Error::NoProject)?,
+        };
         let server = match (&settings.address, &settings.region) {
             (Some(address), _) => format!("http://{address}"),
             (None, Some(region)) => format!("https://{region}-pubsub.googleapis.com"),
@@ -269,5 +322,56 @@ fn is_temporary(error: &Error) -> bool {
         }
         Error::Http(_) => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{Asked, PROJECT_PATH, metadata_project};
+
+    async fn answer(reply: &'static str) -> Result<String, Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else { return };
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).await.unwrap_or_default();
+            let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+            let asked = request.starts_with(&format!("get {} ", PROJECT_PATH.to_lowercase()))
+                && request.contains("metadata-flavor: google");
+            let reply = if asked { reply } else { "HTTP/1.1 400 Bad\r\ncontent-length: 0\r\n\r\n" };
+            let _ = stream.write_all(reply.as_bytes()).await;
+        });
+        Ok(format!("http://{address}"))
+    }
+
+    #[tokio::test]
+    async fn metadata_answers_are_read_like_the_google_client() -> Result<(), Box<dyn StdError>> {
+        let flavored =
+            "HTTP/1.1 200 OK\r\nMetadata-Flavor: Google\r\ncontent-length: 8\r\n\r\nproj\nend";
+        let plain = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nproj\nend";
+        let created = "HTTP/1.1 201 Created\r\ncontent-length: 4\r\n\r\nproj";
+        let empty = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        let blank = "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\n";
+        let cases = [
+            (flavored, Asked::AppEngine, Some("proj\nend")),
+            (plain, Asked::AppEngine, None),
+            (flavored, Asked::Compute, Some("proj")),
+            (plain, Asked::Compute, Some("proj")),
+            (created, Asked::Compute, None),
+            (empty, Asked::Compute, None),
+            (blank, Asked::Compute, Some("")),
+        ];
+        for (reply, asked, expected) in cases {
+            let found = metadata_project(&answer(reply).await?, asked).await;
+            assert_eq!(found.as_deref(), expected, "{reply:?} {asked:?}");
+        }
+        assert_eq!(metadata_project("http://127.0.0.1:1", Asked::Compute).await, None);
+        Ok(())
     }
 }
