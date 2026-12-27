@@ -6802,6 +6802,7 @@ dependencies = [
  "chrono",
  "form_urlencoded",
  "percent-encoding",
+ "regex",
  "reqwest 0.13.5",
  "rivule-config",
  "rivule-core",
@@ -6810,6 +6811,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "tokio 1.54.2",
  "tracing",
 ]
 

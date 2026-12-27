@@ -7,7 +7,7 @@ use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Datelike, Timelike};
 use rivule_core::{Form, Row, Schema, Source, Type, serialize_text};
-use rivule_format::{CloudCodec, CloudData, CloudOrigin, extension_name, write_java};
+use rivule_format::{CloudCodec, CloudData, CloudOrigin, extension_name, write_java, write_json};
 use serde::de::{DeserializeSeed, IgnoredAny, Visitor};
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -266,6 +266,28 @@ impl Visitor<'_> for Unescape<'_> {
     }
 }
 
+struct Rewrite<'v>(&'v mut Vec<u8>);
+
+impl<'de> DeserializeSeed<'de> for Rewrite<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Rewrite<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        write_json(&text, self.0).map_err(E::custom)
+    }
+}
+
 fn failed(text: impl Into<Box<str>>) -> rivule_format::Error {
     rivule_format::Error::CloudEvents(text.into())
 }
@@ -308,6 +330,29 @@ fn text(
     Ok(start..out.len())
 }
 
+fn schema_name(
+    codec: &CloudCodec,
+    bytes: Option<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<Option<Range<usize>>, rivule_format::Error> {
+    if codec.metadata.name != CloudOrigin::Header {
+        return Ok(None);
+    }
+    if bytes.is_none() {
+        return Err(failed("Header `dataSchemaName` was not provided"));
+    }
+    let raw = payload("dataSchemaName", bytes)?;
+    let CloudData::JsonSchema { text, name: Some(name) } = &codec.data else { return Ok(None) };
+    let (text, start) = (text.get(), out.len());
+    out.extend_from_slice(&text.as_bytes()[..name.start]);
+    if let Some(raw) = raw {
+        out.extend_from_slice(br#","name":"#);
+        Rewrite(out).deserialize(&mut serde_json::Deserializer::from_str(raw.get()))?;
+    }
+    out.extend_from_slice(&text.as_bytes()[name.end..]);
+    Ok(Some(start..out.len()))
+}
+
 #[derive(Default)]
 pub struct Found {
     id: Option<Range<usize>>,
@@ -336,6 +381,10 @@ impl Found {
             CloudOrigin::Value => Err(required(field)),
             CloudOrigin::Header => text(name, field, header(name), false, out).map(Some),
         };
+        let early = !matches!(codec.data, CloudData::JsonSchema { .. });
+        if early {
+            found.schema = schema_name(codec, header("dataSchemaName"), out)?;
+        }
         found.id = named(metadata.id, "id", "id", out)?;
         found.kind = named(metadata.kind, "type", "type", out)?;
         found.trace = match metadata.trace {
@@ -345,22 +394,8 @@ impl Found {
             }
             Some(_) => return Err(failed(TRACE_FROM_VALUE)),
         };
-        if metadata.name == CloudOrigin::Header {
-            let bytes = header("dataSchemaName");
-            if bytes.is_none() {
-                return Err(failed("Header `dataSchemaName` was not provided"));
-            }
-            let raw = payload("dataSchemaName", bytes)?;
-            if let CloudData::JsonSchema { text, name: Some(name) } = &codec.data {
-                let (text, start) = (text.get(), out.len());
-                out.extend_from_slice(&text.as_bytes()[..name.start]);
-                if let Some(raw) = raw {
-                    out.extend_from_slice(br#","name":"#);
-                    out.extend_from_slice(raw.get().as_bytes());
-                }
-                out.extend_from_slice(&text.as_bytes()[name.end..]);
-                found.schema = Some(start..out.len());
-            }
+        if !early {
+            found.schema = schema_name(codec, header("dataSchemaName"), out)?;
         }
         Ok(found)
     }
@@ -548,6 +583,32 @@ mod tests {
         let meta = found.meta(&out)?;
         assert!(meta.id.is_none() && meta.kind.is_none() && meta.trace.is_none());
         assert!(meta.schema.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn header_schema_names_are_written_again() -> Result<(), Box<dyn StdError>> {
+        let metadata = CloudMetadata { name: CloudOrigin::Header, ..GENERATED };
+        let name =
+            br#"{"schema":{"type":"string","optional":false},"payload":"caf\u00e9\u001f\/"}"#;
+        let (out, found) = read(metadata, &[("dataSchemaName", &name[..])])?;
+        let schema = found.meta(&out)?.schema.ok_or("no schema")?.get().to_owned();
+        assert!(schema.ends_with(r#""name":"café\u001F/"}"#), "{schema}");
+        Ok(())
+    }
+
+    #[test]
+    fn data_without_schema_reads_the_schema_name_first() -> Result<(), Box<dyn StdError>> {
+        let metadata =
+            CloudMetadata { id: CloudOrigin::Header, name: CloudOrigin::Header, ..GENERATED };
+        let mut codec = codec(metadata)?;
+        let header = |_: &str| None;
+        let failure = |codec: &CloudCodec| {
+            Found::read(codec, header, &mut Vec::new()).err().map(|error| error.to_string())
+        };
+        assert_eq!(failure(&codec).as_deref(), Some("Header `id` was not provided"));
+        codec.data = CloudData::Json;
+        assert_eq!(failure(&codec).as_deref(), Some("Header `dataSchemaName` was not provided"));
         Ok(())
     }
 

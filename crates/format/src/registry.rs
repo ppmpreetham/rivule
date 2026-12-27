@@ -1,8 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,6 +71,94 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+#[derive(Debug)]
+pub struct Token {
+    endpoint: Box<str>,
+    form: Secret,
+    cached: tokio::sync::Mutex<Option<(Secret, Instant)>>,
+}
+
+static ACCESS_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#""access_token"[ \t\n\x0B\f\r]*:[ \t\n\x0B\f\r]*"([^"]+)""#).ok()
+});
+static EXPIRES_IN: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#""expires_in"[ \t\n\x0B\f\r]*:[ \t\n\x0B\f\r]*([0-9]+)"#).ok());
+
+const MARGIN: Duration = Duration::from_secs(30);
+const TIMEOUT: Duration = Duration::from_secs(30);
+const LIFETIME: Duration = Duration::from_secs(3600);
+
+impl Token {
+    #[must_use]
+    pub fn new(endpoint: &str, id: &str, secret: &str, scope: Option<&str>) -> Self {
+        let mut form = String::from("grant_type=client_credentials&client_id=");
+        form.extend(form_urlencoded::byte_serialize(id.as_bytes()));
+        form.push_str("&client_secret=");
+        form.extend(form_urlencoded::byte_serialize(secret.as_bytes()));
+        if let Some(scope) = scope.filter(|scope| !scope.is_empty()) {
+            form.push_str("&scope=");
+            form.extend(form_urlencoded::byte_serialize(scope.as_bytes()));
+        }
+        Self {
+            endpoint: endpoint.into(),
+            form: Secret(form.into()),
+            cached: tokio::sync::Mutex::const_new(None),
+        }
+    }
+
+    async fn bearer(&self, client: &Client) -> Result<Secret, Error> {
+        let mut cached = self.cached.lock().await;
+        if let Some((token, until)) = cached.as_ref()
+            && Instant::now() + MARGIN < *until
+        {
+            return Ok(Secret::from(token.expose()));
+        }
+        let response = client
+            .post(&*self.endpoint)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .timeout(TIMEOUT)
+            .body(self.form.expose().to_owned())
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if status != reqwest::StatusCode::OK {
+            return Err(Error::Token(
+                format!("Token request failed with status {}: {body}", status.as_u16()).into(),
+            ));
+        }
+        let found = |pattern: &Option<Regex>| {
+            pattern
+                .as_ref()
+                .and_then(|pattern| pattern.captures(&body))
+                .and_then(|found| found.get(1))
+        };
+        let token = found(&ACCESS_TOKEN).ok_or_else(|| {
+            Error::Token(format!("No access_token found in token response: {body}").into())
+        })?;
+        let lifetime = if let Some(seconds) = found(&EXPIRES_IN) {
+            Duration::from_secs(seconds.as_str().parse().map_err(|_| {
+                Error::Token(format!("For input string: \"{}\"", seconds.as_str()).into())
+            })?)
+        } else {
+            tracing::warn!("No expires_in in token response, defaulting to 1 hour expiry");
+            LIFETIME
+        };
+        let until = Instant::now()
+            .checked_add(lifetime)
+            .ok_or_else(|| Error::Token("the token expiry is out of range".into()))?;
+        *cached = Some((Secret::from(token.as_str()), until));
+        drop(cached);
+        Ok(Secret::from(token.as_str()))
+    }
+}
+
+#[derive(Debug)]
+pub enum Auth {
+    Basic(Box<str>, Secret),
+    Token(Box<Token>),
+}
+
 #[derive(Debug, Default)]
 pub struct Apicurio {
     pub group: Option<Box<str>>,
@@ -77,7 +168,7 @@ pub struct Apicurio {
     pub find_latest: bool,
     pub canonical: bool,
     pub global_id: bool,
-    pub auth: Option<(Box<str>, Option<Secret>)>,
+    pub auth: Option<Auth>,
     pub headers: Option<[Box<str>; 2]>,
     pub known: Mutex<HashMap<Box<str>, u32>>,
 }
@@ -157,13 +248,17 @@ impl Registry {
         })
     }
 
-    fn send(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match self.apicurio.as_ref().and_then(|apicurio| apicurio.auth.as_ref()) {
-            Some((user, password)) => {
-                request.basic_auth(user, password.as_ref().map(Secret::expose))
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::RequestBuilder, Error> {
+        Ok(match self.apicurio.as_ref().and_then(|apicurio| apicurio.auth.as_ref()) {
+            Some(Auth::Basic(user, password)) => request.basic_auth(user, Some(password.expose())),
+            Some(Auth::Token(token)) => {
+                request.bearer_auth(Box::pin(token.bearer(&self.client)).await?.expose())
             }
             None => request,
-        }
+        })
     }
 
     pub async fn register(
@@ -337,6 +432,7 @@ impl Registry {
                     apicurio.canonical,
                     apicurio.if_exists.as_str()
                 )))
+                .await?
                 .header("content-type", "application/json")
                 .body(body.to_string());
             created.send().await?.error_for_status()?.json::<Created>().await?.version
@@ -346,7 +442,7 @@ impl Registry {
                 utf8_percent_encode(group, SEGMENT),
                 utf8_percent_encode(artifact, SEGMENT)
             )));
-            latest.send().await?.error_for_status()?.json::<Version>().await?
+            latest.await?.send().await?.error_for_status()?.json::<Version>().await?
         } else {
             let canonical = if apicurio.canonical { "true" } else { "false" };
             let query = [
@@ -361,7 +457,8 @@ impl Registry {
             let query =
                 form_urlencoded::Serializer::new(String::new()).extend_pairs(query).finish();
             let search = self.send(self.client.post(format!("{url}/search/versions?{query}")));
-            let search = search.header("content-type", "application/json").body(schema.to_owned());
+            let search =
+                search.await?.header("content-type", "application/json").body(schema.to_owned());
             let found = search.send().await?.error_for_status()?.json::<Found>().await?;
             found.versions.into_iter().next().ok_or_else(|| Error::NoArtifact(artifact.into()))?
         };
@@ -372,5 +469,100 @@ impl Registry {
 impl Version {
     const fn id(&self, apicurio: &Apicurio) -> u32 {
         if apicurio.global_id { self.global_id } else { self.content_id }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::{Apicurio, Auth, Registry, Role, Token};
+
+    fn serve(listener: &TcpListener, replies: &[&str]) -> Result<Vec<String>, std::io::Error> {
+        let mut seen = Vec::new();
+        for reply in replies {
+            let (stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or_default();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            head.push_str(&String::from_utf8_lossy(&body));
+            seen.push(head);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            reader.get_mut().write_all(response.as_bytes())?;
+        }
+        Ok(seen)
+    }
+
+    #[tokio::test]
+    async fn client_credentials_fetch_one_token_for_many_requests() -> Result<(), Box<dyn StdError>>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let version = r#"{"globalId":7,"contentId":3}"#;
+        let replies = [r#"{"access_token" : "t1","expires_in":"300"}"#, version, version];
+        let server = thread::spawn(move || serve(&listener, &replies));
+        let token = Token::new(&format!("{url}/token"), "my id", "s&p", Some("a b"));
+        let apicurio = Apicurio {
+            find_latest: true,
+            auth: Some(Auth::Token(Box::new(token))),
+            ..Apicurio::default()
+        };
+        let registry = Registry::apicurio(&url, apicurio);
+        assert_eq!(registry.register("t", Role::Value, "AVRO", r#""string""#).await?, 3);
+        assert_eq!(registry.register("t", Role::Value, "AVRO", r#""int""#).await?, 3);
+        let seen = server.join().map_err(|_| "server panicked")??;
+        assert!(seen[0].starts_with("POST /token "), "{}", seen[0]);
+        assert!(
+            seen[0].ends_with(
+                "grant_type=client_credentials&client_id=my+id&client_secret=s%26p&scope=a+b"
+            ),
+            "{}",
+            seen[0]
+        );
+        for request in &seen[1..] {
+            assert!(request.contains("authorization: Bearer t1"), "{request}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn token_responses_are_read_like_java() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let replies = [r#"{"access_token":""}"#];
+        let server = thread::spawn(move || serve(&listener, &replies));
+        let token = Token::new(&format!("{url}/token"), "i", "s", Some(""));
+        let apicurio = Apicurio {
+            find_latest: true,
+            auth: Some(Auth::Token(Box::new(token))),
+            ..Apicurio::default()
+        };
+        let registry = Registry::apicurio(&url, apicurio);
+        let failed = registry.register("t", Role::Value, "AVRO", r#""string""#).await;
+        let message = failed.err().map(|error| error.to_string());
+        let expected = r#"No access_token found in token response: {"access_token":""}"#;
+        assert_eq!(message.as_deref(), Some(expected));
+        let seen = server.join().map_err(|_| "server panicked")??;
+        assert!(seen[0].ends_with("client_id=i&client_secret=s"), "{}", seen[0]);
+        Ok(())
     }
 }

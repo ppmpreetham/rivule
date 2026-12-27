@@ -83,7 +83,7 @@ enum Missing {
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Invalid {
+pub enum Invalid {
     #[default]
     Warn,
     Error,
@@ -122,6 +122,38 @@ impl Default for Settings {
 struct Field {
     name: Box<str>,
     at: usize,
+}
+
+impl Invalid {
+    fn refuse(self) -> Result<(), Error> {
+        match self {
+            Self::Warn => tracing::warn!("an update of an outbox row was ignored"),
+            Self::Error => tracing::error!("an update of an outbox row was ignored"),
+            Self::Fatal => return Err(Error::OutboxUpdate),
+        }
+        Ok(())
+    }
+}
+
+pub enum Planned {
+    Ready(Box<Outbox>),
+    Missing { invalid: Invalid, column: Box<str> },
+}
+
+impl Planned {
+    pub fn refuse(&self) -> Result<(), Error> {
+        match self {
+            Self::Ready(outbox) => outbox.invalid.refuse(),
+            Self::Missing { invalid, .. } => invalid.refuse(),
+        }
+    }
+
+    pub fn ready(&self) -> Result<&Outbox, Error> {
+        match self {
+            Self::Ready(outbox) => Ok(outbox),
+            Self::Missing { column, .. } => Err(Error::OutboxColumn(Box::from(&**column))),
+        }
+    }
 }
 
 pub struct Outbox {
@@ -283,13 +315,20 @@ impl Outbox {
         })
     }
 
-    pub fn refuse(&self) -> Result<(), Error> {
-        match self.invalid {
-            Invalid::Warn => tracing::warn!("an update of an outbox row was ignored"),
-            Invalid::Error => tracing::error!("an update of an outbox row was ignored"),
-            Invalid::Fatal => return Err(Error::OutboxUpdate),
+    pub async fn plan(
+        settings: &Settings,
+        step: usize,
+        name: &str,
+        row: &Schema<'static>,
+        layout: &Layout,
+    ) -> Result<Planned, Error> {
+        match Self::new(settings, step, name, row, layout).await {
+            Ok(outbox) => Ok(Planned::Ready(Box::new(outbox))),
+            Err(Error::OutboxColumn(column)) => {
+                Ok(Planned::Missing { invalid: settings.invalid, column })
+            }
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     pub fn trace<R: Row, S: Source>(
