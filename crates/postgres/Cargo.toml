@@ -19,6 +19,7 @@ idna.workspace = true
 itoa.workspace = true
 md-5.workspace = true
 md2.workspace = true
+num-bigint.workspace = true
 p12-keystore.workspace = true
 pem.workspace = true
 pbkdf2.workspace = true

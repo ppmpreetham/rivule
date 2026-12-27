@@ -143,22 +143,6 @@ impl Mark {
 }
 
 impl Patterns {
-    pub fn select(&self, names: &[String], mut unmatched: impl FnMut(&str)) -> Vec<usize> {
-        let mut selected = Vec::new();
-        for Pattern(pattern, _) in &self.0 {
-            let mut found = (0..names.len()).filter(|&at| pattern.is_match(&names[at])).peekable();
-            if found.peek().is_none() {
-                unmatched(pattern.as_str());
-            }
-            for at in found {
-                if !selected.contains(&at) {
-                    selected.push(at);
-                }
-            }
-        }
-        selected
-    }
-
     pub fn expand<'a>(&'a self, names: &'a [String]) -> impl Iterator<Item = &'a str> {
         self.0.iter().flat_map(|Pattern(pattern, literal)| {
             let mut found =
@@ -199,8 +183,8 @@ impl FromIterator<(String, String)> for Selects {
 
 impl Execute {
     #[must_use]
-    pub fn select(&self, names: &[String]) -> Vec<usize> {
-        self.tables.select(names, |pattern| tracing::warn!(pattern, "no captured table matches"))
+    pub const fn tables(&self) -> &Patterns {
+        &self.tables
     }
 
     #[must_use]
@@ -301,7 +285,7 @@ mod tests {
             "additional-conditions":[{"data-collection":"A.Y","filter":"n>1"}],"surrogate-key":" "}"#;
         let Ok(Action::Execute(execute)) = act("execute-snapshot", data) else { unreachable!() };
         let tables = ["a.x", "a.y", "b.x", "c.x"].map(String::from);
-        assert_eq!(execute.select(&tables), [2, 0, 1]);
+        assert!(execute.tables().expand(&tables).eq(["b.x", "a.x", "a.y"]));
         assert_eq!((execute.condition("a.y"), execute.condition("a.x")), (Some("n>1"), None));
         assert!(execute.surrogate.is_none());
     }
@@ -336,9 +320,6 @@ mod tests {
             unreachable!()
         };
         let names = ["a.x", "a.y", "b.x"].map(String::from);
-        let mut unmatched = 0;
-        assert_eq!(tables.select(&names, |_| unmatched += 1), [1, 0]);
-        assert_eq!(unmatched, 1);
         assert!(tables.expand(&names).eq(["a.y", "a.x", "a.y", "b.z"]));
     }
 
