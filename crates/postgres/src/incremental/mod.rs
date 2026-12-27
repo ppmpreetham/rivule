@@ -1,5 +1,7 @@
 mod chunk;
+mod key;
 mod queue;
+mod serial;
 mod window;
 
 use std::collections::VecDeque;
@@ -10,7 +12,7 @@ use arrayvec::ArrayVec;
 use chrono::{SecondsFormat, Utc};
 use pg_walstream::{CancellationToken, Lsn};
 use postgres_protocol::escape::escape_literal;
-use rivule_core::{Change, SnapshotRecord, java_hash};
+use rivule_core::{Change, SnapshotRecord, TableId, java_hash};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Action, Error as SignalError, Execute, Mark, Patterns, Signal};
 use serde_json::json;
@@ -272,14 +274,17 @@ async fn read_first(
     let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let chunk = Chunk::describe(catalog, request).await?;
-    if position.is_none() {
+    if let Some(current) = position.as_mut() {
+        current.classes = chunk.classes(false);
+    } else {
         relations.restore(|table| table.names() == (&request.schema, &request.table));
         let end = chunk.last_edge().await?;
         let rows = match &end {
             Some(end) if notifies => chunk.total(end).await,
             _ => None,
         };
-        (*position, *changed) = (end.map(|end| Position { last: None, end, rows }), true);
+        let classes = chunk.classes(end.is_some());
+        (*position, *changed) = (end.map(|end| Position { last: None, end, rows, classes }), true);
     }
     let Some(Position { last, end, .. }) = position else { return Ok(None) };
     if last.is_some() {
@@ -331,11 +336,14 @@ fn names(known: &[(&str, &str)]) -> Vec<String> {
     known.iter().map(|(schema, table)| format!("{schema}.{table}")).collect()
 }
 
-fn expand<'a>(stops: &'a [Option<Patterns>], names: &'a [String]) -> Vec<&'a str> {
+fn expand<'a>(
+    stops: impl IntoIterator<Item = Option<&'a Patterns>>,
+    names: &'a [String],
+) -> Vec<&'a str> {
     let mut expanded = Vec::new();
     for tables in stops {
         let all = tables.is_none().then(|| names.iter().map(String::as_str));
-        let found = tables.iter().flat_map(|tables| tables.expand(names));
+        let found = tables.into_iter().flat_map(|tables| tables.expand(names));
         for name in found.chain(all.into_iter().flatten()) {
             if !expanded.contains(&name) {
                 expanded.push(name);
@@ -343,6 +351,22 @@ fn expand<'a>(stops: &'a [Option<Patterns>], names: &'a [String]) -> Vec<&'a str
         }
     }
     expanded
+}
+
+fn table_names(
+    known: &[(&str, &str)],
+    names: &[String],
+    name: &str,
+) -> Option<(Box<str>, Box<str>)> {
+    if let Some(at) = names.iter().position(|known| known == name) {
+        return Some((known[at].0.into(), known[at].1.into()));
+    }
+    let parsed = TableId::parse(name).ok();
+    let found = parsed.as_ref().and_then(TableId::names);
+    if found.is_none() {
+        tracing::warn!("Unable to parse table identifier from {name}. Skipping it.");
+    }
+    found.map(|(schema, table)| (schema.into(), table.into()))
 }
 
 fn skipped(table: &str, error: &Error) {
@@ -555,7 +579,7 @@ impl Connector<'_, Positioned<'_>> {
             _ => None,
         });
         let stops = stops.collect::<Vec<_>>();
-        let expanded = expand(&stops, &names);
+        let expanded = expand(stops.iter().map(Option::as_ref), &names);
         tracing::info!("Removing '{}' collections from incremental snapshot", listed(&expanded));
         let current = queue.first().map(Request::name);
         let (mut stopped, removed) = queue.stop(&expanded);
@@ -613,12 +637,12 @@ impl Connector<'_, Positioned<'_>> {
         let signal = queue.signals.get(at).map(|signal| &*signal.id).unwrap_or_default();
         let started = queue.tables.is_empty();
         queue.correlation = Some(signal.into());
-        for found in execute.select(&names) {
-            let (schema, table) = known[found];
+        for name in expand([Some(execute.tables())], &names) {
+            let Some((schema, table)) = table_names(&known, &names, name) else { continue };
             queue.tables.push_back(Request {
-                schema: schema.into(),
-                table: table.into(),
-                condition: execute.condition(&names[found]).map(Into::into),
+                schema,
+                table,
+                condition: execute.condition(name).map(Into::into),
                 surrogate: execute.surrogate.as_deref().map(Into::into),
                 signal: signal.into(),
             });
@@ -638,7 +662,7 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_signal::{Action, Signal};
 
-    use super::expand;
+    use super::{expand, table_names};
 
     fn stop(data: &str) -> Option<rivule_signal::Patterns> {
         let action = Signal::new("1", "stop-snapshot", data).and_then(|signal| signal.action());
@@ -653,7 +677,22 @@ mod tests {
             stop(r#"{"data-collections":["s.b","s\\.[a-c]"," s.x "]}"#),
             stop(r#"{"data-collections":["s.d","s.b"]}"#),
         ];
-        assert_eq!(expand(&stops, &names), ["s.b", "s.c", "s.a", "s.x", "s.d"]);
-        assert_eq!(expand(&[stop(""), stop("")], &names), ["s.c", "s.b", "s.a", "s.d"]);
+        assert_eq!(
+            expand(stops.iter().map(Option::as_ref), &names),
+            ["s.b", "s.c", "s.a", "s.x", "s.d"]
+        );
+        let all = [stop(""), stop("")];
+        assert_eq!(expand(all.iter().map(Option::as_ref), &names), ["s.c", "s.b", "s.a", "s.d"]);
+    }
+
+    #[test]
+    fn requested_names_that_match_no_captured_table_are_kept_like_java() {
+        let known = [("s", "a.b")];
+        let names = ["s.a.b".to_owned()];
+        let found = |name| table_names(&known, &names, name);
+        assert_eq!(found("s.a.b"), Some(("s".into(), "a.b".into())));
+        assert_eq!(found("s.missing"), Some(("s".into(), "missing".into())));
+        assert_eq!(found("\"S\".\"T\""), Some(("S".into(), "T".into())));
+        assert_eq!(found("lonely"), None);
     }
 }

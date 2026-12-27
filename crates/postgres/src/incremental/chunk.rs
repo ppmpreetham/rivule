@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use postgres_protocol::escape::{escape_identifier, escape_literal};
 use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
 
+use super::key::Class;
 use super::queue::{Edge, Request};
 use crate::catalog::{Catalog, relation};
 use crate::error::Error;
@@ -106,6 +107,22 @@ impl<'q> Chunk<'q, Described> {
         let until = bound(self.columns(), "<=", end);
         let query = count_query(&self.table.qualified(), &until, condition.as_deref());
         Ok(self.client.query_one(&query, &[]).await?.get(0))
+    }
+
+    pub fn classes(&self, warn: bool) -> Box<[Class]> {
+        let classes = self.columns().map(|column| {
+            Class::of(column).unwrap_or_else(|| {
+                if warn {
+                    let (schema, table) = (&self.request.schema, &self.request.table);
+                    tracing::warn!(
+                        column = &*column.name,
+                        "the key column of '{schema}.{table}' is saved in the incremental snapshot offset as text, which Debezium would not compare as its type"
+                    );
+                }
+                Class::Text
+            })
+        });
+        classes.collect()
     }
 
     pub fn fits(&self, edge: &Edge) -> Result<(), Error> {

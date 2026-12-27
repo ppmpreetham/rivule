@@ -1,31 +1,44 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt::{self, Display, Formatter};
 
+use rivule_core::TableId;
 use rivule_signal::Signal;
-use serde::{Deserialize, Serialize};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+use serde::ser::{Error as _, SerializeMap};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use super::key::{Class, Keys, deserialize, serialize};
+use super::serial::Malformed;
 
 pub type Edge = Box<[Option<Box<str>>]>;
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+const PRIMARY_KEY: &str = "incremental_snapshot_primary_key";
+const MAXIMUM_KEY: &str = "incremental_snapshot_maximum_key";
+const TOTAL_ROWS: &str = "incremental_snapshot_total_rows";
+const COLLECTIONS: &str = "incremental_snapshot_collections";
+const CORRELATION: &str = "incremental_snapshot_correlation_id";
+const SIGNALS: &str = "incremental_snapshot_signals";
+const LEGACY: &str = "incremental_snapshot";
+
+#[derive(Debug, Default)]
 pub struct Queue {
     pub(super) signals: VecDeque<Signal>,
     pub(super) tables: VecDeque<Request>,
     pub(super) position: Option<Position>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) correlation: Option<Box<str>>,
-    #[serde(skip)]
     pub changed: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Position {
     pub last: Option<Edge>,
     pub end: Edge,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u64>,
+    pub classes: Box<[Class]>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug)]
 pub struct Request {
     pub schema: Box<str>,
     pub table: Box<str>,
@@ -34,7 +47,51 @@ pub struct Request {
     pub signal: Box<str>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Collection<'a> {
+    #[serde(rename = "incremental_snapshot_collections_id", borrow)]
+    id: Cow<'a, str>,
+    #[serde(rename = "incremental_snapshot_collections_additional_condition", borrow, default)]
+    condition: Option<Cow<'a, str>>,
+    #[serde(rename = "incremental_snapshot_collections_surrogate_key", borrow, default)]
+    surrogate: Option<Cow<'a, str>>,
+    #[serde(rename = "incremental_snapshot_collections_correlation_id", borrow, default)]
+    correlation: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct Pending {
+    #[serde(default)]
+    id: serde_json::Value,
+    #[serde(rename = "type", default)]
+    kind: serde_json::Value,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+#[derive(Default)]
+struct Stored {
+    primary: Option<String>,
+    maximum: Option<String>,
+    rows: Option<serde_json::Value>,
+    collections: Option<String>,
+    correlation: Option<String>,
+    signals: Vec<Pending>,
+    legacy: bool,
+}
+
 impl Request {
+    fn stored(&self) -> Collection<'_> {
+        let condition = self.condition.as_deref().map(|condition| format!("({condition})").into());
+        let signal = Some(&*self.signal).filter(|signal| !signal.is_empty());
+        Collection {
+            id: format!("{}.{}", quoted(&self.schema), quoted(&self.table)).into(),
+            condition,
+            surrogate: self.surrogate.as_deref().map(Into::into),
+            correlation: signal.map(Into::into),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.to_string()
     }
@@ -52,10 +109,6 @@ impl Display for Request {
 }
 
 impl Queue {
-    pub fn is_empty(&self) -> bool {
-        self.signals.is_empty() && self.tables.is_empty()
-    }
-
     pub fn first(&self) -> Option<&Request> {
         self.tables.front()
     }
@@ -92,12 +145,195 @@ impl Queue {
     }
 }
 
+impl Serialize for Queue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        if !self.tables.is_empty() {
+            let position = self.position.as_ref();
+            let classes = position.map_or(&[][..], |position| &position.classes);
+            let last = position.and_then(|position| position.last.as_ref());
+            map.serialize_entry(PRIMARY_KEY, &serialize(last, classes))?;
+            let end = position.map(|position| &position.end);
+            map.serialize_entry(MAXIMUM_KEY, &serialize(end, classes))?;
+            if let Some(rows) = position.and_then(|position| position.rows) {
+                map.serialize_entry(TOTAL_ROWS, &rows.to_string())?;
+            }
+            let collections = self.tables.iter().map(Request::stored).collect::<Vec<_>>();
+            let collections = serde_json::to_string(&collections).map_err(S::Error::custom)?;
+            map.serialize_entry(COLLECTIONS, &collections)?;
+            map.serialize_entry(CORRELATION, &self.correlation)?;
+        }
+        if !self.signals.is_empty() {
+            map.serialize_entry(SIGNALS, &self.signals)?;
+        }
+        map.end()
+    }
+}
+
+struct Loader;
+
+impl<'de> Visitor<'de> for Loader {
+    type Value = Queue;
+
+    fn expecting(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("an offset map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Queue, A::Error> {
+        let mut stored = Stored::default();
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                PRIMARY_KEY => stored.primary = map.next_value()?,
+                MAXIMUM_KEY => stored.maximum = map.next_value()?,
+                TOTAL_ROWS => stored.rows = map.next_value()?,
+                COLLECTIONS => stored.collections = map.next_value()?,
+                CORRELATION => stored.correlation = map.next_value()?,
+                SIGNALS => stored.signals = map.next_value()?,
+                LEGACY => {
+                    map.next_value::<IgnoredAny>()?;
+                    stored.legacy = true;
+                }
+                _ => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        stored.queue().map_err(A::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for Queue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Loader)
+    }
+}
+
+impl Stored {
+    fn queue(self) -> Result<Queue, String> {
+        if self.legacy {
+            tracing::warn!(
+                "the incremental snapshot saved by an earlier Rivule version is not continued"
+            );
+        }
+        let (tables, current) = match &self.collections {
+            Some(text) => requests(text)?,
+            None => (VecDeque::new(), true),
+        };
+        let signals = self.signals.into_iter().filter_map(|Pending { id, kind, data }| {
+            let (id, kind) = (text(id), text(kind));
+            let data = if data.is_null() { String::new() } else { data.to_string() };
+            let signal = Signal::new(&id, &kind, &data);
+            signal
+                .inspect_err(|error| {
+                    let cause: &dyn std::error::Error = error;
+                    tracing::warn!(error = cause, id, kind, "a saved signal was dropped");
+                })
+                .ok()
+        });
+        let primary = edge(PRIMARY_KEY, self.primary.as_deref())?;
+        let maximum = edge(MAXIMUM_KEY, self.maximum.as_deref())?;
+        let rows = match self.rows {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(text)) => u64::try_from(
+                text.parse::<i64>()
+                    .map_err(|_| format!("For input string: \"{text}\" in {TOTAL_ROWS}"))?,
+            )
+            .ok(),
+            Some(value) => value.as_u64(),
+        };
+        let position = match (maximum, primary) {
+            _ if tables.is_empty() => None,
+            _ if !current => {
+                tracing::warn!(
+                    "the saved incremental snapshot position belongs to a table that is not read; the next table is read from its start"
+                );
+                None
+            }
+            (Some((end, classes)), last) => {
+                Some(Position { last: last.map(|(last, _)| last), end, rows, classes })
+            }
+            (None, Some(_)) => {
+                tracing::warn!(
+                    "the incremental snapshot offset has a chunk position but no maximum key; the table is read again from its start"
+                );
+                None
+            }
+            (None, None) => None,
+        };
+        let correlation = self.correlation.map(Into::into);
+        Ok(Queue { signals: signals.collect(), tables, position, correlation, changed: false })
+    }
+}
+
+fn text(value: serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text,
+        serde_json::Value::Null => String::new(),
+        value => value.to_string(),
+    }
+}
+
+fn edge(name: &str, text: Option<&str>) -> Result<Option<Keys>, String> {
+    let Some(text) = text else { return Ok(None) };
+    match deserialize(text) {
+        Ok(keys) => Ok(keys),
+        Err(Malformed::Unsupported(class)) => {
+            tracing::warn!(
+                "'{name}' holds a {class} key value, which is not supported; the table is read again from its start"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(format!("Failed to deserialize '{name}' with value '{text}': {error}")),
+    }
+}
+
+fn quoted(part: &str) -> Cow<'_, str> {
+    if part.contains(['.', '"']) {
+        format!("\"{}\"", part.replace('"', "\"\"")).into()
+    } else {
+        part.into()
+    }
+}
+
+fn requests(text: &str) -> Result<(VecDeque<Request>, bool), String> {
+    let collections = serde_json::from_str::<Vec<Collection<'_>>>(text).map_err(|_| {
+        format!("Cannot de-serialize dataCollectionsToSnapshot information: {text}")
+    })?;
+    let mut requests = VecDeque::with_capacity(collections.len());
+    let mut current = true;
+    for (at, Collection { id, condition, surrogate, correlation }) in
+        collections.into_iter().enumerate()
+    {
+        let parsed = TableId::parse(&id).ok();
+        let Some((schema, table)) = parsed.as_ref().and_then(TableId::names) else {
+            tracing::warn!(
+                id = &*id,
+                "a table of the saved incremental snapshot is not a schema.table name and is not read"
+            );
+            current &= at > 0;
+            continue;
+        };
+        requests.push_back(Request {
+            schema: schema.into(),
+            table: table.into(),
+            condition: condition.filter(|text| !text.is_empty()).map(Into::into),
+            surrogate: surrogate.filter(|text| !text.is_empty()).map(Into::into),
+            signal: correlation.as_deref().unwrap_or_default().into(),
+        });
+    }
+    Ok((requests, current))
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::{Position, Queue, Request};
 
+    const FIVE: &str = "aced0005757200135b4c6a6176612e6c616e672e4f626a6563743b90ce589f1073296c020000787000000001737200116a6176612e6c616e672e496e746567657212e2a0a4f781873802000149000576616c7565787200106a6176612e6c616e672e4e756d62657286ac951d0b94e08b020000787000000005";
+
     fn queue(tables: &[&str]) -> Queue {
-        let position = Position { last: None, end: [None].into(), rows: None };
+        let position = Position { last: None, end: [None].into(), rows: None, classes: [].into() };
         let mut queue = Queue { position: Some(position), ..Queue::default() };
         for &table in tables {
             let (schema, signal) = ("s".into(), "1".into());
@@ -131,5 +367,100 @@ mod tests {
         assert_eq!(queue.stop(&["s.a", "s.c"]), (vec!["s.c"], true));
         assert!(queue.position.is_none());
         assert_eq!(names(&queue), ["b", "a"]);
+    }
+
+    fn java_offset() -> Value {
+        let collections = concat!(
+            r#"[{"incremental_snapshot_collections_id":"public.a","#,
+            r#""incremental_snapshot_collections_additional_condition":"(id > 1)","#,
+            r#""incremental_snapshot_collections_surrogate_key":null,"#,
+            r#""incremental_snapshot_collections_correlation_id":"sig-1"},"#,
+            r#"{"incremental_snapshot_collections_id":"public.b","#,
+            r#""incremental_snapshot_collections_additional_condition":null,"#,
+            r#""incremental_snapshot_collections_surrogate_key":"k","#,
+            r#""incremental_snapshot_collections_correlation_id":null}]"#
+        );
+        json!({
+            "lsn": 1,
+            "incremental_snapshot_collections": collections,
+            "incremental_snapshot_primary_key": "aced000570",
+            "incremental_snapshot_maximum_key": FIVE,
+            "incremental_snapshot_total_rows": "7",
+            "incremental_snapshot_correlation_id": "sig-1"
+        })
+    }
+
+    #[test]
+    fn a_snapshot_left_by_debezium_is_continued() -> Result<(), serde_json::Error> {
+        let queue = serde_json::from_value::<Queue>(java_offset())?;
+        let first = queue.first().expect("a table");
+        assert_eq!((&*first.schema, &*first.table, &*first.signal), ("public", "a", "sig-1"));
+        assert_eq!(first.condition.as_deref(), Some("(id > 1)"));
+        let second = &queue.tables[1];
+        assert_eq!((second.surrogate.as_deref(), &*second.signal), (Some("k"), ""));
+        let position = queue.position.as_ref().expect("a position");
+        assert!(position.last.is_none());
+        assert_eq!(&*position.end, [Some("5".into())]);
+        assert_eq!((position.rows, queue.correlation.as_deref()), (Some(7), Some("sig-1")));
+        Ok(())
+    }
+
+    #[test]
+    fn the_snapshot_is_saved_with_java_keys() -> Result<(), serde_json::Error> {
+        let queue = serde_json::from_value::<Queue>(java_offset())?;
+        let saved = serde_json::to_value(&queue)?;
+        let mut expected = java_offset();
+        let collections = expected["incremental_snapshot_collections"].as_str().unwrap_or_default();
+        let collections = collections.replace(r#""(id > 1)""#, r#""((id > 1))""#);
+        expected["incremental_snapshot_collections"] = collections.into();
+        expected.as_object_mut().map(|map| map.remove("lsn"));
+        assert_eq!(saved, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_saved_without_tables() -> Result<(), serde_json::Error> {
+        assert_eq!(serde_json::to_string(&Queue::default())?, "{}");
+        let mut offset = java_offset();
+        offset["incremental_snapshot_collections"] = "[]".into();
+        let queue = serde_json::from_value::<Queue>(offset)?;
+        assert!(queue.tables.is_empty() && queue.position.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn broken_positions_fail_like_java() {
+        let mut offset = java_offset();
+        offset["incremental_snapshot_maximum_key"] = "aced00".into();
+        let error = serde_json::from_value::<Queue>(offset).expect_err("broken data");
+        assert!(error.to_string().starts_with(
+            "Failed to deserialize 'incremental_snapshot_maximum_key' with value 'aced00'"
+        ));
+    }
+
+    #[test]
+    fn a_dropped_current_table_drops_its_position() -> Result<(), serde_json::Error> {
+        let mut offset = java_offset();
+        let collections = offset["incremental_snapshot_collections"].as_str().unwrap_or_default();
+        offset["incremental_snapshot_collections"] =
+            collections.replace("public.a", "x.y.z").into();
+        let queue = serde_json::from_value::<Queue>(offset)?;
+        assert_eq!(queue.first().map(|request| &*request.table), Some("b"));
+        assert!(queue.position.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dotted_names_are_saved_quoted_and_read_back() -> Result<(), serde_json::Error> {
+        let mut queue = queue(&["a.b"]);
+        queue.tables[0].schema = "s\"q".into();
+        let saved = serde_json::to_value(&queue)?;
+        let collections = saved["incremental_snapshot_collections"].as_str().unwrap_or_default();
+        assert!(
+            collections.contains(r#""incremental_snapshot_collections_id":"\"s\"\"q\".\"a.b\"""#)
+        );
+        let read = serde_json::from_value::<Queue>(saved)?;
+        assert_eq!((&*read.tables[0].schema, &*read.tables[0].table), ("s\"q", "a.b"));
+        Ok(())
     }
 }

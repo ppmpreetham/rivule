@@ -6841,6 +6841,7 @@ dependencies = [
  "itoa",
  "md-5 0.11.0",
  "md2",
+ "num-bigint 0.4.8",
  "p12-keystore 0.4.3",
  "pbkdf2 0.13.0",
  "pem 3.0.6",

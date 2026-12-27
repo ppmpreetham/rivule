@@ -53,6 +53,10 @@ impl Column {
         self.field.as_ref().is_none_or(|field| field.optional)
     }
 
+    pub fn shape(&self) -> Option<(Kind, bool, &str)> {
+        self.field.as_ref().map(|field| (field.kind, field.array, &*field.type_name))
+    }
+
     fn site<'a>(&'a self, table: &'a str, setup: Setup<'a>) -> Site<'a> {
         Site { table, column: &self.name, setup }
     }

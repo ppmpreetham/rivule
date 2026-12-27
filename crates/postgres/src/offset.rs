@@ -28,7 +28,7 @@ pub struct Offset {
 pub struct Saved {
     #[serde(flatten)]
     pub offset: Offset,
-    #[serde(rename = "incremental_snapshot", default, skip_serializing_if = "Queue::is_empty")]
+    #[serde(flatten)]
     pub queue: Queue,
     #[serde(flatten)]
     pub transaction: Transaction,
