@@ -108,8 +108,8 @@ impl<'q> Chunk<'q, Described> {
         Ok(self.client.query_one(&query, &[]).await?.get(0))
     }
 
-    pub fn keys(&self) -> Box<[Box<str>]> {
-        self.columns().map(|column| (*column.name).into()).collect()
+    pub fn fits(&self, edge: &Edge) -> Result<(), Error> {
+        fits(self.keys.len(), edge)
     }
 
     pub fn between(self, last: Option<&'q Edge>, end: &'q Edge) -> Chunk<'q, Bounded<'q>> {
@@ -139,6 +139,13 @@ impl Chunk<'_, Bounded<'_>> {
 impl<S> Chunk<'_, S> {
     fn columns(&self) -> impl Iterator<Item = &Column> {
         self.keys.iter().map(|&at| &self.table.columns[at])
+    }
+}
+
+fn fits(keys: usize, edge: &Edge) -> Result<(), Error> {
+    match edge.len() {
+        length if length == keys => Ok(()),
+        length => Err(Error::KeyLength(length, keys)),
     }
 }
 
@@ -196,7 +203,8 @@ fn bound<'c>(columns: impl Iterator<Item = &'c Column>, operator: &str, edge: &E
 mod tests {
     use std::num::NonZeroU32;
 
-    use super::{Column, Edge, Window, bound, chunk_query, count_query};
+    use super::{Column, Edge, Window, bound, chunk_query, count_query, fits};
+    use crate::error::Error;
 
     #[test]
     fn the_first_chunk_is_bounded_by_the_largest_key_like_java() {
@@ -246,5 +254,16 @@ mod tests {
             bound(columns.iter(), ">", &edge),
             r#"ROW("a" IS NULL, "b" IS NULL, "b") > ROW(true, false, 'it''s')"#
         );
+    }
+
+    #[test]
+    fn a_stored_position_goes_on_with_new_key_columns_of_the_same_count_like_java() {
+        let edge: Edge = [Some("1".into()), None].into();
+        assert!(fits(2, &edge).is_ok());
+        for keys in [1, 3] {
+            let error = fits(keys, &edge).expect_err("another length");
+            assert!(matches!(error, Error::KeyLength(2, found) if found == keys));
+            assert!(error.skips_table());
+        }
     }
 }
