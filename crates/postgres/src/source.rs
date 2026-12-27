@@ -36,6 +36,9 @@ source! {
             incremental: source.snapshot == SnapshotRecord::Incremental,
         }
     }
+    unset |source| {
+        if source.snapshot == SnapshotRecord::False { &["snapshot"] } else { &[] }
+    }
     cloud ["name", "lsn", "txId", "sequence"]
 }
 

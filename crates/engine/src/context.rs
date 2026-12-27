@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rivule_core::{Operation, Schema, Source, Type};
+use rivule_core::{Form, Operation, Schema, Source, Type};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 
@@ -72,6 +72,10 @@ impl<S: Source> Source for Retabled<'_, S> {
     fn sizing(&self) -> (usize, u64) {
         self.source.sizing()
     }
+
+    fn unset(&self) -> &'static [&'static str] {
+        self.source.unset()
+    }
 }
 
 impl<M: SerializeMap> SerializeMap for Renamed<'_, '_, M> {
@@ -111,6 +115,21 @@ impl<S: Source> Stamp<S> {
             ts_ns: now.timestamp_nanos_opt(),
             transaction: None,
         }
+    }
+
+    pub fn write_as<M: SerializeMap>(
+        &self,
+        of: &Reference,
+        form: Form,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        if form == Form::String
+            && of.place == Place::Source
+            && self.source.unset().contains(&&*of.field)
+        {
+            return map.serialize_entry(&of.name, &None::<()>);
+        }
+        self.write(of, map)
     }
 
     pub fn write<M: SerializeMap>(&self, of: &Reference, map: &mut M) -> Result<(), M::Error> {

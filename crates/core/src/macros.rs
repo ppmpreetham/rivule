@@ -7,6 +7,7 @@ macro_rules! source {
         }
         $(sizing |$this:ident| $sizing:block)?
         $(metadata |$own:ident| $metadata:block)?
+        $(unset |$bare:ident| $unset:block)?
         $(cloud [$($id:literal),+ $(,)?])?
     ) => {
         $(#[$meta])*
@@ -52,6 +53,11 @@ macro_rules! source {
             $(fn metadata(&self) -> $crate::Metadata {
                 let $own = self;
                 $metadata
+            })?
+
+            $(fn unset(&self) -> &'static [&'static str] {
+                let $bare = self;
+                $unset
             })?
         }
     };

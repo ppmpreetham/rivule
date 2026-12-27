@@ -1,6 +1,6 @@
 use rivule_config::{java_split, java_trim};
 use rivule_core::Adjustment;
-use rivule_core::{Row, Schema, Source, Type};
+use rivule_core::{Form, Row, Schema, Source, Type};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -278,13 +278,16 @@ impl Lifts {
         &self,
         rows: Option<(R, R)>,
         stamp: &Stamp<S>,
+        form: Form,
         map: &mut M,
         bare: bool,
     ) -> Result<(), M::Error> {
         for lift in self.fields.iter().filter(|lift| !bare || !lift.describes()) {
             match &lift.origin {
                 Origin::Text(text) => map.serialize_entry(&lift.field, text)?,
-                Origin::Reference(of) => map.serialize_entry(&lift.field, &Single { of, stamp })?,
+                Origin::Reference(of) => {
+                    map.serialize_entry(&lift.field, &Single { of, stamp, form })?;
+                }
                 Origin::Schema(schema) => map.serialize_entry(&lift.field, schema)?,
                 Origin::List(changed, _) => {
                     map.serialize_entry(&lift.field, &Changes { rows, changed: *changed })?;

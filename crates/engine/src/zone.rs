@@ -11,7 +11,7 @@ use chrono::{
 use chrono_tz::Tz;
 use regex::Regex;
 use rivule_config::java_split;
-use rivule_core::Schema;
+use rivule_core::{Form, JavaDate, Schema};
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -81,6 +81,7 @@ pub enum Unit {
     Zoned,
     ZonedTime,
     Milli,
+    Date,
     Micro,
     Nano,
     EpochMilli,
@@ -352,9 +353,8 @@ impl Converter {
             (Some("io.debezium.time.ZonedTime"), _) => Unit::ZonedTime,
             (Some("io.debezium.time.MicroTimestamp"), _) => Unit::Micro,
             (Some("io.debezium.time.NanoTimestamp"), _) => Unit::Nano,
-            (Some("io.debezium.time.Timestamp" | "org.apache.kafka.connect.data.Timestamp"), _) => {
-                Unit::Milli
-            }
+            (Some("io.debezium.time.Timestamp"), _) => Unit::Milli,
+            (Some("org.apache.kafka.connect.data.Timestamp"), _) => Unit::Date,
             (Some(logical), _) if UNSUPPORTED.contains(&logical) => {
                 tracing::warn!(
                     logical,
@@ -510,6 +510,7 @@ impl Shift {
     pub fn write<T: Serialize + ?Sized, S: Serializer>(
         self,
         value: &T,
+        form: Form,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         let captured = value.serialize(Capture).map_err(S::Error::custom)?;
@@ -536,7 +537,7 @@ impl Shift {
             }
             (unit, Captured::Int(value)) => {
                 let scale = match unit {
-                    Unit::Milli | Unit::EpochMilli => 1_000,
+                    Unit::Milli | Unit::Date | Unit::EpochMilli => 1_000,
                     Unit::Micro | Unit::EpochMicro => 1_000_000,
                     _ => 1_000_000_000,
                 };
@@ -552,7 +553,12 @@ impl Shift {
                         self.zone.local(at).map_err(S::Error::custom)?.wrapping_mul(scale),
                     ),
                 };
-                serializer.serialize_i64(shifted)
+                match (unit, form) {
+                    (Unit::Date, Form::String) => {
+                        JavaDate::millis(shifted, form).serialize(serializer)
+                    }
+                    _ => serializer.serialize_i64(shifted),
+                }
             }
             _ => Err(failed()),
         }
@@ -576,7 +582,30 @@ fn parse_time(text: &str) -> Option<(NaiveTime, i32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::Zone;
+    use rivule_core::Form;
+    use serde::{Serialize, Serializer};
+    use serde_json::{Value, json};
+
+    use super::{Shift, Unit, Zone};
+
+    struct Shifted(Shift, i64, Form);
+
+    impl Serialize for Shifted {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.write(&self.1, self.2, serializer)
+        }
+    }
+
+    #[test]
+    fn shifted_connect_timestamps_print_as_java_dates_in_simplestring() {
+        let zone = Zone::parse("+02:00").unwrap_or(Zone::Named(chrono_tz::UTC));
+        let shifted =
+            |unit, form| serde_json::to_value(Shifted(Shift { zone, unit }, 0, form)).ok();
+        let date = Value::from("Wed Dec 31 22:00:00 UTC 1969");
+        assert_eq!(shifted(Unit::Date, Form::String), Some(date));
+        assert_eq!(shifted(Unit::Date, Form::Text), Some(json!(-7_200_000)));
+        assert_eq!(shifted(Unit::Milli, Form::String), Some(json!(-7_200_000)));
+    }
 
     #[test]
     fn zones_only_java_knows_fail_when_used() {

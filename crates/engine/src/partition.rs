@@ -246,7 +246,9 @@ impl Router {
                 Resolved::Json(side, at) => on(side).as_ref().and_then(|row| {
                     self.hash(Kind::One(Leaf::Text), row.reshaped(at, Form::Java, Reshape::Json)?)
                 }),
-                Resolved::Stamp(ref of, kind) => self.hash(kind, Single { of, stamp }),
+                Resolved::Stamp(ref of, kind) => {
+                    self.hash(kind, Single { of, stamp, form: Form::Java })
+                }
             };
             if let Some(hashed) = hashed {
                 found = true;

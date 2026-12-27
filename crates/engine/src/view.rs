@@ -109,6 +109,7 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
         Some(Self::Flat(Flat {
             row,
             deleted,
+            replaces_null: unwrap.replaces_null,
             extras: &unwrap.fields,
             stamp,
             form,
@@ -154,14 +155,18 @@ impl<R: Row, S: Source> Serialize for Enveloped<'_, R, S> {
         let edited = |side| move |row| Plain(Edited { row, edits, raw, side, cuts }, self.form);
         map.serialize_entry("before", &self.before.map(edited(0)))?;
         map.serialize_entry("after", &self.after.map(edited(1)))?;
-        map.serialize_entry("source", &Sourced { source: &self.stamp.source, edits })?;
+        map.serialize_entry(
+            "source",
+            &Sourced { source: &self.stamp.source, edits, form: self.form },
+        )?;
         map.serialize_entry("transaction", &self.stamp.transaction)?;
         map.serialize_entry("op", &self.stamp.op)?;
         map.serialize_entry("ts_ms", &self.stamp.ts_ms)?;
         map.serialize_entry("ts_us", &self.stamp.ts_us)?;
         map.serialize_entry("ts_ns", &self.stamp.ts_ns)?;
         let bare = self.before.is_none() && self.after.is_none();
-        self.extra.lifts.write(self.before.zip(self.after), self.stamp, &mut map, bare)?;
+        let rows = self.before.zip(self.after);
+        self.extra.lifts.write(rows, self.stamp, self.form, &mut map, bare)?;
         map.end()
     }
 }
@@ -169,6 +174,7 @@ impl<R: Row, S: Source> Serialize for Enveloped<'_, R, S> {
 pub struct Flat<'a, R, S> {
     row: R,
     deleted: Option<&'static str>,
+    replaces_null: bool,
     extras: &'a [Reference],
     stamp: &'a Stamp<S>,
     form: Form,
@@ -183,14 +189,18 @@ impl<R: Row, S: Source> Serialize for Flat<'_, R, S> {
         let Extra { skip, edits, lifts, cuts, .. } = self.extra;
         let dropping = skip.iter().any(|&word| word != 0);
         let lifting = !lifts.fields.is_empty();
-        let raw = self.form == Form::String && self.deleted.is_none() && !dropping && !lifting;
+        let inserted = self.deleted.is_some() && self.replaces_null;
+        let raw = self.form == Form::String && !inserted && !dropping && !lifting;
         let edited = Edited { row: self.row, edits, raw, side: self.side, cuts };
         edited.write(self.form, &mut Skip::new(&mut map, skip))?;
         if let Some(deleted) = self.deleted {
             map.serialize_entry("__deleted", deleted)?;
         }
-        self.extras.iter().try_for_each(|extra| self.stamp.write(extra, &mut map))?;
-        lifts.write(self.rows, self.stamp, &mut map, false)?;
+        let reread = lifting || dropping && self.side == 1;
+        let form = if reread { Form::Java } else { self.form };
+        let mut extras = self.extras.iter();
+        extras.try_for_each(|extra| self.stamp.write_as(extra, form, &mut map))?;
+        lifts.write(self.rows, self.stamp, self.form, &mut map, false)?;
         map.end()
     }
 }
@@ -198,12 +208,13 @@ impl<R: Row, S: Source> Serialize for Flat<'_, R, S> {
 pub struct Single<'a, S> {
     pub of: &'a Reference,
     pub stamp: &'a Stamp<S>,
+    pub form: Form,
 }
 
 impl<S: Source> Serialize for Single<'_, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
         let mut only = Only { serializer: Some(serializer), value: None };
-        self.stamp.write(self.of, &mut only)?;
+        self.stamp.write_as(self.of, self.form, &mut only)?;
         only.end()
     }
 }

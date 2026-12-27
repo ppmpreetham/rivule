@@ -254,7 +254,7 @@ struct UnwrapSettings {
     )]
     compatible: bool,
     #[serde(rename = "replace.null.with.default", default = "yes", deserialize_with = "flag")]
-    _replace_null: bool,
+    replace_null: bool,
 }
 
 const fn yes() -> bool {
@@ -328,6 +328,7 @@ pub struct Unwrap {
     pub headers: Box<[Reference]>,
     pub route: Option<Box<str>>,
     pub drop: Option<Drop>,
+    pub replaces_null: bool,
 }
 
 #[derive(Debug)]
@@ -556,6 +557,7 @@ impl Action {
                         key: settings.drop_key,
                         compatible: settings.compatible,
                     }),
+                    replaces_null: settings.replace_null,
                 })
             }
             "io.debezium.transforms.partitions.PartitionRouting" => {

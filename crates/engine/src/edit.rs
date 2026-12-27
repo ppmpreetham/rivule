@@ -77,6 +77,13 @@ pub struct Edited<'a, R> {
 pub struct Sourced<'a, S> {
     pub source: &'a S,
     pub edits: &'a Edits,
+    pub form: Form,
+}
+
+struct Unsetting<'m, M> {
+    map: &'m mut M,
+    unset: &'static [&'static str],
+    skip: bool,
 }
 
 struct ShiftMap<'m, M> {
@@ -341,19 +348,22 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         let Some(chain) = self.chain else { return self.map.serialize_value(value) };
         let (shapes, chain) = chain.split_at(chain.iter().take_while(|edit| edit.shapes()).count());
-        let form = chain.first().map_or(self.form, |edit| edit.form());
+        let (output, form) = (self.form, chain.first().map_or(self.form, |edit| edit.form()));
         if shapes.is_empty() {
             let edited = self.row.stored(self.at - 1, form);
-            return self
-                .map
-                .serialize_value(&edited.as_ref().map(|value| Applied { value, chain }));
+            let applied = edited.as_ref().map(|value| Applied { value, chain, form: output });
+            return self.map.serialize_value(&applied);
         }
         let spatial = shapes.iter().filter_map(|edit| edit.spatial(self.srids));
         let spatial = spatial.collect::<ArrayVec<_, CHAIN>>();
         let reshape =
             if shapes.contains(&Edit::Vector) { Reshape::Json } else { Reshape::Spatial(&spatial) };
         let edited = self.row.reshaped(self.at - 1, form, reshape);
-        self.map.serialize_value(&edited.as_ref().map(|value| Applied { value, chain }))
+        self.map.serialize_value(&edited.as_ref().map(|value| Applied {
+            value,
+            chain,
+            form: output,
+        }))
     }
 
     fn end(self) -> Result<(), M::Error> {
@@ -364,6 +374,7 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
 struct Applied<'a, T: ?Sized> {
     value: &'a T,
     chain: &'a [Edit],
+    form: Form,
 }
 
 impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
@@ -371,10 +382,11 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
         match self.chain.split_last() {
             None => self.value.serialize(serializer),
             Some((&Edit::Zone(shift), rest)) => {
-                shift.write(&Applied { value: self.value, chain: rest }, serializer)
+                let inner = Applied { value: self.value, chain: rest, form: Form::Text };
+                shift.write(&inner, self.form, serializer)
             }
             Some((&edit, rest)) => {
-                let inner = Applied { value: self.value, chain: rest };
+                let inner = Applied { value: self.value, chain: rest, form: Form::Text };
                 serializer.collect_str(&Text(&inner, edit == Edit::Json))
             }
         }
@@ -404,13 +416,37 @@ impl Write for Sink<'_, '_> {
 
 impl<S: Source> Serialize for Sourced<'_, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        if self.edits.source.is_empty() {
+        let unset = if self.form == Form::String { self.source.unset() } else { &[] };
+        if self.edits.source.is_empty() && unset.is_empty() {
             return self.source.serialize(serializer);
         }
         let mut map = serializer.serialize_map(None)?;
-        let mut shifted = ShiftMap { map: &mut map, shifts: &self.edits.source, chain: None };
+        let mut unsetting = Unsetting { map: &mut map, unset, skip: false };
+        let mut shifted = ShiftMap { map: &mut unsetting, shifts: &self.edits.source, chain: None };
         self.source.write_all(&mut shifted)?;
         map.end()
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for Unsetting<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
+        self.skip =
+            !self.unset.is_empty() && key.serialize(Position(self.unset)).ok().flatten().is_some();
+        self.map.serialize_key(key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
+        if self.skip {
+            return self.map.serialize_value(&None::<()>);
+        }
+        self.map.serialize_value(value)
+    }
+
+    fn end(self) -> Result<(), M::Error> {
+        Ok(())
     }
 }
 
@@ -425,7 +461,7 @@ impl<M: SerializeMap> SerializeMap for ShiftMap<'_, M> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         match self.chain {
-            Some(chain) => self.map.serialize_value(&Applied { value, chain }),
+            Some(chain) => self.map.serialize_value(&Applied { value, chain, form: Form::Text }),
             None => self.map.serialize_value(value),
         }
     }

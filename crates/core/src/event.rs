@@ -124,6 +124,10 @@ pub trait Source: Serialize + Copy {
     fn metadata(&self) -> Metadata {
         Metadata::default()
     }
+
+    fn unset(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

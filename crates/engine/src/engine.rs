@@ -640,8 +640,9 @@ fn write_added<R: Row, S: Source>(
         if let Some(codec) = codec
             && kept(&header.name, table.unwrap.unwrap_or_default())
         {
-            draft
-                .header(&header.name, |out| codec.encode(|_| Single { of: header, stamp }, out))?;
+            draft.header(&header.name, |out| {
+                codec.encode(|form| Single { of: header, stamp, form }, out)
+            })?;
         }
     }
     Ok(())
@@ -917,6 +918,114 @@ mod tests {
             schema: &'a str => Schema::from(Type::String),
             table: &'a str => Schema::from(Type::String),
         }
+    }
+
+    source! {
+        #[derive(Clone, Copy)]
+        pub struct Streamed<'a>("test.Streamed") {
+            name: &'a str => Schema::from(Type::String),
+            snapshot: &'a str => Schema::from(Type::String).optional(),
+        }
+        unset |source| {
+            if source.snapshot == "false" { &["snapshot"] } else { &[] }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Defaulted;
+
+    impl Fields for Defaulted {
+        fn write<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("id", &1)?;
+            map.serialize_entry("c", &-3)
+        }
+    }
+
+    impl Row for Defaulted {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("c", false)].into_iter()
+        }
+
+        fn value(&self, at: usize, _: Form) -> Option<impl serde::Serialize> {
+            Some(if at == 0 { 1 } else { -3 })
+        }
+
+        fn stored(&self, at: usize, _: Form) -> Option<impl serde::Serialize> {
+            (at == 0).then_some(1)
+        }
+
+        fn write_stored<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("id", &1)?;
+            map.serialize_entry("c", &None::<i32>)
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Other
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            None::<()>
+        }
+    }
+
+    async fn written(extra: &str, snapshot: &str) -> Result<String, Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            {extra}"
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let default = serde_json::value::to_raw_value(&-3).ok();
+        let row = Schema::logical(Type::Struct, "t.Defaulted")
+            .field("id", Schema::from(Type::Int32))
+            .field("c", Schema { default, ..Schema::from(Type::Int32).optional() });
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row,
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let source = Streamed { name: "n", snapshot };
+        engine.emit(&channel, Change::Create(Defaulted), source, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        Ok(String::from_utf8(message.value.ok_or("no value")?.to_vec())?)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simplestring_prints_raw_struct_values_like_java() -> Result<(), Box<dyn StdError>> {
+        let simple = "debezium.format.value=simplestring\n";
+        let streamed = written(simple, "false").await?;
+        assert!(streamed.contains("source=Struct{name=n},"), "{streamed}");
+        assert!(streamed.contains("after=Struct{id=1},"), "{streamed}");
+        let snapshot = written(simple, "true").await?;
+        assert!(snapshot.contains("source=Struct{name=n,snapshot=true},"), "{snapshot}");
+        let unwrap = format!(
+            "{simple}debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n"
+        );
+        assert_eq!(written(&unwrap, "false").await?, "Struct{id=1}");
+        let fields = format!("{unwrap}debezium.transforms.u.add.fields=snapshot,name\n");
+        assert_eq!(written(&fields, "false").await?, "Struct{id=1,__name=n}");
+        assert_eq!(written(&fields, "true").await?, "Struct{id=1,__snapshot=true,__name=n}");
+        let json = fields.replace(simple, "");
+        let json = serde_json::from_str::<Value>(&written(&json, "false").await?)?;
+        assert_eq!(json["payload"]["__snapshot"], json!("false"));
+        let rewrite =
+            format!("{unwrap}debezium.transforms.u.delete.tombstone.handling.mode=rewrite\n");
+        assert_eq!(written(&rewrite, "false").await?, "Struct{id=1,c=-3,__deleted=false}");
+        let raw = format!("{rewrite}debezium.transforms.u.replace.null.with.default=false\n");
+        assert_eq!(written(&raw, "false").await?, "Struct{id=1,__deleted=false}");
+        Ok(())
     }
 
     #[derive(Clone, Copy, PartialEq)]
