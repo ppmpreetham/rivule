@@ -29,6 +29,9 @@ const AGGREGATES: &str = "SELECT ht.schema_name, ht.table_name, agg.user_view_sc
     LEFT JOIN _timescaledb_catalog.hypertable ht ON agg.mat_hypertable_id = ht.id";
 const VERSION_FAILED: &str = "Failed to determine TimescaleDB version";
 const READ_FAILED: &str = "Failed to read TimescaleDB metadata";
+const NO_SCHEMA: &str =
+    "Invalid value: null used for required field: \"schema\", schema type: STRING";
+const NO_ID: &str = "java.lang.NullPointerException: Cannot invoke \"String.hashCode()\" because \"this.id\" is null";
 
 #[derive(Debug, Deserialize)]
 struct Server {
@@ -53,7 +56,12 @@ pub struct Settings {
 pub struct Hypertables {
     client: Client,
     chunks: &'static str,
-    parents: HashMap<TableName, TableName>,
+    links: Links,
+}
+
+#[derive(Default)]
+struct Links {
+    parents: HashMap<TableName, Option<TableName>>,
     aggregates: HashMap<TableName, TableName>,
     numbered: HashMap<i32, TableName>,
 }
@@ -145,10 +153,6 @@ fn rows<'r, T>(
     })
 }
 
-fn pair(row: &Row) -> Result<Option<(TableName, TableName)>, tokio_postgres::Error> {
-    Ok(names(row, 0)?.zip(names(row, 2)?))
-}
-
 impl Settings {
     pub fn new(properties: &Properties) -> Result<Option<Self>, Error> {
         let Some(section) = timescale_section(properties)? else { return Ok(None) };
@@ -193,62 +197,79 @@ impl Hypertables {
         let version = version.flatten().ok_or(Error::NoTimescale)?;
         tracing::debug!("Detected TimescaleDB version '{version}'");
         let chunks = if modern(version)? { CHUNKS } else { LEGACY_CHUNKS };
-        Ok(Self {
-            client,
-            chunks,
-            parents: HashMap::new(),
-            aggregates: HashMap::new(),
-            numbered: HashMap::new(),
-        })
+        Ok(Self { client, chunks, links: Links::default() })
     }
 
     pub fn cached(&self, schema: &str, table: &str) -> Chunk {
-        Chunk { name: TableName::new(schema, table), parent: self.known(&Named { schema, table }) }
+        let parent = self.links.known(&Named { schema, table });
+        Chunk { name: TableName::new(schema, table), parent }
     }
 
+    async fn parent(&mut self, schema: &str, table: &str) -> Result<Option<Parent>, Error> {
+        if !self.links.parents.contains_key(&Named { schema, table }) {
+            tracing::debug!("Chunk '{schema}.{table}' not found, querying the catalog");
+            self.load().await?;
+            self.links.dropped(schema, table);
+        }
+        self.links.resolved(&Named { schema, table })
+    }
+
+    async fn load(&mut self) -> Result<(), Error> {
+        let read = |error: tokio_postgres::Error| failed(READ_FAILED)(error.into());
+        let links = &mut self.links;
+        links.parents.clear();
+        let found = self.client.query(self.chunks, &[]).await.map_err(read)?;
+        let chunk = |row: &Row| Ok(names(row, 0)?.map(|chunk| (chunk, names(row, 2))));
+        for chunk in rows(&found, self.chunks, chunk) {
+            let (chunk, hypertable) = chunk?;
+            links.parents.insert(chunk, hypertable.map_err(read)?);
+        }
+        links.numbered.clear();
+        let found = self.client.query(HYPERTABLES, &[]).await.map_err(read)?;
+        let numbered = |row: &Row| Ok(names(row, 1)?.map(|name| (row.try_get(0), name)));
+        for numbered in rows(&found, HYPERTABLES, numbered) {
+            let (id, name) = numbered?;
+            links.numbered.insert(id.map_err(read)?, name);
+        }
+        links.aggregates.clear();
+        let found = self.client.query(AGGREGATES, &[]).await.map_err(read)?;
+        let aggregate = |row: &Row| Ok(names(row, 2)?.map(|view| (names(row, 0), view)));
+        for aggregate in rows(&found, AGGREGATES, aggregate) {
+            let (hypertable, aggregate) = aggregate?;
+            links.aggregate(hypertable.map_err(read)?, aggregate)?;
+        }
+        Ok(())
+    }
+}
+
+impl Links {
     fn known(&self, id: &Named<'_>) -> Option<Parent> {
         let copy = |name: &TableName| TableName::new(&name.schema, &name.table);
-        self.parents.get(id).map(|hypertable| Parent {
+        self.parents.get(id)?.as_ref().map(|hypertable| Parent {
             hypertable: copy(hypertable),
             aggregate: self.aggregates.get(hypertable).map(copy),
         })
     }
 
-    async fn parent(&mut self, schema: &str, table: &str) -> Result<Option<Parent>, Error> {
-        let id = Named { schema, table };
-        if !self.parents.contains_key(&id) {
-            tracing::debug!("Chunk '{schema}.{table}' not found, querying the catalog");
-            self.load().await?;
-            let found = dropped(table).filter(|_| !self.parents.contains_key(&id));
-            if let Some(parent) = found.and_then(|number| self.numbered.get(&number)) {
-                let parent = TableName::new(&parent.schema, &parent.table);
-                self.parents.insert(TableName::new(schema, table), parent);
-            }
+    fn dropped(&mut self, schema: &str, table: &str) {
+        let found = dropped(table).filter(|_| !self.parents.contains_key(&Named { schema, table }));
+        if let Some(parent) = found.and_then(|number| self.numbered.get(&number)) {
+            let parent = TableName::new(&parent.schema, &parent.table);
+            self.parents.insert(TableName::new(schema, table), Some(parent));
         }
-        Ok(self.known(&id))
     }
 
-    async fn load(&mut self) -> Result<(), Error> {
-        let read = |error: tokio_postgres::Error| failed(READ_FAILED)(error.into());
-        self.parents.clear();
-        let found = self.client.query(self.chunks, &[]).await.map_err(read)?;
-        for pair in rows(&found, self.chunks, pair) {
-            let (chunk, hypertable) = pair?;
-            self.parents.insert(chunk, hypertable);
+    fn resolved(&self, id: &Named<'_>) -> Result<Option<Parent>, Error> {
+        match self.parents.get(id) {
+            Some(None) if self.aggregates.capacity() > 0 => Err(Error::Converting(NO_ID.into())),
+            Some(None) => Err(Error::Converting(NO_SCHEMA.into())),
+            _ => Ok(self.known(id)),
         }
-        self.numbered.clear();
-        let found = self.client.query(HYPERTABLES, &[]).await.map_err(read)?;
-        let numbered = |row: &Row| Ok(names(row, 1)?.map(|name| (row.try_get(0), name)));
-        for numbered in rows(&found, HYPERTABLES, numbered) {
-            let (id, name) = numbered?;
-            self.numbered.insert(id.map_err(read)?, name);
-        }
-        self.aggregates.clear();
-        let found = self.client.query(AGGREGATES, &[]).await.map_err(read)?;
-        for pair in rows(&found, AGGREGATES, pair) {
-            let (hypertable, aggregate) = pair?;
-            self.aggregates.insert(hypertable, aggregate);
-        }
+    }
+
+    fn aggregate(&mut self, hypertable: Option<TableName>, view: TableName) -> Result<(), Error> {
+        let hypertable = hypertable.ok_or(Error::Converting(NO_ID.into()))?;
+        self.aggregates.insert(hypertable, view);
         Ok(())
     }
 }
@@ -278,8 +299,40 @@ pub async fn refresh(
 mod tests {
     use rivule_config::Properties;
 
-    use super::{DEFAULT_SCHEMA, Settings, dropped, modern, schemas};
+    use rivule_core::TableName;
+
+    use super::{
+        DEFAULT_SCHEMA, Links, NO_ID, NO_SCHEMA, Named, Settings, dropped, modern, schemas,
+    };
     use crate::error::Error;
+
+    #[test]
+    fn orphan_catalog_rows_fail_like_javas_null_table_ids() {
+        let mut links = Links::default();
+        let name = |table| TableName::new("_timescaledb_internal", table);
+        links.parents.insert(name("_hyper_1_1_chunk"), None);
+        links.parents.insert(name("_hyper_2_1_chunk"), Some(TableName::new("public", "h")));
+        links.numbered.insert(3, TableName::new("public", "g"));
+        let id = |table| Named { schema: "_timescaledb_internal", table };
+        let failed = |links: &Links| {
+            links.resolved(&id("_hyper_1_1_chunk")).map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(failed(&links), Err(NO_SCHEMA.to_owned()));
+        let found = links.resolved(&id("_hyper_2_1_chunk")).ok().flatten();
+        assert_eq!(found.map(|parent| parent.hypertable.table.to_string()), Some("h".into()));
+        links.dropped("_timescaledb_internal", "_hyper_3_9_chunk");
+        let adopted = links.resolved(&id("_hyper_3_9_chunk")).ok().flatten();
+        assert_eq!(adopted.map(|parent| parent.hypertable.table.to_string()), Some("g".into()));
+        assert!(links.resolved(&id("_hyper_4_1_chunk")).is_ok_and(|parent| parent.is_none()));
+        links.aggregate(Some(TableName::new("public", "h")), TableName::new("public", "v")).ok();
+        let refused =
+            links.aggregate(None, TableName::new("public", "w")).map_err(|e| e.to_string());
+        assert_eq!(refused, Err(NO_ID.to_owned()));
+        assert_eq!(links.aggregates.len(), 1);
+        assert_eq!(failed(&links), Err(NO_ID.to_owned()));
+        links.aggregates.clear();
+        assert_eq!(failed(&links), Err(NO_ID.to_owned()));
+    }
 
     #[test]
     fn schema_lists_split_like_java() {
