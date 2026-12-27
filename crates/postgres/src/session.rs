@@ -77,7 +77,6 @@ async fn attempt(
     stop: &CancellationToken,
 ) -> Result<(), Error> {
     let meters = engine.meters();
-    meters.register();
     let result = Box::pin(work(config, engine, last, stop)).await;
     meters.unregister();
     result
