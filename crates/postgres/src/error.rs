@@ -143,6 +143,8 @@ pub enum Error {
     NoTimescale,
     #[error("Unable to parse TimescaleDB version '{0}'")]
     TimescaleVersion(Box<str>),
+    #[error("{0}")]
+    Backoff(&'static str),
 }
 
 fn lost(error: &tokio_postgres::Error) -> bool {

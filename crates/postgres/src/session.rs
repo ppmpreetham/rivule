@@ -1,6 +1,8 @@
+use std::iter::successors;
 use std::time::Duration;
 
 use pg_walstream::{CancellationToken, Lsn};
+use rivule_config::java_int;
 use rivule_engine::Engine;
 use tokio::time::{sleep, timeout};
 
@@ -11,6 +13,54 @@ use super::error::Error;
 use super::offset::Saved;
 
 const SAVE: Duration = Duration::from_secs(5);
+const INITIAL: (&str, u16) = ("errors.retry.delay.initial.ms", 300);
+const MAX: (&str, u16) = ("errors.retry.delay.max.ms", 10_000);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    initial: u64,
+    max: u64,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self { initial: INITIAL.1.into(), max: MAX.1.into() }
+    }
+}
+
+impl Backoff {
+    pub fn new(initial: Option<&str>, max: Option<&str>) -> Result<Self, &'static str> {
+        let read = |text: Option<&str>, (key, default): (&str, u16)| {
+            let default = i32::from(default);
+            text.map_or(default, |text| {
+                java_int(text).unwrap_or_else(|| {
+                    tracing::warn!("'{key}' is not an integer, the default {default} is used");
+                    default
+                })
+            })
+        };
+        let initial = u64::try_from(read(initial, INITIAL)).ok().filter(|&millis| millis > 0);
+        let initial = initial.ok_or("Initial delay must be positive")?;
+        let max = u64::try_from(read(max, MAX)).ok().filter(|&millis| millis > initial);
+        let max = max.ok_or("Maximum delay must be greater than initial delay")?;
+        Ok(Self { initial, max })
+    }
+
+    fn delays(self) -> impl Iterator<Item = u64> {
+        successors(Some(self.initial), move |&delay| Some(delay.saturating_mul(2).min(self.max)))
+    }
+}
+
+const fn pause(delay: u64, wait: u64) -> Duration {
+    Duration::from_millis(if delay >= wait { delay } else { delay.saturating_add(wait) })
+}
+
+fn allowed(max_retries: i64) -> u32 {
+    match max_retries {
+        -1 => u32::MAX,
+        retries => u32::try_from(retries).unwrap_or(0),
+    }
+}
 
 pub async fn run(
     config: &Config,
@@ -31,21 +81,35 @@ async fn retry(
     engine: &mut Engine,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
-    let wait = Duration::from_millis(config.restart_wait.get());
-    let limit = u32::try_from(config.max_retries).unwrap_or(u32::MAX);
-    let (mut last, mut retries) = (None, 0);
+    let wait = config.restart_wait.get();
+    let limit = allowed(config.max_retries);
+    let explained = if limit == u32::MAX { "infinity".into() } else { limit.to_string() };
+    let mut delays = config.backoff.delays();
+    let (mut last, mut retries, mut failures) = (None, 0, 0_u32);
     loop {
         let before = progress(last.as_ref());
-        let error = match Box::pin(attempt(config, engine, &mut last, stop)).await {
+        let (result, running) = Box::pin(attempt(config, engine, &mut last, stop)).await;
+        let error = match result {
             Err(error) if error.is_retriable() => error,
             result => return result,
         };
         retries = if progress(last.as_ref()) == before { retries + 1 } else { 1 };
-        if retries > limit {
+        failures = failures.saturating_add(u32::from(running));
+        if retries > limit || failures > limit {
             save(engine, last.as_ref()).await;
             return Err(error);
         }
         let cause: &dyn std::error::Error = &error;
+        let wait = match running.then(|| delays.next()).flatten() {
+            Some(delay) => {
+                tracing::info!(
+                    error = cause,
+                    "Callable failed with retriable exception, will retry later; attempt #{failures} out of {explained}"
+                );
+                pause(delay, wait)
+            }
+            None => Duration::from_millis(wait),
+        };
         tracing::warn!(error = cause, ?wait, "the database connection failed, trying again");
         tokio::select! {
             () = sleep(wait) => {}
@@ -75,11 +139,12 @@ async fn attempt(
     engine: &mut Engine,
     last: &mut Option<Saved>,
     stop: &CancellationToken,
-) -> Result<(), Error> {
+) -> (Result<(), Error>, bool) {
     let meters = engine.meters();
     let result = Box::pin(work(config, engine, last, stop)).await;
+    let running = meters.is_registered();
     meters.unregister();
-    result
+    (result, running)
 }
 
 async fn work(
@@ -106,5 +171,46 @@ async fn work(
             save(engine, last.as_ref()).await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Backoff, allowed, pause};
+
+    #[test]
+    fn delays_double_up_to_the_maximum_as_java_exponential_delay() {
+        let delays = Backoff::default().delays().take(8).collect::<Vec<_>>();
+        assert_eq!(delays, [300, 600, 1200, 2400, 4800, 9600, 10_000, 10_000]);
+        let odd = Backoff::new(Some("7"), Some("20")).expect("backoff");
+        assert_eq!(odd.delays().take(4).collect::<Vec<_>>(), [7, 14, 20, 20]);
+    }
+
+    #[test]
+    fn delays_are_checked_as_java_exponential_delay() {
+        let positive = Err("Initial delay must be positive");
+        assert_eq!(Backoff::new(Some("0"), None), positive);
+        assert_eq!(Backoff::new(Some("-5"), Some("10")), positive);
+        let greater = Err("Maximum delay must be greater than initial delay");
+        assert_eq!(Backoff::new(Some("10000"), None), greater);
+        assert_eq!(Backoff::new(Some("20000"), Some("-1")), greater);
+        assert_eq!(Backoff::new(Some(" 5"), Some("x")), Ok(Backoff::default()));
+        assert_eq!(Backoff::new(Some("+5"), None), Ok(Backoff { initial: 5, max: 10_000 }));
+    }
+
+    #[test]
+    fn the_restart_wait_follows_a_delay_shorter_than_it() {
+        assert_eq!(pause(300, 10_000), Duration::from_millis(10_300));
+        assert_eq!(pause(10_000, 10_000), Duration::from_millis(10_000));
+        assert_eq!(pause(800, 500), Duration::from_millis(800));
+    }
+
+    #[test]
+    fn retries_other_than_minus_one_below_zero_allow_none() {
+        assert_eq!(allowed(-1), u32::MAX);
+        assert_eq!(allowed(-2), 0);
+        assert_eq!(allowed(3), 3);
     }
 }

@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter, Write};
 
-use rivule_core::{Reshape, java_hash, serialize_text};
+use rivule_core::{Reshape, Structure, java_hash, serialize_text};
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
 
@@ -33,6 +33,24 @@ impl<'a> Array<'a> {
             _ if required && items.any(|item| item == ("NULL", false)) => None,
             _ if kind.throws() && !nested && failing(kind, body, setup) => None,
             _ => Some(Value::Array(Self { kind, body, setup, nested })),
+        }
+    }
+
+    pub fn unparsed(kind: Kind, array: bool, text: &str) {
+        let hint = match kind {
+            Kind::Date(_) | Kind::Structured(Structure::Date) => "y..y-MM-dd[ GG]",
+            Kind::Timestamp(_) | Kind::Structured(Structure::Timestamp(_)) => {
+                "y..y-MM-dd HH:mm:ss[.S]"
+            }
+            Kind::TimestampTz { .. } | Kind::Structured(Structure::ZonedTimestamp(_)) => {
+                "y..y-MM-dd HH:mm:ss[.S]X"
+            }
+            _ => return,
+        };
+        let Some((body, true)) = array.then(|| Self::body(text)).flatten() else { return };
+        if let Some((first, _)) = elements(body, kind.delimiter()).next() {
+            let first = Quoted { text: first, delimiter: kind.delimiter() };
+            tracing::error!("Cannot parse time/date value '{first}', expected format '{hint}'");
         }
     }
 
@@ -93,6 +111,31 @@ impl Array<'_> {
     }
 }
 
+struct Quoted<'a> {
+    text: &'a str,
+    delimiter: char,
+}
+
+impl Display for Quoted<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let body = self.text.strip_prefix('{').and_then(|text| text.strip_suffix('}'));
+        f.write_char('{')?;
+        for (at, (text, quoted)) in elements(body.unwrap_or_default(), self.delimiter).enumerate() {
+            if at > 0 {
+                f.write_char(self.delimiter)?;
+            }
+            match (text, quoted) {
+                ("NULL", false) => f.write_str(text)?,
+                (_, false) if text.starts_with('{') => {
+                    Quoted { text, delimiter: self.delimiter }.fmt(f)?;
+                }
+                _ => write!(f, "\"{text}\"")?,
+            }
+        }
+        f.write_char('}')
+    }
+}
+
 struct Nested<'a> {
     text: &'a str,
     class: &'static str,
@@ -122,7 +165,7 @@ mod tests {
     use super::super::kind::Vector;
     use super::super::kind::{Kind, Spatial, Text, Width};
     use super::super::literal::elements;
-    use super::{Array, Setup};
+    use super::{Array, Quoted, Setup};
 
     fn converted(kind: Kind, text: &str, options: &str) -> Option<Json> {
         let config = sample(options);
@@ -162,6 +205,18 @@ mod tests {
         let zoned = Kind::Structured(Structure::ZonedTime(6));
         let value = converted(zoned, "{24:00:00-00:30}", "").expect("an array");
         assert_eq!(value[0]["offsetSeconds"], -1800);
+    }
+
+    #[test]
+    fn sub_arrays_are_quoted_as_pgjdbc_prints_them() {
+        let quoted = |text| Quoted { text, delimiter: ',' }.to_string();
+        assert_eq!(quoted("{2020-01-01,NULL}"), r#"{"2020-01-01",NULL}"#);
+        assert_eq!(
+            quoted(r#"{{"2020-01-01 10:00:00"},{infinity}}"#),
+            r#"{{"2020-01-01 10:00:00"},{"infinity"}}"#
+        );
+        assert_eq!(quoted(r#"{"a\"b"}"#), r#"{"a\"b"}"#);
+        assert_eq!(quoted("{}"), "{}");
     }
 
     #[test]

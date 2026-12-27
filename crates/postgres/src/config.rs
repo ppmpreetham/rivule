@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer};
 use super::catalog::{Endpoint, Usage};
 use super::error::Error;
 use super::identity::Identities;
+use super::session::Backoff;
 use super::slot::{Flush, FlushTimeout, Mismatch};
 use super::timescale;
 use super::tls::{self, Raw, keys};
@@ -116,6 +117,12 @@ pub struct Config {
     row_order: RowOrder,
     #[serde(rename = "errors.max.retries", default = "default::retries")]
     pub max_retries: i64,
+    #[serde(rename = "errors.retry.delay.initial.ms")]
+    retry_initial: Option<String>,
+    #[serde(rename = "errors.retry.delay.max.ms")]
+    retry_max: Option<String>,
+    #[serde(skip)]
+    pub backoff: Backoff,
     #[serde(rename = "slot.failover", default, deserialize_with = "flag")]
     pub failover: bool,
     #[serde(rename = "slot.drop.on.stop", default, deserialize_with = "flag")]
@@ -619,6 +626,11 @@ impl Config {
             None
         });
         config.check_ranges(problems);
+        let backoff = Backoff::new(config.retry_initial.as_deref(), config.retry_max.as_deref())
+            .unwrap_or_else(|problem| {
+                problems.refuse(Error::Backoff(problem));
+                Backoff::default()
+            });
         let identities = config.identity_values.as_deref().map(Identities::new).transpose();
         let identities = problems.check("replica.identity.autoset.values", identities).flatten();
         let flush = deprecated(
@@ -658,6 +670,7 @@ impl Config {
             timescale,
             overrides,
             locking,
+            backoff,
             identities,
             flush,
             mismatch,
@@ -686,6 +699,11 @@ impl Config {
                 NON_NEGATIVE_INT,
             ),
             ("snapshot.max.threads", self.max_threads < 1, POSITIVE_INT),
+            (
+                "errors.max.retries",
+                i32::try_from(self.max_retries).is_err(),
+                "An integer is expected",
+            ),
             ("xmin.fetch.interval.ms", self.xmin_interval < 0, NON_NEGATIVE_LONG),
             (
                 "lsn.flush.timeout.ms",
@@ -1253,6 +1271,7 @@ mod tests {
         Action, Config, Converting, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation,
         METADATA, Mismatch, Operation, Properties, RowOrder, TimeMode,
     };
+    use crate::session::Backoff;
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
@@ -1278,6 +1297,22 @@ mod tests {
         assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_err());
         assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_err());
         assert!(parse(&format!("{REQUIRED}database.sslmode=strict")).is_err());
+    }
+
+    #[test]
+    fn retry_delays_are_read_and_checked_like_the_embedded_engine() {
+        let config = parse(&format!("{REQUIRED}errors.retry.delay.initial.ms=7")).expect("config");
+        assert_eq!(config.backoff, Backoff::new(Some("7"), None).expect("backoff"));
+        let refused = |options: &str| {
+            parse(&format!("{REQUIRED}{options}")).err().map(|error| error.to_string())
+        };
+        let greater = "Maximum delay must be greater than initial delay";
+        assert_eq!(refused("errors.retry.delay.initial.ms=10000").as_deref(), Some(greater));
+        assert_eq!(refused("errors.retry.delay.max.ms=300").as_deref(), Some(greater));
+        let positive = "Initial delay must be positive";
+        assert_eq!(refused("errors.retry.delay.initial.ms=0").as_deref(), Some(positive));
+        let integer = "Connector configuration is not valid. The 'errors.max.retries' value is invalid: An integer is expected";
+        assert_eq!(refused("errors.max.retries=2147483648").as_deref(), Some(integer));
     }
 
     #[test]
