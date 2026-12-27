@@ -200,11 +200,35 @@ impl OAuth {
     }
 }
 
+fn ignored<'p>(
+    properties: &'p Properties,
+    prefix: &'p str,
+    kind: Option<&str>,
+) -> impl Iterator<Item = &'p str> {
+    let used = match kind {
+        Some("jwt") => "jwt.",
+        Some("oauth2") => "oauth2.",
+        Some("standard-webhooks") => "webhook.",
+        Some(_) => "",
+        None => "type",
+    };
+    properties
+        .pairs(prefix)
+        .map(|(name, _)| name)
+        .filter(move |name| *name != "type" && !name.starts_with(used))
+}
+
 impl Auth {
     pub fn new(properties: &Properties, prefix: &str) -> Result<Option<Self>, Error> {
-        let Some(kind) = properties.get(&format!("{prefix}type")) else { return Ok(None) };
+        let kind = properties.get(&format!("{prefix}type"));
+        let chosen = kind.map(|kind| kind.trim().to_ascii_lowercase());
+        for name in ignored(properties, prefix, chosen.as_deref()) {
+            let option = format_args!("{prefix}{name}");
+            tracing::warn!(%option, "the option is not used by the authentication type, it is ignored");
+        }
+        let (Some(kind), Some(chosen)) = (kind, chosen) else { return Ok(None) };
         let token = |grant| Self::Token { grant, token: None };
-        Ok(Some(match kind.trim().to_ascii_lowercase().as_str() {
+        Ok(Some(match chosen.as_str() {
             "jwt" => token(Grant::Jwt(properties.section(&format!("{prefix}jwt."))?)),
             "oauth2" => {
                 let prefix = format!("{prefix}oauth2.");
@@ -258,5 +282,27 @@ impl Auth {
                 request.header(AUTHORIZATION, &*token.header)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+
+    use rivule_config::Properties;
+
+    use super::ignored;
+
+    #[test]
+    fn options_of_other_types_are_named() -> Result<(), Box<dyn StdError>> {
+        let text = "a.type=jwt\na.jwt.url=u\na.oauth2.scope=s\na.webhook.secret=w\nb.x=1";
+        let properties = Properties::parse(text)?;
+        let names = |kind| ignored(&properties, "a.", kind).collect::<Vec<_>>();
+        assert_eq!(names(Some("jwt")), ["oauth2.scope", "webhook.secret"]);
+        assert_eq!(names(Some("oauth2")), ["jwt.url", "webhook.secret"]);
+        assert_eq!(names(Some("standard-webhooks")), ["jwt.url", "oauth2.scope"]);
+        assert_eq!(names(None), ["jwt.url", "oauth2.scope", "webhook.secret"]);
+        assert_eq!(names(Some("basic")), Vec::<&str>::new());
+        Ok(())
     }
 }

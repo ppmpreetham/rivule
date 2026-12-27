@@ -6,7 +6,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqsign::Signer;
 use reqsign::aws::Credential;
 use reqwest::Client;
-use rivule_client::cloud::{exchange, http_client};
+use rivule_client::cloud::{CloudError, exchange, http_client};
 use rivule_config::flag;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -129,7 +129,7 @@ impl Claims {
             ("x-amz-content-sha256", str::from_utf8(&digest).unwrap_or_default()),
         ];
         let url = format!("{}{}", self.base, utf8_percent_encode(&object, KEY));
-        let stored = RETRY.run(async || {
+        let stored = RETRY.run(CloudError::is_exchange, async || {
             let body = payload.slice(..);
             exchange(&self.client, Some(&self.signer), &Method::PUT, &url, &headers, body).await
         });

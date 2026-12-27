@@ -10,7 +10,7 @@ use rivule_core::{
     Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Parent, Row,
     Scalar, Source,
 };
-use rivule_format::{Format, Plain as PlainFormat};
+use rivule_format::{Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
 use rivule_storage::OffsetStore;
 use serde::de::DeserializeOwned;
@@ -135,7 +135,7 @@ async fn announce(
 const fn body(format: &Format) -> Body {
     match format {
         Format::Plain(PlainFormat::Json { .. }) | Format::Registered(_) => Body::Json,
-        Format::Plain(PlainFormat::Text) => Body::Text,
+        Format::Plain(PlainFormat::Text | PlainFormat::Header) => Body::Text,
         Format::CloudEvents(cloud) if cloud.is_json() => Body::Json,
         Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) | Format::CloudEvents(_) => {
             Body::Bytes
@@ -213,7 +213,7 @@ impl Engine {
             ))
             .await?,
             store: OffsetStore::open(properties).await?,
-            batch: Batch::new(demands.raw_headers),
+            batch: Batch::new(demands.raw_headers.then_some(NULL_HEADER)),
             limit: settings.batch.get(),
             tombstones: settings.tombstones && demands.tombstones,
             interval: Duration::from_millis(offsets.interval),

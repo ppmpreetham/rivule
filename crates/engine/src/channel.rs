@@ -23,6 +23,7 @@ use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
 
 const TEXT: Format = Format::Plain(Plain::Text);
+const HEADER: Format = Format::Plain(Plain::Header);
 const LEGS: usize = 10_000;
 const ROUTE: usize = 1024;
 const VARIANTS: usize = 1024;
@@ -264,7 +265,7 @@ impl Layout {
         if !matches!(header, Format::Plain(_)) {
             return Err(Error::Header);
         }
-        let text = if demands.raw_headers { &TEXT } else { &header };
+        let text = if demands.raw_headers { &HEADER } else { &header };
         let text = text.codec("", Role::Value, &Type::String.into()).await?;
         let named = || context.into_iter().flat_map(|values| CONTEXT.into_iter().zip(values));
         let context_text = named().map(|(name, value)| (name, value.into())).collect();
@@ -311,27 +312,31 @@ impl Layout {
     }
 
     pub async fn header_codec(&self, schema: &Schema<'_>) -> Result<Codec, Error> {
-        self.codec(self.demands.raw_headers, &self.header, "", Role::Value, schema).await
+        let raw = self.demands.raw_headers.then_some(&HEADER);
+        self.codec(raw, &self.header, "", Role::Value, schema).await
     }
 
     pub async fn key_codec(&self, topic: &str, schema: &Schema<'_>) -> Result<Codec, Error> {
-        self.codec(self.demands.raw_text, &self.key, topic, Role::Key, schema).await
+        self.codec(self.demands.raw_text.then_some(&TEXT), &self.key, topic, Role::Key, schema)
+            .await
     }
 
     pub async fn payload_codec(&self, topic: &str, schema: &Schema<'_>) -> Result<Codec, Error> {
         let raw = self.demands.raw_text && schema.r#type == Type::String;
-        self.codec(raw, &self.value, topic, Role::Value, schema).await
+        self.codec(raw.then_some(&TEXT), &self.value, topic, Role::Value, schema).await
     }
 
     async fn codec(
         &self,
-        raw: bool,
+        raw: Option<&Format>,
         format: &Format,
         topic: &str,
         role: Role,
         schema: &Schema<'_>,
     ) -> Result<Codec, Error> {
-        if raw && let Ok(codec) = TEXT.codec(topic, role, schema).await {
+        if let Some(raw) = raw
+            && let Ok(codec) = raw.codec(topic, role, schema).await
+        {
             return Ok(codec);
         }
         Ok(format.codec(topic, role, schema).await?)

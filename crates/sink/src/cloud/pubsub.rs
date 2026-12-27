@@ -8,7 +8,7 @@ use rivule_config::{Properties, flag};
 use serde::{Deserialize, Serialize, Serializer};
 use tokio::time::timeout;
 
-use super::{Cloud, Encoded, client};
+use super::{Cloud, Encoded, ONCE, client};
 use crate::batch::{Batch, Message};
 use crate::error::Error;
 use crate::retry::Retry;
@@ -189,7 +189,7 @@ impl PubSub {
             settings.address.is_none().then(|| default_signer(default_context(), "pubsub"));
         let client = client(Duration::from_millis(settings.request))?;
         Ok(Self {
-            cloud: Cloud { client, signer },
+            cloud: Cloud { client, signer, sdk: ONCE },
             base: format!("{server}/v1/projects/{project}/topics/"),
             settings,
             url: String::new(),

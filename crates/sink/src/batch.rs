@@ -13,7 +13,7 @@ pub struct Batch {
     records: Vec<Record>,
     headers: Vec<(Span, Span)>,
     late: Vec<(Span, Span)>,
-    raw: bool,
+    null: Option<&'static [u8]>,
 }
 
 #[derive(Debug)]
@@ -42,8 +42,8 @@ pub struct Draft<'b> {
 
 impl Batch {
     #[must_use]
-    pub fn new(raw: bool) -> Self {
-        Self { raw, ..Self::default() }
+    pub fn new(null: Option<&'static [u8]>) -> Self {
+        Self { null, ..Self::default() }
     }
 
     #[must_use]
@@ -127,7 +127,7 @@ impl Draft<'_> {
     ) -> Result<(), E> {
         let name = self.batch.append(name.as_bytes());
         let value = self.batch.write(write)?;
-        if self.batch.raw && self.batch.draft[value.start..] == *b"null" {
+        if self.batch.null.is_some_and(|null| self.batch.draft[value.start..] == *null) {
             return Ok(());
         }
         self.batch.headers.push((name, value));
@@ -246,6 +246,25 @@ mod tests {
         let capacity = batch.bytes.len();
         batch.clear();
         assert!(batch.is_empty() && batch.draft.capacity() >= capacity);
+        Ok(())
+    }
+
+    #[test]
+    fn a_null_marker_leaves_the_header_out() -> Result<(), Infallible> {
+        let mut batch = Batch::new(Some(b"\xFF"));
+        let mut draft = batch.draft("a");
+        draft.header("gone", put("\u{FF}"))?;
+        draft.header("text", put("null"))?;
+        draft.header("empty", put(""))?;
+        draft.header("gone", |out| {
+            out.push(0xFF);
+            Ok::<_, Infallible>(())
+        })?;
+        draft.finish();
+        batch.seal();
+        let message = batch.messages().next();
+        let headers = message.iter().flat_map(super::Message::headers);
+        assert!(headers.eq([("gone", "\u{FF}".as_bytes()), ("text", b"null"), ("empty", b"")]));
         Ok(())
     }
 }

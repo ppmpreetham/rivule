@@ -177,7 +177,7 @@ impl Sns {
         {
             for messages in messages.chunks(MOST) {
                 pending.extend_from_slice(messages);
-                retry.run(async || self.publish(&mut pending).await, Error::is_remote).await?;
+                retry.run(async || self.publish(&mut pending).await, Error::is_service).await?;
             }
         }
         Ok(())

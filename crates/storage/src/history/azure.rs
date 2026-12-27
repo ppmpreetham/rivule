@@ -8,11 +8,11 @@ use reqsign::azure::{
 };
 use reqsign::{Signer, default_context};
 use reqwest::Client;
-use rivule_client::cloud::{exchange, http_client};
+use rivule_client::cloud::{CloudError, Retry, exchange, http_client};
 use serde::Deserialize;
 
 use super::Error;
-use super::blob::{Bucket, Retry};
+use super::blob::Bucket;
 
 const RETRY: Retry = Retry { tries: 4, transient, delay };
 
@@ -20,7 +20,7 @@ const fn transient(status: StatusCode, _: &[u8]) -> bool {
     matches!(status.as_u16(), 429 | 500 | 503)
 }
 
-fn delay(attempt: u32, _: Option<StatusCode>) -> Duration {
+fn delay(attempt: u32, _: Option<StatusCode>, _: &[u8]) -> Duration {
     let factor = (1_u32 << attempt.min(20)) - 1;
     Duration::from_secs(4).saturating_mul(factor).min(Duration::from_secs(120))
 }
@@ -171,7 +171,7 @@ impl Azure {
         let call = async || {
             exchange(&self.client, Some(&self.signer), &method, url, headers, body.slice(..)).await
         };
-        RETRY.run(call).await.map_err(failed)
+        RETRY.run(CloudError::is_exchange, call).await.map_err(failed)
     }
 }
 

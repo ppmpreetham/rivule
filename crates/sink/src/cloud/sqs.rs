@@ -60,8 +60,56 @@ impl Sqs {
                 serde_json::to_writer(&mut *body, &request)?;
                 aws.call(url, "application/x-amz-json-1.0", "AmazonSQS.SendMessage", body).await
             };
-            RETRY.run(send, Error::is_remote).await?;
+            RETRY.run(send, Error::is_client).await?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::error::Error as StdError;
+
+    use rivule_config::Properties;
+
+    use super::{Error, PREFIX, Sqs};
+    use crate::batch::Batch;
+    use crate::cloud::mock::Server;
+
+    async fn send(server: &Server) -> Result<Result<(), Error>, Box<dyn StdError>> {
+        let text = format!(
+            "{PREFIX}region=eu-west-1\n{PREFIX}endpoint={0}\n{PREFIX}queue.url={0}q",
+            server.url
+        );
+        let mut sink = Sqs::new(&Properties::parse(&text)?)?;
+        sink.aws.signer = None;
+        let mut batch = Batch::default();
+        let mut draft = batch.draft("t");
+        draft.value(|out| {
+            out.extend_from_slice(b"{}");
+            Ok::<_, Infallible>(())
+        })?;
+        draft.finish();
+        batch.seal();
+        Ok(sink.write(&batch).await)
+    }
+
+    #[tokio::test]
+    async fn service_errors_stop_at_once() -> Result<(), Box<dyn StdError>> {
+        const MISSING: &str = r#"{"__type":"com.amazonaws.sqs#QueueDoesNotExist"}"#;
+        let server = Server::start(&[(400, MISSING), (200, "{}")]).await?;
+        let failed = send(&server).await?;
+        assert!(matches!(failed, Err(Error::Refused(status, _)) if status == 400));
+        assert_eq!(server.calls(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_exchanges_are_tried_again_by_the_sink() -> Result<(), Box<dyn StdError>> {
+        let server = Server::start(&[(0, ""), (0, ""), (0, ""), (0, ""), (200, "{}")]).await?;
+        send(&server).await??;
+        assert_eq!(server.calls(), 5);
         Ok(())
     }
 }

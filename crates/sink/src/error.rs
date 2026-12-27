@@ -138,6 +138,16 @@ impl Error {
         )
     }
 
+    #[must_use]
+    pub const fn is_service(&self) -> bool {
+        matches!(self, Self::Refused(..) | Self::Rejected(_))
+    }
+
+    #[must_use]
+    pub const fn is_client(&self) -> bool {
+        matches!(self, Self::Http(_) | Self::Sign(_))
+    }
+
     pub const fn rejected(count: usize) -> Result<(), Self> {
         if count == 0 { Ok(()) } else { Err(Self::Rejected(count)) }
     }

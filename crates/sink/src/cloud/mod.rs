@@ -14,7 +14,7 @@ use http::header::CONTENT_TYPE;
 use reqsign::aws::{DefaultCredentialProvider, DefaultCredentialProviderBuilder, RequestSigner};
 use reqsign::{Signer, default_context};
 use reqwest::Client;
-use rivule_client::cloud::{exchange, http_client};
+use rivule_client::cloud::{AWS, CloudError, Retry, exchange, http_client};
 use rivule_config::Properties;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -32,9 +32,12 @@ const ANSWER: Duration = Duration::from_secs(30);
 
 type Aws = Cloud<reqsign::aws::Credential>;
 
+const ONCE: Retry = Retry { tries: 1, transient: |_, _| false, delay: |_, _, _| Duration::ZERO };
+
 struct Cloud<K: reqsign::SigningCredential> {
     client: Client,
     signer: Option<Signer<K>>,
+    sdk: Retry,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,8 +84,10 @@ impl<K: reqsign::SigningCredential> Cloud<K> {
         body: &Bytes,
     ) -> Result<Bytes, Error> {
         let signer = self.signer.as_ref();
-        let (status, text) =
-            exchange(&self.client, signer, &Method::POST, url, headers, body.slice(..)).await?;
+        let call = async || {
+            exchange(&self.client, signer, &Method::POST, url, headers, body.slice(..)).await
+        };
+        let (status, text) = self.sdk.run(CloudError::is_exchange, call).await?;
         if status.is_success() {
             return Ok(text);
         }
@@ -106,7 +111,7 @@ impl Aws {
         let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
         let url = endpoint.unwrap_or_else(|| format!("https://{service}.{region}.{domain}/"));
         let signer = Signer::new(default_context(), provider, RequestSigner::new(service, &region));
-        Ok((Self { client: client(ANSWER)?, signer: Some(signer) }, url))
+        Ok((Self { client: client(ANSWER)?, signer: Some(signer), sdk: AWS }, url))
     }
 
     async fn call(
@@ -128,6 +133,85 @@ impl Aws {
 }
 
 #[cfg(test)]
+pub(super) mod mock {
+    use std::error::Error as StdError;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::task::JoinHandle;
+
+    async fn request(socket: &mut TcpStream) -> std::io::Result<()> {
+        let mut seen = Vec::with_capacity(4096);
+        let mut chunk = [0; 4096];
+        loop {
+            let read = socket.read(&mut chunk).await?;
+            seen.extend_from_slice(&chunk[..read]);
+            let Some(end) = seen.windows(4).position(|window| window == b"\r\n\r\n") else {
+                if read == 0 {
+                    return Ok(());
+                }
+                continue;
+            };
+            let head = String::from_utf8_lossy(&seen[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|length| length.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if seen.len() >= end + 4 + length || read == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    pub struct Server {
+        pub url: String,
+        calls: UnboundedReceiver<()>,
+        task: JoinHandle<std::io::Result<()>>,
+    }
+
+    impl Server {
+        pub async fn start(
+            answers: &'static [(u16, &'static str)],
+        ) -> Result<Self, Box<dyn StdError>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/", listener.local_addr()?);
+            let (sender, calls) = unbounded_channel();
+            let task = tokio::spawn(async move {
+                for at in 0.. {
+                    let (mut socket, _) = listener.accept().await?;
+                    if request(&mut socket).await.is_err() {
+                        continue;
+                    }
+                    let _ = sender.send(());
+                    let Some((status, body)) = answers.get(at).filter(|(status, _)| *status > 0)
+                    else {
+                        continue;
+                    };
+                    let answer = format!(
+                        "HTTP/1.1 {status} X\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(answer.as_bytes()).await?;
+                }
+                Ok(())
+            });
+            Ok(Self { url, calls, task })
+        }
+
+        pub fn calls(mut self) -> usize {
+            self.task.abort();
+            let mut count = 0;
+            while self.calls.try_recv().is_ok() {
+                count += 1;
+            }
+            count
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
 
@@ -135,7 +219,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::timeout;
 
-    use super::{Cloud, Duration, Error, client};
+    use super::{Cloud, Duration, Error, ONCE, client};
 
     type Plain = Cloud<reqsign::aws::Credential>;
 
@@ -151,7 +235,7 @@ mod tests {
             let _ = socket.read(&mut [0; 1024]).await?;
             Ok::<_, std::io::Error>((socket, listener.accept().await?))
         });
-        let cloud = Plain { client: client(Duration::from_millis(300))?, signer: None };
+        let cloud = Plain { client: client(Duration::from_millis(300))?, signer: None, sdk: ONCE };
         let mut body = b"{}".to_vec();
         let answer = cloud.post(&url, &[], &mut body).await;
         assert!(matches!(answer, Err(Error::Refused(status, _)) if status == 302));
