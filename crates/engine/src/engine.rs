@@ -23,7 +23,7 @@ use super::channel::{
     Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone, late,
 };
 use super::claim::{Claimed, Oversized, Request};
-use super::cloud::{Clouded, Event as Cloud, Found};
+use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
 use super::context::Stamp;
 use super::edit::Edited;
 use super::enforce::Cuts;
@@ -492,33 +492,30 @@ impl Engine {
                 {
                     layout.variant::<S>(table, channel).await?;
                 }
-                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
-                let Some(mut request) = write(writing, table, channel, event, stamp, None)? else {
-                    return Ok(());
-                };
-                let claim =
-                    layout.transforms.claim(request.step).ok_or(Error::Enforce("strategy"))?;
-                let claimable =
-                    table.enforce.as_ref().map_or(&[][..], |enforce| &enforce.claimable[..]);
-                let payload = std::mem::take(&mut request.payload);
-                let size = payload.len();
-                let uri = claim.store.put(&request.key, payload).await.map_err(|error| {
-                    Error::Claim(
-                        format!(
-                            "Failed to store oversized record for topic {}: {error}",
-                            table.address.topic
-                        )
-                        .into(),
-                    )
-                })?;
-                let claimed = Claimed::new(&request, size, claimable, &uri)?;
-                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
-                return match write(writing, table, channel, event, stamp, Some(&claimed))? {
-                    None => Ok(()),
-                    Some(_) => {
-                        Err(Error::Claim("the claim-check replacement was not written".into()))
+                let mut claimed = None;
+                loop {
+                    let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
+                    match write(writing, table, channel, event, stamp, claimed.as_ref())? {
+                        None => return Ok(()),
+                        Some(Pending::Name(name)) => {
+                            let (Format::CloudEvents(format), Some(cloud)) =
+                                (&layout.value, table.cloud.as_deref_mut())
+                            else {
+                                return Err(rivule_format::Error::NoRegistry("cloudevents").into());
+                            };
+                            let named = format.named(&cloud.codec.data, name.as_deref()).await?;
+                            cloud.remember(name, named);
+                        }
+                        Some(Pending::Claim(_)) if claimed.is_some() => {
+                            return Err(Error::Claim(
+                                "the claim-check replacement was not written".into(),
+                            ));
+                        }
+                        Some(Pending::Claim(request)) => {
+                            claimed = Some(claim(layout, table, request).await?);
+                        }
                     }
-                };
+                }
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox.ready()?, routes, row),
@@ -653,19 +650,51 @@ fn write_added<R: Row, S: Source>(
 fn write_cloud<R: Row, S: Source>(
     draft: &mut Draft<'_>,
     cloud: &Clouded,
-    event: &Event<R>,
-    stamp: &Stamp<S>,
-    extra: Extra<'_>,
+    body: CloudBody<'_, R, S>,
     scratch: &mut Vec<u8>,
-) -> Result<(), Error> {
-    let (before, after) = (event.before, event.after);
-    Cloud::<R, S>::encode_data(cloud, before, after, extra, scratch)?;
-    let data = scratch.len();
-    let found = Found::read(&cloud.codec, |name| draft.last_header(name), scratch)?;
-    let meta = &found.meta(scratch)?;
-    let encoded = &scratch[..data];
-    let event = |form| Cloud { cloud, before, after, stamp, form, extra, encoded, meta };
-    Ok(draft.value(|out| cloud.codec.event.encode(event, out))?)
+) -> Result<Option<Unregistered>, Error> {
+    scratch.clear();
+    if body.empty(cloud) {
+        return Ok(None);
+    }
+    let Some(found) = Found::read(&cloud.codec, |name| draft.last_header(name), scratch)? else {
+        return Ok(None);
+    };
+    let named = match found.name(scratch)? {
+        None => None,
+        Some(name) => {
+            let name = name.named();
+            match cloud.named(name) {
+                Some(named) => Some(named),
+                None => return Ok(Some(Unregistered(name.map(Into::into)))),
+            }
+        }
+    };
+    let data = body.encode_data(cloud, named, scratch)?;
+    let meta = &found.meta(scratch, cloud, named)?;
+    let encoded = &scratch[data];
+    let event = |form| Cloud { cloud, body, form, encoded, meta };
+    draft.value(|out| cloud.codec.event.encode(event, out))?;
+    Ok(None)
+}
+
+enum Pending {
+    Claim(Request),
+    Name(Option<Box<str>>),
+}
+
+async fn claim(layout: &Layout, table: &Table, mut request: Request) -> Result<Claimed, Error> {
+    let claim = layout.transforms.claim(request.step).ok_or(Error::Enforce("strategy"))?;
+    let claimable = table.enforce.as_ref().map_or(&[][..], |enforce| &enforce.claimable[..]);
+    let payload = std::mem::take(&mut request.payload);
+    let size = payload.len();
+    let uri = claim.store.put(&request.key, payload).await.map_err(|error| {
+        Error::Claim(
+            format!("Failed to store oversized record for topic {}: {error}", table.address.topic)
+                .into(),
+        )
+    })?;
+    Claimed::new(&request, size, claimable, &uri)
 }
 
 struct Writing<'a> {
@@ -750,7 +779,7 @@ fn write<R: Row, S: Source>(
     event: &Event<R>,
     stamp: &Stamp<S>,
     claimed: Option<&Claimed>,
-) -> Result<Option<Request>, Error> {
+) -> Result<Option<Pending>, Error> {
     let Writing { layout, batch, scratch, tracer } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
@@ -768,7 +797,7 @@ fn write<R: Row, S: Source>(
     let cuts = match enforced(layout, table, event, stamp, claimed)? {
         Enforced::Write(cuts) => cuts,
         Enforced::Skip => return Ok(None),
-        Enforced::Claim(request) => return Ok(Some(request)),
+        Enforced::Claim(request) => return Ok(Some(Pending::Claim(request))),
     };
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
@@ -820,7 +849,13 @@ fn write<R: Row, S: Source>(
     let extra = Extra { cuts: &cuts, ..extra };
     let view = |form| View::new(event, unwrap, stamp, form, extra);
     match (&table.cloud, &cud) {
-        (Some(cloud), _) => write_cloud(&mut draft, cloud, event, stamp, extra, scratch)?,
+        (Some(cloud), _) => {
+            let body = CloudBody { event, unwrap, stamp, extra };
+            if let Some(Unregistered(name)) = write_cloud(&mut draft, cloud, body, scratch)? {
+                draft.abandon();
+                return Ok(Some(Pending::Name(name)));
+            }
+        }
         (None, _) if codec.is_null() => {}
         (None, Some(cud)) => {
             draft.value(|out| codec.encode(|_| cud, out))?;
@@ -1212,6 +1247,128 @@ mod tests {
         let failed = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
         let error = failed.err().map(|error| error.to_string()).unwrap_or_default();
         assert!(error.contains("traceparent"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn header_global_cloudevents_without_headers_are_null() -> Result<(), Box<dyn StdError>> {
+        let base = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.format.value=cloudevents\n\
+            debezium.format.value.metadata.source=header,id:generate,type:generate\n";
+        let description = || Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: None,
+        };
+        let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+        let unwrapped = format!(
+            "{base}debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n"
+        );
+        for text in [base, &unwrapped] {
+            let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+            let channel = engine.define(description()).await?;
+            engine.emit(&channel, Change::Create(Line("x")), source, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            assert!(message.value.is_none());
+        }
+        let texted = format!(
+            "{unwrapped}debezium.transforms.u.add.headers=name:source,op\n\
+            debezium.transforms.u.add.headers.prefix=\n"
+        );
+        let mut engine = Engine::open(&Properties::parse(&texted)?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        let failed = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
+        let error = failed.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains("Header `source` is not a struct"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn header_global_cloudevents_read_source_and_op_from_headers() -> Result<(), Box<dyn StdError>>
+    {
+        use rivule_core::Operation;
+        use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin, Codec};
+
+        use crate::cloud::{Body, Clouded as Cloud, Event as Clouding, Found};
+        use crate::context::Stamp;
+        use crate::edit::Edits;
+        use crate::lift::Lifts;
+        use crate::view::{Event, Extra};
+
+        const SOURCE: &[u8] = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"},{"type":"string","optional":false,"field":"name"},{"type":"string","optional":false,"field":"db"},{"type":"int64","optional":false,"field":"ts_ms"},{"type":"int32","optional":true,"field":"step"}]},"payload":{"connector":"test","name":"h","db":"d","ts_ms":12,"step":3}}"#;
+        const OP: &[u8] = br#"{"schema":{"type":"string","optional":false},"payload":"u"}"#;
+        const TRANSACTION: &[u8] = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"id"},{"type":"int64","optional":false,"field":"total_order"},{"type":"int64","optional":false,"field":"data_collection_order"}],"optional":true},"payload":{"id":"7:1","total_order":2,"data_collection_order":1}}"#;
+        let metadata = CloudMetadata {
+            global: CloudOrigin::Header,
+            id: CloudOrigin::Generate,
+            kind: CloudOrigin::Generate,
+            trace: None,
+            name: CloudOrigin::Generate,
+        };
+        let codec = CloudCodec {
+            event: Codec::Json,
+            data: CloudData::Json,
+            content_type: "application/json",
+            data_schema: None,
+            metadata,
+        };
+        let cloud = Cloud::new::<Clouded<'static>>(codec, true, false);
+        let record = Event::<Line> {
+            op: Operation::Create,
+            key: None,
+            moved: None,
+            before: None,
+            after: Some(Line("x")),
+        };
+        let stamp = Stamp::now(Clouded { connector: "test", name: "n", ts_ms: 1 }, record.op);
+        let (edits, lifts) = (Edits::default(), Lifts::default());
+        let extra = Extra { skip: &[], edits: &edits, lifts: &lifts, cuts: &[], stored: false };
+        let headers = [("source", SOURCE), ("op", OP), ("transaction", TRANSACTION)];
+        let header =
+            |name: &str| headers.iter().find(|(key, _)| *key == name).map(|(_, value)| *value);
+        let (mut scratch, mut written) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
+        let write = |scratch: &mut Vec<u8>, written: &mut Vec<u8>| {
+            scratch.clear();
+            written.clear();
+            let found = Found::read(&cloud.codec, header, scratch)?.ok_or("no event")?;
+            let meta = &found.meta(scratch, &cloud, None)?;
+            let body = Body { event: &record, unwrap: None, stamp: &stamp, extra };
+            let event = Clouding { cloud: &cloud, body, form: Form::Text, encoded: &[], meta };
+            serde_json::to_writer(written, &event)?;
+            Ok::<_, Box<dyn StdError>>(())
+        };
+        write(&mut scratch, &mut written)?;
+        let value = serde_json::from_slice::<Value>(&written)?;
+        let expected = json!({
+            "id": "name:h",
+            "source": "/debezium/test/h",
+            "type": "io.debezium.connector.test.DataChangeEvent",
+            "time": "1970-01-01T00:00:00.012Z",
+            "iodebeziumop": "u",
+            "iodebeziumconnector": "test",
+            "iodebeziumname": "h",
+            "iodebeziumtsms": "12",
+            "iodebeziumstep": 3,
+            "iodebeziumtxid": "7:1",
+            "iodebeziumtxtotalorder": "2",
+            "iodebeziumtxdatacollectionorder": "1",
+        });
+        for (key, expected) in expected.as_object().ok_or("not an object")? {
+            assert_eq!(&value[key], expected, "{key}");
+        }
+        let data = &value["data"];
+        assert_eq!((&data["op"], &data["after"]["text"]), (&json!("c"), &json!("x")));
+        assert_eq!(&data["source"]["name"], &json!("n"));
+        let mut failure = None;
+        let heap = measure(|| failure = write(&mut scratch, &mut written).err());
+        assert!(failure.is_none());
+        assert_eq!(heap.count_total, 0);
         Ok(())
     }
 

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use super::DECIMAL;
 
 const DEFAULT_PRECISION: &str = "64";
-const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
+pub const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
 const MAP_ENTRY: &str = "io.confluent.connect.avro.MapEntry";
 
 #[derive(Default)]

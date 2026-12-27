@@ -582,8 +582,16 @@ pub async fn avro(
     role: Role,
     schema: &Schema<'_>,
 ) -> Result<(Codec, u32), Error> {
-    let text = Names::default().convert(schema).to_string();
-    let id = registry.register(topic, role, "AVRO", &text).await?;
+    registered(registry, topic, role, &Names::default().convert(schema).to_string()).await
+}
+
+pub async fn registered(
+    registry: &Registry,
+    topic: &str,
+    role: Role,
+    text: &str,
+) -> Result<(Codec, u32), Error> {
+    let id = registry.register(topic, role, "AVRO", text).await?;
     let physical = text.replace(DECIMAL_TAG, "");
     Ok((Codec::Avro { id, schema: Box::new(physical.parse()?), header: None }, id))
 }

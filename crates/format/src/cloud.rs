@@ -7,7 +7,8 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::Error;
-use super::codec::{Codec, avro};
+use super::avro::{ANONYMOUS, Names};
+use super::codec::{Codec, avro, registered};
 use super::registry::{Registry, Role};
 
 const DEFAULT_METADATA: &str =
@@ -54,6 +55,7 @@ pub enum Data {
     Json,
     JsonSchema { text: Box<RawValue>, name: Option<Range<usize>> },
     Avro(Codec),
+    Named { template: Box<str>, subject: Box<str> },
 }
 
 #[derive(Debug)]
@@ -83,6 +85,7 @@ pub enum Origin {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
+    pub global: Origin,
     pub id: Origin,
     pub kind: Origin,
     pub trace: Option<Origin>,
@@ -117,10 +120,7 @@ fn metadata(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Er
     let mut parts = trimmed.split(',').map(java_trim);
     let global = parts.next().unwrap_or_default();
     let global = match Origin::parse(global) {
-        Some(Origin::Value) => Origin::Value,
-        Some(Origin::Header) => {
-            return fail("metadata.source with a header global source is not supported".into());
-        }
+        Some(origin @ (Origin::Value | Origin::Header)) => origin,
         Some(other) => return fail(format!("Global metadata source can't be {}", other.upper())),
         None => {
             return fail(format!(
@@ -153,7 +153,7 @@ fn metadata(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Er
     let [id, kind, trace, name] = custom.map(|origin| origin.unwrap_or(global));
     let trace = tracing.then_some(trace);
     let name = if name == Origin::Header && !header_name { Origin::Generate } else { name };
-    Ok(Metadata { id, kind, trace, name })
+    Ok(Metadata { global, id, kind, trace, name })
 }
 
 impl Cloud {
@@ -174,11 +174,6 @@ impl Cloud {
             tracing,
             header_name,
         )?;
-        if metadata.name == Origin::Header && data == Serializer::Avro {
-            return Err(Error::CloudEvents(
-                "dataSchemaName:header with Avro data is not supported".into(),
-            ));
-        }
         let avro = serializer == Serializer::Avro || data == Serializer::Avro;
         let registry = match (apicurio, settings.registry) {
             (Some(registry), _) if avro => {
@@ -223,9 +218,8 @@ impl Cloud {
     }
 }
 
-pub fn extension_name(field: &str, out: &mut String) {
-    out.push_str("iodebezium");
-    out.extend(field.chars().filter(char::is_ascii_alphanumeric));
+pub fn extension_name(field: &str) -> impl Iterator<Item = char> + '_ {
+    "iodebezium".chars().chain(field.chars().filter(char::is_ascii_alphanumeric))
 }
 
 fn extension(schema: &Schema<'_>, always_optional: bool) -> Result<Schema<'static>, Error> {
@@ -249,7 +243,7 @@ pub struct Shape<'a> {
     pub database: &'a str,
     pub source: &'a Schema<'a>,
     pub transaction: &'a Schema<'a>,
-    pub row: &'a Schema<'a>,
+    pub value: &'a Schema<'a>,
 }
 
 fn named<'a>(name: impl Into<Cow<'a, str>>) -> Schema<'a> {
@@ -263,6 +257,16 @@ impl Cloud {
     }
 
     #[must_use]
+    pub const fn names_events(&self) -> bool {
+        self.name.is_some()
+    }
+
+    #[must_use]
+    pub const fn headed(&self) -> bool {
+        matches!(self.metadata.global, Origin::Header)
+    }
+
+    #[must_use]
     pub const fn content_type(&self) -> &'static str {
         match self.data {
             Serializer::Json => "application/json",
@@ -270,10 +274,19 @@ impl Cloud {
         }
     }
 
-    fn data_schema<'a>(shape: &Shape<'a>) -> Schema<'a> {
-        named(format!("io.debezium.connector.{}.Data", shape.connector))
-            .field("before", shape.row)
-            .field("after", shape.row)
+    fn data_schema<'a>(&self, shape: &Shape<'a>) -> Result<Schema<'a>, Error> {
+        let data = named(format!("io.debezium.connector.{}.Data", shape.connector));
+        let mut fields = shape.value.fields.iter().flatten();
+        if self.metadata.global == Origin::Header {
+            return Ok(fields.fold(data, |data, field| {
+                data.field(Cow::Borrowed(&*field.name), field.schema.as_ref())
+            }));
+        }
+        ["before", "after"].into_iter().try_fold(data, |data, side| {
+            let field = fields.find(|field| field.name == side);
+            let field = field.ok_or(Error::CloudEvents("the value is not an envelope".into()))?;
+            Ok(data.field(side, field.schema.as_ref()))
+        })
     }
 
     fn event_schema(&self, shape: &Shape<'_>) -> Result<Schema<'static>, Error> {
@@ -309,8 +322,7 @@ impl Cloud {
             let transaction =
                 transaction.map(|field| (Cow::Owned(format!("tx{}", field.name)), field, true));
             for (name, field, optional) in sources.chain(transaction) {
-                let mut label = String::new();
-                extension_name(&name, &mut label);
+                let label = extension_name(&name).collect::<String>();
                 schema = schema.field(label, extension(field.schema.as_ref(), optional)?);
             }
         }
@@ -318,7 +330,7 @@ impl Cloud {
     }
 
     pub async fn codec(&self, topic: &str, shape: &Shape<'_>) -> Result<CloudCodec, Error> {
-        let data_schema = Self::data_schema(shape);
+        let data_schema = self.data_schema(shape)?;
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
                 let text = super::text::json_text(&data_schema)?;
@@ -336,6 +348,10 @@ impl Cloud {
                 (Data::JsonSchema { text: RawValue::from_string(text)?, name }, None)
             }
             (Serializer::Json, _) => (Data::Json, None),
+            (Serializer::Avro, Some(_)) if self.metadata.name == Origin::Header => {
+                let template = Names::default().convert(&data_schema).to_string().into();
+                (Data::Named { template, subject: format!("{topic}{DATA_SUFFIX}").into() }, None)
+            }
             (Serializer::Avro, Some((registry, _))) => {
                 let subject = format!("{topic}{DATA_SUFFIX}");
                 let (codec, id) = avro(registry, &subject, Role::Value, &data_schema).await?;
@@ -357,11 +373,48 @@ impl Cloud {
         let metadata = self.metadata;
         Ok(CloudCodec { event, data, content_type: self.content_type(), data_schema, metadata })
     }
+
+    pub async fn named(&self, data: &Data, name: Option<&str>) -> Result<(Codec, Box<str>), Error> {
+        let (Data::Named { template, subject }, Some((registry, url))) = (data, &self.registry)
+        else {
+            return Err(Error::NoRegistry("cloudevents"));
+        };
+        let text = renamed(template, name)?;
+        let (codec, id) = registered(registry, subject, Role::Value, &text).await?;
+        Ok((codec, format!("{url}{SCHEMA_PATH}{id}").into()))
+    }
+}
+
+fn renamed(template: &str, name: Option<&str>) -> Result<String, Error> {
+    let mut schema = serde_json::from_str::<serde_json::Value>(template)?;
+    if let Some(map) = schema.as_object_mut() {
+        let full = name.unwrap_or(ANONYMOUS);
+        let (namespace, short) = full.rsplit_once('.').unwrap_or(("", full));
+        map.insert("name".into(), short.into());
+        match namespace {
+            "" => map.shift_remove("namespace"),
+            namespace => map.insert("namespace".into(), namespace.into()),
+        };
+        match name {
+            Some(name) => map.insert("connect.name".into(), name.into()),
+            None => map.shift_remove("connect.name"),
+        };
+    }
+    Ok(schema.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, Metadata, Origin, metadata};
+    use std::error::Error as StdError;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use rivule_core::{Schema, Type};
+
+    use super::{
+        Cloud, CloudSettings, Data, Error, Metadata, Origin, Serializer, Shape, metadata, renamed,
+    };
+    use crate::registry::tests::serve;
 
     fn parsed(text: &str, tracing: bool, header_name: bool) -> Result<Metadata, Box<str>> {
         metadata(text, tracing, header_name).map_err(|error| match error {
@@ -374,6 +427,7 @@ mod tests {
     fn metadata_sources_follow_java() {
         let default = "value,id:generate,type:generate,traceparent:header,dataSchemaName:generate";
         let generated = Metadata {
+            global: Origin::Value,
             id: Origin::Generate,
             kind: Origin::Generate,
             trace: None,
@@ -383,6 +437,7 @@ mod tests {
         let traced = Metadata { trace: Some(Origin::Header), ..generated };
         assert_eq!(parsed(default, true, false), Ok(traced));
         let plain = Metadata {
+            global: Origin::Value,
             id: Origin::Value,
             kind: Origin::Header,
             trace: Some(Origin::Value),
@@ -391,12 +446,23 @@ mod tests {
         assert_eq!(parsed("value,type:header,dataSchemaName:header", true, false), Ok(plain));
         let named = Metadata { name: Origin::Header, ..plain };
         assert_eq!(parsed("value,type:header,dataSchemaName:header", true, true), Ok(named));
+        let headed = Metadata {
+            global: Origin::Header,
+            id: Origin::Header,
+            kind: Origin::Header,
+            trace: None,
+            name: Origin::Generate,
+        };
+        assert_eq!(parsed(" Header ", false, false), Ok(headed));
+        let traced = Metadata { trace: Some(Origin::Header), name: Origin::Header, ..headed };
+        assert_eq!(parsed("header", true, true), Ok(traced));
+        let generated = Metadata { id: Origin::Generate, ..headed };
+        assert_eq!(parsed("header,id:generate", false, false), Ok(generated));
         for (text, error) in [
             ("generate", "Global metadata source can't be GENERATE"),
             ("value,id:value", "Field metadata source can't be VALUE"),
             ("value,id:other", "Field source `other` is not valid"),
             ("value,time:header", "Field `time` is not allowed to set custom source"),
-            ("header", "metadata.source with a header global source is not supported"),
             (" ", "Index 0 out of bounds for length 0"),
             ("value,id", "Index 1 out of bounds for length 1"),
             ("value,id:", "Index 1 out of bounds for length 1"),
@@ -406,5 +472,61 @@ mod tests {
         ] {
             assert_eq!(parsed(text, false, false), Err(error.into()));
         }
+    }
+
+    #[test]
+    fn header_names_rename_the_avro_data_record() -> Result<(), Error> {
+        let template = r#"{"type":"record","name":"Data","namespace":"io.debezium.connector.postgresql","fields":[],"connect.name":"io.debezium.connector.postgresql.Data"}"#;
+        assert_eq!(
+            renamed(template, Some("my.app.Order"))?,
+            r#"{"type":"record","name":"Order","namespace":"my.app","fields":[],"connect.name":"my.app.Order"}"#
+        );
+        assert_eq!(
+            renamed(template, Some("Order"))?,
+            r#"{"type":"record","name":"Order","fields":[],"connect.name":"Order"}"#
+        );
+        assert_eq!(
+            renamed(template, None)?,
+            r#"{"type":"record","name":"ConnectDefault","namespace":"io.confluent.connect.avro","fields":[]}"#
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn header_names_register_one_avro_data_schema_each() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = thread::spawn(move || serve(&listener, &[r#"{"id":42}"#]));
+        let settings = CloudSettings {
+            data: Some(Serializer::Avro),
+            registry: Some(url.as_str().into()),
+            metadata: Some("header,id:generate,type:generate".into()),
+            header_name: Some("true".into()),
+            ..CloudSettings::default()
+        };
+        let cloud = Cloud::new(settings, None)?;
+        let row = Schema::logical(Type::Struct, "t.Value").field("id", Schema::from(Type::Int32));
+        let value = Schema::logical(Type::Struct, "t.Value").field("id", &row);
+        let source = Schema::logical(Type::Struct, "io.debezium.connector.test.Source");
+        let transaction = Schema::from(Type::Struct).optional();
+        let shape = Shape {
+            connector: "test",
+            server: "s",
+            database: "d",
+            source: &source,
+            transaction: &transaction,
+            value: &value,
+        };
+        let codec = cloud.codec("t", &shape).await?;
+        let Data::Named { template, subject } = &codec.data else { return Err("not named".into()) };
+        assert!(codec.data_schema.is_none());
+        assert_eq!(&**subject, "t-data");
+        assert!(template.contains(r#""name":"Data","namespace":"io.debezium.connector.test""#));
+        let (_, schema) = cloud.named(&codec.data, Some("my.Order")).await?;
+        assert_eq!(&*schema, format!("{url}/schemas/ids/42"));
+        let seen = server.join().map_err(|_| "server panicked")??;
+        assert!(seen[0].starts_with("POST /subjects/t-data-value/versions"), "{}", seen[0]);
+        assert!(seen[0].contains(r#"\"name\":\"Order\",\"namespace\":\"my\""#), "{}", seen[0]);
+        Ok(())
     }
 }

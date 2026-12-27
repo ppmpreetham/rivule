@@ -151,6 +151,13 @@ impl Draft<'_> {
             .and_then(|(_, value)| bytes.get(value.start..value.end))
     }
 
+    pub fn abandon(self) {
+        let Batch { draft, headers, late, .. } = &mut *self.batch;
+        draft.truncate(self.record.topic.start);
+        headers.truncate(self.record.headers.start);
+        late.clear();
+    }
+
     pub fn finish(mut self) {
         let Batch { headers, late, .. } = &mut *self.batch;
         headers.append(late);
@@ -216,6 +223,11 @@ mod tests {
         assert_eq!((draft.last_header("h"), draft.last_header("x")), (Some(&b"3"[..]), None));
         draft.finish();
         batch.draft("b").finish();
+        let length = batch.draft.len();
+        let mut dropped = batch.draft("c");
+        dropped.header("h", put("5"))?;
+        dropped.abandon();
+        assert_eq!((batch.draft.len(), batch.headers.len()), (length, 4));
         batch.seal();
         let messages = batch.messages().collect::<Vec<_>>();
         assert_eq!(
@@ -229,6 +241,7 @@ mod tests {
             ("late", b"4")
         ]));
         assert_eq!((messages[1].topic, messages[1].headers().len()), ("b", 0));
+        assert_eq!(messages.len(), 2);
         drop(messages);
         let capacity = batch.bytes.len();
         batch.clear();
