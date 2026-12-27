@@ -1,8 +1,8 @@
 use std::fmt::Write;
 
-use chrono::{Datelike, NaiveDateTime, Timelike};
+use chrono::Timelike;
 use num_bigint::{BigInt, BigUint, Sign};
-use rivule_core::{Structure, parse_date, parse_timestamp};
+use rivule_core::{Stamp, Structure, parse_date, parse_timestamp};
 use uuid::Uuid;
 
 use super::queue::Edge;
@@ -260,16 +260,17 @@ fn stamp(text: &str) -> Option<Moment> {
     moment(parse_timestamp(text)?)
 }
 
-fn moment(at: NaiveDateTime) -> Option<Moment> {
+fn moment(at: Stamp) -> Option<Moment> {
     let part = |value: u32| u8::try_from(value).ok();
+    let (date, time) = (at.date(), at.time());
     Some(Moment {
-        year: at.year(),
-        month: part(at.month())?,
-        day: part(at.day())?,
-        hour: part(at.hour())?,
-        minute: part(at.minute())?,
-        second: part(at.second())?,
-        nano: at.nanosecond(),
+        year: date.year(),
+        month: part(date.month())?,
+        day: part(date.day())?,
+        hour: part(time.hour())?,
+        minute: part(time.minute())?,
+        second: part(time.second())?,
+        nano: time.nanosecond(),
     })
 }
 
