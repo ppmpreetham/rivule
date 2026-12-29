@@ -20,6 +20,7 @@ enum Next {
 pub enum Question {
     Moved,
     Field { step: usize, unwrap: Option<usize> },
+    Traced(&'static str),
 }
 
 #[derive(Debug)]

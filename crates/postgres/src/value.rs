@@ -596,7 +596,7 @@ fn epoch(text: &str, unit: Unit) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::Form;
+    use rivule_core::{Form, JavaDate};
     use serde_json::{Value as Json, json, to_value};
     use tokio_postgres::types::Type;
 
@@ -781,7 +781,8 @@ mod tests {
     fn connect_values_print_as_java_dates_in_simple_strings() {
         let date = Type::DATE.oid();
         let text = converted("connect", date, -1, "1582-10-14", Form::String);
-        assert_eq!(text, Some(json!("Thu Oct 04 00:00:00 UTC 1582")));
+        let java = JavaDate::millis(-12_219_379_200_000, Form::String).to_string();
+        assert_eq!(text, Some(json!(java)));
         let java = converted("connect", date, -1, "1582-10-14", Form::Java);
         assert_eq!(java, Some(json!(-141_428)));
     }

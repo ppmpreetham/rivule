@@ -17,7 +17,7 @@ use super::outbox::Settings as OutboxSettings;
 use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, Pattern, RegexSettings, Route};
-use super::span::ActivateSettings;
+use super::span::{ActivateSettings, HEADERS as TRACE_HEADERS};
 use super::transaction::FIELDS;
 use super::tree::{Question, Walk};
 use super::zone::Converter;
@@ -172,16 +172,21 @@ impl Condition {
         &self,
         plan: &Plan,
         value: Value,
-        moved: Option<&str>,
+        (moved, traced): (Option<&str>, bool),
         headers: &[&str],
         answers: &mut Iter<'_, bool>,
         at: usize,
     ) -> Result<bool, Question> {
         let mut ask = |question| answers.next().copied().ok_or(question);
+        let tracing =
+            |name: &str| TRACE_HEADERS.into_iter().find(|header| traced && *header == name);
         let holds = match &self.predicate {
             Predicate::Topic(pattern) => Ok(pattern.is_match(&plan.place.topic)),
             Predicate::Tombstone => Ok(value == Value::Null),
             Predicate::Header(name) if moved == Some(&**name) => ask(Question::Moved),
+            Predicate::Header(name) if let Some(header) = tracing(name) => {
+                ask(Question::Traced(header))
+            }
             Predicate::Header(name) => Ok(headers.contains(&&**name)),
             Predicate::Field(_) if value == Value::Null => Ok(false),
             Predicate::Field(_) => ask(Question::Field { step: at, unwrap: plan.unwrap }),
@@ -201,6 +206,7 @@ pub struct Start<'a, 's> {
     value: Value,
     delete: bool,
     moved: Option<&'s str>,
+    traced: bool,
     known: fn(&Reference) -> bool,
     follows_delete: bool,
     lends: bool,
@@ -321,6 +327,13 @@ pub struct Changed {
     pub same: Option<String>,
 }
 
+impl Changed {
+    fn named(self) -> Self {
+        let named = |name: Option<String>| name.filter(|name| !java_trim(name).is_empty());
+        Self { different: named(self.different), same: named(self.same), ..self }
+    }
+}
+
 #[derive(Debug)]
 pub struct Unwrap {
     pub deletes: Deletes,
@@ -409,6 +422,7 @@ impl<'a, 's> Start<'a, 's> {
             value: Value::Flat,
             delete: false,
             moved: None,
+            traced: false,
             known: |_| false,
             follows_delete: false,
             lends: false,
@@ -460,9 +474,14 @@ impl<'a, 's> Start<'a, 's> {
         }
     }
 
-    pub const fn outbox(topic: &'a str, step: usize, dead: bool, headers: &'s [&'s str]) -> Self {
+    pub const fn outbox(
+        topic: &'a str,
+        (step, dead, traced): (usize, bool, bool),
+        headers: &'s [&'s str],
+    ) -> Self {
         let value = if dead { Value::Null } else { Value::Flat };
-        Self { headers, from: step + 1, value, moved: Some(OLD_KEY), dead, ..Self::notice(topic) }
+        let moved = Some(OLD_KEY);
+        Self { headers, from: step + 1, value, moved, traced, dead, ..Self::notice(topic) }
     }
 }
 
@@ -498,7 +517,7 @@ impl Step {
         at: usize,
     ) -> Result<bool, Question> {
         if let Some(condition) = &self.when
-            && !condition.applies(plan, value, start.moved, headers, answers, at)?
+            && !condition.applies(plan, value, (start.moved, start.traced), headers, answers, at)?
         {
             return Ok(false);
         }
@@ -612,7 +631,7 @@ impl Action {
                 Self::Stringify(Stringify::new(&read(properties, section)?)?)
             }
             "io.debezium.transforms.ExtractChangedRecordState" => {
-                Self::Changed(read(properties, section)?)
+                Self::Changed(read::<Changed>(properties, section)?.named())
             }
             TIMESCALE_CLASS => timescale(properties, section),
             other => return Err(Error::UnknownTransform(other.into())),
@@ -891,6 +910,18 @@ mod tests {
     }
 
     #[test]
+    fn blank_changed_header_names_add_no_header() {
+        let text = "debezium.transforms=c\n\
+            debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+            debezium.transforms.c.header.changed.name= \n\
+            debezium.transforms.c.header.unchanged.name=same\n";
+        let properties = Properties::parse(text).expect("properties");
+        let transforms = Transforms::new(&properties).expect("transforms");
+        let changed = transforms.changed(0).expect("changed");
+        assert_eq!((changed.different.as_deref(), changed.same.as_deref()), (None, Some("same")));
+    }
+
+    #[test]
     fn routes_rename_the_topic_and_mark_the_key() {
         let text = "debezium.transforms=r\n\
             debezium.transforms.r.type=io.debezium.transforms.ByLogicalTableRouter\n\
@@ -960,7 +991,7 @@ mod tests {
         assert_eq!((&*delete.place.topic, delete.unwrap), ("s.outbox2", Some(1)));
         assert!(plan("s.outbox2", Input::Tombstone).is_none());
         let topic = &transforms.route(0, "Order");
-        let outlet = |dead| done(&transforms, Start::outbox(topic, 0, dead, &[]));
+        let outlet = |dead| done(&transforms, Start::outbox(topic, (0, dead, false), &[]));
         assert_eq!(outlet(false).expect("kept").place.topic, "x.outbox.event.Order");
         assert!(outlet(true).is_none());
     }

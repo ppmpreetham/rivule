@@ -3,7 +3,12 @@ use std::fmt::{Debug, Display, Formatter, Result, UpperExp, Write};
 use std::iter::repeat_n;
 use std::ops::Range;
 
+use std::env;
+use std::sync::LazyLock;
+
 use arrayvec::ArrayString;
+use chrono::{DateTime, NaiveDate, NaiveTime, Offset, TimeZone};
+use chrono_tz::{OffsetComponents, OffsetName, Tz, TzOffset};
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
@@ -13,6 +18,8 @@ const PLAIN_REALS: Range<f64> = 1e-3..1e7;
 const DAY_MILLIS: i64 = 86_400_000;
 const GREGORIAN_DAY: i64 = -141_427;
 const UNIX_JULIAN_DAY: i64 = 2_440_588;
+const TZDB_START: i64 = -2_208_988_800_000;
+const RULES_YEAR: i32 = 2025;
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -263,9 +270,90 @@ const fn calendar(day: i64) -> (i64, usize, i64) {
     (year, (month + 2 - 12 * (month / 10)) as usize, date)
 }
 
+#[derive(Debug)]
+struct JavaZone {
+    zone: Tz,
+    raw: i64,
+    standard: ArrayString<16>,
+    daylight: ArrayString<16>,
+}
+
+static DEFAULT_ZONE: LazyLock<JavaZone> = LazyLock::new(|| {
+    let name = env::var("TZ").ok().filter(|name| !name.is_empty());
+    let name = name.or_else(|| iana_time_zone::get_timezone().ok()).unwrap_or_default();
+    let name = name.strip_prefix(':').unwrap_or(&name);
+    JavaZone::named(name).unwrap_or_else(|| {
+        tracing::warn!(zone = name, "the time zone is not known, so dates print in GMT");
+        JavaZone::from(Tz::GMT)
+    })
+});
+
+impl JavaZone {
+    fn named(name: &str) -> Option<Self> {
+        name.parse::<Tz>().ok().map(Self::from)
+    }
+
+    fn offset(&self, millis: i64) -> (i64, bool) {
+        let shift = (millis >= TZDB_START)
+            .then(|| DateTime::from_timestamp_millis(millis))
+            .flatten()
+            .map(|at| self.zone.offset_from_utc_datetime(&at.naive_utc()));
+        shift.map_or((self.raw, false), |shift| {
+            (i64::from(shift.fix().local_minus_utc()), !shift.dst_offset().is_zero())
+        })
+    }
+}
+
+impl From<Tz> for JavaZone {
+    fn from(zone: Tz) -> Self {
+        let at = |month| {
+            let day = NaiveDate::from_ymd_opt(RULES_YEAR, month, 15).unwrap_or_default();
+            zone.offset_from_utc_datetime(&day.and_time(NaiveTime::MIN))
+        };
+        let (winter, summer) = (at(1), at(7));
+        let (standard, daylight) =
+            if winter.dst_offset().is_zero() { (winter, summer) } else { (summer, winter) };
+        let name = |offset: &TzOffset| {
+            let mut name = ArrayString::new();
+            match offset.abbreviation().filter(|name| name.len() <= 16) {
+                Some(text) if !text.starts_with(['+', '-']) => name.push_str(text),
+                _ => {
+                    let seconds = offset.fix().local_minus_utc();
+                    let (sign, minutes) = (if seconds < 0 { '-' } else { '+' }, seconds.abs() / 60);
+                    write!(name, "GMT{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+                        .unwrap_or_default();
+                }
+            }
+            name
+        };
+        Self {
+            zone,
+            raw: standard.base_utc_offset().num_seconds(),
+            standard: name(&standard),
+            daylight: if daylight.dst_offset().is_zero() {
+                name(&standard)
+            } else {
+                name(&daylight)
+            },
+        }
+    }
+}
+
+struct ZonedDate<'z>(JavaDate, &'z JavaZone);
+
 impl Display for JavaDate {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        let millis = self.value.saturating_mul(self.unit);
+        Display::fmt(&ZonedDate(*self, &DEFAULT_ZONE), f)
+    }
+}
+
+impl Display for ZonedDate<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let Self(date, zone) = self;
+        let millis = date.value.saturating_mul(date.unit);
+        let (shift, daylight) = zone.offset(millis);
+        let name = if daylight { &zone.daylight } else { &zone.standard };
+        let millis = millis.saturating_add(shift * 1000);
         let (day, seconds) = (millis.div_euclid(DAY_MILLIS), millis.rem_euclid(DAY_MILLIS) / 1000);
         let (year, month, date) = calendar(day);
         let weekday = WEEKDAYS[(day + 4).rem_euclid(7) as usize];
@@ -273,7 +361,7 @@ impl Display for JavaDate {
         let year = if year > 0 { year } else { 1 - year };
         write!(
             f,
-            "{weekday} {} {date:02} {hours:02}:{minutes:02}:{seconds:02} UTC {year}",
+            "{weekday} {} {date:02} {hours:02}:{minutes:02}:{seconds:02} {name} {year}",
             MONTHS[month]
         )
     }
@@ -292,13 +380,64 @@ impl Serialize for JavaDate {
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, java_compare, java_hash};
+    use super::{
+        Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaZone, ZonedDate, java_compare,
+        java_hash,
+    };
 
     #[test]
     fn strings_compare_by_utf_16_units_like_java() {
         assert_eq!("\u{ffff}".cmp("\u{10000}"), Ordering::Less);
         assert_eq!(java_compare("\u{ffff}", "\u{10000}"), Ordering::Greater);
         assert_eq!(java_compare("s.a", "s.b"), Ordering::Less);
+    }
+
+    fn utc(date: JavaDate) -> String {
+        let zone = JavaZone::named("Etc/UTC").expect("zone");
+        ZonedDate(date, &zone).to_string()
+    }
+
+    #[test]
+    fn dates_print_in_the_zone_like_java() {
+        let millis = [
+            0,
+            1_720_000_000_000,
+            1_700_000_000_000,
+            -2_208_988_800_000,
+            -12_219_379_200_000,
+            9_223_372_036_825_200_000,
+            4_102_444_800_000,
+        ];
+        for (zone, java) in [
+            (
+                "Asia/Kolkata",
+                "Thu Jan 01 05:30:00 IST 1970|Wed Jul 03 15:16:40 IST 2024|\
+                Wed Nov 15 03:43:20 IST 2023|Mon Jan 01 05:21:10 IST 1900|\
+                Thu Oct 04 05:30:00 IST 1582|Sun Aug 17 04:30:00 IST 292278994|\
+                Fri Jan 01 05:30:00 IST 2100",
+            ),
+            (
+                "America/New_York",
+                "Wed Dec 31 19:00:00 EST 1969|Wed Jul 03 05:46:40 EDT 2024|\
+                Tue Nov 14 17:13:20 EST 2023|Sun Dec 31 19:00:00 EST 1899|\
+                Wed Oct 03 19:00:00 EST 1582|Sat Aug 16 18:00:00 EST 292278994|\
+                Thu Dec 31 19:00:00 EST 2099",
+            ),
+            (
+                "Europe/Berlin",
+                "Thu Jan 01 01:00:00 CET 1970|Wed Jul 03 11:46:40 CEST 2024|\
+                Tue Nov 14 23:13:20 CET 2023|Mon Jan 01 01:00:00 CET 1900|\
+                Thu Oct 04 01:00:00 CET 1582|Sun Aug 17 00:00:00 CET 292278994|\
+                Fri Jan 01 01:00:00 CET 2100",
+            ),
+        ] {
+            let zone = JavaZone::named(zone).expect("zone");
+            let dates = millis.map(|at| ZonedDate(JavaDate::millis(at, Form::String), &zone));
+            assert!(dates.iter().map(ToString::to_string).eq(java.split('|')), "{zone:?}");
+        }
+        let zone = JavaZone::named("Etc/GMT+5").expect("zone");
+        let date = ZonedDate(JavaDate::millis(0, Form::String), &zone).to_string();
+        assert_eq!(date, "Wed Dec 31 19:00:00 GMT-05:00 1969");
     }
 
     #[test]
@@ -317,9 +456,9 @@ mod tests {
             (-62_135_683_200_000, "Sun Jan 02 00:00:00 UTC 1"),
             (327_403_382_400_000, "Mon Jan 01 00:00:00 UTC 12345"),
         ] {
-            assert_eq!(JavaDate::millis(millis, Form::String).to_string(), java, "{millis}");
+            assert_eq!(utc(JavaDate::millis(millis, Form::String)), java, "{millis}");
         }
-        assert_eq!(JavaDate::days(1, Form::String).to_string(), "Fri Jan 02 00:00:00 UTC 1970");
+        assert_eq!(utc(JavaDate::days(1, Form::String)), "Fri Jan 02 00:00:00 UTC 1970");
         assert_eq!(
             serde_json::to_string(&JavaDate::days(1, Form::Text)).ok().as_deref(),
             Some("1")

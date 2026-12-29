@@ -13,7 +13,7 @@ use hifijson::token::Lex as _;
 use hifijson::{Read as _, SliceLexer};
 use rivule_core::{Form, Row, Schema, Source, Type, serialize_text};
 use rivule_format::{
-    CloudCodec, CloudData, CloudOrigin, Codec, extension_name, write_java, write_json,
+    CloudCodec, CloudData, CloudOrigin, Codec, JavaSink, extension_name, write_java, write_json,
 };
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap};
@@ -143,6 +143,8 @@ impl io::Write for Pipe<'_, '_> {
         Ok(())
     }
 }
+
+impl JavaSink for Pipe<'_, '_> {}
 
 struct Values<'f, 'g>(&'f mut Formatter<'g>);
 
