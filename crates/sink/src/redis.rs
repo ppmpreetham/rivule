@@ -2,7 +2,7 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use redis::cluster_routing::Slot;
-use redis::{Pipeline, RedisError, RedisResult, Value};
+use redis::{Cmd, Pipeline, RedisError, RedisResult, Value, cmd};
 use rivule_client::{RedisClient, RedisSettings};
 use rivule_config::{Properties, flag};
 use serde::Deserialize;
@@ -73,6 +73,7 @@ mod default {
 pub struct Redis {
     client: RedisClient,
     pipeline: Pipeline,
+    entry: Cmd,
     ping: Pipeline,
     settings: Settings,
     heartbeats: Box<str>,
@@ -130,6 +131,7 @@ impl Redis {
                 pipeline.ignore_errors();
                 pipeline
             },
+            entry: Cmd::new(),
             ping: {
                 let mut ping = Pipeline::with_capacity(1);
                 ping.cmd("PING").ignore();
@@ -155,7 +157,7 @@ impl Redis {
     }
 
     pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
-        let Self { client, pipeline, ping, settings, heartbeats, memory, name } = self;
+        let Self { client, pipeline, entry, ping, settings, heartbeats, memory, name } = self;
         let skips = |topic: &str| settings.skip_heartbeats && topic.starts_with(&**heartbeats);
         let limit = settings.batch_size.get();
         let mut messages = batch.messages();
@@ -177,7 +179,8 @@ impl Redis {
                 }
                 client.run::<()>(ping).await?;
                 let target = Target::of(client.is_cluster(), &pending);
-                send(client, pipeline, settings, name, (&pending, target), &mut results).await?;
+                let buffers = (&mut *pipeline, &mut *entry, &mut *name);
+                send(client, buffers, settings, (&pending, target), &mut results).await?;
                 let mut outcomes = results.drain(..);
                 match target {
                     Target::Node => {
@@ -255,23 +258,25 @@ impl Target {
 
 async fn send(
     client: &mut RedisClient,
-    pipeline: &mut Pipeline,
+    (pipeline, entry, name): (&mut Pipeline, &mut Cmd, &mut String),
     settings: &Settings,
-    name: &mut String,
     (messages, target): (&[Message<'_>], Target),
     results: &mut Vec<RedisResult<Value>>,
 ) -> Result<(), RedisError> {
     if target == Target::Slots {
         for message in messages {
-            pipeline.clear();
-            add(pipeline, settings, message, name);
-            let (result,) = client.run::<(RedisResult<Value>,)>(pipeline).await?;
-            results.push(result);
+            entry.clear();
+            add(entry.arg("XADD"), settings, message, name);
+            results.push(client.send(entry).await);
         }
         return Ok(());
     }
     pipeline.clear();
-    messages.iter().for_each(|message| add(pipeline, settings, message, name));
+    for message in messages {
+        let mut entry = cmd("XADD");
+        add(&mut entry, settings, message, name);
+        pipeline.add_command(entry);
+    }
     results.extend(client.write::<Vec<RedisResult<Value>>>(pipeline).await?);
     Ok(())
 }
@@ -316,9 +321,9 @@ fn size(settings: &Settings, message: &Message<'_>) -> u64 {
     (message.topic.len() + key.len() + value.len() + names) as u64
 }
 
-fn add(pipeline: &mut Pipeline, settings: &Settings, message: &Message<'_>, name: &mut String) {
+fn add(entry: &mut Cmd, settings: &Settings, message: &Message<'_>, name: &mut String) {
     let (key, value) = pair(settings, message);
-    let entry = pipeline.cmd("XADD").arg(message.topic).arg("*");
+    let entry = entry.arg(message.topic).arg("*");
     match settings.format {
         Format::Compact => {
             entry.arg(key).arg(value);
@@ -342,6 +347,8 @@ mod tests {
     use super::{Batch, Memory, Pipeline, Properties, Redis, Target, add};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufStream};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+    use tokio::task::JoinSet;
 
     async fn command(socket: &mut BufStream<TcpStream>) -> std::io::Result<Option<String>> {
         let mut line = String::new();
@@ -412,6 +419,88 @@ mod tests {
         Ok(())
     }
 
+    async fn node(socket: TcpStream, (port, other): (u16, u16)) -> std::io::Result<Vec<String>> {
+        let mut socket = BufStream::new(socket);
+        let mut seen = Vec::new();
+        while let Some(command) = command(&mut socket).await? {
+            let answer = match &*command {
+                "CLUSTER SLOTS" => format!(
+                    "*1\r\n*3\r\n:0\r\n:16383\r\n*3\r\n$9\r\n127.0.0.1\r\n:{port}\r\n$1\r\na\r\n"
+                ),
+                "INFO memory" => "$28\r\nused_memory:1\r\nmaxmemory:0\r\n\r\n".into(),
+                "XADD b * default b" if port != other => {
+                    format!("-MOVED 3300 127.0.0.1:{other}\r\n")
+                }
+                "XADD c * default c" if port != other => format!("-ASK 7365 127.0.0.1:{other}\r\n"),
+                xadd if xadd.starts_with("XADD") => "$3\r\n1-0\r\n".into(),
+                _ => "+OK\r\n".into(),
+            };
+            if command.starts_with("XADD") || command == "ASKING" {
+                seen.push(command);
+            }
+            socket.write_all(answer.as_bytes()).await?;
+            socket.flush().await?;
+        }
+        Ok(seen)
+    }
+
+    async fn serve(
+        listener: TcpListener,
+        ports: (u16, u16),
+        stop: oneshot::Receiver<()>,
+    ) -> std::io::Result<Vec<String>> {
+        let mut nodes = JoinSet::new();
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    nodes.spawn(node(accepted?.0, ports));
+                }
+                _ = &mut stop => break,
+            }
+        }
+        let mut seen = Vec::new();
+        for commands in nodes.join_all().await {
+            seen.extend(commands?);
+        }
+        Ok(seen)
+    }
+
+    #[tokio::test]
+    async fn keys_of_several_slots_follow_cluster_redirects_like_jedis()
+    -> Result<(), Box<dyn StdError>> {
+        let (first, second) =
+            (TcpListener::bind("127.0.0.1:0").await?, TcpListener::bind("127.0.0.1:0").await?);
+        let (one, two) = (first.local_addr()?.port(), second.local_addr()?.port());
+        let (stop_first, first_stopped) = oneshot::channel();
+        let (stop_second, second_stopped) = oneshot::channel();
+        let first = tokio::spawn(serve(first, (one, two), first_stopped));
+        let second = tokio::spawn(serve(second, (two, two), second_stopped));
+        let options = format!(
+            "debezium.sink.redis.address=127.0.0.1:{one}\n\
+             debezium.sink.redis.cluster.enabled=true"
+        );
+        let mut sink = Redis::connect(&Properties::parse(&options)?).await?;
+        let mut batch = Batch::default();
+        for topic in ["a", "b", "c"] {
+            let mut draft = batch.draft(topic);
+            draft.value(|out| {
+                out.extend_from_slice(topic.as_bytes());
+                Ok::<_, Infallible>(())
+            })?;
+            draft.finish();
+        }
+        batch.seal();
+        sink.write(&batch).await?;
+        drop(sink);
+        stop_first.send(()).ok();
+        stop_second.send(()).ok();
+        let sent = ["a", "b", "c"].map(|key| format!("XADD {key} * default {key}"));
+        assert_eq!(first.await??, sent);
+        assert_eq!(second.await??, [&*sent[1], "ASKING", &*sent[2]]);
+        Ok(())
+    }
+
     fn packed(options: &str) -> Result<String, Box<dyn StdError>> {
         let properties = Properties::parse(options)?;
         let mut batch = Batch::default();
@@ -425,7 +514,11 @@ mod tests {
         let mut pipeline = Pipeline::new();
         let settings = properties.section("")?;
         let name = &mut String::new();
-        batch.messages().for_each(|message| add(&mut pipeline, &settings, &message, name));
+        for message in batch.messages() {
+            let mut entry = redis::cmd("XADD");
+            add(&mut entry, &settings, &message, name);
+            pipeline.add_command(entry);
+        }
         Ok(String::from_utf8(pipeline.get_packed_pipeline())?.replace("\r\n", " "))
     }
 

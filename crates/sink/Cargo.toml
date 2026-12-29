@@ -38,6 +38,7 @@ quick-xml.workspace = true
 reqsign.workspace = true
 reqwest.workspace = true
 rivule-client.workspace = true
+rustls.workspace = true
 rivule-config.workspace = true
 serde.workspace = true
 serde_amqp.workspace = true

@@ -58,6 +58,10 @@ pub enum Error {
     NoProject,
     #[error("RabbitMQ did not accept the messages")]
     Rabbit(#[from] lapin::Error),
+    #[error("the TLS protocol {0} is not supported")]
+    Protocol(Box<str>),
+    #[error("the RabbitMQ URI is not valid: {0}")]
+    RabbitUri(Box<str>),
     #[error("cannot read a keystore")]
     Keystore(#[from] rivule_client::KeystoreError),
     #[error("the TLS options of the RabbitMQ stream are not valid: {0}")]

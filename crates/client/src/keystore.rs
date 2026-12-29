@@ -4,13 +4,16 @@ use jks::{KeyStore, KeyStoreError as JksError};
 use p12_keystore::{KeyStore as Pkcs12, KeyStoreEntry, Pkcs12ImportPolicy};
 use pem::{Pem, encode, encode_many};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_cert_signed_by_trust_anchor;
+use rustls::client::{WantsClientCert, verify_server_cert_signed_by_trust_anchor};
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::pem::{Error as PemError, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
-use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, ConfigBuilder, DEFAULT_VERSIONS, DigitallySignedStruct, Error, RootCertStore,
+    SignatureScheme, SupportedProtocolVersion,
+};
 use rustls_native_certs::load_native_certs;
 
 const JKS: [u8; 4] = [0xFE, 0xED, 0xFE, 0xED];
@@ -29,16 +32,63 @@ pub enum KeystoreError {
     Tls(#[from] rustls::Error),
 }
 
-#[derive(Clone, Copy)]
-enum Names {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Names {
     Checked,
     Unchecked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Roots {
+    Stored,
+    StoredOrSystem,
+    Any,
 }
 
 #[derive(Debug)]
 struct Chain {
     roots: RootCertStore,
     algorithms: WebPkiSupportedAlgorithms,
+}
+
+#[derive(Debug)]
+struct Anything {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for Anything {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
 }
 
 impl ServerCertVerifier for Chain {
@@ -95,6 +145,23 @@ struct Found {
 pub fn certificates_pem<T: AsRef<[u8]>>(certificates: &[T]) -> String {
     let blocks = certificates.iter().map(|of| Pem::new("CERTIFICATE", of.as_ref()));
     encode_many(&blocks.collect::<Vec<_>>())
+}
+
+#[must_use]
+pub fn java_protocols(algorithm: &str) -> Option<&'static [&'static SupportedProtocolVersion]> {
+    const TLS12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    let known = |name: &str| algorithm.eq_ignore_ascii_case(name);
+    if ["TLS", "SSL", "TLSv1.3", "Default"].into_iter().any(known) {
+        Some(DEFAULT_VERSIONS)
+    } else if known("TLSv1.2") {
+        Some(TLS12)
+    } else {
+        None
+    }
+}
+
+fn certificates(text: &str) -> Result<Vec<CertificateDer<'static>>, PemError> {
+    CertificateDer::pem_slice_iter(text.as_bytes()).collect()
 }
 
 pub fn system_roots() -> Vec<CertificateDer<'static>> {
@@ -166,38 +233,48 @@ impl Keystore {
     }
 
     pub fn tls(&self) -> Result<ClientConfig, KeystoreError> {
-        self.config(false, Names::Checked)
+        self.tls_with(Roots::Stored, Names::Checked, DEFAULT_VERSIONS)
     }
 
     pub fn tls_without_name_check(&self) -> Result<ClientConfig, KeystoreError> {
-        self.config(false, Names::Unchecked)
+        self.tls_with(Roots::Stored, Names::Unchecked, DEFAULT_VERSIONS)
     }
 
     pub fn tls_or_system_roots(&self) -> Result<ClientConfig, KeystoreError> {
-        self.config(self.trusted.is_empty(), Names::Checked)
+        self.tls_with(Roots::StoredOrSystem, Names::Checked, DEFAULT_VERSIONS)
     }
 
-    fn config(&self, system: bool, names: Names) -> Result<ClientConfig, KeystoreError> {
-        let certificates = |text: &str| {
-            CertificateDer::pem_slice_iter(text.as_bytes()).collect::<Result<Vec<_>, _>>()
-        };
+    pub fn tls_with(
+        &self,
+        trust: Roots,
+        names: Names,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> Result<ClientConfig, KeystoreError> {
         let mut roots = RootCertStore::empty();
         certificates(&self.trusted)?.into_iter().try_for_each(|root| roots.add(root))?;
-        if system {
+        if trust == Roots::StoredOrSystem && self.trusted.is_empty() {
             roots.add_parsable_certificates(system_roots());
         }
 
         let provider = default_provider();
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder_with_provider(provider.into())
-            .with_safe_default_protocol_versions()?;
-        let builder = match names {
-            Names::Checked => builder.with_root_certificates(roots),
-            Names::Unchecked => {
-                let verifier: Box<dyn ServerCertVerifier> = Box::new(Chain { roots, algorithms });
-                builder.dangerous().with_custom_certificate_verifier(verifier.into())
+            .with_protocol_versions(versions)?;
+        let verifier: Box<dyn ServerCertVerifier> = match (trust, names) {
+            (Roots::Any, _) => Box::new(Anything { algorithms }),
+            (_, Names::Unchecked) => Box::new(Chain { roots, algorithms }),
+            (_, Names::Checked) => {
+                return self.identify(builder.with_root_certificates(roots));
             }
         };
+        let builder = builder.dangerous().with_custom_certificate_verifier(verifier.into());
+        self.identify(builder)
+    }
+
+    fn identify(
+        &self,
+        builder: ConfigBuilder<ClientConfig, WantsClientCert>,
+    ) -> Result<ClientConfig, KeystoreError> {
         if self.key.is_empty() {
             return Ok(builder.with_no_client_auth());
         }
