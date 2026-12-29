@@ -19,8 +19,11 @@ enum Next {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Question {
     Moved,
-    Field { step: usize, unwrap: Option<usize> },
+    Field { step: usize, unwrap: Option<usize>, drops: Option<bool> },
     Traced(&'static str),
+    Span { step: usize, header: &'static str },
+    Rechunked,
+    Keyless,
 }
 
 #[derive(Debug)]
