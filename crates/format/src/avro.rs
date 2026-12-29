@@ -118,12 +118,70 @@ impl<'s> Names<'s> {
     }
 
     fn field(&mut self, name: &str, schema: &'s Schema<'_>) -> Value {
-        let default = match default(schema) {
-            None => schema.optional.then_some(Value::Null),
-            Some(_) if schema.r#type == Type::Array => None,
-            value => value,
-        };
+        let default = field_default(schema);
+        if default.is_none() && schema.default.is_some() {
+            tracing::warn!("Ignoring invalid default for field {name}");
+        }
         with(json!({ "name": name, "type": self.convert(schema) }), [("default", default)])
+    }
+}
+
+fn field_default(schema: &Schema<'_>) -> Option<Value> {
+    match default(schema) {
+        None => schema.optional.then_some(Value::Null),
+        Some(value) => valid(schema, &value).then_some(value),
+    }
+}
+
+fn valid(schema: &Schema<'_>, value: &Value) -> bool {
+    if schema.optional && default(schema).is_none() {
+        return value.is_null();
+    }
+    let all = |items: &[Value], schema: Option<&Schema<'_>>| {
+        items.iter().all(|item| schema.is_some_and(|schema| valid(schema, item)))
+    };
+    match schema.r#type {
+        Type::Boolean => value.is_boolean(),
+        Type::Int8 | Type::Int16 | Type::Int32 => {
+            value.as_i64().is_some_and(|number| i32::try_from(number).is_ok())
+        }
+        Type::Int64 => value.as_i64().is_some(),
+        Type::Float | Type::Double => {
+            value.is_number() || matches!(value.as_str(), Some("NaN" | "Infinity" | "-Infinity"))
+        }
+        Type::String | Type::Bytes => value.is_string(),
+        Type::Array => value.as_array().is_some_and(|items| all(items, schema.items.as_deref())),
+        Type::Map
+            if schema
+                .keys
+                .as_deref()
+                .is_some_and(|keys| keys.r#type != Type::String || keys.optional) =>
+        {
+            let sides = [("key", schema.keys.as_deref()), ("value", schema.values.as_deref())];
+            let entry = |entry: &Value| {
+                entry.is_object()
+                    && sides.iter().all(|&(side, schema)| {
+                        schema.is_none_or(|schema| member(schema, entry.get(side)))
+                    })
+            };
+            value.as_array().is_some_and(|entries| entries.iter().all(entry))
+        }
+        Type::Map => value.as_object().is_some_and(|entries| {
+            entries
+                .values()
+                .all(|entry| schema.values.as_deref().is_some_and(|of| valid(of, entry)))
+        }),
+        Type::Struct => value.as_object().is_some_and(|object| {
+            let mut fields = schema.fields.iter().flatten();
+            fields.all(|field| member(field.schema.as_ref(), object.get(&*field.name)))
+        }),
+    }
+}
+
+fn member(schema: &Schema<'_>, value: Option<&Value>) -> bool {
+    match value {
+        Some(value) => valid(schema, value),
+        None => field_default(schema).is_some(),
     }
 }
 
@@ -183,5 +241,55 @@ fn default(schema: &Schema<'_>) -> Option<Value> {
             Some(bytes.into_iter().map(char::from).collect::<String>().into())
         }
         (_, value) => Some(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_core::{Schema, Type};
+    use serde_json::value::to_raw_value;
+
+    use super::Names;
+
+    fn with_default(schema: Schema<'static>, default: &serde_json::Value) -> Schema<'static> {
+        Schema { default: to_raw_value(default).ok(), ..schema }
+    }
+
+    fn converted(column: Schema<'static>) -> String {
+        let schema = Schema { name: Some("V".into()), ..Type::Struct.into() }.field("c", column);
+        Names::default().convert(&schema).to_string()
+    }
+
+    #[test]
+    fn invalid_field_defaults_are_ignored_as_avro_validates_them() {
+        let texts = || Schema::array(Schema::from(Type::String).optional());
+        let words = serde_json::json!(["a", "b"]);
+        let cases = [
+            (
+                with_default(texts().optional(), &words),
+                r#"{"type":"record","name":"V","namespace":"","fields":[{"name":"c","type":[{"type":"array","items":["null","string"],"connect.default":["a","b"]},"null"]}],"connect.name":"V"}"#,
+            ),
+            (
+                with_default(texts(), &words),
+                r#"{"type":"record","name":"V","namespace":"","fields":[{"name":"c","type":{"type":"array","items":["null","string"],"connect.default":["a","b"]}}],"connect.name":"V"}"#,
+            ),
+            (
+                with_default(texts(), &serde_json::json!([])),
+                r#"{"type":"record","name":"V","namespace":"","fields":[{"name":"c","type":{"type":"array","items":["null","string"],"connect.default":[]},"default":[]}],"connect.name":"V"}"#,
+            ),
+            (
+                with_default(Schema::array(Type::String.into()), &words),
+                r#"{"type":"record","name":"V","namespace":"","fields":[{"name":"c","type":{"type":"array","items":"string","connect.default":["a","b"]},"default":["a","b"]}],"connect.name":"V"}"#,
+            ),
+        ];
+        for (column, expected) in cases {
+            assert_eq!(converted(column), expected);
+        }
+        let wide = with_default(Type::Int32.into(), &serde_json::json!(3_000_000_000_i64));
+        assert!(!converted(wide).contains(r#""default""#));
+        let nan = with_default(Type::Double.into(), &serde_json::json!("NaN"));
+        assert!(converted(nan).contains(r#""default":"NaN""#));
+        let long = with_default(Type::Int64.into(), &serde_json::json!(3_000_000_000_i64));
+        assert!(converted(long).contains(r#""default":3000000000"#));
     }
 }

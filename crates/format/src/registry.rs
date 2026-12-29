@@ -172,6 +172,7 @@ pub struct Apicurio {
     pub global_id: bool,
     pub auth: Option<Auth>,
     pub headers: Option<[Box<str>; 2]>,
+    pub header_bytes: bool,
     pub known: Mutex<HashMap<Box<str>, (u32, Instant)>>,
 }
 
@@ -262,6 +263,17 @@ impl Registry {
 
     pub fn apicurio(url: &str, apicurio: Apicurio) -> Self {
         Self { apicurio: Some(apicurio), ..Self::new(url) }
+    }
+
+    #[must_use]
+    pub fn keeps_header_bytes(&self) -> bool {
+        self.apicurio.as_ref().is_some_and(|apicurio| apicurio.header_bytes)
+    }
+
+    pub const fn keep_header_bytes(&mut self) {
+        if let Some(apicurio) = &mut self.apicurio {
+            apicurio.header_bytes = true;
+        }
     }
 
     #[must_use]
