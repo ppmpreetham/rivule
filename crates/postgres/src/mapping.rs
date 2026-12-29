@@ -116,6 +116,7 @@ fn truncated<'a>(value: Value<'a>, limit: usize, config: &Config) -> Mapped<'a> 
         | Value::IsoDate(_)
         | Value::Span(_)
         | Value::Money(_)
+        | Value::Padded(_)
         | Value::HstoreText(_)
         | Value::Hex(_)
         | Value::Unknown(_)
@@ -169,6 +170,7 @@ impl Serialize for Mapped<'_> {
             Value::IsoDate(date) => date,
             Value::Span(span) => span,
             Value::Money(money) => money,
+            Value::Padded(padded) => padded,
             Value::HstoreText(hstore) => hstore,
             Value::Hex(hex) => hex,
             Value::Unknown(unknown) => unknown,

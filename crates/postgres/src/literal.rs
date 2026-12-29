@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use arrayvec::{ArrayString, ArrayVec};
 use regex::Regex;
-use rivule_core::{JavaDecimal, JavaOrder, Structure, java_compare, java_hash, serialize_text};
+use rivule_core::{JavaDecimal, JavaOrder, java_compare, java_hash, serialize_text};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
@@ -314,14 +314,55 @@ impl Serialize for HstoreText<'_> {
     }
 }
 
-pub fn default_text(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
-    let supported = if array { kind == Kind::Text(Text::Plain) } else { supports_default(kind) };
-    supported.then(|| literal(kind, array, expression)).flatten()
+const MAPPED: [&str; 26] = [
+    "bit",
+    "varbit",
+    "bool",
+    "bpchar",
+    "varchar",
+    "text",
+    "numeric",
+    "float4",
+    "float8",
+    "int2",
+    "int4",
+    "serial",
+    "int8",
+    "bigserial",
+    "smallserial",
+    "json",
+    "jsonb",
+    "xml",
+    "uuid",
+    "date",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "_text",
+    "_varchar",
+    "interval",
+];
+
+fn mapped(kind: Kind, type_name: &str) -> bool {
+    kind == Kind::Text(Text::Enum) || MAPPED.contains(&type_name)
 }
 
-pub fn struct_default(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
-    let structured = matches!(kind, Kind::Structured(structure) if !matches!(structure, Structure::ZonedTime(_)));
-    (structured && !array).then(|| literal(kind, false, expression)).flatten()
+pub fn default_text<'e>(
+    kind: Kind,
+    array: bool,
+    type_name: &str,
+    expression: &'e str,
+) -> Option<Cow<'e, str>> {
+    let supported = if array { kind == Kind::Text(Text::Plain) } else { supports_default(kind) };
+    (supported && mapped(kind, type_name)).then(|| literal(kind, array, expression)).flatten()
+}
+
+pub fn struct_default<'e>(
+    kind: Kind,
+    type_name: &str,
+    expression: &'e str,
+) -> Option<Cow<'e, str>> {
+    mapped(kind, type_name).then(|| literal(kind, false, expression)).flatten()
 }
 
 fn literal(kind: Kind, array: bool, expression: &str) -> Option<Cow<'_, str>> {
@@ -385,13 +426,14 @@ mod tests {
         let date = Kind::Structured(Structure::Date);
         let stamp = Kind::Structured(Structure::Timestamp(6));
         let zoned = Kind::Structured(Structure::ZonedTime(6));
-        let found = |kind, array, expression| struct_default(kind, array, expression);
-        assert_eq!(found(date, false, "'2020-01-02'::date").as_deref(), Some("2020-01-02"));
-        assert_eq!(found(stamp, false, "now()").as_deref(), Some("1970-01-01"));
-        assert_eq!(found(date, false, "NULL::date"), None);
-        assert_eq!(found(date, true, "'{2020-01-02}'::date[]"), None);
-        assert_eq!(found(zoned, false, "'01:02:03+00'::time with time zone"), None);
-        assert_eq!(found(Kind::Interval, false, "'1 day'::interval"), None);
+        let found = |kind, name, expression| struct_default(kind, name, expression);
+        assert_eq!(found(date, "date", "'2020-01-02'::date").as_deref(), Some("2020-01-02"));
+        assert_eq!(found(stamp, "timestamp", "now()").as_deref(), Some("1970-01-01"));
+        assert_eq!(found(date, "date", "NULL::date"), None);
+        assert_eq!(found(date, "d_date", "'2020-01-02'::date"), None);
+        assert_eq!(found(zoned, "timetz", "'01:02:03+00'::time with time zone"), None);
+        let numeric = Kind::Numeric { precision: 0, scale: None };
+        assert_eq!(found(numeric, "numeric", "3.25").as_deref(), Some("3.25"));
     }
 
     #[test]
@@ -436,31 +478,42 @@ mod tests {
 
     #[test]
     fn defaults_come_from_literals_only() {
-        for (kind, expression, expected) in [
-            (INT, "42", Some("42")),
-            (INT, "'-1'::integer", Some("-1")),
-            (INT, "nextval('t_id_seq'::regclass)", Some("0")),
-            (TEXT, "'it''s'::text", Some("it's")),
-            (TEXT, "''::text", Some("")),
-            (TEXT, "NULL::character varying", None),
-            (Kind::Date(Calendar::Days), "CURRENT_DATE", Some("1970-01-01")),
-            (Kind::Point, "'(1,2)'::point", None),
-            (Kind::Structured(Structure::Date), "'2020-01-01'::date", None),
-            (Kind::Text(Text::Other), "'1.1.1.1'::inet", None),
+        for (kind, name, expression, expected) in [
+            (INT, "int4", "42", Some("42")),
+            (INT, "int4", "'-1'::integer", Some("-1")),
+            (INT, "serial", "nextval('t_id_seq'::regclass)", Some("0")),
+            (TEXT, "text", "'it''s'::text", Some("it's")),
+            (TEXT, "text", "''::text", Some("")),
+            (TEXT, "varchar", "NULL::character varying", None),
+            (Kind::Date(Calendar::Days), "date", "CURRENT_DATE", Some("1970-01-01")),
+            (Kind::Point, "point", "'(1,2)'::point", None),
+            (Kind::Structured(Structure::Date), "date", "'2020-01-01'::date", None),
+            (Kind::Text(Text::Other), "inet", "'1.1.1.1'::inet", None),
+            (Kind::Int(Width::Oid), "oid", "'7'::oid", None),
+            (TEXT, "d_vc", "'dv'::character varying", None),
+            (Kind::Unstreamed, "name", "'nm'::name", None),
+            (Kind::Text(Text::Enum), "mood", "'ok'::mood", Some("ok")),
         ] {
-            assert_eq!(default_text(kind, false, expression).as_deref(), expected, "{expression}");
+            let found = default_text(kind, false, name, expression);
+            assert_eq!(found.as_deref(), expected, "{expression}");
         }
-        for (kind, expression, expected) in [
-            (TEXT, "'{a,b}'::text[]", Some("{a,b}")),
-            (TEXT, "'{{a}}'::text[]", None),
-            (TEXT, "'{a''b}'::text[]", None),
-            (TEXT, "'{ANNULLED, null}'::text[]", None),
-            (TEXT, "'{ANNULLED}'::text[]", Some("{ANNULLED}")),
-            (TEXT, "'{}'::text[]", Some("{}")),
-            (Kind::Text(Text::Padded), "'{ab}'::bpchar[]", None),
-            (Kind::Text(Text::Uuid), "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid[]", None),
+        for (kind, name, expression, expected) in [
+            (TEXT, "_text", "'{a,b}'::text[]", Some("{a,b}")),
+            (TEXT, "_text", "'{{a}}'::text[]", None),
+            (TEXT, "_text", "'{a''b}'::text[]", None),
+            (TEXT, "_varchar", "'{ANNULLED, null}'::text[]", None),
+            (TEXT, "_varchar", "'{ANNULLED}'::text[]", Some("{ANNULLED}")),
+            (TEXT, "_text", "'{}'::text[]", Some("{}")),
+            (Kind::Text(Text::Padded), "_bpchar", "'{ab}'::bpchar[]", None),
+            (
+                Kind::Text(Text::Uuid),
+                "_uuid",
+                "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11}'::uuid[]",
+                None,
+            ),
         ] {
-            assert_eq!(default_text(kind, true, expression).as_deref(), expected, "{expression}");
+            let found = default_text(kind, true, name, expression);
+            assert_eq!(found.as_deref(), expected, "{expression}");
         }
     }
 

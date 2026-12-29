@@ -127,7 +127,8 @@ impl Field {
     ) -> Self {
         let setup = Setup { config, form: Form::Text };
         let default = default
-            .and_then(|expression| default_text(kind, array, expression))
+            .filter(|_| array || !kind.is_struct(config.decimal))
+            .and_then(|expression| default_text(kind, array, type_name, expression))
             .filter(|text| Value::declared(kind, array, text, setup).is_some())
             .map(Into::into);
         Self { kind, array, optional, default, type_name: type_name.into() }

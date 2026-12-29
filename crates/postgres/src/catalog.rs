@@ -576,8 +576,16 @@ struct TypeName<'a> {
     class: i8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Typing {
+    Native,
+    Jdbc(i32),
+    Fallback(i32),
+}
+
 struct Definition<'a> {
     name: &'a str,
+    typing: Typing,
     base: TypeName<'a>,
     element: Option<TypeName<'a>>,
     modifier: i32,
@@ -602,15 +610,17 @@ impl Definition<'_> {
 
     fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
         let kind = self.kind(config);
-        let optional = (!self.required, self.default);
+        let aliased = self.base.class == ENUM && *self.declared != *self.base.name;
+        let optional = (!self.required, self.default.filter(|_| !aliased));
         let field = kind.map(|kind| Field::new(kind, optional, self.type_name(), config));
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
         let setup = Setup { config, form: Form::Text };
-        let declared = |(kind, array), expression| {
-            let text = struct_default(kind, array, expression)?;
-            Value::declared(kind, array, &text, setup).map(|_| ())
+        let declared = |(kind, array): (Kind, bool), expression| {
+            let structured = !array && kind.is_struct(config.decimal);
+            let text = structured.then(|| struct_default(kind, self.type_name(), expression))??;
+            Value::declared(kind, false, &text, setup).map(|_| ())
         };
         if kind.zip(self.default).and_then(|(kind, default)| declared(kind, default)).is_some() {
             tracing::warn!(
@@ -665,6 +675,9 @@ impl Definition<'_> {
             return length;
         }
         let (oid, modifier) = (self.oid(), self.modifier);
+        if self.element.is_none() && matches!(&*self.declared, "vector" | "halfvec" | "sparsevec") {
+            return if modifier == -1 { UNSET } else { modifier };
+        }
         let seconds = match modifier {
             -1 => 7,
             0 => 0,
@@ -775,7 +788,21 @@ impl Definition<'_> {
         let (of, array) = self.element.as_ref().map_or((&self.base, false), |of| (of, true));
         let resolve = if array { Kind::resolve_element } else { Kind::resolve };
         let opaque = || config.unknown_types && Kind::opaque(of.oid, array);
-        let kind = resolve(of.oid, of.name, of.class, self.modifier, config.time);
+        let (length, scale) = self.measure.unwrap_or((UNSET, UNSET));
+        let jdbc = |jdbc| Kind::from_jdbc(jdbc, length, scale, config.time);
+        let (kind, array) = match self.typing {
+            Typing::Jdbc(code) => (jdbc(code), false),
+            Typing::Native => {
+                (resolve(of.oid, of.name, of.class, self.modifier, config.time), array)
+            }
+            Typing::Fallback(code) => {
+                match resolve(of.oid, of.name, of.class, self.modifier, config.time) {
+                    Some(kind) => (Some(kind.measured(length, scale)), array),
+                    None if array => (None, array),
+                    None => (jdbc(code), false),
+                }
+            }
+        };
         kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
     }
 }
@@ -806,8 +833,15 @@ impl<'a> Definition<'a> {
         };
         let (length, scale) = (column.length.unwrap_or(UNSET), column.scale.unwrap_or(UNSET));
         let measured = element.as_ref().map_or(oid, |element| element.oid);
+        let domain = found.is_some_and(|row| row.get::<_, u32>(0) != row.get::<_, u32>(7));
+        let typing = if domain || Kind::jdbc_typed(oid) || builtin.is_none() && found.is_none() {
+            Typing::Jdbc(column.jdbc_type)
+        } else {
+            Typing::Fallback(column.jdbc_type)
+        };
         Self {
             name: &column.name,
+            typing,
             base,
             element,
             modifier: modifier(measured, length, column.scale),
@@ -828,6 +862,7 @@ impl<'a> From<&'a Row> for Definition<'a> {
     fn from(row: &'a Row) -> Self {
         Self {
             name: row.get(0),
+            typing: Typing::Native,
             base: TypeName { oid: row.get(2), name: row.get(5), class: row.get(6) },
             modifier: row.get(3),
             required: row.get(4),
@@ -852,6 +887,7 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
     fn from(column: RelationColumn<'a>) -> Self {
         Self {
             name: column.name,
+            typing: Typing::Native,
             base: TypeName { oid: column.oid, name: "", class: BASE },
             element: Type::from_oid(column.oid).as_ref().and_then(element),
             modifier: column.modifier,
@@ -934,14 +970,14 @@ mod tests {
     use tokio_postgres::types::Type;
 
     use super::super::config::sample;
-    use super::super::kind::Kind;
-    use rivule_core::JavaText;
+    use super::super::kind::{Kind, Text, Width};
+    use rivule_core::{JavaText, Structure};
 
     use std::borrow::Cow;
 
     use super::super::config::Action;
     use super::{
-        BASE, COLUMNS, Definition, Published, RelationColumn, TypeName, options, order,
+        BASE, COLUMNS, Definition, Published, RelationColumn, TypeName, Typing, options, order,
         repeated_key,
     };
 
@@ -951,6 +987,7 @@ mod tests {
     fn a_column_retyped_since_its_relation_message_keeps_the_catalog_type_name() {
         let catalog = Definition {
             name: "id",
+            typing: Typing::Native,
             base: TypeName { oid: 23, name: "int4", class: BASE },
             element: None,
             modifier: -1,
@@ -1050,7 +1087,8 @@ mod tests {
                 let resolve = if array { Kind::resolve_element } else { Kind::resolve };
                 let expected = element
                     .and_then(|_| resolve(oid, "", BASE, modifiers[at], config.time))
-                    .map(|kind| (kind, array));
+                    .map(|kind| (kind, array))
+                    .or((column.name == "m").then_some((Kind::Text(Text::Plain), false)));
                 assert_eq!(listed.kind(&config), expected, "{}", column.name);
             }
         }
@@ -1066,6 +1104,101 @@ mod tests {
         assert_eq!(described[2], ("numeric".into(), 0, -1, false, None));
         assert_eq!(described[5], ("timestamp".into(), 26, 3, false, None));
         assert_eq!(described[18], ("posint".into(), 10, 0, false, None));
+    }
+
+    #[test]
+    fn listed_types_fall_back_to_the_jdbc_type_as_java() {
+        let column = |name: &str, jdbc: i32, native: &str, extra: &str| {
+            format!(
+                r#"{{"name":"{name}","jdbcType":{jdbc}{native},"typeName":"t"{extra},"position":1,
+                "optional":true,"autoIncremented":false,"generated":false}}"#
+            )
+        };
+        let columns = [
+            column("a", 12, r#","nativeType":23"#, ""),
+            column("b", 4, "", ""),
+            column("c", 2, r#","nativeType":1700"#, r#","scale":2"#),
+            column("d", 2014, r#","nativeType":1184"#, ""),
+            column("e", -3, r#","nativeType":1562"#, ""),
+            column("f", 1111, r#","nativeType":1186"#, ""),
+            column("g", 92, r#","nativeType":1083"#, ""),
+            column("h", 4, r#","nativeType":1083"#, r#","scale":3"#),
+            column("i", 4, r#","nativeType":1007"#, ""),
+        ];
+        let text = format!(
+            r#"{{"type":"ALTER","id":"s.t","table":{{"primaryKeyColumnNames":[],"columns":[{}]}}}}"#,
+            columns.join(",")
+        );
+        let table = TableChange::read(&text).expect("a change").table.expect("a table");
+        let kinds = |options: &str| {
+            let config = sample(options);
+            let listed = table.columns.iter().map(|column| Definition::listed(column, None, &[]));
+            listed.map(|listed| listed.kind(&config)).collect::<Vec<_>>()
+        };
+        let adaptive = kinds("");
+        assert_eq!(adaptive[0], Some((Kind::Text(Text::Plain), false)));
+        assert_eq!(adaptive[1], Some((Kind::Int(Width::Int), false)));
+        assert_eq!(adaptive[2], Some((Kind::Numeric { precision: -1, scale: Some(2) }, false)));
+        assert_eq!(adaptive[4], Some((Kind::Bits { length: -1 }, false)));
+        assert_eq!(adaptive[7], Some((Kind::Int(Width::Int), false)));
+        assert_eq!(adaptive[8], Some((Kind::Int(Width::Int), true)));
+        let structured = kinds("debezium.source.time.precision.mode=structured");
+        let structure = |at: usize| match structured[at] {
+            Some((Kind::Structured(structure), false)) => Some(structure),
+            _ => None,
+        };
+        assert_eq!(structure(3), Some(Structure::ZonedTimestamp(-1)));
+        assert_eq!(structure(5), Some(Structure::Duration(-1)));
+        assert_eq!(structure(6), Some(Structure::Time(-1)));
+    }
+
+    #[test]
+    fn vectors_propagate_their_dimension_and_no_length_without_one() {
+        let vector = |modifier| Definition {
+            name: "v",
+            typing: Typing::Native,
+            base: TypeName { oid: 90_000, name: "vector", class: BASE },
+            element: None,
+            modifier,
+            required: false,
+            default: None,
+            key: None,
+            streamed: false,
+            allowed: None,
+            declared: Cow::Borrowed("vector"),
+            comment: None,
+            measure: None,
+            untyped: false,
+        };
+        assert_eq!((vector(3).length(), vector(3).scale()), (3, 0));
+        assert_eq!((vector(-1).length(), vector(-1).scale()), (-1, 0));
+    }
+
+    #[test]
+    fn a_domain_over_an_enum_has_no_default_as_java_finds_no_mapper() {
+        let config = sample("");
+        let column = |declared| Definition {
+            name: "m",
+            typing: Typing::Native,
+            base: TypeName { oid: 90_001, name: "mood", class: super::ENUM },
+            element: None,
+            modifier: -1,
+            required: false,
+            default: Some("'ok'::mood"),
+            key: None,
+            streamed: false,
+            allowed: Some("sad,ok"),
+            declared: Cow::Borrowed(declared),
+            comment: None,
+            measure: None,
+            untyped: false,
+        };
+        let default = |declared| {
+            let field = column(declared).column(&config, |_| true).field.expect("a field");
+            field.schema(Some("sad,ok"), &config).expect("a schema").default.is_some()
+        };
+        assert!(default("mood"));
+        assert!(!default("d_mood"));
     }
 
     #[test]

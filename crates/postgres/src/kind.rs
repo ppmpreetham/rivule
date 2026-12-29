@@ -2,12 +2,41 @@ use rivule_core::{
     Circle, DOUBLE_VECTOR, Ewkb, FLOAT_VECTOR, Geometry, JSON, Line, Point, SPARSE_VECTOR, Schema,
     Structure, Type as Connect,
 };
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{Kind as TypeKind, Type};
 
 use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, TimeMode};
 
 const ENUM: i8 = b'e'.cast_signed();
-const DEFAULT_PRECISION: usize = 6;
+const DEFAULT_PRECISION: i32 = 6;
+const BIT: i32 = -7;
+const SMALLINT: i32 = 5;
+const INTEGER: i32 = 4;
+const BIGINT: i32 = -5;
+const FLOAT: i32 = 6;
+const REAL: i32 = 7;
+const DOUBLE: i32 = 8;
+const NUMERIC: i32 = 2;
+const DECIMAL: i32 = 3;
+const CHAR: i32 = 1;
+const VARCHAR: i32 = 12;
+const LONGVARCHAR: i32 = -1;
+const DATE: i32 = 91;
+const TIME: i32 = 92;
+const TIMESTAMP: i32 = 93;
+const BINARY: i32 = -2;
+const VARBINARY: i32 = -3;
+const LONGVARBINARY: i32 = -4;
+const BLOB: i32 = 2004;
+const CLOB: i32 = 2005;
+const BOOLEAN: i32 = 16;
+const DATALINK: i32 = 70;
+const NCHAR: i32 = -15;
+const NVARCHAR: i32 = -9;
+const LONGNVARCHAR: i32 = -16;
+const NCLOB: i32 = 2011;
+const SQLXML: i32 = 2009;
+const TIME_WITH_TIMEZONE: i32 = 2013;
+const TIMESTAMP_WITH_TIMEZONE: i32 = 2014;
 const EMPTY_GEOMETRY: &str = "010700000000000000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,7 +45,7 @@ pub enum Kind {
     Int(Width),
     Real,
     Double,
-    Numeric { precision: usize, scale: Option<usize> },
+    Numeric { precision: i32, scale: Option<usize> },
     Money,
     Text(Text),
     Unstreamed,
@@ -117,7 +146,7 @@ pub enum Text {
 
 impl Kind {
     pub fn resolve(oid: u32, name: &str, class: i8, modifier: i32, time: TimeMode) -> Option<Self> {
-        let precision = usize::try_from(modifier).unwrap_or(DEFAULT_PRECISION);
+        let precision = if modifier < 0 { DEFAULT_PRECISION } else { modifier };
         let Some(builtin) = Type::from_oid(oid) else {
             return match name {
                 "hstore" => Some(Self::Hstore),
@@ -148,7 +177,8 @@ impl Kind {
             Type::NUMERIC => {
                 let modifier = usize::try_from(modifier).ok().map(|modifier| modifier - 4);
                 Self::Numeric {
-                    precision: modifier.map_or(0, |modifier| modifier >> 16),
+                    precision: modifier
+                        .map_or(0, |modifier| i32::try_from(modifier >> 16).unwrap_or_default()),
                     scale: modifier.map(|modifier| modifier & 0xffff),
                 }
             }
@@ -162,9 +192,7 @@ impl Kind {
             Type::TIME => Self::Time(time.time(precision)),
             Type::TIMETZ => Self::TimeTz,
             Type::TIMESTAMP => Self::Timestamp(time.timestamp(precision)),
-            Type::TIMESTAMPTZ => {
-                Self::TimestampTz { width: Some(precision).filter(|&width| width > 0) }
-            }
+            Type::TIMESTAMPTZ => Self::TimestampTz { width: width(precision) },
             Type::INTERVAL => Self::Interval,
             Type::POINT => Self::Point,
             Type::BOX => Self::Box,
@@ -192,6 +220,120 @@ impl Kind {
             Type::TS_VECTOR => Self::Text(Text::TsVector),
             _ => return None,
         })
+    }
+
+    pub fn from_jdbc(jdbc: i32, length: i32, scale: i32, time: TimeMode) -> Option<Self> {
+        let structured = time == TimeMode::Structured;
+        Some(match jdbc {
+            BIT if length > 1 => Self::Bits { length },
+            BIT | BOOLEAN => Self::Bool,
+            BLOB | BINARY | VARBINARY | LONGVARBINARY => Self::Bytes,
+            SMALLINT => Self::Int(Width::Short),
+            INTEGER => Self::Int(Width::Int),
+            BIGINT => Self::Int(Width::Long),
+            REAL => Self::Real,
+            FLOAT | DOUBLE => Self::Double,
+            NUMERIC | DECIMAL => {
+                Self::Numeric { precision: length, scale: Some(usize::try_from(scale).ok()?) }
+            }
+            CHAR | NCHAR | NVARCHAR | LONGNVARCHAR | NCLOB | VARCHAR | LONGVARCHAR | CLOB
+            | DATALINK => Self::Text(Text::Plain),
+            SQLXML => Self::Text(Text::Xml),
+            DATE if structured => Self::Structured(Structure::Date),
+            DATE => Self::Date(time.date()),
+            TIME if structured => Self::Structured(Structure::Time(scale)),
+            TIME => Self::Time(time.time(scale)),
+            TIMESTAMP if structured => Self::Structured(Structure::Timestamp(scale)),
+            TIMESTAMP => Self::Timestamp(time.timestamp(scale)),
+            TIME_WITH_TIMEZONE if structured => Self::Structured(Structure::ZonedTime(scale)),
+            TIME_WITH_TIMEZONE => Self::TimeTz,
+            TIMESTAMP_WITH_TIMEZONE if structured => {
+                Self::Structured(Structure::ZonedTimestamp(scale))
+            }
+            TIMESTAMP_WITH_TIMEZONE => {
+                Self::TimestampTz { width: width(if scale < 0 { length } else { scale }) }
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn jdbc_typed(oid: u32) -> bool {
+        Type::from_oid(oid).is_some_and(|builtin| {
+            !matches!(builtin.kind(), TypeKind::Array(_))
+                && !matches!(
+                    builtin,
+                    Type::BIT
+                        | Type::VARBIT
+                        | Type::INTERVAL
+                        | Type::TIMESTAMPTZ
+                        | Type::TIMETZ
+                        | Type::OID
+                        | Type::JSONB
+                        | Type::JSON
+                        | Type::TS_RANGE
+                        | Type::TSTZ_RANGE
+                        | Type::DATE_RANGE
+                        | Type::INET
+                        | Type::CIDR
+                        | Type::MACADDR
+                        | Type::MACADDR8
+                        | Type::INT4_RANGE
+                        | Type::NUM_RANGE
+                        | Type::INT8_RANGE
+                        | Type::BPCHAR
+                        | Type::UUID
+                        | Type::POINT
+                        | Type::BOX
+                        | Type::LSEG
+                        | Type::PATH
+                        | Type::POLYGON
+                        | Type::CIRCLE
+                        | Type::LINE
+                        | Type::MONEY
+                        | Type::NUMERIC
+                        | Type::BYTEA
+                        | Type::TS_VECTOR
+                )
+        })
+    }
+
+    #[must_use]
+    pub const fn measured(self, length: i32, scale: i32) -> Self {
+        match self {
+            Self::Numeric { scale: Some(kept), .. } => {
+                Self::Numeric { precision: length, scale: Some(kept) }
+            }
+            Self::Bits { .. } => Self::Bits { length },
+            Self::TimestampTz { .. } => {
+                Self::TimestampTz { width: width(if scale < 0 { length } else { scale }) }
+            }
+            Self::Structured(structure) => Self::Structured(match structure {
+                Structure::Date => Structure::Date,
+                Structure::Time(_) => Structure::Time(scale),
+                Structure::Timestamp(_) => Structure::Timestamp(scale),
+                Structure::ZonedTime(_) => Structure::ZonedTime(scale),
+                Structure::ZonedTimestamp(_) => Structure::ZonedTimestamp(scale),
+                Structure::Duration(_) => Structure::Duration(scale),
+            }),
+            kind => kind,
+        }
+    }
+
+    pub const fn is_struct(self, decimal: DecimalMode) -> bool {
+        match self {
+            Self::Numeric { scale: None, .. } => matches!(decimal, DecimalMode::Precise),
+            Self::Structured(_)
+            | Self::Point
+            | Self::Box
+            | Self::Segment
+            | Self::Path
+            | Self::Polygon
+            | Self::Circle
+            | Self::Line
+            | Self::Spatial(_)
+            | Self::Vector(Vector::Sparse) => true,
+            _ => false,
+        }
     }
 
     pub fn resolve_element(
@@ -450,14 +592,14 @@ impl TimeMode {
         }
     }
 
-    const fn time(self, precision: usize) -> Clock {
+    const fn time(self, precision: i32) -> Clock {
         match self {
             Self::AdaptiveTimeMicroseconds => Clock::Epoch(Unit::Micros),
             _ => self.timestamp(precision),
         }
     }
 
-    const fn timestamp(self, precision: usize) -> Clock {
+    const fn timestamp(self, precision: i32) -> Clock {
         match self {
             Self::Adaptive | Self::AdaptiveTimeMicroseconds if precision <= 3 => {
                 Clock::Epoch(Unit::Millis)
@@ -475,8 +617,15 @@ impl TimeMode {
     }
 }
 
+const fn width(precision: i32) -> Option<usize> {
+    match precision {
+        1..=9 => Some(precision.unsigned_abs() as usize),
+        _ => None,
+    }
+}
+
 const fn structure(builtin: &Type, modifier: i32) -> Option<Structure> {
-    let scale = if modifier == -1 { DEFAULT_PRECISION as i32 } else { modifier };
+    let scale = if modifier == -1 { DEFAULT_PRECISION } else { modifier };
     Some(match *builtin {
         Type::DATE => Structure::Date,
         Type::TIME => Structure::Time(scale),
@@ -508,4 +657,83 @@ fn refused_element(oid: u32) -> bool {
 fn decimal(scale: usize) -> Schema<'static> {
     Schema::logical(Connect::Bytes, "org.apache.kafka.connect.data.Decimal")
         .parameter("scale", scale.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use rivule_core::Structure;
+
+    use super::super::config::TimeMode;
+    use super::{Clock, Kind, Text, Unit, Width};
+
+    #[test]
+    fn jdbc_types_map_like_jdbc_value_converters() {
+        let adaptive = TimeMode::Adaptive;
+        let structured = TimeMode::Structured;
+        for (jdbc, length, scale, time, expected) in [
+            (-7, 1, -1, adaptive, Some(Kind::Bool)),
+            (-7, 4, -1, adaptive, Some(Kind::Bits { length: 4 })),
+            (16, -1, -1, adaptive, Some(Kind::Bool)),
+            (12, 10, -1, adaptive, Some(Kind::Text(Text::Plain))),
+            (2009, -1, -1, adaptive, Some(Kind::Text(Text::Xml))),
+            (4, 10, 0, adaptive, Some(Kind::Int(Width::Int))),
+            (-5, 19, 0, adaptive, Some(Kind::Int(Width::Long))),
+            (6, 17, 17, adaptive, Some(Kind::Double)),
+            (2, -1, 2, adaptive, Some(Kind::Numeric { precision: -1, scale: Some(2) })),
+            (2, 5, -1, adaptive, None),
+            (93, 26, -1, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Millis)))),
+            (93, 26, 6, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Micros)))),
+            (93, 26, 6, structured, Some(Kind::Structured(Structure::Timestamp(6)))),
+            (92, 15, -1, structured, Some(Kind::Structured(Structure::Time(-1)))),
+            (2014, 35, -1, adaptive, Some(Kind::TimestampTz { width: None })),
+            (2014, 4, -1, adaptive, Some(Kind::TimestampTz { width: Some(4) })),
+            (2014, 35, 12, adaptive, Some(Kind::TimestampTz { width: None })),
+            (2014, 35, 3, adaptive, Some(Kind::TimestampTz { width: Some(3) })),
+            (-6, 3, 0, adaptive, None),
+            (1111, 0, 0, adaptive, None),
+            (2003, 0, 0, adaptive, None),
+        ] {
+            assert_eq!(Kind::from_jdbc(jdbc, length, scale, time), expected, "{jdbc}");
+        }
+    }
+
+    #[test]
+    fn only_types_outside_javas_switch_follow_the_jdbc_type() {
+        let typed = [16, 21, 23, 20, 700, 701, 18, 19, 25, 1043, 1082, 1083, 1114, 142];
+        assert!(typed.into_iter().all(Kind::jdbc_typed));
+        let native =
+            [1700, 1042, 1184, 1266, 1186, 26, 3802, 114, 1560, 1562, 790, 17, 600, 1007, 0];
+        assert!(!native.into_iter().any(Kind::jdbc_typed));
+    }
+
+    #[test]
+    fn listed_lengths_and_scales_replace_the_rebuilt_modifier() {
+        let numeric = Kind::Numeric { precision: 0, scale: Some(2) };
+        assert_eq!(numeric.measured(-1, 2), Kind::Numeric { precision: -1, scale: Some(2) });
+        let variable = Kind::Numeric { precision: 0, scale: None };
+        assert_eq!(variable.measured(-1, -1), variable);
+        assert_eq!(Kind::Bits { length: i32::MAX }.measured(-1, -1), Kind::Bits { length: -1 });
+        for structure in [
+            Structure::Time(0),
+            Structure::Timestamp(0),
+            Structure::ZonedTime(0),
+            Structure::ZonedTimestamp(0),
+            Structure::Duration(6),
+        ] {
+            let measured = Kind::Structured(structure).measured(-1, -1);
+            assert!(matches!(
+                measured,
+                Kind::Structured(
+                    Structure::Time(-1)
+                        | Structure::Timestamp(-1)
+                        | Structure::ZonedTime(-1)
+                        | Structure::ZonedTimestamp(-1)
+                        | Structure::Duration(-1)
+                )
+            ));
+        }
+        let date = Kind::Structured(Structure::Date);
+        assert_eq!(date.measured(-1, -1), date);
+        assert_eq!(Kind::Real.measured(-1, -1), Kind::Real);
+    }
 }

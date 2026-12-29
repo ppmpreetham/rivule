@@ -156,6 +156,7 @@ pub enum Value<'a> {
     Hstore(Hstore<'a>),
     HstoreText(HstoreText<'a>),
     Money(Money<'a>),
+    Padded(Padded<'a>),
     JavaDecimal(JavaDecimal<'a>),
     JavaMap(JavaMap<'a>),
     Marker([Marker<'a>; 1]),
@@ -247,6 +248,45 @@ impl Serialize for Unknown<'_> {
             }
             _ => serialize_text(self, serializer),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Padded<'a> {
+    text: &'a str,
+    zeros: usize,
+}
+
+impl<'a> Padded<'a> {
+    fn new(text: &'a str, scale: usize) -> Option<Value<'a>> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        match scale.checked_sub(fraction.len()) {
+            Some(0) => Some(Value::Text(text)),
+            Some(zeros) => Some(Value::Padded(Self { text, zeros })),
+            None => {
+                let kept = whole.len() + if scale == 0 { 0 } else { scale + 1 };
+                fraction[scale..]
+                    .bytes()
+                    .all(|digit| digit == b'0')
+                    .then(|| Value::Text(&text[..kept]))
+            }
+        }
+    }
+}
+
+impl Display for Padded<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(self.text)?;
+        if !self.text.contains('.') {
+            f.write_str(".")?;
+        }
+        (0..self.zeros).try_for_each(|_| f.write_str("0"))
+    }
+}
+
+impl Serialize for Padded<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_text(self, serializer)
     }
 }
 
@@ -490,11 +530,12 @@ impl<'a> Value<'a> {
     fn numeric(text: &'a str, scale: Option<usize>, mode: DecimalMode, form: Form) -> Option<Self> {
         match (mode, scale) {
             (DecimalMode::Double, _) => Self::double(text, form),
-            (DecimalMode::String, _) => Some(Self::Text(match text {
-                "NaN" => "NAN",
-                "Infinity" => "POSITIVE_INFINITY",
-                "-Infinity" => "NEGATIVE_INFINITY",
-                _ => text,
+            (DecimalMode::String, scale) => Some(Self::Text(match (text, scale) {
+                ("NaN", _) => "NAN",
+                ("Infinity", _) => "POSITIVE_INFINITY",
+                ("-Infinity", _) => "NEGATIVE_INFINITY",
+                (_, Some(scale)) => return Padded::new(text, scale),
+                (_, None) => text,
             })),
             (DecimalMode::Precise, Some(scale)) if form.is_java() => {
                 Some(Self::JavaDecimal(JavaDecimal { text, scale }))
@@ -602,6 +643,29 @@ mod tests {
 
     use super::super::config::{TimeMode, sample};
     use super::{Kind, Setup, Value};
+
+    #[test]
+    fn string_decimals_take_the_column_scale_like_set_scale() {
+        let config = sample("debezium.source.decimal.handling.mode=string");
+        let setup = Setup { config: &config, form: Form::Text };
+        let text =
+            |kind, text| Value::scalar(kind, text, setup).and_then(|value| to_value(value).ok());
+        let fixed = Kind::Numeric { precision: 7, scale: Some(2) };
+        for (number, expected) in [
+            ("1.5", "1.50"),
+            ("1.50", "1.50"),
+            ("-12", "-12.00"),
+            ("1.500", "1.50"),
+            ("NaN", "NAN"),
+        ] {
+            assert_eq!(text(fixed, number), Some(json!(expected)), "{number}");
+        }
+        assert_eq!(text(fixed, "1.555"), None);
+        let whole = Kind::Numeric { precision: 3, scale: Some(0) };
+        assert_eq!(text(whole, "7.00"), Some(json!("7")));
+        let variable = Kind::Numeric { precision: 0, scale: None };
+        assert_eq!(text(variable, "1.50"), Some(json!("1.50")));
+    }
 
     fn converted(mode: &str, oid: u32, modifier: i32, text: &str, form: Form) -> Option<Json> {
         let config = sample(&format!("debezium.source.time.precision.mode={mode}"));
