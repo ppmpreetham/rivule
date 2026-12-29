@@ -61,9 +61,9 @@ impl<'t> Tokens<'t> {
 
     fn quoted(&mut self, quote: char) -> Cow<'t, str> {
         let body = &self.0[1..];
-        let end = body.find([quote, '\n', '\r']).unwrap_or_else(|| body.len());
+        let end = body.find([quote, '\n', '\r']).unwrap_or(body.len());
         if !body[..end].contains('\\') {
-            self.0 = body[end..].strip_prefix(quote).unwrap_or(&body[end..]);
+            self.0 = body[end..].strip_prefix(quote).unwrap_or_else(|| &body[end..]);
             return Cow::Borrowed(&body[..end]);
         }
         let mut text = String::new();

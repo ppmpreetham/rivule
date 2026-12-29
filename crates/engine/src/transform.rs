@@ -771,12 +771,8 @@ impl Transforms {
                 }
                 (Action::Changed(changed), Value::Envelope) => {
                     plan.changed.push(at);
-                    headers.extend(
-                        [&changed.different, &changed.same]
-                            .into_iter()
-                            .flatten()
-                            .map(|name| &**name),
-                    );
+                    let names = [&changed.different, &changed.same];
+                    headers.extend(names.into_iter().flatten().map(|name| &**name));
                 }
                 (Action::Stringify(_) | Action::Shape(_), Value::Envelope | Value::Flat)
                 | (Action::Timezone(_), Value::Envelope) => {

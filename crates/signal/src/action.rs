@@ -171,6 +171,7 @@ impl Blocking {
         self.tables.iter().map(String::as_str)
     }
 
+    #[must_use]
     pub fn rejected(&self) -> Option<&Error> {
         self.conditions.as_ref().err()
     }
@@ -204,7 +205,6 @@ impl Execute {
         &self.tables
     }
 
-    #[must_use]
     pub fn condition(&self, table: &str) -> Result<Option<&str>, Error> {
         let mut conditions = self.conditions.iter();
         let Some((_, filter)) = conditions.find(|(pattern, _)| pattern.0.is_match(table)) else {

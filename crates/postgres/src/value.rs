@@ -258,7 +258,7 @@ pub struct Padded<'a> {
 }
 
 impl<'a> Padded<'a> {
-    fn new(text: &'a str, scale: usize) -> Option<Value<'a>> {
+    fn value(text: &'a str, scale: usize) -> Option<Value<'a>> {
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
         match scale.checked_sub(fraction.len()) {
             Some(0) => Some(Value::Text(text)),
@@ -534,7 +534,7 @@ impl<'a> Value<'a> {
                 ("NaN", _) => "NAN",
                 ("Infinity", _) => "POSITIVE_INFINITY",
                 ("-Infinity", _) => "NEGATIVE_INFINITY",
-                (_, Some(scale)) => return Padded::new(text, scale),
+                (_, Some(scale)) => return Padded::value(text, scale),
                 (_, None) => text,
             })),
             (DecimalMode::Precise, Some(scale)) if form.is_java() => {

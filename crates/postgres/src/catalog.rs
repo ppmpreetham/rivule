@@ -1088,7 +1088,7 @@ mod tests {
                 let expected = element
                     .and_then(|_| resolve(oid, "", BASE, modifiers[at], config.time))
                     .map(|kind| (kind, array))
-                    .or((column.name == "m").then_some((Kind::Text(Text::Plain), false)));
+                    .or_else(|| (column.name == "m").then_some((Kind::Text(Text::Plain), false)));
                 assert_eq!(listed.kind(&config), expected, "{}", column.name);
             }
         }
