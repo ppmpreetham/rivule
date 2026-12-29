@@ -14,7 +14,7 @@ use super::channel::{Layout, late};
 use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
 use super::header::{Constant, write_constants};
-use super::span::{Carried, Encoding, Tracer};
+use super::span::{Carried, Encoding, Tracer, context};
 use super::transform::Plan;
 use super::tree::Tree;
 
@@ -157,11 +157,10 @@ impl Planned {
         stamp: &Stamp<S>,
     ) -> Result<Carried, Error> {
         let Trace { at, encoding, operation, required } = &self.trace;
-        match &at.map(|at| row.scalar(at)) {
-            Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
-            Some(Scalar::Hashed(hex)) => tracer.record(stamp, operation, Some(hex), *encoding),
-            _ if *required => Ok(Carried::new()),
-            _ => tracer.record(stamp, operation, None, *encoding),
+        let scalar = at.map(|at| row.scalar(at));
+        match context(scalar.as_ref()) {
+            None if *required => Ok(Carried::new()),
+            text => tracer.record(stamp, operation, text, *encoding),
         }
     }
 
@@ -219,6 +218,7 @@ pub struct Outlet {
     pub topic: Box<str>,
     pub headers: Box<[Constant]>,
     key: Codec,
+    keyed: bool,
     value: Codec,
 }
 
@@ -236,6 +236,12 @@ pub struct Event<'a, R> {
     pub document: Option<Document<'a>>,
     tombstone: bool,
     pub dead: bool,
+}
+
+impl<R: Row> Event<'_, R> {
+    pub fn keyless(&self, outbox: &Outbox) -> bool {
+        self.row.scalar(outbox.key) == Scalar::Null
+    }
 }
 
 pub struct Value<'a, R> {
@@ -509,7 +515,7 @@ impl Outbox {
         named: &str,
         headers: Box<[Constant]>,
         row: &Schema<'static>,
-        event: &Event<'_, R>,
+        (event, keyed): (&Event<'_, R>, bool),
         layout: &Layout,
     ) -> Result<Outlet, Error> {
         let schema = |at| column(row, at).schema.as_ref();
@@ -537,6 +543,7 @@ impl Outbox {
             topic: topic.into(),
             headers,
             key: layout.key_codec(topic, schema(self.key)).await?,
+            keyed,
             value: layout.payload_codec(topic, whole.as_ref()).await?,
         })
     }
@@ -550,7 +557,8 @@ impl Outbox {
         let value = |at| move |form| event.row.value(at, form);
         draft.partition(event.partition);
         let is_null = |at| event.row.scalar(at) == Scalar::Null;
-        if !outlet.key.is_null() && (outlet.key.writes_null() || !is_null(self.key)) {
+        if outlet.keyed && !outlet.key.is_null() && (outlet.key.writes_null() || !is_null(self.key))
+        {
             draft.key(|out| outlet.key.encode(value(self.key), out))?;
             late(&mut draft, &outlet.key);
         }

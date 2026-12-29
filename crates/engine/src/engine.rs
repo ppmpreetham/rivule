@@ -1,14 +1,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::repeat_with;
-use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
 use rivule_config::Properties;
 use rivule_core::{
     Adjuster, Adjustment, Change, Description, FieldNamers, Fields, Form, NameKind, Operation,
-    Parent, Row, Scalar, Source,
+    Parent, Row, Source,
 };
 use rivule_format::{Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
@@ -20,7 +19,8 @@ use uuid::Uuid;
 
 use super::Error;
 use super::channel::{
-    Announcement, Channel, Dropping, Layout, List, Path, Paths, Table, Tombstone, late,
+    Announcement, Channel, Dropping, Known, Layout, List, Path, Paths, Table, Tombstone, Trace,
+    late,
 };
 use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
@@ -34,7 +34,7 @@ use super::neo4j::{CudValue, Verdict};
 use super::notification::{Notice, Notifier};
 use super::outbox::{Envelopes, Value};
 use super::settings::Settings;
-use super::span::{Carried, Tracer};
+use super::span::{Carried, Tracer, context};
 use super::transaction::{self, Block, Collection, Part, Position, Status};
 use super::transform::Input;
 use super::tree::Question;
@@ -88,6 +88,8 @@ pub struct Engine {
     transactions: Option<Channel>,
     notifier: Option<Notifier>,
     tracer: Option<Tracer>,
+    rechunked: bool,
+    blocking: bool,
     schema_names: Adjuster,
     field_names: Adjustment,
     namers: FieldNamers,
@@ -222,6 +224,8 @@ impl Engine {
             heartbeat: Heartbeat::open(properties, &layout, 0).await?,
             transactions: transaction::open(properties, &layout, 1).await?,
             tracer: Tracer::from_env()?,
+            rechunked: false,
+            blocking: false,
             notifier: Notifier::open(properties, &layout, 2).await?,
             layout,
             arena: Bump::new(),
@@ -308,6 +312,10 @@ impl Engine {
         if let Err(error) = self.sink.close().await {
             tracing::warn!(error = %rivule_sink::Chain(&error), "the sink was not closed");
         }
+    }
+
+    pub const fn set_blocking(&mut self, blocking: bool) {
+        self.blocking = blocking;
     }
 
     #[must_use]
@@ -474,36 +482,44 @@ impl Engine {
         }
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self {
-            layout, slots, batch, arena, lookup, envelopes, tracer, scratch, namers, ..
+            layout,
+            slots,
+            batch,
+            arena,
+            lookup,
+            envelopes,
+            tracer,
+            scratch,
+            namers,
+            rechunked,
+            blocking,
+            ..
         } = self;
+        let splits = event.moved.is_some_and(|(name, _)| name == NEW_KEY);
+        if splits {
+            *rechunked = false;
+        }
+        let known = Known { row: &channel.row, tracer: tracer.as_ref(), rechunked: *rechunked };
         let paths = Slot::paths(slots, channel);
-        let ask = |question| layout.answer(question, event, stamp);
+        let ask = |question| layout.answer(question, event, stamp, known);
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
             Some(Path::Routed(routed)) => {
-                let ask = |question| layout.answer(question, event, stamp);
+                if splits {
+                    *rechunked = routed.chunked();
+                }
+                let ask = |question| layout.answer(question, event, stamp, known);
                 layout.reroute::<R, S>(routed, channel, input, event, ask).await?
             }
             path => path,
         };
         let (outbox, routes, row) = match path {
             Some(Path::Table(table)) => {
-                let chunk = channel.chunk.as_ref();
-                if table.lost
-                    && let Some(chunk) = chunk
-                {
-                    tracing::warn!("Unable to find hypertable for chunk '{}'", chunk.name);
+                if splits {
+                    *rechunked = table.chunk.is_some();
                 }
-                let parent = chunk.and_then(|chunk| chunk.parent.as_ref());
-                let target = parent.filter(|_| table.retabled).map(Parent::target);
-                let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
-                if let Some(dropping) = table.dropping.as_deref_mut()
-                    && dropping.mark(event)
-                    && !dropping.known()
-                {
-                    layout.variant::<S>(table, channel).await?;
-                }
-                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
-                return emit(writing, table, channel, event, stamp).await;
+                let blocking = *blocking;
+                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref(), blocking };
+                return emit_table(writing, table, channel, event, stamp).await;
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
@@ -528,6 +544,8 @@ impl Engine {
         let ask = |question| match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Traced(name) => Ok(carried.as_ref().is_some_and(|it| it.contains_key(name))),
+            Question::Keyless => Ok(routed.keyless(outbox)),
+            Question::Span { .. } | Question::Rechunked => Ok(false),
             Question::Field { step, .. } => {
                 let value = Value { outbox, event: routed, form: Form::Java };
                 layout.transforms.test(step, &value)
@@ -540,7 +558,9 @@ impl Engine {
         write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
         write_constants(&layout.context, &mut draft)?;
         write_constants(&outbox.lists, &mut draft)?;
-        write_traced(layout, &mut draft, carried.unwrap_or_default())?;
+        if let Some(carried) = &carried {
+            write_traced(layout, &mut draft, carried)?;
+        }
         outbox.write(routed, outlet, draft)
     }
 
@@ -553,9 +573,10 @@ impl Engine {
         if !self.tombstones {
             return Ok(());
         }
-        let Self { layout, slots, batch, .. } = self;
+        let Self { layout, slots, batch, tracer, rechunked, .. } = self;
         let stamp = &Stamp::now(source, event.op);
-        let ask = |question| layout.answer(question, event, stamp);
+        let known = Known { row: &channel.row, tracer: tracer.as_ref(), rechunked: *rechunked };
+        let ask = |question| layout.answer(question, event, stamp, known);
         let paths = Slot::paths(slots, channel);
         let path = layout.path::<S>(paths, channel, Input::Tombstone, ask).await?;
         let Some(Path::Tombstone(Tombstone { address, headers, partition })) = path else {
@@ -573,16 +594,17 @@ impl Engine {
         write_constants(headers, &mut draft)?;
         let delete = layout.path::<S>(paths, channel, Input::Delete, ask).await?;
         if let Some(Path::Table(table)) = delete {
-            write_additions(layout, &mut draft, table, table.shared, event, stamp, None)?;
+            write_additions(layout, &mut draft, table, table.shared, (event, stamp), (None, &[]))?;
         }
         draft.finish();
         Ok(())
     }
 }
 
-fn write_traced(layout: &Layout, draft: &mut Draft<'_>, carried: Carried) -> Result<(), Error> {
+fn write_traced(layout: &Layout, draft: &mut Draft<'_>, carried: &Carried) -> Result<(), Error> {
     for (name, value) in carried {
-        draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
+        draft.remove_header(name);
+        draft.header(name, |out| layout.text.encode(|_| &**value, out))?;
     }
     Ok(())
 }
@@ -592,53 +614,37 @@ fn write_additions<R: Row, S: Source>(
     draft: &mut Draft<'_>,
     table: &Table,
     steps: usize,
-    event: &Event<R>,
-    stamp: &Stamp<S>,
-    valued: Option<bool>,
-) -> Result<(), Error> {
-    let Some(chunk) = table.chunk.as_ref().filter(|chunk| chunk.step < steps) else {
-        return write_added(layout, draft, table, 0..steps, event, stamp, valued);
-    };
-    write_added(layout, draft, table, 0..chunk.step, event, stamp, valued)?;
-    let kept =
-        chunk.headers.iter().filter(|(name, _)| !table.lifts.moves(name, Some(chunk.step), valued));
-    for (name, value) in kept {
-        draft.header(name, |out| {
-            out.extend_from_slice(value);
-            Ok::<_, Error>(())
-        })?;
-    }
-    write_added(layout, draft, table, chunk.step..steps, event, stamp, valued)
-}
-
-fn write_added<R: Row, S: Source>(
-    layout: &Layout,
-    draft: &mut Draft<'_>,
-    table: &Table,
-    steps: Range<usize>,
-    event: &Event<R>,
-    stamp: &Stamp<S>,
-    valued: Option<bool>,
+    (event, stamp): (&Event<R>, &Stamp<S>),
+    (valued, traced): (Option<bool>, &[(usize, Carried)]),
 ) -> Result<(), Error> {
     let kept = |name: &str, source| !table.lifts.moves(name, Some(source), valued);
     let rows = event.before.zip(event.after);
-    let lists =
-        table.lists.iter().filter(|list| steps.contains(&list.step) && kept(&list.name, list.step));
-    for List { name, changed, codec, .. } in lists {
-        draft.header(name, |out| codec.encode(|_| Changes { rows, changed: *changed }, out))?;
-    }
-    let headers = layout
-        .transforms
-        .unwrap(table.unwrap.filter(|step| steps.contains(step)))
-        .into_iter()
-        .flat_map(|unwrap| &unwrap.headers);
-    for (header, codec) in headers.zip(&table.reference_headers) {
-        if let Some(codec) = codec
-            && kept(&header.name, table.unwrap.unwrap_or_default())
-        {
-            draft.header(&header.name, |out| {
-                codec.encode(|form| Single { of: header, stamp, form }, out)
-            })?;
+    let unwrap = layout.transforms.unwrap(table.unwrap);
+    for step in 0..steps.min(layout.transforms.steps()) {
+        let lists = table.lists.iter().filter(|list| list.step == step && kept(&list.name, step));
+        for List { name, changed, codec, .. } in lists {
+            draft.header(name, |out| codec.encode(|_| Changes { rows, changed: *changed }, out))?;
+        }
+        for (_, carried) in traced.iter().filter(|(at, _)| *at == step) {
+            write_traced(layout, draft, carried)?;
+        }
+        if let Some(chunk) = table.chunk.as_ref().filter(|chunk| chunk.step == step) {
+            for (name, value) in chunk.headers.iter().filter(|(name, _)| kept(name, step)) {
+                draft.header(name, |out| {
+                    out.extend_from_slice(value);
+                    Ok::<_, Error>(())
+                })?;
+            }
+        }
+        let Some(unwrap) = unwrap.filter(|_| table.unwrap == Some(step)) else { continue };
+        for (header, codec) in unwrap.headers.iter().zip(&table.reference_headers) {
+            if let Some(codec) = codec
+                && kept(&header.name, step)
+            {
+                draft.header(&header.name, |out| {
+                    codec.encode(|form| Single { of: header, stamp, form }, out)
+                })?;
+            }
         }
     }
     Ok(())
@@ -699,6 +705,7 @@ struct Writing<'a> {
     batch: &'a mut Batch,
     scratch: &'a mut Vec<u8>,
     tracer: Option<&'a Tracer>,
+    blocking: bool,
 }
 
 #[expect(
@@ -714,8 +721,7 @@ enum Enforced<'c> {
 fn enforced<'c, R: Row, S: Source>(
     layout: &Layout,
     table: &Table,
-    event: &Event<R>,
-    stamp: &Stamp<S>,
+    (event, stamp, blocking): (&Event<R>, &Stamp<S>, bool),
     claimed: Option<&'c Claimed>,
 ) -> Result<Enforced<'c>, Error> {
     let Some(enforce) = &table.enforce else { return Ok(Enforced::Write(Cuts::new())) };
@@ -750,6 +756,7 @@ fn enforced<'c, R: Row, S: Source>(
             claimable: &enforce.claimable,
             event,
             stamp,
+            blocking,
             extra,
             headers: &context,
         };
@@ -769,6 +776,31 @@ fn enforced<'c, R: Row, S: Source>(
     }
 }
 
+async fn emit_table<R: Row, S: Source>(
+    writing: Writing<'_>,
+    table: &mut Table,
+    channel: &Channel,
+    event: &Event<R>,
+    stamp: &Stamp<S>,
+) -> Result<(), Error> {
+    let chunk = channel.chunk.as_ref();
+    if table.lost
+        && let Some(chunk) = chunk
+    {
+        tracing::warn!("Unable to find hypertable for chunk '{}'", chunk.name);
+    }
+    let parent = chunk.and_then(|chunk| chunk.parent.as_ref());
+    let target = parent.filter(|_| table.retabled).map(Parent::target);
+    let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
+    if let Some(dropping) = table.dropping.as_deref_mut()
+        && dropping.mark(event)
+        && !dropping.known()
+    {
+        writing.layout.variant::<S>(table, channel).await?;
+    }
+    emit(writing, table, channel, event, stamp).await
+}
+
 async fn emit<R: Row, S: Source>(
     writing: Writing<'_>,
     table: &mut Table,
@@ -776,10 +808,11 @@ async fn emit<R: Row, S: Source>(
     event: &Event<R>,
     stamp: &Stamp<S>,
 ) -> Result<(), Error> {
-    let Writing { layout, batch, scratch, tracer } = writing;
+    let Writing { layout, batch, scratch, tracer, blocking } = writing;
     let mut claimed = None;
     loop {
-        let writing = Writing { layout, batch: &mut *batch, scratch: &mut *scratch, tracer };
+        let writing =
+            Writing { layout, batch: &mut *batch, scratch: &mut *scratch, tracer, blocking };
         match write(writing, table, channel, event, stamp, claimed.as_ref())? {
             None => return Ok(()),
             Some(Pending::Name(name)) => {
@@ -809,7 +842,7 @@ fn write<R: Row, S: Source>(
     stamp: &Stamp<S>,
     claimed: Option<&Claimed>,
 ) -> Result<Option<Pending>, Error> {
-    let Writing { layout, batch, scratch, tracer } = writing;
+    let Writing { layout, batch, scratch, tracer, blocking } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(None);
@@ -823,7 +856,7 @@ fn write<R: Row, S: Source>(
             return Ok(None);
         }
     };
-    let cuts = match enforced(layout, table, event, stamp, claimed)? {
+    let cuts = match enforced(layout, table, (event, stamp, blocking), claimed)? {
         Enforced::Write(cuts) => cuts,
         Enforced::Skip => return Ok(None),
         Enforced::Claim(request) => return Ok(Some(Pending::Claim(request))),
@@ -851,23 +884,22 @@ fn write<R: Row, S: Source>(
             Ok::<_, Error>(())
         })?;
     }
-    write_additions(layout, &mut draft, table, usize::MAX, event, stamp, Some(valued))?;
-    write_constants(&table.echoes, &mut draft)?;
-    if let Some(tracer) = tracer {
-        let mut carried = Carried::new();
-        for trace in &table.traces {
-            let Some(settings) = layout.transforms.activate(trace.step) else { continue };
-            let scalar = event.after.as_ref().zip(trace.column).map(|(row, at)| row.scalar(at));
-            let text = match &scalar {
-                Some(Scalar::Text(text)) => Some(*text),
-                Some(Scalar::Hashed(hex)) => Some(hex.as_str()),
-                _ if settings.required() => continue,
-                _ => None,
-            };
-            carried.extend(tracer.record(stamp, &settings.operation, text, settings.encoding)?);
+    let mut traced = Vec::new();
+    for trace in
+        tracer.into_iter().flat_map(|tracer| table.traces.iter().map(move |of| (tracer, of)))
+    {
+        let (tracer, Trace { step, column }) = trace;
+        let Some(settings) = layout.transforms.activate(*step) else { continue };
+        let scalar = event.after.as_ref().zip(*column).map(|(row, at)| row.scalar(at));
+        let text = context(scalar.as_ref());
+        if text.is_none() && settings.required() {
+            continue;
         }
-        write_traced(layout, &mut draft, carried)?;
+        traced.push((*step, tracer.record(stamp, &settings.operation, text, settings.encoding)?));
     }
+    let additions = (Some(valued), &traced[..]);
+    write_additions(layout, &mut draft, table, usize::MAX, (event, stamp), additions)?;
+    write_constants(&table.echoes, &mut draft)?;
     let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
     let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
     let codec = variant.map_or(&table.value, |variant| &variant.value);
@@ -1299,6 +1331,67 @@ mod tests {
             ["__debezium_timescaledb_hypertable_table", "__debezium_timescaledb_hypertable_schema"]
         );
         assert_eq!(headers[3].1, json!("_materialized_hypertable_3"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_key_change_moves_its_create_half_when_the_delete_half_stayed()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=h\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.h.predicate=k\n\
+            debezium.transforms.h.negate=true\n\
+            debezium.predicates=k\n\
+            debezium.predicates.k.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.k.name=__debezium.newkey\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let hypertable = TableName::new("public", "metrics");
+        let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate: None })).await?;
+        let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
+        assert_eq!(topics[..3], ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC]);
+        assert_eq!(topics[3..], [CHUNK_TOPIC, CHUNK_TOPIC, "ts.public.metrics"]);
+        let (_, created, _) = &lines[5];
+        assert_eq!(created["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tracing_headers_of_table_events_come_in_step_order() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=a,h,f\n\
+            debezium.transforms.a.type=io.debezium.transforms.tracing.ActivateTracingSpan\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.f.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.f.regex=(.*)\n\
+            debezium.transforms.f.replacement=seen.$1\n\
+            debezium.transforms.f.predicate=p\n\
+            debezium.predicates=p\n\
+            debezium.predicates.p.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.p.name=traceparent\n";
+        for traced in [false, true] {
+            let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+            let provider = SdkTracerProvider::builder().build();
+            engine.tracer = traced.then(|| Tracer::new(&provider));
+            let hypertable = TableName::new("public", "metrics");
+            let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate: None })).await?;
+            let (topic, _, headers) = &lines[0];
+            let names = headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+            let chunk =
+                ["__debezium_timescaledb_chunk_table", "__debezium_timescaledb_chunk_schema"];
+            if traced {
+                assert_eq!(topic, "seen.ts.public.metrics");
+                assert_eq!(names[..], ["traceparent", chunk[0], chunk[1]]);
+            } else {
+                assert_eq!(topic, "ts.public.metrics");
+                assert_eq!(names[..], chunk);
+            }
+            assert_eq!(lines[2].0, CHUNK_TOPIC);
+        }
         Ok(())
     }
 

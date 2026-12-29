@@ -66,6 +66,7 @@ pub struct Plan {
     pub dead: bool,
     pub shared: usize,
     pub unwrap: Option<usize>,
+    pub drops: Option<bool>,
     pub changed: Vec<usize>,
     pub outbox: Option<usize>,
     pub echoes: Vec<usize>,
@@ -80,6 +81,7 @@ pub struct Plan {
     pub chunk: Option<usize>,
     pub retabled: bool,
     pub lost: bool,
+    pub unkeyed: bool,
 }
 
 impl Plan {
@@ -89,6 +91,7 @@ impl Plan {
             dead,
             shared: steps,
             unwrap: None,
+            drops: None,
             changed: Vec::new(),
             outbox: None,
             echoes: Vec::new(),
@@ -103,6 +106,7 @@ impl Plan {
             chunk: None,
             retabled: false,
             lost: false,
+            unkeyed: false,
         }
     }
 
@@ -113,15 +117,18 @@ impl Plan {
         at: usize,
         answers: &mut Iter<'_, bool>,
         headers: &mut Vec<&str>,
-    ) -> Option<()> {
-        let Some(chunk) = start.chunk else { return Some(()) };
+    ) -> Result<(), Question> {
+        let Some(chunk) = start.chunk else { return Ok(()) };
         let Some(parent) = &chunk.parent else {
             self.lost = true;
-            return Some(());
+            return Ok(());
         };
-        if start.moved == Some(OLD_KEY) && *answers.next()? {
+        if start.moved == Some(OLD_KEY)
+            && *answers.next().ok_or(Question::Moved)?
+            && *answers.next().ok_or(Question::Rechunked)?
+        {
             self.retabled = true;
-            return Some(());
+            return Ok(());
         }
         let target = parent.target();
         self.place = self.place.retopic(&format!("{prefix}{}.{}", target.schema, target.table));
@@ -129,7 +136,7 @@ impl Plan {
         self.retabled = true;
         let added = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
         headers.extend(&CHUNK[..added]);
-        Some(())
+        Ok(())
     }
 
     pub fn retopic(&self, topic: &str) -> Self {
@@ -138,6 +145,7 @@ impl Plan {
             dead: self.dead,
             shared: self.shared,
             unwrap: self.unwrap,
+            drops: self.drops,
             changed: self.changed[..].into(),
             outbox: self.outbox,
             echoes: self.echoes[..].into(),
@@ -151,6 +159,7 @@ impl Plan {
             chunk: self.chunk,
             retabled: self.retabled,
             lost: self.lost,
+            unkeyed: self.unkeyed,
             edits: self
                 .edits
                 .iter()
@@ -188,9 +197,25 @@ impl Condition {
             Predicate::Header(name) if let Some(header) = tracing(name) => {
                 ask(Question::Traced(header))
             }
+            Predicate::Header(name)
+                if let Some(header) =
+                    TRACE_HEADERS.into_iter().find(|header| *header == &**name)
+                    && !plan.traces.is_empty() =>
+            {
+                let mut found = false;
+                for &step in &plan.traces {
+                    if ask(Question::Span { step, header })? {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(found)
+            }
             Predicate::Header(name) => Ok(headers.contains(&&**name)),
             Predicate::Field(_) if value == Value::Null => Ok(false),
-            Predicate::Field(_) => ask(Question::Field { step: at, unwrap: plan.unwrap }),
+            Predicate::Field(_) => {
+                ask(Question::Field { step: at, unwrap: plan.unwrap, drops: plan.drops })
+            }
         }?;
         Ok(holds != self.negate)
     }
@@ -523,7 +548,7 @@ impl Step {
             return Ok(false);
         }
         if let (Action::Chunk(prefix), Value::Envelope) = (&self.action, value) {
-            plan.rechunk(prefix, start, at, answers, headers).ok_or(Question::Moved)?;
+            plan.rechunk(prefix, start, at, answers, headers)?;
         }
         Ok(true)
     }
@@ -699,8 +724,18 @@ impl Transforms {
                 Err(question) => return Ok(Walk::Ask(question)),
             }
             match (&step.action, value) {
-                (Action::Route(route), _) if from > 0 && start.base.is_none() && route.logical => {
-                    return Err(Error::OutboxCombined);
+                (Action::Route(route), _)
+                    if from > 0
+                        && start.base.is_none()
+                        && route.logical
+                        && route.matches(&plan.place.topic) =>
+                {
+                    match answers.next() {
+                        None => return Ok(Walk::Ask(Question::Keyless)),
+                        Some(false) => return Err(Error::OutboxCombined),
+                        Some(true) => plan.unkeyed = true,
+                    }
+                    plan.place = route.apply(plan.place, false);
                 }
                 (Action::Route(route), _) => {
                     let renames = route.logical && route.renames(&plan.place.topic);
@@ -712,6 +747,7 @@ impl Transforms {
                 }
                 (Action::Unwrap(unwrap), Value::Envelope) => {
                     plan.unwrap = Some(at);
+                    plan.drops = self.drops(&plan.changed, at);
                     value = if delete && unwrap.nulls() { Value::Null } else { Value::Flat };
                     let known = |of: &&Reference| (start.known)(of);
                     headers.extend(unwrap.headers.iter().filter(known).map(|of| &*of.name));
@@ -780,6 +816,19 @@ impl Transforms {
             }
         }
         Ok(Walk::Done(Some(plan)))
+    }
+
+    pub fn steps(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn drops(&self, changed: &[usize], at: usize) -> Option<bool> {
+        let drop = self.unwrap(Some(at))?.drop.as_ref()?;
+        let lists = changed.iter().filter(|&&step| step < at);
+        let lists = lists.filter_map(|&step| self.changed(step));
+        let mut lists = lists.flat_map(|of| [(&of.different, true), (&of.same, false)]);
+        let found = lists.find(|(name, _)| name.as_deref() == Some(&*drop.header));
+        found.map(|(_, changed)| changed)
     }
 
     pub fn unwrap(&self, at: Option<usize>) -> Option<&Unwrap> {
@@ -873,7 +922,7 @@ impl Transforms {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Schema, Type, source};
+    use rivule_core::{Chunk, Parent, Schema, TableName, Type, source};
 
     use super::{
         Format, Input, Place, Plan, Properties, Question, Reference, Shaping, Start, Transforms,
@@ -1036,7 +1085,7 @@ mod tests {
             let start = Start::new::<Origin<'_>>("t", input, &[]);
             transforms.follow(start, answers).expect("plan")
         };
-        let field = Question::Field { step: 1, unwrap: None };
+        let field = Question::Field { step: 1, unwrap: None, drops: None };
         assert!(matches!(walk(Input::Change, &[]), Walk::Ask(Question::Moved)));
         assert!(matches!(walk(Input::Change, &[true]), Walk::Ask(asked) if asked == field));
         assert!(matches!(walk(Input::Delete, &[]), Walk::Ask(asked) if asked == field));
@@ -1055,6 +1104,124 @@ mod tests {
         };
         assert_eq!(tombstone(false).as_deref(), Some("t"));
         assert_eq!(tombstone(true).as_deref(), Some("t.flat"));
+    }
+
+    fn transforms(text: &str) -> Transforms {
+        Transforms::new(&Properties::parse(text).expect("properties")).expect("transforms")
+    }
+
+    fn walked(of: &Transforms, start: Start<'_, '_>, answers: &[bool]) -> Walk<Option<Plan>> {
+        of.follow(start, answers).expect("plan")
+    }
+
+    fn topic(walk: Walk<Option<Plan>>) -> Option<String> {
+        match walk {
+            Walk::Done(plan) => plan.map(|plan| plan.place.topic),
+            Walk::Ask(question) => panic!("{question:?}"),
+        }
+    }
+
+    #[test]
+    fn a_field_predicate_after_dropped_fields_knows_the_list() {
+        let of = transforms(
+            "debezium.transforms=c,u,r\n\
+            debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+            debezium.transforms.c.header.unchanged.name=same\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.drop.fields.header.name=same\n\
+            debezium.transforms.r.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.r.regex=.*\n\
+            debezium.transforms.r.replacement=paid\n\
+            debezium.transforms.r.predicate=paid\n\
+            debezium.predicates=paid\n\
+            debezium.predicates.paid.type=io.debezium.transforms.predicates.FieldValueMatches\n\
+            debezium.predicates.paid.field=state\n\
+            debezium.predicates.paid.pattern=paid\n",
+        );
+        let start = Start::new::<Origin<'_>>("t", Input::Change, &[]);
+        let asked = Question::Field { step: 2, unwrap: Some(1), drops: Some(false) };
+        assert!(matches!(walked(&of, start, &[]), Walk::Ask(question) if question == asked));
+        assert_eq!(of.drops(&[0], 1), Some(false));
+        assert_eq!(of.drops(&[], 1), None);
+    }
+
+    #[test]
+    fn header_predicates_see_the_tracing_headers_of_table_events() {
+        let of = transforms(
+            "debezium.transforms=a,b,r\n\
+            debezium.transforms.a.type=io.debezium.transforms.tracing.ActivateTracingSpan\n\
+            debezium.transforms.b.type=io.debezium.transforms.tracing.ActivateTracingSpan\n\
+            debezium.transforms.r.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.r.regex=.*\n\
+            debezium.transforms.r.replacement=traced\n\
+            debezium.transforms.r.predicate=state\n\
+            debezium.predicates=state\n\
+            debezium.predicates.state.type=\
+            org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.state.name=tracestate\n",
+        );
+        let start = || Start::new::<Origin<'_>>("t", Input::Change, &[]);
+        let first = Question::Span { step: 0, header: "tracestate" };
+        let second = Question::Span { step: 1, header: "tracestate" };
+        assert!(matches!(walked(&of, start(), &[]), Walk::Ask(question) if question == first));
+        assert!(
+            matches!(walked(&of, start(), &[false]), Walk::Ask(question) if question == second)
+        );
+        assert_eq!(topic(walked(&of, start(), &[true])).as_deref(), Some("traced"));
+        assert_eq!(topic(walked(&of, start(), &[false, true])).as_deref(), Some("traced"));
+        assert_eq!(topic(walked(&of, start(), &[false, false])).as_deref(), Some("t"));
+        let tombstone = Start::new::<Origin<'_>>("t", Input::Tombstone, &[]);
+        assert!(matches!(walked(&of, tombstone, &[]), Walk::Ask(Question::Span { .. })));
+        assert_eq!(
+            topic(walked(&of, tombstone, &[false, false, false, false])).as_deref(),
+            Some("t")
+        );
+    }
+
+    #[test]
+    fn the_create_half_of_a_key_change_follows_its_delete_half() {
+        let of = transforms(
+            "debezium.transforms=ts\n\
+            debezium.transforms.ts.type=\
+            io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n",
+        );
+        let hypertable = TableName::new("public", "h");
+        let chunk = Chunk {
+            name: TableName::new("_timescaledb_internal", "c"),
+            parent: Some(Parent { hypertable, aggregate: None }),
+        };
+        let start = || Start::new::<Origin<'_>>("t", Input::Change, &[]).chunk(Some(&chunk));
+        assert!(matches!(walked(&of, start(), &[]), Walk::Ask(Question::Moved)));
+        assert!(matches!(walked(&of, start(), &[true]), Walk::Ask(Question::Rechunked)));
+        let plan = |answers: &[bool]| match walked(&of, start(), answers) {
+            Walk::Done(Some(plan)) => (plan.place.topic, plan.chunk, plan.retabled),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(plan(&[true, true]), ("t".into(), None, true));
+        assert_eq!(plan(&[true, false]), ("timescaledb.public.h".into(), Some(0), true));
+        assert_eq!(plan(&[false]), ("timescaledb.public.h".into(), Some(0), true));
+    }
+
+    #[test]
+    fn a_table_router_after_the_outbox_needs_a_missing_key() {
+        let of = transforms(
+            "debezium.transforms=o,r\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.r.type=io.debezium.transforms.ByLogicalTableRouter\n\
+            debezium.transforms.r.topic.regex=outbox\\\\.event\\\\.(.*)\n\
+            debezium.transforms.r.topic.replacement=all.$1\n",
+        );
+        let start = |topic| Start::outbox(topic, (0, false, false), &[]);
+        let order = "outbox.event.Order";
+        assert!(matches!(walked(&of, start(order), &[]), Walk::Ask(Question::Keyless)));
+        assert_eq!(topic(walked(&of, start(order), &[true])).as_deref(), Some("all.Order"));
+        assert!(of.follow(start(order), &[false]).is_err());
+        let unkeyed = |topic, answers: &[bool]| match walked(&of, start(topic), answers) {
+            Walk::Done(Some(plan)) => plan.unkeyed,
+            other => panic!("{other:?}"),
+        };
+        assert!(unkeyed(order, &[true]) && !unkeyed("other", &[]));
+        assert_eq!(topic(walked(&of, start("other"), &[])).as_deref(), Some("other"));
     }
 
     #[test]

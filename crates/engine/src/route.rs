@@ -169,6 +169,10 @@ impl Route {
         })
     }
 
+    pub fn matches(&self, topic: &str) -> bool {
+        self.topic.apply(topic).is_some_and(|renamed| !renamed.is_empty())
+    }
+
     pub fn renames(&self, topic: &str) -> bool {
         self.topic
             .apply(topic)

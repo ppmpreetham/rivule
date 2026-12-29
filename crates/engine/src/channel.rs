@@ -6,6 +6,7 @@ use rivule_core::{Chunk, Description, Fields, Form, Namer, Operation, Row, Schem
 use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
+use smallvec::SmallVec;
 
 use super::Error;
 use super::cloud::{Clouded, connector};
@@ -18,6 +19,7 @@ use super::neo4j::CudTable;
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
 use super::route::{Destination, adjusted};
+use super::span::{Tracer, context};
 use super::transform::{Deletes, Input, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
@@ -70,6 +72,12 @@ pub struct Rerouted {
     legs: Legs,
 }
 
+impl Rerouted {
+    pub const fn chunked(&self) -> bool {
+        self.base.chunk.is_some()
+    }
+}
+
 pub enum Path {
     Routed(Box<Rerouted>),
     Table(Box<Table>),
@@ -99,6 +107,13 @@ pub struct Table {
     pub chunk: Option<Chunked>,
     pub retabled: bool,
     pub lost: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    pub row: &'a Schema<'a>,
+    pub tracer: Option<&'a Tracer>,
+    pub rechunked: bool,
 }
 
 pub struct Chunked {
@@ -142,16 +157,10 @@ fn set(mask: &mut [u64], at: usize) {
 
 impl Dropping {
     pub fn mark<R: Row>(&mut self, event: &Event<R>) -> bool {
-        self.mask.iter_mut().for_each(|word| *word = 0);
         self.key_mask.iter_mut().for_each(|word| *word = 0);
-        let (Operation::Update, Some(before), Some(after)) = (event.op, event.before, event.after)
-        else {
+        let droppable = &self.droppable;
+        if !dropped(event, self.changed, |at| bit(droppable, at), &mut self.mask) {
             return false;
-        };
-        for (at, (_, changed)) in after.changes(before).enumerate() {
-            if changed == self.changed && bit(&self.droppable, at) {
-                set(&mut self.mask, at);
-            }
         }
         for (at, row) in self.keys.iter().enumerate() {
             if row.is_some_and(|row| bit(&self.mask, row)) {
@@ -175,6 +184,25 @@ impl Dropping {
         }
         Some(Dropped { variant, mask: &self.mask, key_mask: &self.key_mask })
     }
+}
+
+fn dropped<R: Row>(
+    event: &Event<R>,
+    changed: bool,
+    droppable: impl Fn(usize) -> bool,
+    mask: &mut [u64],
+) -> bool {
+    mask.iter_mut().for_each(|word| *word = 0);
+    let (Operation::Update, Some(before), Some(after)) = (event.op, event.before, event.after)
+    else {
+        return false;
+    };
+    for (at, (_, differs)) in after.changes(before).enumerate() {
+        if differs == changed && droppable(at) {
+            set(mask, at);
+        }
+    }
+    mask.iter().any(|&word| word != 0)
 }
 
 pub struct List {
@@ -298,15 +326,45 @@ impl Layout {
         question: Question,
         event: &Event<R>,
         stamp: &Stamp<S>,
+        known: Known<'_>,
     ) -> Result<bool, Error> {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
-            Question::Traced(_) => Ok(false),
-            Question::Field { step, unwrap } => {
+            Question::Traced(_) | Question::Keyless => Ok(false),
+            Question::Rechunked => Ok(known.rechunked),
+            Question::Span { step, header } => {
+                let (Some(tracer), Some(settings)) = (known.tracer, self.transforms.activate(step))
+                else {
+                    return Ok(false);
+                };
+                let fields = known.row.fields.as_deref().unwrap_or_default();
+                let text = |field: &rivule_core::Field<'_>| {
+                    field.name == settings.field && field.schema.as_ref().r#type == Type::String
+                };
+                let column = fields.iter().position(text);
+                let scalar = event.after.as_ref().zip(column).map(|(row, at)| row.scalar(at));
+                match context(scalar.as_ref()) {
+                    None if settings.required() => Ok(false),
+                    text => tracer.carries(text, settings.encoding, header),
+                }
+            }
+            Question::Field { step, unwrap, drops } => {
+                let unwrap = self.transforms.unwrap(unwrap);
+                let fields = known.row.fields.as_deref().unwrap_or_default();
+                let mut skip = SmallVec::<[u64; 32]>::new();
+                if let Some((changed, drop)) =
+                    drops.zip(unwrap.and_then(|unwrap| unwrap.drop.as_ref()))
+                {
+                    skip.resize(fields.len().div_ceil(64), 0);
+                    let droppable = |at: usize| {
+                        !drop.compatible
+                            || fields.get(at).is_some_and(|field| field.schema.as_ref().optional)
+                    };
+                    dropped(event, changed, droppable, &mut skip);
+                }
                 let (edits, lifts) = (&Edits::default(), &Lifts::default());
-                let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: false };
-                let view =
-                    View::new(event, self.transforms.unwrap(unwrap), stamp, Form::Java, extra);
+                let extra = Extra { skip: &skip, edits, lifts, cuts: &[], stored: false };
+                let view = View::new(event, unwrap, stamp, Form::Java, extra);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
         }
@@ -490,7 +548,11 @@ impl Layout {
         value: &impl Fields,
     ) -> Result<Option<&'t mut Path>, Error> {
         let ask = |question| match question {
-            Question::Moved | Question::Traced(_) => Ok(false),
+            Question::Moved
+            | Question::Traced(_)
+            | Question::Span { .. }
+            | Question::Rechunked
+            | Question::Keyless => Ok(false),
             Question::Field { step, .. } => {
                 self.transforms.test(step, &PlainFields(value, Form::Java))
             }
@@ -526,6 +588,7 @@ impl Layout {
             let Some(plan) = plan else { return Ok(None) };
             let echoes = self.echoes::<S>(&plan.echoes).await?;
             let topic = &plan.place.topic;
+            let event = (event, !plan.unkeyed);
             outbox.outlet(topic, named, echoes, row, event, self).await.map(Some)
         };
         Ok(routes.find(0, ask, walk, build).await?.as_mut())
@@ -877,11 +940,7 @@ impl Layout {
         let Some(at) = plan.unwrap else { return Ok(None) };
         let Some(unwrap) = self.transforms.unwrap(Some(at)) else { return Ok(None) };
         let Some(drop) = &unwrap.drop else { return Ok(None) };
-        let lists = plan.changed.iter().filter(|&&step| step < at);
-        let lists = lists.filter_map(|&step| self.transforms.changed(step));
-        let mut lists = lists.flat_map(|of| [(&of.different, true), (&of.same, false)]);
-        let Some((_, changed)) = lists.find(|(name, _)| name.as_deref() == Some(&*drop.header))
-        else {
+        let Some(changed) = self.transforms.drops(&plan.changed, at) else {
             let added = unwrap.headers.iter().filter(|of| reference_schema::<S>(of).is_some());
             let mut names = self.headers().chain(added.map(|of| &*of.name));
             let other = names.any(|name| name == &*drop.header);

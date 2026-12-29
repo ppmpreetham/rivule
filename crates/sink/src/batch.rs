@@ -134,6 +134,20 @@ impl Draft<'_> {
         Ok(())
     }
 
+    pub fn remove_header(&mut self, name: &str) {
+        let Batch { draft, headers, .. } = &mut *self.batch;
+        let start = self.record.headers.start;
+        let mut kept = start;
+        for at in start..headers.len() {
+            let (key, _) = &headers[at];
+            if draft.get(key.start..key.end) != Some(name.as_bytes()) {
+                headers.swap(kept, at);
+                kept += 1;
+            }
+        }
+        headers.truncate(kept);
+    }
+
     pub fn late_header(&mut self, name: &str, value: &[u8]) {
         let name = self.batch.append(name.as_bytes());
         let value = self.batch.append(value);
@@ -265,6 +279,24 @@ mod tests {
         let message = batch.messages().next();
         let headers = message.iter().flat_map(super::Message::headers);
         assert!(headers.eq([("gone", "\u{FF}".as_bytes()), ("text", b"null"), ("empty", b"")]));
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_header_keeps_the_order_of_the_others() -> Result<(), Infallible> {
+        let mut batch = Batch::default();
+        batch.draft("a").header("h", put("0"))?;
+        let mut draft = batch.draft("b");
+        for (name, value) in [("h", "1"), ("g", "2"), ("h", "3"), ("f", "4")] {
+            draft.header(name, put(value))?;
+        }
+        draft.remove_header("h");
+        draft.header("h", put("5"))?;
+        draft.finish();
+        batch.seal();
+        let message = batch.messages().next();
+        let headers = message.iter().flat_map(super::Message::headers);
+        assert!(headers.eq([("g", &b"2"[..]), ("f", b"4"), ("h", b"5")]));
         Ok(())
     }
 }

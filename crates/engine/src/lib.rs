@@ -73,7 +73,9 @@ pub enum Error {
     NoType(Box<str>),
     #[error("the predicate {0} is not in debezium.predicates")]
     UnknownPredicate(Box<str>),
-    #[error("the EventRouter transform cannot come before a table router")]
+    #[error(
+        "Only Struct objects supported for [Updating schema], found an outbox event key that is not a struct"
+    )]
     OutboxCombined,
     #[error("{0} is not a valid topic name")]
     Topic(Box<str>),

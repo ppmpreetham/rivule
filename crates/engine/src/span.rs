@@ -10,7 +10,7 @@ use opentelemetry_otlp::{ExporterBuildError, SpanExporter};
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{SdkTracer, SdkTracerProvider};
 use rivule_config::{Properties, any_case};
-use rivule_core::Source;
+use rivule_core::{Scalar, Source};
 use serde::Deserialize;
 use serde_json::{Map, Value, json, to_value};
 
@@ -60,6 +60,14 @@ impl ActivateSettings {
 }
 
 pub const HEADERS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
+
+pub fn context<'a>(scalar: Option<&'a Scalar<'_>>) -> Option<&'a str> {
+    match scalar {
+        Some(Scalar::Text(text)) => Some(text),
+        Some(Scalar::Hashed(hex)) => Some(hex.as_str()),
+        _ => None,
+    }
+}
 
 fn context_field() -> String {
     "tracingspancontext".into()
@@ -132,6 +140,22 @@ impl Tracer {
             Box::new(BaggagePropagator::new()),
         ]);
         Self { tracer: provider.tracer("rivule"), propagator }
+    }
+
+    pub fn carries(
+        &self,
+        context: Option<&str>,
+        encoding: Encoding,
+        header: &str,
+    ) -> Result<bool, Error> {
+        let context = context.map(|text| encoding.parse(text)).transpose()?.unwrap_or_default();
+        if header == HEADERS[0] {
+            return Ok(true);
+        }
+        let parent = self.propagator.extract_with_context(&Context::new(), &context);
+        let mut headers = Carried::new();
+        self.propagator.inject_context(&parent, &mut Ordered(&mut headers));
+        Ok(headers.get(header).is_some_and(|value| !value.is_empty()))
     }
 
     pub fn record<S: Source>(

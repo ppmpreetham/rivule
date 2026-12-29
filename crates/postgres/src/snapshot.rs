@@ -671,10 +671,13 @@ impl Connector<'_, Positioned<'_>> {
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
             let running = engine.meters().snapshot.is_running();
+            engine.set_blocking(true);
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset);
             let attendance = Attendance::new(config, link, progress.stop);
-            match attendance.unless_stopped(Box::pin(read)).await {
+            let read = attendance.unless_stopped(Box::pin(read)).await;
+            engine.set_blocking(false);
+            match read {
                 Ok(Some(())) => {}
                 Ok(None) => {
                     if !running && engine.meters().snapshot.is_running() {

@@ -67,7 +67,7 @@ fn sanitize(topic: &str) -> String {
     topic.chars().map(|char| if keep(char) { char } else { '_' }).collect()
 }
 
-fn position<S: Source>(source: &S) -> Result<(Value, Value), Error> {
+fn position<S: Source>(source: &S, blocking: bool) -> Result<(Value, Value), Error> {
     let mut source = serde_json::to_value(source)?;
     let number = |value: Option<&str>| value.and_then(|text| text.parse::<i64>().ok());
     let sequence = source.get("sequence").and_then(Value::as_str);
@@ -76,15 +76,16 @@ fn position<S: Source>(source: &S) -> Result<(Value, Value), Error> {
     let processed = number(sequence.get(1).and_then(Option::as_deref));
     let kind = source.get("snapshot").and_then(Value::as_str);
     let snapshot = !matches!(kind, None | Some("false" | "incremental"));
+    let streamed = !snapshot || blocking;
     let last = kind == Some("last");
     let mut field = |name| source.get_mut(name).map(Value::take).filter(|value| !value.is_null());
     let (lsn, ts, tx) = (field("lsn"), field("ts_us"), field("txId"));
     let entries = [
         ("last_snapshot_record", snapshot.then(|| last.into())),
         ("lsn", lsn),
-        ("lsn_commit", commit.filter(|_| !snapshot).map(Into::into)),
-        ("lsn_proc", processed.filter(|_| !snapshot).map(Into::into)),
-        ("snapshot", snapshot.then(|| "INITIAL".into())),
+        ("lsn_commit", commit.filter(|_| streamed).map(Into::into)),
+        ("lsn_proc", processed.filter(|_| streamed).map(Into::into)),
+        ("snapshot", snapshot.then(|| if blocking { "BLOCKING" } else { "INITIAL" }.into())),
         ("snapshot_completed", snapshot.then(|| false.into())),
         ("ts_usec", ts),
         ("txId", tx),
@@ -132,6 +133,7 @@ pub struct Oversized<'a, R: Row, S> {
     pub claimable: &'a [Claimable],
     pub event: &'a Event<R>,
     pub stamp: &'a Stamp<S>,
+    pub blocking: bool,
     pub extra: Extra<'a>,
     pub headers: &'a [(&'a str, &'a str)],
 }
@@ -164,7 +166,7 @@ where
             );
             return Err(Error::Claim(message.into()));
         }
-        let (partition, offset) = position(&self.stamp.source)?;
+        let (partition, offset) = position(&self.stamp.source, self.blocking)?;
         let key =
             self.event.key.map(|key| Keyed { key, identity: None, form: Form::Text, skip: &[] });
         let value = View::new(self.event, None, self.stamp, Form::Text, self.extra);
@@ -189,9 +191,11 @@ where
 
 #[cfg(test)]
 mod tests {
+    use rivule_core::{Schema, Type, source};
+    use serde_json::json;
     use smallvec::smallvec;
 
-    use super::{Claimable, Claimed, Request, sanitize};
+    use super::{Claimable, Claimed, Request, position, sanitize};
 
     #[test]
     fn markers_are_written_like_java() {
@@ -215,6 +219,27 @@ mod tests {
         let marker = r#"{"__debezium_claim_check":true,"version":1,"storage":"s3","uri":"s3://b/t/k.json","column":"doc","size_bytes":5,"sha256":"ab"}"#;
         assert_eq!(claimed.markers.len(), 1);
         assert_eq!((claimed.markers[0].0, claimed.markers[0].3.as_str()), (1, marker));
+    }
+
+    source! {
+        #[derive(Clone, Copy)]
+        pub struct Origin<'a>("test.Source") {
+            name: &'a str => Schema::from(Type::String),
+            snapshot: &'a str => Schema::from(Type::String),
+            sequence: &'a str => Schema::from(Type::String),
+            lsn: i64 => Schema::from(Type::Int64),
+        }
+    }
+
+    #[test]
+    fn blocking_snapshot_offsets_keep_the_streaming_entries() {
+        let origin = Origin { name: "n", snapshot: "true", sequence: r#"["10","20"]"#, lsn: 20 };
+        let (_, initial) = position(&origin, false).expect("offset");
+        let expected = json!({"last_snapshot_record": false, "lsn": 20, "snapshot": "INITIAL", "snapshot_completed": false});
+        assert_eq!(initial, expected);
+        let (partition, blocking) = position(&origin, true).expect("offset");
+        let expected = json!({"last_snapshot_record": false, "lsn": 20, "lsn_commit": 10, "lsn_proc": 20, "snapshot": "BLOCKING", "snapshot_completed": false});
+        assert_eq!((partition, blocking), (json!({"server": "n"}), expected));
     }
 
     #[test]
