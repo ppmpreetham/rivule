@@ -5,9 +5,9 @@ use redis::cluster::{ClusterClient, ClusterClientBuilder};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo};
 use redis::{
-    AsyncConnectionConfig, Client, ClientTlsConfig, ConnectionAddr, ConnectionInfo, ErrorKind,
+    AsyncConnectionConfig, Client, ClientTlsConfig, Cmd, ConnectionAddr, ConnectionInfo, ErrorKind,
     FromRedisValue, IntoConnectionInfo, Pipeline, RedisConnectionInfo, RedisError, RedisResult,
-    TlsCertificates, cmd, from_redis_value,
+    TlsCertificates, Value, cmd, from_redis_value,
 };
 use rivule_config::flag;
 use serde::Deserialize;
@@ -15,6 +15,7 @@ use tokio::time::sleep;
 
 use super::keystore::{Keystore, KeystoreError};
 
+const ATTEMPTS: u32 = 5;
 const TRANSIENT: [&str; 5] = ["OOM", "LOADING", "BUSY", "TRYAGAIN", "CLUSTERDOWN"];
 
 #[derive(Deserialize)]
@@ -199,7 +200,9 @@ impl RedisSettings {
         let nodes = self.address.split(',').map(|address| self.node(address));
         let builder = ClusterClient::builder(nodes.collect::<RedisResult<Vec<_>>>()?)
             .connection_timeout(Duration::from_millis(self.connection_timeout))
-            .response_timeout(Duration::from_millis(self.socket_timeout));
+            .response_timeout(Duration::from_millis(self.socket_timeout))
+            .overall_response_timeout(Some(Duration::from_millis(self.socket_timeout) * ATTEMPTS))
+            .retries(ATTEMPTS - 1);
         let builder = self.user.iter().fold(builder, ClusterClientBuilder::username);
         let builder = self.password.iter().fold(builder, ClusterClientBuilder::password);
         let builder = if self.tls {
@@ -304,6 +307,15 @@ impl Connection {
         }
     }
 
+    async fn send(&mut self, command: &Cmd) -> RedisResult<Value> {
+        match self {
+            Self::Single(single) => {
+                single.run(async |connection| command.query_async(connection).await).await
+            }
+            Self::Cluster(connection) => command.query_async(connection).await,
+        }
+    }
+
     async fn memory(&mut self) -> RedisResult<String> {
         let mut info = cmd("INFO");
         info.arg("memory");
@@ -334,6 +346,10 @@ impl RedisClient {
             }
             delay = (delay * 2).min(self.max_delay);
         }
+    }
+
+    pub async fn send(&mut self, command: &Cmd) -> RedisResult<Value> {
+        self.connection.send(command).await
     }
 
     pub async fn run_within<T: FromRedisValue>(

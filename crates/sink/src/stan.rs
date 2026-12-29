@@ -103,6 +103,7 @@ impl Stan {
         };
         let (options, publishing) = watched(ConnectOptions::new());
         let client = connect(options).await?;
+        publishing.connected();
         let (inbox, connection) = (client.new_inbox(), Uuid::now_v7().simple().to_string());
         let request = Connect {
             client: name.as_str().into(),
@@ -112,6 +113,7 @@ impl Stan {
         };
         let (options, heartbeats) = watched(ConnectOptions::new());
         answer_heartbeats(connect(options).await?, inbox).await?;
+        heartbeats.connected();
         let subject = format!("_STAN.discover.{cluster}");
         let answer = client.request(subject, request.encode_to_vec().into()).await;
         let answer = Connected::decode(answer.map_err(Error::nats)?.payload);
@@ -130,6 +132,7 @@ impl Stan {
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {
         self.watched.iter().try_for_each(Watched::check)?;
         for (message, value) in batch.messages().filter_map(|of| Some((of, of.value?))) {
+            self.watched.iter().try_for_each(Watched::check)?;
             self.publish(message, value).await?;
         }
         self.watched.iter().try_for_each(Watched::check)

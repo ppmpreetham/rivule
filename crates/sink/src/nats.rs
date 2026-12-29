@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use async_nats::jetstream::context::{Context, ContextBuilder, PublishAckFuture, PublishError};
+use async_nats::jetstream::context::{
+    Context, ContextBuilder, PublishAckFuture, PublishError, PublishErrorKind,
+};
 use async_nats::jetstream::stream::{Config, StorageType};
 use async_nats::jetstream::{Error as ApiError, ErrorCode};
 use async_nats::{ConnectOptions, Event, HeaderMap};
@@ -141,22 +143,37 @@ pub struct Nats {
     wait: Duration,
 }
 
-pub struct Watched(watch::Receiver<bool>);
+const CLOSED: &str = "Connection is Closed";
+
+pub struct Watched {
+    lost: watch::Receiver<bool>,
+    started: watch::Sender<bool>,
+}
 
 pub fn watched(options: ConnectOptions) -> (ConnectOptions, Watched) {
     let (lost, watch) = watch::channel(false);
-    let options = options.event_callback(move |event| {
-        if matches!(event, Event::Disconnected) {
-            lost.send_replace(true);
-        }
-        ready(())
-    });
-    (options, Watched(watch))
+    let (started, reconnects) = watch::channel(false);
+    let options =
+        options
+            .reconnect_delay_callback(move |_| {
+                if *reconnects.borrow() { Duration::MAX } else { Duration::ZERO }
+            })
+            .event_callback(move |event| {
+                if matches!(event, Event::Disconnected) {
+                    lost.send_replace(true);
+                }
+                ready(())
+            });
+    (options, Watched { lost: watch, started })
 }
 
 impl Watched {
+    pub fn connected(&self) {
+        self.started.send_replace(true);
+    }
+
     pub fn check(&self) -> Result<(), Error> {
-        if *self.0.borrow() { Err(Error::nats("Connection is Closed")) } else { Ok(()) }
+        if *self.lost.borrow() { Err(Error::nats(CLOSED)) } else { Ok(()) }
     }
 }
 
@@ -224,6 +241,7 @@ impl Nats {
         let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
         let (options, watched) = watched(options);
         let client = options.connect(servers).await.map_err(Error::nats)?;
+        watched.connected();
         let timeout = Duration::from_millis(settings.timeout);
         let context = ContextBuilder::new().timeout(timeout).ack_timeout(timeout).build(client);
         if settings.create {
@@ -273,6 +291,9 @@ impl Nats {
     }
 
     async fn publish(&self, message: Message<'_>) -> Result<PublishAckFuture, PublishError> {
+        if self.watched.check().is_err() {
+            return Err(PublishError::with_source(PublishErrorKind::Other, CLOSED));
+        }
         let mut headers = HeaderMap::new();
         for (name, value) in message.headers() {
             headers.insert(name, &*String::from_utf8_lossy(value));
@@ -329,12 +350,13 @@ mod tests {
             while socket.read_line(&mut line).await? > 0 && !line.ends_with("PING\r\n") {}
             socket.write_all(b"PONG\r\n").await?;
             socket.flush().await?;
-            Ok::<_, std::io::Error>(())
+            Ok::<_, std::io::Error>(listener)
         });
         let (options, watched) = watched(ConnectOptions::new());
         let client = options.connect(address.to_string()).await?;
+        watched.connected();
         assert!(watched.check().is_ok());
-        server.await??;
+        let listener = server.await??;
         timeout(Duration::from_secs(5), async {
             while watched.check().is_ok() {
                 sleep(Duration::from_millis(10)).await;
@@ -345,6 +367,7 @@ mod tests {
             watched.check().map_err(|error| error.to_string()),
             Err("NATS did not accept the messages".into())
         );
+        assert!(timeout(Duration::from_millis(500), listener.accept()).await.is_err());
         drop(client);
         Ok(())
     }
