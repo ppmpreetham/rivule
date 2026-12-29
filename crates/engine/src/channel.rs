@@ -289,6 +289,7 @@ impl Layout {
         let roles = [".key", ".value", ".header"];
         let header =
             properties.layered::<Settings>("debezium.format", "debezium.format.header", &roles)?;
+        let bytes = header.keeps_header_bytes();
         let header = Format::try_from(header.without_apicurio())?;
         if !matches!(header, Format::Plain(_)) {
             return Err(Error::Header);
@@ -302,7 +303,7 @@ impl Layout {
             text.encode(|_| value, &mut bytes)?;
             Ok::<_, Error>((name.into(), bytes.into()))
         });
-        let key = format(properties, "debezium.format.key")?;
+        let key = format(properties, "debezium.format.key")?.with_header_bytes(bytes);
         Ok(Self {
             names,
             server: server.into(),
@@ -314,7 +315,7 @@ impl Layout {
             value: if demands.schemas {
                 Format::Plain(Plain::Json { schemas: true })
             } else {
-                format(properties, "debezium.format.value")?
+                format(properties, "debezium.format.value")?.with_header_bytes(bytes)
             },
             header,
             transforms: Transforms::new(properties)?,

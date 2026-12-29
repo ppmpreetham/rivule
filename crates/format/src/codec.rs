@@ -1,5 +1,6 @@
 use std::io::Write;
 
+use arrayvec::ArrayVec;
 use rivule_config::{any_case, flag, java_trim};
 use rivule_core::{Form, Schema, Type};
 use serde::{Deserialize, Serialize};
@@ -20,8 +21,8 @@ const MAGIC: u8 = 0;
 #[serde(rename_all = "lowercase")]
 pub enum Encoding {
     #[default]
-    #[serde(alias = "jsonbytearray")]
     Json,
+    JsonByteArray,
     SimpleString,
     Binary,
     Avro,
@@ -168,7 +169,7 @@ pub enum Format {
 #[derive(Debug)]
 pub struct Headed {
     name: Box<str>,
-    id: [u8; 8],
+    id: ArrayVec<u8, 24>,
     encoding: &'static str,
 }
 
@@ -291,6 +292,7 @@ impl ApicurioText<'_> {
             global_id,
             auth,
             headers,
+            header_bytes: false,
             known: std::sync::Mutex::default(),
         };
         Ok(Some(Registry::apicurio(url, apicurio)))
@@ -404,6 +406,11 @@ impl Settings {
     pub fn without_apicurio(self) -> Self {
         Self { apicurio: None, ..self }
     }
+
+    #[must_use]
+    pub const fn keeps_header_bytes(&self) -> bool {
+        !matches!(self.encoding, Encoding::Json | Encoding::SimpleString)
+    }
 }
 
 impl TryFrom<Settings> for Format {
@@ -419,8 +426,12 @@ impl TryFrom<Settings> for Format {
             Ok::<_, Error>(Registry::new(url))
         };
         Ok(match settings.encoding {
-            Encoding::Json if settings.apicurio.is_some() => Self::Registered(registry("json")?),
-            Encoding::Json => Self::Plain(Plain::Json { schemas: settings.schemas }),
+            Encoding::Json | Encoding::JsonByteArray if settings.apicurio.is_some() => {
+                Self::Registered(registry("json")?)
+            }
+            Encoding::Json | Encoding::JsonByteArray => {
+                Self::Plain(Plain::Json { schemas: settings.schemas })
+            }
             Encoding::SimpleString => Self::Plain(Plain::Text),
             Encoding::Binary => Self::Binary(settings.delegate()?),
             Encoding::Avro => Self::Avro(registry("avro")?),
@@ -451,6 +462,14 @@ impl Plain {
 }
 
 impl Format {
+    #[must_use]
+    pub const fn with_header_bytes(mut self, kept: bool) -> Self {
+        if let (true, Self::Avro(registry)) = (kept, &mut self) {
+            registry.keep_header_bytes();
+        }
+        self
+    }
+
     #[must_use]
     pub const fn depends_on_schema(&self) -> bool {
         !matches!(self, Self::Plain(Plain::Json { schemas: false }))
@@ -490,7 +509,7 @@ impl Format {
                             Role::Key => "apicurio.key.encoding",
                             Role::Value => "apicurio.value.encoding",
                         };
-                        let id = u64::from(id).to_be_bytes();
+                        let id = header_id(id, registry.keeps_header_bytes());
                         Box::new(Headed { name: name.into(), id, encoding })
                     });
                     Ok(Codec::Avro { id, schema, header })
@@ -600,6 +619,59 @@ pub async fn registered(
     Ok((Codec::Avro { id, schema: Box::new(physical.parse()?), header: None }, id))
 }
 
+fn header_id(id: u32, bytes: bool) -> ArrayVec<u8, 24> {
+    let id = u64::from(id).to_be_bytes();
+    let mut text = ArrayVec::new();
+    if bytes {
+        text.extend(id);
+    } else {
+        java_text(&id, |part| text.extend(part.iter().copied()));
+    }
+    text
+}
+
+fn java_text(bytes: &[u8], mut put: impl FnMut(&[u8])) {
+    let continues = |at: usize| bytes.get(at).is_some_and(|byte| byte & 0xc0 == 0x80);
+    let rest = |at: usize| bytes.len() - at;
+    let mut at = 0;
+    while let Some(&lead) = bytes.get(at) {
+        let second = bytes.get(at + 1).copied().unwrap_or_default();
+        let (length, valid) = match lead {
+            0..=0x7f => (1, true),
+            0xc2..=0xdf if continues(at + 1) => (2, true),
+            0xe0..=0xef => {
+                let overlong = lead == 0xe0 && second & 0xe0 == 0x80;
+                match rest(at) {
+                    1 => (1, false),
+                    2 if overlong || !continues(at + 1) => (1, false),
+                    2 => (2, false),
+                    _ if overlong || !continues(at + 1) => (1, false),
+                    _ if !continues(at + 2) => (2, false),
+                    _ => (3, lead != 0xed || second < 0xa0),
+                }
+            }
+            0xf0..=0xf7 => {
+                let first = lead > 0xf4
+                    || lead == 0xf0 && !(0x90..=0xbf).contains(&second)
+                    || lead == 0xf4 && second & 0xf0 != 0x80
+                    || !continues(at + 1);
+                match rest(at) {
+                    1 => (1, false),
+                    _ if first => (1, false),
+                    2 => (2, false),
+                    _ if !continues(at + 2) => (2, false),
+                    3 => (3, false),
+                    _ if !continues(at + 3) => (3, false),
+                    _ => (4, true),
+                }
+            }
+            _ => (1, false),
+        };
+        put(if valid { &bytes[at..at + length] } else { "\u{fffd}".as_bytes() });
+        at += length;
+    }
+}
+
 fn frame(out: &mut Vec<u8>, id: u32) {
     out.push(MAGIC);
     out.extend_from_slice(&id.to_be_bytes());
@@ -614,7 +686,7 @@ mod tests {
     use rivule_core::{Moment, RawBytes, Schema, Structure, Structured, Type};
     use serde::Serialize;
 
-    use super::{ApicurioText, Codec, DECIMAL, Error, Headed, Names, Root};
+    use super::{ApicurioText, Codec, DECIMAL, Error, Headed, Names, Root, header_id};
     use crate::registry::Role;
 
     #[derive(Serialize)]
@@ -872,7 +944,7 @@ mod tests {
         let name = "apicurio.value.contentId".into();
         let header = Some(Box::new(Headed {
             name,
-            id: 5u64.to_be_bytes(),
+            id: 5u64.to_be_bytes().into_iter().collect(),
             encoding: "apicurio.value.encoding",
         }));
         let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header };
@@ -884,5 +956,38 @@ mod tests {
         ];
         assert_eq!(headers, expected);
         Ok(())
+    }
+
+    #[test]
+    fn apicurio_id_headers_become_java_utf8_text_unless_the_header_format_keeps_bytes() {
+        assert_eq!(header_id(200, true).as_slice(), [0, 0, 0, 0, 0, 0, 0, 0xc8]);
+        let cases = [
+            (0xc8, "00000000000000efbfbd"),
+            (0xc880, "000000000000c880"),
+            (0xe080_ff80, "00000000efbfbdefbfbdefbfbdefbfbd"),
+            (0x00f0_9f98, "0000000000efbfbd"),
+            (0x00ed_a080, "0000000000efbfbd"),
+            (0xf490_8080, "00000000efbfbdefbfbdefbfbdefbfbd"),
+            (0xf09f_9880, "00000000f09f9880"),
+            (0xf08f_8080, "00000000efbfbdefbfbdefbfbdefbfbd"),
+            (0x00e0_a080, "0000000000e0a080"),
+            (0xe0a0, "000000000000efbfbd"),
+            (0x00e0_8041, "0000000000efbfbdefbfbd41"),
+            (0xf090_4180, "00000000efbfbd41efbfbd"),
+            (0x00f0_9041, "0000000000efbfbd41"),
+            (0xc0af, "000000000000efbfbdefbfbd"),
+            (0xf580_8080, "00000000efbfbdefbfbdefbfbdefbfbd"),
+            (0xe2, "00000000000000efbfbd"),
+            (0xf0, "00000000000000efbfbd"),
+            (0xf080, "000000000000efbfbdefbfbd"),
+            (0xf09f, "000000000000efbfbd"),
+            (0x00e2_828a, "0000000000e2828a"),
+            (0x80c2, "000000000000efbfbdefbfbd"),
+        ];
+        for (id, expected) in cases {
+            let text = header_id(id, false);
+            let hex = text.iter().fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"));
+            assert_eq!(hex, expected, "{id:x}");
+        }
     }
 }
