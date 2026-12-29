@@ -50,7 +50,8 @@ const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
 const COLUMNS: &str = concat!(
     "WITH RECURSIVE base AS ( \
     SELECT a.attnum, a.attname, a.atttypid AS declared, a.atttypid AS oid, a.atttypmod AS modifier, \
-        a.attnotnull AS required, a.attgenerated <> '' AS generated \
+        a.attnotnull AS required, \
+        COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' AS generated \
     FROM pg_attribute a WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     UNION ALL \
     SELECT b.attnum, b.attname, b.declared, t.typbasetype, \
@@ -914,9 +915,19 @@ mod tests {
     use super::super::kind::Kind;
     use rivule_core::JavaText;
 
-    use super::{BASE, Definition, Published, options, order};
+    use super::{BASE, COLUMNS, Definition, Published, options, order};
 
     const WIDE: &str = include_str!("testdata/wide.json");
+
+    #[test]
+    fn generated_columns_are_read_without_naming_a_column_missing_before_postgres_12() {
+        assert!(!COLUMNS.contains("a.attgenerated"));
+        assert!(
+            COLUMNS.contains("COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' AS generated")
+        );
+        assert!(COLUMNS.contains("b.required OR t.typnotnull, b.generated FROM base b"));
+        assert!(COLUMNS.contains("col_description($1, b.attnum), b.generated FROM base b"));
+    }
 
     #[test]
     fn publication_statements_and_log_texts_follow_java() {
