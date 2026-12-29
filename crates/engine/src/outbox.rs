@@ -1,7 +1,8 @@
 use bumpalo::Bump;
+use hashlink::LruCache;
 use rivule_config::{any_case, flag};
 use rivule_core::{
-    Adjustment, Field as Column, Form, NameKind, Namer, Node, Row, Scalar, Schema, Source, Type,
+    Adjustment, Field as Column, FieldNamers, Form, Node, Row, Scalar, Schema, Source, Type,
 };
 use rivule_format::Codec;
 use rivule_sink::Draft;
@@ -18,6 +19,8 @@ use super::transform::Plan;
 use super::tree::Tree;
 
 const PAYLOAD: &str = "payload";
+const CONNECT_TIMESTAMP: &str = "org.apache.kafka.connect.data.Timestamp";
+const DATE_CAST: &str = "class java.util.Date cannot be cast to class java.lang.Long (java.util.Date and java.lang.Long are in module java.base of loader 'bootstrap')";
 const TIMES: [&str; 3] = [
     "io.debezium.time.Timestamp",
     "io.debezium.time.MicroTimestamp",
@@ -139,11 +142,27 @@ pub struct Planned {
     invalid: Invalid,
     stamp: Option<(usize, Box<str>)>,
     outbox: Result<Box<Outbox>, Box<str>>,
+    trace: Trace,
 }
 
 impl Planned {
     pub fn refuse(&self) -> Result<(), Error> {
         self.invalid.refuse()
+    }
+
+    pub fn trace<R: Row, S: Source>(
+        &self,
+        tracer: &Tracer,
+        row: &R,
+        stamp: &Stamp<S>,
+    ) -> Result<Carried, Error> {
+        let Trace { at, encoding, operation, required } = &self.trace;
+        match &at.map(|at| row.scalar(at)) {
+            Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
+            Some(Scalar::Hashed(hex)) => tracer.record(stamp, operation, Some(hex), *encoding),
+            _ if *required => Ok(Carried::new()),
+            _ => tracer.record(stamp, operation, None, *encoding),
+        }
     }
 
     pub fn ready<R: Row>(&self, row: &R) -> Result<&Outbox, Error> {
@@ -168,9 +187,8 @@ pub struct Outbox {
     partition: Option<usize>,
     fields: Option<Box<[Field]>>,
     headers: Box<[(Field, Codec)]>,
-    expansion: Option<Expansion>,
+    expansion: Option<(Expansion, Adjustment)>,
     tombstones: bool,
-    trace: Trace,
 }
 
 struct Trace {
@@ -183,7 +201,10 @@ struct Trace {
 const ENVELOPES: usize = 10_000;
 
 #[derive(Default)]
-pub struct Envelopes(hashbrown::HashMap<Vec<u8>, Envelope>);
+pub struct Envelopes {
+    versions: hashbrown::HashMap<(usize, Option<i32>), Envelope>,
+    schemas: hashbrown::HashMap<usize, LruCache<Box<[u8]>, Box<str>>>,
+}
 
 struct Envelope {
     route: Box<str>,
@@ -201,14 +222,10 @@ pub struct Outlet {
     value: Codec,
 }
 
-fn names(mode: Option<&str>) -> Result<Option<Adjustment>, Error> {
-    let Some(mode) = mode else { return Ok(None) };
+fn names(mode: Option<&str>) -> Result<Adjustment, Error> {
+    let Some(mode) = mode else { return Ok(Adjustment::None) };
     let mode = serde_json::Value::String(mode.trim().to_ascii_lowercase());
-    match serde_json::from_value::<Adjustment>(mode) {
-        Ok(Adjustment::None) => Ok(None),
-        Ok(adjustment) => Ok(Some(adjustment)),
-        Err(_) => Err(Error::Option("field.name.adjustment.mode")),
-    }
+    serde_json::from_value(mode).map_err(|_| Error::Option("field.name.adjustment.mode"))
 }
 
 pub struct Event<'a, R> {
@@ -272,6 +289,7 @@ fn stamp(settings: &Settings, row: &Schema<'_>) -> Result<Option<(usize, Box<str
     let at = position(row, name, Some(Type::Int64), Role::Timestamp)?;
     Ok(match column(row, at).schema.as_ref().name.as_deref() {
         Some(name) if TIMES.contains(&name) => None,
+        Some(CONNECT_TIMESTAMP) => Some((at, DATE_CAST.into())),
         Some(name) => {
             Some((at, format!("Unsupported field type {name} for event timestamp").into()))
         }
@@ -362,22 +380,13 @@ impl Outbox {
             fields: enveloped.then(|| fields.into()),
             headers: encoded.into(),
             expansion: if settings.expand {
-                Some(Expansion {
-                    nulls: settings.nulls,
-                    empty_arrays: settings.empty_arrays,
-                    names: names(settings.names.as_deref())?
-                        .map(|adjustment| Namer { adjustment, kind: NameKind::Field }),
-                })
+                let expansion =
+                    Expansion { nulls: settings.nulls, empty_arrays: settings.empty_arrays };
+                Some((expansion, names(settings.names.as_deref())?))
             } else {
                 None
             },
             tombstones: settings.tombstones,
-            trace: Trace {
-                at: position(row, &settings.trace_field, Some(Type::String), Role::Field).ok(),
-                encoding: settings.trace_encoding,
-                operation: settings.trace_operation.as_str().into(),
-                required: settings.trace_required,
-            },
         })
     }
 
@@ -399,25 +408,21 @@ impl Outbox {
             Err(Error::OutboxColumn(column)) => (None, Err(column)),
             Err(error) => return Err(error),
         };
-        Ok(Planned { invalid, stamp, outbox })
+        let trace = Trace {
+            at: position(row, &settings.trace_field, Some(Type::String), Role::Field).ok(),
+            encoding: settings.trace_encoding,
+            operation: settings.trace_operation.as_str().into(),
+            required: settings.trace_required,
+        };
+        Ok(Planned { invalid, stamp, outbox, trace })
     }
 
-    pub fn trace<R: Row, S: Source>(
+    pub fn read<'a, R: Row>(
         &self,
-        tracer: &Tracer,
-        row: &R,
-        stamp: &Stamp<S>,
-    ) -> Result<Carried, Error> {
-        let Trace { at, encoding, operation, required } = &self.trace;
-        match &at.map(|at| row.scalar(at)) {
-            Some(Scalar::Text(text)) => tracer.record(stamp, operation, Some(text), *encoding),
-            Some(Scalar::Hashed(hex)) => tracer.record(stamp, operation, Some(hex), *encoding),
-            _ if *required => Ok(Carried::new()),
-            _ => tracer.record(stamp, operation, None, *encoding),
-        }
-    }
-
-    pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
+        row: &'a R,
+        arena: &'a Bump,
+        namers: &mut FieldNamers,
+    ) -> Result<Event<'a, R>, Error> {
         let text = |scalar| match scalar {
             Scalar::Text(text) => Some(text),
             Scalar::Hashed(hex) => Some(&*arena.alloc_str(&hex)),
@@ -432,9 +437,9 @@ impl Outbox {
         let null = payload == Scalar::Null;
         let payload = text(payload);
         let blank = null || payload.is_some_and(|text| text.bytes().all(|byte| byte <= b' '));
-        let document = self.expansion.and_then(|expansion| match payload {
+        let document = self.expansion.and_then(|(expansion, names)| match payload {
             Some(text) => expansion
-                .parse(text, arena)
+                .parse(text, arena, namers.get(names))
                 .inspect_err(|error| tracing::warn!(%error, "an outbox payload stays text"))
                 .ok(),
             None if null => None,
@@ -465,34 +470,32 @@ impl Outbox {
             return Ok("");
         }
         scratch.clear();
-        serde_json::to_writer(&mut *scratch, &(self.step, event.version))?;
-        let split = scratch.len();
         match &event.document {
             Some(document) => serde_json::to_writer(&mut *scratch, &document.shape)?,
             None => {
                 serde_json::to_writer(&mut *scratch, column(row, self.payload).schema.as_ref())?;
             }
         }
-        let (key, payload) = match self.version {
-            Some(_) => scratch.split_at(split),
-            None => (scratch.as_slice(), &[][..]),
-        };
-        let Envelopes(known) = envelopes;
-        if known.len() >= ENVELOPES && !known.contains_key(key) {
-            known.clear();
+        let payload = scratch.as_slice();
+        let Envelopes { versions, schemas } = envelopes;
+        if self.version.is_none() {
+            let known = schemas.entry(self.step).or_insert_with(|| LruCache::new(ENVELOPES));
+            if !known.contains_key(payload) {
+                known.insert(payload.into(), event.route.into());
+            }
+            return Ok(known.get(payload).map_or("", |route| &**route));
         }
         let expanded = event.document.is_some();
-        let envelope = known.entry_ref(key).or_insert_with(|| Envelope {
+        let envelope = versions.entry((self.step, event.version)).or_insert_with(|| Envelope {
             route: event.route.into(),
             payload: payload.into(),
             expanded,
         });
         let null = event.row.scalar(self.payload) == Scalar::Null;
-        let mismatch = !null && (expanded || envelope.expanded) && *envelope.payload != *payload;
-        match self.version {
-            Some(_) if mismatch => Err(Error::OutboxVersion(event.version)),
-            _ => Ok(&envelope.route),
+        if !null && (expanded || envelope.expanded) && *envelope.payload != *payload {
+            return Err(Error::OutboxVersion(event.version));
         }
+        Ok(&envelope.route)
     }
 
     pub fn headers(&self) -> impl Iterator<Item = &str> {

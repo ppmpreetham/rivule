@@ -11,7 +11,7 @@ use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex;
 use hifijson::{Error, Expect, Read as _, SliceLexer};
-use rivule_core::{Form, Namer, Schema, Type};
+use rivule_core::{Adjuster, Conflict, Form, Schema, Type};
 use serde::{Deserialize, Serialize, Serializer};
 
 const DEPTH: usize = 128;
@@ -40,7 +40,6 @@ pub enum EmptyArrays {
 pub struct Expansion {
     pub nulls: Nulls,
     pub empty_arrays: EmptyArrays,
-    pub names: Option<Namer>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,10 +152,8 @@ pub struct Document<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Invalid {
-    #[error(
-        "The Kafka Connect schema name '{0}' is not a valid Avro schema name and its replacement '{1}' conflicts with another different schema '{2}'"
-    )]
-    Conflict(Box<str>, Box<str>, Box<str>),
+    #[error(transparent)]
+    Conflict(#[from] Conflict),
     #[error("it is not valid JSON: {0}")]
     Syntax(#[from] Error),
     #[error("it is not a JSON object")]
@@ -277,18 +274,28 @@ impl<'a> Parser<'a> {
 }
 
 impl Expansion {
-    pub fn parse<'a>(self, text: &'a str, bump: &'a Bump) -> Result<Document<'a>, Invalid> {
+    pub fn parse<'a>(
+        self,
+        text: &'a str,
+        bump: &'a Bump,
+        names: Option<&mut Adjuster>,
+    ) -> Result<Document<'a>, Invalid> {
         if !text.starts_with('{') {
             return Err(Invalid::NotAnObject);
         }
         let arena = Arena { bump, hashing: bump.alloc(DefaultHashBuilder::default()) };
         let node =
             Parser { arena, depth: DEPTH }.node(b'{', &mut SliceLexer::new(text.as_bytes()))?;
-        let shape = self.shape(node, arena)?.ok_or(Invalid::Unknown)?;
+        let shape = self.shape(node, arena, names)?.ok_or(Invalid::Unknown)?;
         Ok(Document { node, shape, form: Form::Binary })
     }
 
-    fn shape<'a>(self, node: Node<'a>, arena: Arena<'a>) -> Result<Option<Shape<'a>>, Invalid> {
+    fn shape<'a>(
+        self,
+        node: Node<'a>,
+        arena: Arena<'a>,
+        mut names: Option<&mut Adjuster>,
+    ) -> Result<Option<Shape<'a>>, Invalid> {
         Ok(Some(match node {
             Node::Null => return Ok((self.nulls != Nulls::Ignore).then_some(Shape::Bytes)),
             Node::Bool(_) => Shape::Bool,
@@ -301,42 +308,28 @@ impl Expansion {
                 return Ok(kept.then_some(Shape::EmptyArray));
             }
             Node::Array(items) => {
-                let merged = items.iter().try_fold(None, |merged: Option<Shape<'_>>, item| {
-                    Ok::<_, Invalid>(match (merged, self.shape(*item, arena)?) {
-                        (Some(left), Some(right)) => Some(left.merge(right, arena)?),
-                        (left, right) => left.or(right),
-                    })
-                })?;
-                let item = merged.ok_or(Invalid::Unknown)?;
+                let mut merged: Result<Option<Shape<'a>>, Invalid> = Ok(None);
+                for &item in items {
+                    let shape = self.shape(item, arena, names.as_deref_mut())?;
+                    merged = merged.and_then(|merged| {
+                        Ok(match (merged, shape) {
+                            (Some(left), Some(right)) => Some(left.merge(right, arena)?),
+                            (left, right) => left.or(right),
+                        })
+                    });
+                }
+                let item = merged?.ok_or(Invalid::Unknown)?;
                 Shape::Array(arena.bump.alloc(item))
             }
             Node::Object(fields, _) => {
                 let mut shapes = Entries::new(arena, fields.len());
-                let mut firsts = Entries::new(arena, self.names.map_or(0, |_| fields.len()));
                 for &(original, node) in fields {
-                    let name = match self.names.filter(|names| !names.is_valid(original)) {
-                        Some(names) => {
-                            let mut adjusted = String::new_in(arena.bump);
-                            names.write(original, &mut adjusted).map_err(|_| Invalid::Unknown)?;
-                            adjusted.into_bump_str()
-                        }
+                    let name = match names.as_deref_mut() {
+                        Some(names) => adjusted(names, original, arena)?,
                         None => original,
                     };
-                    if self.names.is_some() && firsts.position(name).is_none() {
-                        firsts.push(name, original);
-                    }
-                    if shapes.position(name).is_some() {
-                        let first = firsts.get(name).unwrap_or(name);
-                        if name != original && first != name && first != original {
-                            return Err(Invalid::Conflict(
-                                original.into(),
-                                name.into(),
-                                first.into(),
-                            ));
-                        }
-                        continue;
-                    }
-                    if let Some(shape) = self.shape(node, arena)? {
+                    let shape = self.shape(node, arena, names.as_deref_mut())?;
+                    if let Some(shape) = shape.filter(|_| shapes.position(name).is_none()) {
                         shapes.push(name, shape);
                     }
                 }
@@ -344,6 +337,21 @@ impl Expansion {
             }
         }))
     }
+}
+
+fn adjusted<'a>(
+    names: &mut Adjuster,
+    original: &'a str,
+    arena: Arena<'a>,
+) -> Result<&'a str, Invalid> {
+    let Some(namer) = names.namer().filter(|namer| !namer.is_valid(original)) else {
+        return Ok(original);
+    };
+    let mut name = String::new_in(arena.bump);
+    namer.write(original, &mut name).map_err(|_| Invalid::Unknown)?;
+    let name = name.into_bump_str();
+    names.remember(original, name)?;
+    Ok(name)
 }
 
 impl<'a> Shape<'a> {
@@ -442,17 +450,13 @@ mod tests {
     use std::fmt::Write as _;
 
     use allocation_counter::measure;
-    use rivule_core::{Adjustment, Form, NameKind as Kind, Namer};
+    use rivule_core::{Adjuster, Adjustment, Form, NameKind as Kind};
 
     use super::{Bump, EmptyArrays, Expansion, NAME_UNITS, NUMBER_DIGITS, Nulls};
 
-    const DROP: Expansion =
-        Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore, names: None };
-    const KEEP: Expansion = Expansion {
-        nulls: Nulls::OptionalBytes,
-        empty_arrays: EmptyArrays::OptionalString,
-        names: None,
-    };
+    const DROP: Expansion = Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore };
+    const KEEP: Expansion =
+        Expansion { nulls: Nulls::OptionalBytes, empty_arrays: EmptyArrays::OptionalString };
 
     fn keys(prefix: char, range: impl Iterator<Item = usize>) -> String {
         range.fold(String::new(), |mut text, at| {
@@ -463,7 +467,7 @@ mod tests {
 
     fn expand(rules: Expansion, text: &str) -> Option<String> {
         let arena = Bump::new();
-        rules.parse(text, &arena).ok().and_then(|of| serde_json::to_string(&of).ok())
+        rules.parse(text, &arena, None).ok().and_then(|of| serde_json::to_string(&of).ok())
     }
 
     #[test]
@@ -471,10 +475,10 @@ mod tests {
         let nested = |depth: usize| format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
         let arena = Bump::new();
         let text = nested(128);
-        let document = KEEP.parse(&text, &arena).expect("128 levels");
+        let document = KEEP.parse(&text, &arena, None).expect("128 levels");
         assert!(serde_json::to_string(&document).is_ok_and(|out| out == text));
         assert!(document.shape.schema(None).fields.is_some());
-        assert!(KEEP.parse(&nested(129), &arena).is_err());
+        assert!(KEEP.parse(&nested(129), &arena, None).is_err());
     }
 
     #[test]
@@ -569,19 +573,35 @@ mod tests {
         assert_eq!(second, Some(&serde_json::Value::from(5)));
     }
 
+    fn adjust(names: &mut Adjuster, text: &str) -> Option<String> {
+        let arena = Bump::new();
+        let document = DROP.parse(text, &arena, Some(names)).ok()?;
+        serde_json::to_string(&document).ok()
+    }
+
     #[test]
     fn adjusted_names_conflict_with_the_first_original() {
-        let names = Some(Namer { adjustment: Adjustment::Avro, kind: Kind::Field });
-        let rules = Expansion { names, ..DROP };
         let filler = keys('f', 0..20);
         let cases = [
             (format!(r#"{{{filler}"a_b":1,"a-b":2}}"#), true),
             (format!(r#"{{{filler}"a.b":1,"a-b":2}}"#), false),
             (format!(r#"{{{filler}"a.b":null,"a_b":1,"a-b":2}}"#), false),
+            (format!(r#"{{{filler}"a_b":1,"a-b":[1,"x"]}}"#), false),
         ];
         for (text, expands) in cases {
-            assert_eq!(expand(rules, &text).is_some(), expands, "{text}");
+            let mut names = Adjuster::new(Adjustment::Avro, Kind::Field);
+            assert_eq!(adjust(&mut names, &text).is_some(), expands, "{text}");
         }
+    }
+
+    #[test]
+    fn adjusted_names_are_remembered_across_payloads_as_in_java() {
+        let mut names = Adjuster::new(Adjustment::Avro, Kind::Field);
+        assert!(adjust(&mut names, r#"{"a.b":1}"#).is_some());
+        assert!(adjust(&mut names, r#"{"a-b":2}"#).is_none());
+        assert!(adjust(&mut names, r#"{"a-b":3}"#).is_some());
+        assert!(adjust(&mut names, r#"{"x":[{"c.d":1},true],"c-d":1}"#).is_none());
+        assert!(adjust(&mut names, r#"{"c-d":1}"#).is_none());
     }
 
     #[test]
@@ -593,7 +613,8 @@ mod tests {
         let (mut arena, mut out) = (Bump::new(), Vec::with_capacity(1024));
         let mut write = |arena: &Bump| {
             out.clear();
-            KEEP.parse(&text, arena).is_ok_and(|of| serde_json::to_writer(&mut out, &of).is_ok())
+            KEEP.parse(&text, arena, None)
+                .is_ok_and(|of| serde_json::to_writer(&mut out, &of).is_ok())
         };
         for _ in 0..3 {
             assert!(write(&arena));

@@ -123,30 +123,72 @@ impl Adjuster {
     pub fn adjust<'a>(&mut self, name: &'a str) -> Result<Cow<'a, str>, Conflict> {
         let Some(namer) = self.namer else { return Ok(Cow::Borrowed(name)) };
         let adjusted = namer.adjust(name);
-        let Cow::Owned(replacement) = &adjusted else { return Ok(adjusted) };
-        if self.seen.contains(name) {
-            return Ok(adjusted);
+        if let Cow::Owned(replacement) = &adjusted {
+            self.remember(name, replacement)?;
         }
-        self.seen.insert(name.into());
-        match self.replaced.insert(replacement.as_str().into(), name.into()) {
-            Some(original) if *original != *name => Err(Conflict {
-                original: name.into(),
-                replacement: replacement.as_str().into(),
-                conflict: original,
-            }),
+        Ok(adjusted)
+    }
+
+    pub fn remember(&mut self, original: &str, replacement: &str) -> Result<(), Conflict> {
+        if self.seen.contains(original) {
+            return Ok(());
+        }
+        self.seen.insert(original.into());
+        match self.replaced.insert(replacement.into(), original.into()) {
+            Some(conflict) if *conflict != *original => {
+                tracing::error!(
+                    "The Kafka Connect schema name '{original}' is not a valid Avro schema name and its replacement '{replacement}' conflicts with another different schema '{conflict}'"
+                );
+                Err(Conflict {
+                    original: original.into(),
+                    replacement: replacement.into(),
+                    conflict,
+                })
+            }
             _ => {
                 tracing::warn!(
-                    "The Kafka Connect schema name '{name}' is not a valid Avro schema name, so replacing with '{replacement}'"
+                    "The Kafka Connect schema name '{original}' is not a valid Avro schema name, so replacing with '{replacement}'"
                 );
-                Ok(adjusted)
+                Ok(())
             }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FieldNamers([Adjuster; 2]);
+
+impl Default for FieldNamers {
+    fn default() -> Self {
+        Self(
+            [Adjustment::Avro, Adjustment::AvroUnicode]
+                .map(|mode| Adjuster::new(mode, Kind::Field)),
+        )
+    }
+}
+
+impl FieldNamers {
+    pub fn get(&mut self, adjustment: Adjustment) -> Option<&mut Adjuster> {
+        self.0
+            .iter_mut()
+            .find(|adjuster| adjuster.namer.is_some_and(|namer| namer.adjustment == adjustment))
+    }
+
+    pub fn adjust<'a>(
+        &mut self,
+        adjustment: Adjustment,
+        name: &'a str,
+    ) -> Result<Cow<'a, str>, Conflict> {
+        match self.get(adjustment) {
+            Some(adjuster) => adjuster.adjust(name),
+            None => Ok(Cow::Borrowed(name)),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Adjuster, Adjustment, Kind, Namer};
+    use super::{Adjuster, Adjustment, FieldNamers, Kind, Namer};
 
     fn adjust(adjustment: Adjustment, kind: Kind, name: &str) -> String {
         Namer { adjustment, kind }.adjust(name).into_owned()
@@ -187,5 +229,17 @@ mod tests {
         assert_eq!(&*adjuster.adjust("a b").expect_err("conflict").conflict, "a.b");
         let mut none = Adjuster::new(Adjustment::None, Kind::Schema);
         assert_eq!(none.adjust("a-b").expect("unchanged"), "a-b");
+    }
+
+    #[test]
+    fn field_namers_keep_one_memory_per_mode() {
+        let mut namers = FieldNamers::default();
+        assert_eq!(namers.adjust(Adjustment::Avro, "a-b").expect("adjusted"), "a_b");
+        assert_eq!(namers.adjust(Adjustment::AvroUnicode, "a.b").expect("other mode"), "a_u002eb");
+        let avro = namers.get(Adjustment::Avro).expect("avro");
+        assert_eq!(&*avro.remember("a.b", "a_b").expect_err("conflict").conflict, "a-b");
+        assert!(avro.remember("a.b", "a_b").is_ok());
+        assert_eq!(namers.adjust(Adjustment::None, "a-b").expect("unchanged"), "a-b");
+        assert!(namers.get(Adjustment::None).is_none());
     }
 }

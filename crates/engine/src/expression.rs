@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::fmt::Write;
 
 use fancy_regex::{Captures, Regex};
 
 use super::Error;
+use super::blocks::BLOCKS;
 
 const CASE: u8 = 1;
 const LINES: u8 = 2;
@@ -399,7 +401,7 @@ impl Reader<'_> {
             'x' => Atom::Char(self.hex()?),
             'u' => Atom::Char(self.unicode()?),
             'p' | 'P' => {
-                self.property(char == 'P')?;
+                self.property(char == 'P', in_class)?;
                 Atom::Set
             }
             'Q' => {
@@ -500,7 +502,7 @@ impl Reader<'_> {
         char::from_u32(value).ok_or("a lone surrogate is not supported")
     }
 
-    fn property(&mut self, negated: bool) -> Result<(), Failure> {
+    fn property(&mut self, negated: bool, in_class: bool) -> Result<(), Failure> {
         let name = if self.eat("{") {
             let end = self.text[self.at..].find('}').ok_or("Unclosed character family")?;
             let name = &self.text[self.at..self.at + end];
@@ -511,36 +513,51 @@ impl Reader<'_> {
             self.next().ok_or("Illegal character family")?;
             &self.text[start..self.at]
         };
-        let posix = match name {
-            "Lower" | "Upper" if self.has(CASE) => "alpha",
-            "Lower" => "lower",
-            "Upper" => "upper",
-            "ASCII" => "ascii",
-            "Alpha" => "alpha",
-            "Digit" => "digit",
-            "Alnum" => "alnum",
-            "Punct" => "punct",
-            "Graph" => "graph",
-            "Print" => "print",
-            "Blank" => "blank",
-            "Cntrl" => "cntrl",
-            "XDigit" => "xdigit",
-            "Space" => "space",
-            _ => "",
-        };
-        if !posix.is_empty() {
-            if self.has(UNICODE) && posix != "ascii" {
-                return Err("POSIX classes with UNICODE_CHARACTER_CLASS are not supported");
-            }
-            let _ = write!(self.out, "[[:{}{posix}:]]", if negated { "^" } else { "" });
-            return Ok(());
+        let (set, closed) = self.family(name)?;
+        let not = if negated { "^" } else { "" };
+        let folding = self.has(CASE) && !self.folds();
+        if in_class && folding && !closed {
+            return Err(
+                "a block or ASCII class inside a character class under UNICODE_CASE is not supported",
+            );
         }
-        if name.starts_with("java") || name.starts_with("In") || name.starts_with("blk") {
-            return Err("Java and block character classes are not supported");
+        if in_class || !self.has(CASE) {
+            let _ = write!(self.out, "[{not}{set}]");
+        } else {
+            let _ = write!(self.out, "(?-i:[{not}{set}])");
         }
-        let name = name.strip_prefix("Is").unwrap_or(name);
-        let _ = write!(self.out, r"\{}{{{name}}}", if negated { 'P' } else { 'p' });
         Ok(())
+    }
+
+    fn family(&self, name: &str) -> Result<(Cow<'static, str>, bool), Failure> {
+        let caseless = self.has(CASE);
+        if let Some((key, value)) = name.split_once('=') {
+            return match key.to_ascii_lowercase().as_str() {
+                "blk" | "block" => Ok((block(value)?, false)),
+                "gc" | "general_category" => {
+                    java_property(value, caseless).ok_or("Unknown Unicode property")
+                }
+                "sc" | "script" => Ok((format!(r"\p{{sc={value}}}").into(), true)),
+                _ => Err("Unknown Unicode property"),
+            };
+        }
+        if let Some(name) = name.strip_prefix("In") {
+            return Ok((block(name)?, false));
+        }
+        if let Some(name) = name.strip_prefix("Is") {
+            let upper = name.to_uppercase();
+            let found = unicode_property(&upper, caseless)
+                .or_else(|| unicode_posix(&upper, caseless))
+                .map(|set| (Cow::Borrowed(set), true))
+                .or_else(|| java_property(name, caseless));
+            return Ok(found.unwrap_or_else(|| (format!(r"\p{{sc={name}}}").into(), true)));
+        }
+        if self.has(UNICODE)
+            && let Some(set) = unicode_posix(&name.to_uppercase(), caseless)
+        {
+            return Ok((set.into(), true));
+        }
+        java_property(name, caseless).ok_or("Unknown character property name")
     }
 
     fn class(&mut self) -> Result<(), Failure> {
@@ -633,6 +650,148 @@ const fn boundary(negated: bool, unicode: bool) -> &'static str {
     }
 }
 
+const CASED: &str = r"\p{Lowercase}\p{Uppercase}\p{Lt}";
+const IGNORABLE: &str = r"\x00-\x08\x0E-\x1B\x7F-\x9F\p{Cf}";
+const GRAPH: &str = r"[^\p{Z}\p{Cc}\p{Cs}\p{Cn}]";
+
+fn block(name: &str) -> Result<Cow<'static, str>, Failure> {
+    let name = name.to_uppercase();
+    let (_, low, high) = BLOCKS
+        .iter()
+        .find(|(names, ..)| names.split('|').any(|known| known == name))
+        .ok_or("Unknown character block name")?;
+    Ok(if (0xD800..=0xDFFF).contains(low) {
+        Cow::Borrowed(r"[^\x00-\x{10FFFF}]")
+    } else {
+        Cow::Owned(format!(r"\x{{{low:X}}}-\x{{{high:X}}}"))
+    })
+}
+
+const CATEGORIES: [&str; 38] = [
+    "Cn", "Lu", "Ll", "Lt", "Lm", "Lo", "Mn", "Me", "Mc", "Nd", "Nl", "No", "Zs", "Zl", "Zp", "Cc",
+    "Cf", "Co", "Cs", "Pd", "Ps", "Pe", "Pc", "Po", "Sm", "Sc", "Sk", "So", "Pi", "Pf", "L", "M",
+    "N", "Z", "C", "P", "S", "LC",
+];
+
+fn java_property(name: &str, caseless: bool) -> Option<(Cow<'static, str>, bool)> {
+    let set = match name {
+        "Lu" | "Ll" | "Lt" | "LC" if caseless => r"\p{Lu}\p{Ll}\p{Lt}",
+        "LC" => r"\p{Lu}\p{Ll}\p{Lt}",
+        "LD" => r"\p{L}\p{Nd}",
+        "L1" => return Some((Cow::Borrowed(r"\x00-\xFF"), false)),
+        "all" => r"\x00-\x{10FFFF}",
+        name if CATEGORIES.contains(&name) => {
+            return Some((format!(r"\p{{gc={name}}}").into(), true));
+        }
+        name => {
+            if let Some(set) = ascii_posix(name, caseless) {
+                return Some((Cow::Borrowed(set), false));
+            }
+            return java_family(name, caseless).map(|set| (set, true));
+        }
+    };
+    Some((Cow::Borrowed(set), true))
+}
+
+fn unicode_property(name: &str, caseless: bool) -> Option<&'static str> {
+    Some(match name.replace('_', "").as_str() {
+        "LOWERCASE" | "UPPERCASE" | "TITLECASE" if caseless => CASED,
+        "LOWERCASE" => r"\p{Lowercase}",
+        "UPPERCASE" => r"\p{Uppercase}",
+        "TITLECASE" => r"\p{Lt}",
+        "ALPHABETIC" => r"\p{Alphabetic}",
+        "ASSIGNED" => r"\P{Cn}",
+        "CONTROL" => r"\p{Cc}",
+        "HEXDIGIT" => r"\p{Nd}\p{Hex_Digit}",
+        "IDEOGRAPHIC" => r"\p{Ideographic}",
+        "JOINCONTROL" => r"\p{Join_Control}",
+        "LETTER" => r"\p{L}",
+        "NONCHARACTERCODEPOINT" => r"\p{Noncharacter_Code_Point}",
+        "PUNCTUATION" => r"\p{P}",
+        "WHITESPACE" => r"\p{White_Space}",
+        "WORD" => r"\p{Alphabetic}\p{Mn}\p{Me}\p{Mc}\p{Nd}\p{Pc}\p{Join_Control}",
+        "EMOJI" => r"\p{Emoji}",
+        "EMOJIPRESENTATION" => r"\p{Emoji_Presentation}",
+        "EMOJIMODIFIER" => r"\p{Emoji_Modifier}",
+        "EMOJIMODIFIERBASE" => r"\p{Emoji_Modifier_Base}",
+        "EMOJICOMPONENT" => r"\p{Emoji_Component}",
+        "EXTENDEDPICTOGRAPHIC" => r"\p{Extended_Pictographic}",
+        _ => return None,
+    })
+}
+
+fn ascii_posix(name: &str, caseless: bool) -> Option<&'static str> {
+    Some(match name {
+        "Lower" | "Upper" if caseless => "[:alpha:]",
+        "Lower" => "[:lower:]",
+        "Upper" => "[:upper:]",
+        "ASCII" => "[:ascii:]",
+        "Alpha" => "[:alpha:]",
+        "Digit" => "[:digit:]",
+        "Alnum" => "[:alnum:]",
+        "Punct" => "[:punct:]",
+        "Graph" => "[:graph:]",
+        "Print" => "[:print:]",
+        "Blank" => "[:blank:]",
+        "Cntrl" => "[:cntrl:]",
+        "XDigit" => "[:xdigit:]",
+        "Space" => "[:space:]",
+        _ => return None,
+    })
+}
+
+fn unicode_posix(name: &str, caseless: bool) -> Option<&'static str> {
+    Some(match name {
+        "LOWER" | "UPPER" if caseless => CASED,
+        "LOWER" => r"\p{Lowercase}",
+        "UPPER" => r"\p{Uppercase}",
+        "ALPHA" => r"\p{Alphabetic}",
+        "DIGIT" => r"\p{Nd}",
+        "ALNUM" => r"\p{Alphabetic}\p{Nd}",
+        "PUNCT" => r"\p{P}",
+        "GRAPH" => GRAPH,
+        "PRINT" => r"[^\p{Z}\p{Cc}\p{Cs}\p{Cn}]\p{Zs}",
+        "BLANK" => r"\p{Zs}\t",
+        "CNTRL" => r"\p{Cc}",
+        "XDIGIT" => r"\p{Nd}\p{Hex_Digit}",
+        "SPACE" => r"\p{White_Space}",
+        _ => return None,
+    })
+}
+
+fn java_family(name: &str, caseless: bool) -> Option<Cow<'static, str>> {
+    let set = match name {
+        "javaLowerCase" | "javaUpperCase" | "javaTitleCase" if caseless => CASED,
+        "javaLowerCase" => r"\p{Lowercase}",
+        "javaUpperCase" => r"\p{Uppercase}",
+        "javaTitleCase" => r"\p{Lt}",
+        "javaDigit" => r"\p{Nd}",
+        "javaDefined" => r"\P{Cn}",
+        "javaLetter" => r"\p{L}",
+        "javaLetterOrDigit" => r"\p{L}\p{Nd}",
+        "javaJavaIdentifierStart" => r"\p{L}\p{Nl}\p{Sc}\p{Pc}",
+        "javaJavaIdentifierPart" => {
+            return Some(
+                format!(r"\p{{L}}\p{{Nl}}\p{{Sc}}\p{{Pc}}\p{{Nd}}\p{{Mn}}\p{{Mc}}{IGNORABLE}")
+                    .into(),
+            );
+        }
+        "javaUnicodeIdentifierStart" => r"\p{ID_Start}\x{2E2F}",
+        "javaUnicodeIdentifierPart" => {
+            return Some(format!(r"\p{{ID_Continue}}\x{{2E2F}}{IGNORABLE}").into());
+        }
+        "javaIdentifierIgnorable" => IGNORABLE,
+        "javaSpaceChar" => r"\p{Z}",
+        "javaWhitespace" => r"\t-\r\x1C-\x1F[\p{Z}&&[^\xA0\x{2007}\x{202F}]]",
+        "javaISOControl" => r"\x00-\x1F\x7F-\x9F",
+        "javaMirrored" => r"\p{Bidi_Mirrored}",
+        "javaAlphabetic" => r"\p{Alphabetic}",
+        "javaIdeographic" => r"\p{Ideographic}",
+        _ => return None,
+    };
+    Some(set.into())
+}
+
 const fn swap_case(char: char) -> char {
     if char.is_ascii_lowercase() { char.to_ascii_uppercase() } else { char.to_ascii_lowercase() }
 }
@@ -723,7 +882,7 @@ mod tests {
         assert!(whole(r"(?i)(a)\1", "aA"));
         assert!(whole(r"(?i)\p{Lower}", "A"));
         assert!(whole("(?x)a#c\rb", "ab"));
-        for wrong in [r"\y", r"(a", "a)", r"[a", r"\p{javaLowerCase}", r"[\1]", "(?q)"] {
+        for wrong in [r"\y", r"(a", "a)", r"[a", r"[\1]", "(?q)"] {
             assert!(Expression::find(wrong).is_err(), "{wrong}");
         }
     }
@@ -745,5 +904,34 @@ mod tests {
         let alternation = Expression::find("a|ab").expect("valid");
         let text = Replacement::new("z", &alternation).expect("valid").first(&alternation, "ab");
         assert_eq!(text, "zb");
+    }
+
+    #[test]
+    fn java_families_blocks_and_unicode_classes_match_java() {
+        assert!(whole(r"\p{javaLowerCase}\p{javaUpperCase}", "\u{aa}A"));
+        assert!(!whole(r"\p{javaLowerCase}", "A"));
+        assert!(whole(r"(?i)\p{javaLowerCase}", "A"));
+        assert!(whole(r"\p{javaWhitespace}+", "\u{1c}\u{2000}"));
+        assert!(!whole(r"\p{javaWhitespace}", "\u{a0}"));
+        assert!(whole(r"\p{javaJavaIdentifierStart}\p{javaJavaIdentifierPart}", "$\u{0}"));
+        assert!(whole(r"\p{InGreek}\p{Ingreek and coptic}\p{blk=Greek}", "\u{3b1}\u{3b1}\u{3b1}"));
+        assert!(whole(r"\p{InLatin-1 Supplement}[^\p{InGreek}]", "\u{e9}a"));
+        assert!(!whole(r"\p{InHighSurrogates}", "a"));
+        assert!(whole(r"(?U)\p{Alpha}\p{Lower}\p{Space}", "\u{e9}\u{3b1}\u{3000}"));
+        assert!(!whole(r"\p{Alpha}", "\u{e9}"));
+        assert!(whole(r"(?i)\p{Lu}(?i)\p{IsLowercase}", "aA"));
+        assert!(whole(r"\p{IsAlnum}\p{L1}\p{IsLatin}\p{all}", "\u{e9}\u{e9}a\u{1F600}"));
+        assert!(!whole(r"(?iu)\p{InBasicLatin}", "\u{212a}"));
+        for wrong in [
+            r"\p{javaNoSuch}",
+            r"\p{InNoSuchBlock}",
+            r"\p{InGREEK_AND_COPTIC}",
+            r"\p{Lowercase}",
+            r"\p{scx=Greek}",
+            r"(?U)\p{ascii}",
+            r"(?iu)[\p{InBasicLatin}]",
+        ] {
+            assert!(Expression::find(wrong).is_err(), "{wrong}");
+        }
     }
 }

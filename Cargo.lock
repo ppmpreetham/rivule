@@ -6789,6 +6789,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "hashbrown 0.17.2",
+ "hashlink",
  "hex",
  "hifijson",
  "http-body-util",

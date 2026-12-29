@@ -16,6 +16,7 @@ bytes.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 hashbrown = { workspace = true, features = ["allocator-api2"] }
+hashlink.workspace = true
 hifijson.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
