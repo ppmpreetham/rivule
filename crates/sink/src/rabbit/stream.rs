@@ -186,6 +186,13 @@ fn size(message: &Message<'_>) -> usize {
     part(message.key) + part(message.value) + headers.sum::<usize>()
 }
 
+fn existing(created: Result<(), StreamCreateError>) -> Result<(), StreamCreateError> {
+    match created {
+        Err(StreamCreateError::Create { status: ResponseCode::StreamAlreadyExists, .. }) => Ok(()),
+        created => created,
+    }
+}
+
 fn id(record: &Record) -> String {
     let id = record.properties().and_then(|properties| properties.message_id.as_ref());
     id.and_then(|id| id.to_owned().try_into().ok()).unwrap_or_default()
@@ -260,13 +267,7 @@ impl RabbitStream {
         } else {
             creator.create(name).await
         };
-        match created {
-            Err(StreamCreateError::Create {
-                status: ResponseCode::StreamAlreadyExists | ResponseCode::PreconditionFailed,
-                ..
-            }) => Ok(()),
-            created => Ok(created?),
-        }
+        Ok(existing(created)?)
     }
 
     async fn open(
@@ -360,5 +361,22 @@ impl Target {
             }
         };
         Error::rejected(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rabbitmq_stream_client::error::StreamCreateError;
+    use rabbitmq_stream_client::types::ResponseCode;
+
+    use super::existing;
+
+    #[test]
+    fn only_an_existing_stream_is_used_like_the_java_creator() {
+        let refused = |status| Err(StreamCreateError::Create { stream: "t".into(), status });
+        assert!(existing(Ok(())).is_ok());
+        assert!(existing(refused(ResponseCode::StreamAlreadyExists)).is_ok());
+        assert!(existing(refused(ResponseCode::PreconditionFailed)).is_err());
+        assert!(existing(refused(ResponseCode::AccessRefused)).is_err());
     }
 }

@@ -367,22 +367,34 @@ impl RedisClient {
         }
     }
 
-    pub async fn write(&mut self, pipeline: &Pipeline) -> RedisResult<()> {
+    pub async fn write<T: FromRedisValue>(&mut self, pipeline: &Pipeline) -> RedisResult<T> {
         loop {
-            self.run::<()>(pipeline).await?;
-            let Some(Wait { command, timeout, retry }) = &self.wait else { return Ok(()) };
-            let replicas = match self.connection.query::<(i64,)>(command).await {
-                Ok((replicas,)) => replicas,
-                Err(error) => {
-                    wait_if_transient(error, self.wait_delay).await?;
-                    continue;
-                }
-            };
-            if confirmed(replicas, *timeout, *retry, self.wait_delay) {
-                return Ok(());
+            let value = self.run(pipeline).await?;
+            if self.replicated().await? {
+                return Ok(value);
             }
-            sleep(self.wait_delay).await;
         }
+    }
+
+    async fn replicated(&mut self) -> RedisResult<bool> {
+        let Some(Wait { command, timeout, retry }) = &self.wait else { return Ok(true) };
+        let replicas = match self.connection.query::<(i64,)>(command).await {
+            Ok((replicas,)) => replicas,
+            Err(error) => {
+                wait_if_transient(error, self.wait_delay).await?;
+                return Ok(false);
+            }
+        };
+        if confirmed(replicas, *timeout, *retry, self.wait_delay) {
+            return Ok(true);
+        }
+        sleep(self.wait_delay).await;
+        Ok(false)
+    }
+
+    #[must_use]
+    pub const fn delays(&self) -> (Duration, Duration) {
+        (self.initial_delay, self.max_delay)
     }
 
     pub async fn memory(&mut self) -> RedisResult<String> {

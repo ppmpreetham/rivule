@@ -1,6 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use chrono::Utc;
+use hmac::{Hmac, KeyInit, Mac};
 
 use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::delivery::Sendable;
@@ -37,6 +42,7 @@ const SMALLEST_LIMIT: u64 = 256 * 1024;
 const CBS: &str = "$cbs";
 const SAS_TOKEN: &str = "servicebus.windows.net:sastoken";
 const HUB_TYPE: &str = "com.microsoft:eventhub";
+const VALIDITY: i64 = 20 * 60;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY: Retry = Retry {
     attempts: 4,
@@ -111,15 +117,14 @@ struct Server {
 struct Link {
     _connection: ConnectionHandle<()>,
     session: SessionHandle<()>,
-    cbs: Option<Cbs>,
-    senders: HashMap<Option<usize>, Sender>,
+    cbs: Cbs,
+    senders: HashMap<Option<usize>, (Sender, Option<Instant>)>,
     partitions: Box<[String]>,
 }
 
 struct Cbs {
     client: MgmtClient,
     host: String,
-    token: String,
 }
 
 struct PutToken<'a> {
@@ -129,7 +134,7 @@ struct PutToken<'a> {
 
 struct HubRead<'a> {
     hub: &'a str,
-    token: Option<&'a str>,
+    token: &'a str,
 }
 
 impl Request for HubRead<'_> {
@@ -143,11 +148,7 @@ impl Request for HubRead<'_> {
 
     fn encode_application_properties(&mut self) -> Option<ApplicationProperties> {
         let properties = ApplicationProperties::builder().insert("name", self.hub);
-        let properties = match self.token {
-            Some(token) => properties.insert("security_token", token),
-            None => properties,
-        };
-        Some(properties.build())
+        Some(properties.insert("security_token", self.token).build())
     }
 
     fn encode_body(self) {}
@@ -202,12 +203,46 @@ impl Response for Authorized {
     }
 }
 
+impl Login {
+    fn token(&self, audience: &str) -> Result<Cow<'_, str>, Error> {
+        match self {
+            Self::Signature(token) => Ok(token.into()),
+            Self::Key { user, key } => {
+                Ok(signed((user, key), audience, Utc::now().timestamp() + VALIDITY)?.into())
+            }
+        }
+    }
+}
+
+fn signed((user, key): (&str, &str), audience: &str, expires: i64) -> Result<String, Error> {
+    let encoded = |text: &str| form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+    let resource = encoded(audience);
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(Error::events)?;
+    mac.update(format!("{resource}\n{expires}").as_bytes());
+    let signature = encoded(&STANDARD.encode(mac.finalize().into_bytes()));
+    Ok(format!(
+        "SharedAccessSignature sr={resource}&sig={signature}&se={expires}&skn={}",
+        encoded(user)
+    ))
+}
+
+fn renewal(token: &str) -> Option<Instant> {
+    let left = expiration(token)?.milliseconds() / 1000 - Utc::now().timestamp();
+    let left = u64::try_from(left).ok().filter(|&left| left > 0)?;
+    Some(Instant::now() + Duration::from_secs(left * 9 / 10))
+}
+
 impl Cbs {
-    async fn authorize(&mut self, address: &str) -> Result<(), Error> {
-        let audience = format!("amqp://{}/{address}", self.host);
-        let request = PutToken { audience: &audience, token: &self.token };
+    fn audience(&self, address: &str) -> String {
+        format!("amqp://{}/{address}", self.host)
+    }
+
+    async fn authorize(&mut self, login: &Login, address: &str) -> Result<Option<Instant>, Error> {
+        let audience = self.audience(address);
+        let token = login.token(&audience)?;
+        let request = PutToken { audience: &audience, token: &token };
         self.client.call(request).await.map_err(Error::events)?;
-        Ok(())
+        Ok(renewal(&token))
     }
 }
 
@@ -372,35 +407,19 @@ impl Settings {
 
 impl Link {
     async fn open(server: &Server, hub: &str) -> Result<Self, Error> {
-        let profile = match &server.login {
-            Login::Key { user, key } => {
-                SaslProfile::Plain { username: user.as_str().into(), password: key.as_str().into() }
-            }
-            Login::Signature(_) => SaslProfile::Anonymous,
-        };
         let connection = Connection::builder()
             .container_id(Uuid::now_v7().to_string())
-            .sasl_profile(profile)
+            .sasl_profile(SaslProfile::Anonymous)
             .open(server.url.as_str());
         let mut connection = connection.await.map_err(Error::events)?;
         let mut session = Session::begin(&mut connection).await.map_err(Error::events)?;
-        let cbs = match &server.login {
-            Login::Key { .. } => None,
-            Login::Signature(token) => {
-                let client = MgmtClient::builder().management_node_address(CBS);
-                let client = client.client_node_addr("rivule-cbs").attach(&mut session).await;
-                let client = client.map_err(Error::events)?;
-                Some(Cbs {
-                    client,
-                    host: server.host.as_str().into(),
-                    token: token.as_str().into(),
-                })
-            }
-        };
+        let client = MgmtClient::builder().management_node_address(CBS);
+        let client = client.client_node_addr("rivule-cbs").attach(&mut session).await;
+        let cbs = Cbs { client: client.map_err(Error::events)?, host: server.host.as_str().into() };
         let mut manager =
             MgmtClient::attach(&mut session, "rivule").await.map_err(Error::events)?;
-        let token = cbs.as_ref().map(|cbs| cbs.token.as_str());
-        let read = HubRead { hub, token };
+        let token = server.login.token(&cbs.audience(hub))?;
+        let read = HubRead { hub, token: &token };
         let answer = manager.call(read).await.map_err(Error::events)?;
         manager.close().await.map_err(Error::events)?;
         let mut attributes = answer.entity_attributes.into_iter();
@@ -417,31 +436,45 @@ impl Link {
         Ok(Self { _connection: connection, session, cbs, senders: HashMap::new(), partitions })
     }
 
-    async fn sender(&mut self, hub: &str, partition: Option<usize>) -> Result<&mut Sender, Error> {
-        if !self.senders.contains_key(&partition) {
-            let address = match partition {
-                Some(at) => {
-                    let id = self
-                        .partitions
-                        .get(at)
-                        .ok_or_else(|| Error::NoPartition(at.to_string().into()))?;
-                    format!("{hub}/Partitions/{id}")
-                }
-                None => hub.into(),
-            };
-            if let Some(cbs) = &mut self.cbs {
-                cbs.authorize(&address).await?;
+    fn address(&self, hub: &str, partition: Option<usize>) -> Result<String, Error> {
+        Ok(match partition {
+            Some(at) => {
+                let id = self
+                    .partitions
+                    .get(at)
+                    .ok_or_else(|| Error::NoPartition(at.to_string().into()))?;
+                format!("{hub}/Partitions/{id}")
             }
-            let name = format!("rivule-{}", Uuid::now_v7().simple());
-            let sender = Sender::attach(&mut self.session, name, address).await;
-            self.senders.insert(partition, sender.map_err(Error::events)?);
+            None => hub.into(),
+        })
+    }
+
+    async fn sender(
+        &mut self,
+        (hub, login): (&str, &Login),
+        partition: Option<usize>,
+    ) -> Result<&mut Sender, Error> {
+        let due = match self.senders.get(&partition) {
+            Some((_, renewal)) => renewal.is_some_and(|renewal| renewal <= Instant::now()),
+            None => true,
+        };
+        if due {
+            let address = self.address(hub, partition)?;
+            let renewal = self.cbs.authorize(login, &address).await?;
+            if let Some(sender) = self.senders.get_mut(&partition) {
+                sender.1 = renewal;
+            } else {
+                let name = format!("rivule-{}", Uuid::now_v7().simple());
+                let sender = Sender::attach(&mut self.session, name, address).await;
+                self.senders.insert(partition, (sender.map_err(Error::events)?, renewal));
+            }
         }
-        self.senders.get_mut(&partition).ok_or(Error::NoServer)
+        self.senders.get_mut(&partition).map(|(sender, _)| sender).ok_or(Error::NoServer)
     }
 
     async fn emit(
         &mut self,
-        hub: &str,
+        hub: (&str, &Login),
         target: &Target<'_>,
         parcel: Parcel,
         sent: &mut [bool],
@@ -501,7 +534,8 @@ impl EventHubs {
             let Some(value) = message.value else { continue };
             let (target, key) = settings.target(&message, link.partitions.len())?;
             let event = event(key.as_deref().or(target.key.as_deref()), value)?;
-            let limit = link.sender(hub, target.partition).await?.max_message_size();
+            let limit = link.sender((hub, &server.login), target.partition).await?;
+            let limit = limit.max_message_size();
             let limit = limit.filter(|&limit| limit > 0).unwrap_or(SMALLEST_LIMIT) as usize;
             let limit =
                 if settings.maxbatchsize > 0 { limit.min(settings.maxbatchsize) } else { limit };
@@ -513,7 +547,7 @@ impl EventHubs {
                 .get(&target)
                 .is_some_and(|of| of.size + size + LARGEST_KEY + OVERHEAD > limit);
             if full && let Some((_, _, parcel)) = parcels.shift_remove_full(&target) {
-                link.emit(hub, &target, parcel, sent).await?;
+                link.emit((hub, &server.login), &target, parcel, sent).await?;
             }
             let parcel = parcels.entry(target).or_default();
             parcel.size += size;
@@ -521,7 +555,7 @@ impl EventHubs {
             parcel.members.push(at);
         }
         for (target, parcel) in parcels {
-            link.emit(hub, &target, parcel, sent).await?;
+            link.emit((hub, &server.login), &target, parcel, sent).await?;
         }
         Ok(())
     }
@@ -534,8 +568,7 @@ mod tests {
     use std::error::Error as StdError;
 
     use fe2o3_amqp::acceptor::{
-        ConnectionAcceptor, LinkAcceptor, LinkEndpoint, SaslAnonymousMechanism, SaslPlainMechanism,
-        SessionAcceptor,
+        ConnectionAcceptor, LinkAcceptor, LinkEndpoint, SaslAnonymousMechanism, SessionAcceptor,
     };
     use fe2o3_amqp::types::messaging::message::__private::Deserializable;
     use fe2o3_amqp::types::messaging::{AmqpValue, MessageId, Properties as Head};
@@ -563,6 +596,14 @@ mod tests {
             .build()
     }
 
+    fn valid(token: &str, audience: &str) -> bool {
+        let signed = || {
+            let expires = expiration(token)?.milliseconds() / 1000;
+            Some(signed(("user", "key"), audience, expires).ok()? == token)
+        };
+        token == TOKEN || signed() == Some(true)
+    }
+
     async fn authorize(
         mut requests: Receiver,
         mut replies: Sender,
@@ -579,14 +620,20 @@ mod tests {
                     _ => None,
                 }
             };
+            let audience = property("name").unwrap_or_default();
+            let token = match &message.body {
+                Body::Value(AmqpValue(Value::String(token))) => token.as_str(),
+                _ => "",
+            };
+            let expires =
+                message.application_properties.as_ref().and_then(|of| of.get("expiration"));
             let fine = property("operation") == Some("put-token")
                 && property("type") == Some(SAS_TOKEN)
-                && matches!(&message.body, Body::Value(AmqpValue(Value::String(token))) if token == TOKEN)
-                && message.application_properties.as_ref().and_then(|of| of.get("expiration"))
-                    == Some(&SimpleValue::Timestamp(Timestamp::from_milliseconds(
-                        1_700_000_000_000,
-                    )));
-            audiences.send(property("name").unwrap_or_default().to_owned())?;
+                && valid(token, audience)
+                && expires.is_some_and(|at| {
+                    Some(at) == expiration(token).map(SimpleValue::Timestamp).as_ref()
+                });
+            audiences.send(audience.to_owned())?;
             let id = message.properties.and_then(|of| of.message_id);
             let status = if fine { ("status-code", 202) } else { ("status-code", 401) };
             replies.send(answer(id, status)).await?;
@@ -596,7 +643,6 @@ mod tests {
     async fn manage(
         receiver: &mut Receiver,
         sender: &mut Sender,
-        signed: bool,
     ) -> Result<(), Box<dyn StdError + Send + Sync>> {
         let request = receiver.recv::<Body<Value>>().await?;
         receiver.accept(&request).await?;
@@ -607,7 +653,7 @@ mod tests {
             _ => None,
         };
         let id = request.properties.and_then(|of| of.message_id);
-        if token != signed.then_some(TOKEN) {
+        if !token.is_some_and(|token| valid(token, "amqp://127.0.0.1/hub")) {
             sender.send(answer(id, ("statusCode", 401))).await?;
             return Ok(());
         }
@@ -628,21 +674,14 @@ mod tests {
     async fn serve(
         listener: TcpListener,
         out: UnboundedSender<Received>,
-        mut audiences: Option<UnboundedSender<String>>,
+        audiences: UnboundedSender<String>,
     ) -> Result<(), Box<dyn StdError + Send + Sync>> {
         let (socket, _) = listener.accept().await?;
-        let signed = audiences.is_some();
-        let mut connection = if signed {
-            let acceptor = ConnectionAcceptor::builder()
-                .container_id("hub")
-                .sasl_acceptor(SaslAnonymousMechanism::new());
-            acceptor.build().accept(socket).await?
-        } else {
-            let acceptor = ConnectionAcceptor::builder()
-                .container_id("hub")
-                .sasl_acceptor(SaslPlainMechanism::new("user", "key"));
-            acceptor.build().accept(socket).await?
-        };
+        let acceptor = ConnectionAcceptor::builder()
+            .container_id("hub")
+            .sasl_acceptor(SaslAnonymousMechanism::new());
+        let mut connection = acceptor.build().accept(socket).await?;
+        let mut audiences = Some(audiences);
         let mut session = SessionAcceptor::new().accept(&mut connection).await?;
         let mut replies = None;
         let mut requests = None;
@@ -703,7 +742,7 @@ mod tests {
                 tokio::spawn(authorize(requests, replies, audiences));
             }
             if let (Some(sender), Some(receiver)) = (&mut replies, &mut requests) {
-                manage(receiver, sender, signed).await?;
+                manage(receiver, sender).await?;
                 (replies, requests) = (None, None);
             }
         }
@@ -713,12 +752,13 @@ mod tests {
     const TOKEN: &str = "SharedAccessSignature sr=hub&sig=s&se=1700000000";
 
     async fn publish(options: &str) -> Result<Vec<Received>, Box<dyn StdError>> {
-        publish_with(KEY, None, options).await
+        let (audiences, _names) = unbounded_channel();
+        publish_with(KEY, audiences, options).await
     }
 
     async fn publish_with(
         login: &str,
-        audiences: Option<UnboundedSender<String>>,
+        audiences: UnboundedSender<String>,
         options: &str,
     ) -> Result<Vec<Received>, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -795,7 +835,7 @@ mod tests {
         let signature = format!("SharedAccessSignature={TOKEN}");
         let (sender, mut audiences) = unbounded_channel();
         let partition = format!("{PREFIX}partitionid=1\n");
-        let fixed = publish_with(&signature, Some(sender), &partition).await?;
+        let fixed = publish_with(&signature, sender, &partition).await?;
         assert_eq!((fixed.len(), fixed[0].0.as_deref()), (1, Some("hub/Partitions/1")));
         let mut names = Vec::new();
         while let Ok(name) = audiences.try_recv() {
@@ -804,11 +844,31 @@ mod tests {
         assert_eq!(names, ["amqp://127.0.0.1/hub/Partitions/1"]);
         let (sender, _audiences) = unbounded_channel();
         let wrong = "SharedAccessSignature=SharedAccessSignature sr=hub&sig=x&se=1700000000";
-        assert!(publish_with(wrong, Some(sender), &partition).await.is_err());
+        assert!(publish_with(wrong, sender, &partition).await.is_err());
+        let (sender, mut audiences) = unbounded_channel();
+        publish_with(KEY, sender, &partition).await?;
+        assert_eq!(audiences.try_recv().ok().as_deref(), Some("amqp://127.0.0.1/hub/Partitions/1"));
         let (sender, _audiences) = unbounded_channel();
-        assert!(publish_with(KEY, Some(sender), "").await.is_err());
+        let wrong = "SharedAccessKeyName=user;SharedAccessKey=wrong";
+        assert!(publish_with(wrong, sender, &partition).await.is_err());
         assert_eq!(expiration(TOKEN), Some(Timestamp::from_milliseconds(1_700_000_000_000)));
         assert_eq!(expiration("SharedAccessSignature sr=hub&sig=s"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn keys_sign_tokens_like_the_azure_shared_key_credential() -> Result<(), Error> {
+        let audience = "amqp://ns.servicebus.windows.net/hub/Partitions/1";
+        let token = signed(("Root Manage", "k3y+/="), audience, 1_700_001_200)?;
+        let expected = "SharedAccessSignature \
+            sr=amqp%3A%2F%2Fns.servicebus.windows.net%2Fhub%2FPartitions%2F1\
+            &sig=1SWdGjmx1NXOy03eViDUsg0E%2FlGaTsc8AarGBNZ%2Fazc%3D&se=1700001200&skn=Root+Manage";
+        assert_eq!(token, expected);
+        assert_eq!(expiration(&token), Some(Timestamp::from_milliseconds(1_700_001_200_000)));
+        let soon = renewal(&signed(("n", "k"), audience, Utc::now().timestamp() + 1000)?);
+        let left = soon.map(|at| at.saturating_duration_since(Instant::now()).as_secs());
+        assert!(left.is_some_and(|left| (895..=900).contains(&left)), "{left:?}");
+        assert_eq!(renewal(TOKEN), None);
         Ok(())
     }
 

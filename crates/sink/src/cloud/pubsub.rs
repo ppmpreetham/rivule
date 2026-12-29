@@ -2,6 +2,7 @@ use std::env::var;
 use std::fmt::Write;
 use std::time::Duration;
 
+use encoding_rs::{Encoding, WINDOWS_1252};
 use reqsign::google::default_signer;
 use reqsign::{default_context, google::Credential};
 use rivule_config::{Properties, flag};
@@ -178,6 +179,11 @@ async fn metadata_project(metadata: &str, asked: Asked) -> Option<String> {
     if !accepted {
         return None;
     }
+    if asked == Asked::AppEngine {
+        let kind = answer.headers().get(reqwest::header::CONTENT_TYPE);
+        let kind = kind.and_then(|kind| kind.to_str().ok()).map(str::to_owned);
+        return decoded(kind.as_deref(), &answer.bytes().await.ok()?);
+    }
     let text = answer.text().await.ok()?;
     match asked {
         Asked::AppEngine => Some(text),
@@ -185,6 +191,36 @@ async fn metadata_project(metadata: &str, asked: Asked) -> Option<String> {
             let line = text.split(['\r', '\n']).next().unwrap_or_default();
             (!text.is_empty()).then(|| line.to_owned())
         }
+    }
+}
+
+fn charset(part: &str) -> Option<&str> {
+    let (name, value) = part.split_once('=')?;
+    name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"'))
+}
+
+fn decoded(kind: Option<&str>, body: &[u8]) -> Option<String> {
+    let mut parts = kind.unwrap_or_default().split(';');
+    let essence = parts.next().unwrap_or_default().trim();
+    let named = |name: &str| essence.eq_ignore_ascii_case(name);
+    let charset = match parts.find_map(charset) {
+        Some(charset) => charset,
+        None if named("application/json") || named("text/csv") => "UTF-8",
+        None => "ISO-8859-1",
+    };
+    let label = charset.to_ascii_lowercase();
+    let one_byte = |high: fn(u8) -> char| body.iter().map(|&byte| high(byte)).collect();
+    match &*label {
+        "us-ascii" | "ascii" | "iso646-us" | "default" | "646" => {
+            Some(one_byte(|byte| if byte.is_ascii() { char::from(byte) } else { '\u{fffd}' }))
+        }
+        "windows-1252" | "cp1252" => {
+            Some(WINDOWS_1252.decode_without_bom_handling(body).0.into_owned())
+        }
+        _ => match Encoding::for_label(label.as_bytes())? {
+            encoding if encoding == WINDOWS_1252 => Some(one_byte(char::from)),
+            encoding => Some(encoding.decode_without_bom_handling(body).0.into_owned()),
+        },
     }
 }
 
@@ -332,7 +368,25 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{Asked, PROJECT_PATH, metadata_project};
+    use super::{Asked, PROJECT_PATH, decoded, metadata_project};
+
+    #[test]
+    fn the_first_metadata_answer_is_decoded_like_google_http_client() {
+        let body = b"pr\xe9j\x80";
+        assert_eq!(decoded(None, body).as_deref(), Some("pr\u{e9}j\u{80}"));
+        assert_eq!(decoded(Some("application/text"), body).as_deref(), Some("pr\u{e9}j\u{80}"));
+        let replaced = Some("pr\u{fffd}j\u{fffd}");
+        assert_eq!(decoded(Some("application/json"), body).as_deref(), replaced);
+        assert_eq!(decoded(Some("text/plain; charset=\"utf-8\""), body).as_deref(), replaced);
+        assert_eq!(decoded(Some("text/plain;charset=US-ASCII"), body).as_deref(), replaced);
+        let windows = Some("pr\u{e9}j\u{20ac}");
+        assert_eq!(decoded(Some("text/plain; charset=windows-1252"), body).as_deref(), windows);
+        assert_eq!(
+            decoded(Some("application/json; charset=latin1"), body).as_deref(),
+            Some("pr\u{e9}j\u{80}")
+        );
+        assert_eq!(decoded(Some("text/plain; charset=nonsense"), body), None);
+    }
 
     async fn answer(reply: &'static str) -> Result<String, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
