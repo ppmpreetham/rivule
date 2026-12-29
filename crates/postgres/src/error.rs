@@ -103,8 +103,10 @@ pub enum Error {
         "Data row is smaller than a column index, internal schema representation is probably out of sync with real database schema"
     )]
     RowSize,
-    #[error("{0} must be {1}")]
-    Range(&'static str, &'static str),
+    #[error("Query timeout must be a value greater than or equals to 0.")]
+    QueryTimeout,
+    #[error("integer overflow")]
+    Overflow,
     #[error(
         "Replication slot '{0}' has been invalidated by PostgreSQL and cannot be used for streaming. Drop the slot and run a new snapshot to resume."
     )]
@@ -181,7 +183,10 @@ impl Error {
     }
 
     pub(super) fn slot_failed(self) -> Self {
-        if self.code().is_none_or(|code| is_temporary_state(code.code())) {
+        if !matches!(
+            self,
+            Self::Query(_) | Self::Replication(_) | Self::Malformed | Self::QueryTimeout
+        ) {
             return self;
         }
         let exists =
@@ -277,7 +282,13 @@ mod tests {
         let other = failed("42501", "permission denied to create replication slot");
         assert_eq!(other.to_string(), "Creation of replication slot failed");
         assert!(!other.is_retriable());
-        assert!(matches!(failed("08006", "lost"), Error::Replication(_)));
+        let lost = failed("08006", "lost");
+        assert_eq!(lost.to_string(), "Creation of replication slot failed");
+        assert!(!lost.is_retriable());
+        let negative = Error::QueryTimeout.slot_failed();
+        assert!(matches!(negative, Error::SlotFailed(false, _)));
+        assert!(matches!(Error::Overflow.slot_failed(), Error::Overflow));
+        assert!(matches!(Error::SlotStuck("s".into()).slot_failed(), Error::SlotStuck(_)));
     }
 
     #[test]

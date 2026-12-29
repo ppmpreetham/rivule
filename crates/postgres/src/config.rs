@@ -721,13 +721,6 @@ impl Config {
         for (field, _, problem) in ranges.into_iter().filter(|(_, wrong, _)| *wrong) {
             problems.invalid(field, problem);
         }
-        let internal = [
-            ("internal.create.slot.command.timeout", self.slot_command_timeout),
-            ("internal.wal.search.warning.interval.ms", self.search_warning_interval),
-        ];
-        for (field, _) in internal.into_iter().filter(|(_, value)| *value < 0) {
-            problems.report(field, Error::Range(field, "a non-negative long"));
-        }
     }
 
     fn check_lists(&self, problems: &mut Problems) {
@@ -913,16 +906,21 @@ impl Config {
         Duration::from_millis(self.flush_timeout.unsigned_abs())
     }
 
+    pub fn slot_command_timeout(&self) -> Result<Option<Duration>, Error> {
+        let seconds = i32::try_from(self.slot_command_timeout).map_err(|_| Error::Overflow)?;
+        let seconds = u64::try_from(seconds).map_err(|_| Error::QueryTimeout)?;
+        Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+    }
+
     #[must_use]
-    pub fn slot_command_timeout(&self) -> Option<Duration> {
-        let seconds = self.slot_command_timeout.unsigned_abs();
-        (seconds > 0).then(|| Duration::from_secs(seconds))
+    pub const fn statement_timeout(&self) -> i64 {
+        self.slot_command_timeout.saturating_mul(1000)
     }
 
     #[must_use]
     pub fn search_warning_interval(&self) -> Option<Duration> {
-        let millis = self.search_warning_interval.unsigned_abs();
-        (millis > 0).then(|| Duration::from_millis(millis))
+        let millis = u64::try_from(self.search_warning_interval).ok();
+        millis.filter(|&millis| millis > 0).map(Duration::from_millis)
     }
 
     fn rules(&self) -> Result<Box<[Rule<'_>]>, Error> {
@@ -1472,7 +1470,7 @@ mod tests {
             table.include.list=a\ntable.exclude.list=b\nconnection.validation.timeout.ms=0\n\
             schema.include.list=a\nschema.exclude.list=b\ncolumn.include.list=a\ncolumn.exclude.list=b\n\
             message.prefix.include.list=a\nmessage.prefix.exclude.list=b\nstatus.update.interval.ms=0\n\
-            internal.create.slot.command.timeout=-1\nsnapshot.locking.mode=custom\n\
+            snapshot.locking.mode=custom\n\
             snapshot.locking.mode.custom.name=mine"
         );
         let error = parse(&text).err().map(|error| error.to_string());
@@ -1480,7 +1478,6 @@ mod tests {
             error.as_deref(),
             Some(
                 "Connector configuration is not valid. \
-                internal.create.slot.command.timeout must be a non-negative long \
                 The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
                 The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
                 The 'schema.exclude.list' value is invalid: \"schema.include.list\" is already specified \
@@ -1593,6 +1590,22 @@ mod tests {
     }
 
     #[test]
+    fn internal_timeouts_are_not_checked_and_fail_where_java_uses_them() {
+        let config = |options: &str| parse(&format!("{REQUIRED}{options}")).expect("config");
+        let negative = config(
+            "internal.create.slot.command.timeout=-2\ninternal.wal.search.warning.interval.ms=-1",
+        );
+        assert!(matches!(negative.slot_command_timeout(), Err(Error::QueryTimeout)));
+        assert_eq!(negative.statement_timeout(), -2000);
+        assert_eq!(negative.search_warning_interval(), None);
+        let huge = config("internal.create.slot.command.timeout=2147483648");
+        assert!(matches!(huge.slot_command_timeout(), Err(Error::Overflow)));
+        assert_eq!(huge.statement_timeout(), 2_147_483_648_000);
+        let most = config("internal.create.slot.command.timeout=9223372036854775807");
+        assert_eq!(most.statement_timeout(), i64::MAX);
+    }
+
+    #[test]
     fn options_that_are_not_ported_are_errors() {
         assert!(parse(&format!("{REQUIRED}plugin.name=decoderbufs")).is_err());
     }
@@ -1604,7 +1617,8 @@ mod tests {
         assert!(!defaults.drop_slot && !defaults.via_partition_root);
         assert_eq!(defaults.flush_timeout(), Duration::from_secs(30));
         assert_eq!(defaults.flush_timeout_action, FlushTimeout::Fail);
-        assert_eq!(defaults.slot_command_timeout(), Some(Duration::from_secs(90)));
+        assert_eq!(defaults.slot_command_timeout().ok(), Some(Some(Duration::from_secs(90))));
+        assert_eq!(defaults.statement_timeout(), 90_000);
         assert_eq!(defaults.search_warning_interval(), Some(Duration::from_mins(1)));
         assert!(defaults.published().is_none() && defaults.skips(Operation::Truncate));
         let set = config(
@@ -1616,7 +1630,10 @@ mod tests {
         assert!(set.drop_slot && set.via_partition_root);
         assert_eq!(set.flush_timeout(), Duration::from_millis(5));
         assert_eq!(set.flush_timeout_action, FlushTimeout::Warn);
-        assert_eq!((set.slot_command_timeout(), set.search_warning_interval()), (None, None));
+        assert_eq!(
+            (set.slot_command_timeout().ok(), set.search_warning_interval()),
+            (Some(None), None)
+        );
         let published = set.published().map(Iterator::collect::<Vec<_>>);
         assert_eq!(published, Some(vec!["insert", "delete"]));
         let none = config("skipped.operations=none");
@@ -1625,8 +1642,6 @@ mod tests {
             "lsn.flush.timeout.ms=0",
             "lsn.flush.timeout.ms=2147483648",
             "lsn.flush.timeout.action=retry",
-            "internal.create.slot.command.timeout=-1",
-            "internal.wal.search.warning.interval.ms=-1",
             "schema.refresh.mode=always",
             "slot.drop.on.stop=maybe",
         ] {
