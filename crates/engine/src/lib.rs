@@ -14,6 +14,7 @@ mod header;
 mod heartbeat;
 mod lift;
 mod metrics;
+mod naming;
 mod neo4j;
 mod notification;
 mod outbox;

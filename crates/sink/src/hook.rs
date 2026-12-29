@@ -5,11 +5,11 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, StatusCode};
-use rivule_client::cloud::http_builder;
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
+use reqwest::redirect::Policy;
+use reqwest::{Client, Response, StatusCode};
 use tokio::net::lookup_host;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use url::{Host, ParseError, Url};
 
 use super::error::Error;
@@ -17,11 +17,13 @@ use super::retry::{Chain, Retry};
 
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
+const CONNECT_GRACE: Duration = Duration::from_millis(50);
 
 pub struct Target(Url);
 
 pub struct Hook {
     client: Client,
+    timeout: Duration,
     target: Target,
     authorization: Option<Result<HeaderValue, Box<str>>>,
     private: bool,
@@ -67,6 +69,10 @@ pub enum Failure<'h> {
     Timeout,
     #[error("null")]
     ConnectRefused,
+    #[error("HTTP/1.1 header parser received no bytes")]
+    NoHeaders,
+    #[error("fixed content-length: {expected}, bytes received: {received}")]
+    ShortBody { expected: u64, received: u64 },
     #[error("invalid header value: \"{0}\"")]
     Header(&'h str),
     #[error(transparent)]
@@ -90,13 +96,27 @@ impl Display for JavaAddress {
     }
 }
 
-fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
-    let mut causes = std::iter::successors(Some(error), |&error| error.source());
-    causes.any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io| io.kind() == io::ErrorKind::ConnectionRefused)
-    })
+type Cause = dyn std::error::Error + 'static;
+
+fn causes(error: &Cause) -> impl Iterator<Item = &Cause> {
+    std::iter::successors(Some(error), |&error| error.source())
+}
+
+fn kind_of(error: &Cause, kinds: &[io::ErrorKind]) -> bool {
+    causes(error)
+        .any(|cause| cause.downcast_ref::<io::Error>().is_some_and(|io| kinds.contains(&io.kind())))
+}
+
+fn closed(error: &Cause) -> bool {
+    let kinds = [
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::UnexpectedEof,
+    ];
+    kind_of(error, &kinds)
+        || causes(error).any(|cause| {
+            cause.downcast_ref::<hyper::Error>().is_some_and(hyper::Error::is_incomplete_message)
+        })
 }
 
 impl From<reqwest::Error> for Failure<'_> {
@@ -104,7 +124,10 @@ impl From<reqwest::Error> for Failure<'_> {
         match (error.is_timeout(), error.is_connect()) {
             (true, true) => Self::ConnectTimeout,
             (true, false) => Self::Timeout,
-            (false, true) if refused(&error) => Self::ConnectRefused,
+            (false, true) if kind_of(&error, &[io::ErrorKind::ConnectionRefused]) => {
+                Self::ConnectRefused
+            }
+            (false, false) if closed(&error) => Self::NoHeaders,
             (false, _) => Self::Http(error.without_url()),
         }
     }
@@ -186,8 +209,9 @@ impl Hook {
         private: bool,
     ) -> Result<Self, Error> {
         let authorization = authorization.filter(|value| !value.is_empty()).map(header_value);
-        let client = http_builder(timeout, timeout).no_proxy().build().map_err(Error::Http)?;
-        Ok(Self { client, target, authorization, private })
+        let client = Client::builder().redirect(Policy::none()).connect_timeout(timeout);
+        let client = client.no_proxy().build().map_err(Error::Http)?;
+        Ok(Self { client, timeout, target, authorization, private })
     }
 
     pub const fn target(&self) -> &Target {
@@ -229,8 +253,37 @@ impl Hook {
             Some(Ok(value)) => request.header(AUTHORIZATION, value),
             _ => request,
         };
-        let status = request.send().await.map_err(Failure::from)?.status();
+        let mut sent = request.send();
+        let Ok(response) = timeout(self.timeout, &mut sent).await else {
+            let late = timeout(CONNECT_GRACE, sent).await;
+            let connecting =
+                matches!(late, Ok(Err(error)) if error.is_connect() && error.is_timeout());
+            return Err(if connecting { Failure::ConnectTimeout } else { Failure::Timeout });
+        };
+        let response = response?;
+        let status = response.status();
+        drained(response).await?;
         if status.is_success() { Ok(()) } else { Err(Failure::Status(status)) }
+    }
+}
+
+async fn drained(mut response: Response) -> Result<(), Failure<'static>> {
+    let expected = response.headers().get(CONTENT_LENGTH);
+    let expected = expected.and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
+    let mut received = 0_u64;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => received += chunk.len() as u64,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                return Err(match expected {
+                    Some(expected) if received < expected => {
+                        Failure::ShortBody { expected, received }
+                    }
+                    _ => Failure::Http(error.without_url()),
+                });
+            }
+        }
     }
 }
 
@@ -242,8 +295,10 @@ mod tests {
     use std::num::NonZeroU32;
     use std::time::Duration;
 
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
+    use tokio::time::sleep;
 
     use super::super::http::tests::{header, serve};
     use super::{BadTarget, Failure, Hook, JavaAddress, Refusal, Target, public};
@@ -386,6 +441,56 @@ mod tests {
             requests.iter().map(|request| header(request, "authorization")).collect::<Vec<_>>(),
             [Some("caf?\tx")]
         );
+        Ok(())
+    }
+
+    async fn answered(
+        replies: &'static [&'static [u8]],
+        pause: Duration,
+    ) -> Result<String, Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/hook", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n{}") {
+                let mut bytes = [0; 1024];
+                let read = socket.read(&mut bytes).await?;
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&bytes[..read]);
+            }
+            for reply in replies {
+                socket.write_all(reply).await?;
+                sleep(pause).await;
+            }
+            Ok::<_, io::Error>(())
+        });
+        let target = Target::new(Some(&url), true).await?;
+        let hook = Hook::new(target, Duration::from_millis(300), None, true)?;
+        let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await.err();
+        server.await??;
+        Ok(failure.map(|failure| failure.to_string()).unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn broken_answers_read_like_java() -> Result<(), Box<dyn Error>> {
+        const SHORT: &[&[u8]] = &[b"HTTP/1.1 500 Oops\r\nContent-Length: 10\r\n\r\nabc"];
+        let none = "HTTP/1.1 header parser received no bytes";
+        assert_eq!(answered(&[], Duration::ZERO).await?, none);
+        assert_eq!(answered(&[b"HTTP/1.1 200 OK\r\nContent-Le"], Duration::ZERO).await?, none);
+        let short_body = "fixed content-length: 10, bytes received: 3";
+        assert_eq!(answered(SHORT, Duration::ZERO).await?, short_body);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_body_is_read_without_the_timeout_like_java() -> Result<(), Box<dyn Error>> {
+        const SLOW: &[&[u8]] = &[b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc", b"defghij"];
+        const FAILED: &[&[u8]] = &[b"HTTP/1.1 500 Oops\r\nContent-Length: 3\r\n\r\n", b"abc"];
+        assert_eq!(answered(SLOW, Duration::from_millis(600)).await?, "");
+        assert_eq!(answered(FAILED, Duration::from_millis(600)).await?, "HTTP 500");
         Ok(())
     }
 }

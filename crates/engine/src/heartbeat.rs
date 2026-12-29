@@ -8,6 +8,7 @@ use serde::ser::SerializeMap;
 
 use super::Error;
 use super::channel::{Channel, Layout};
+use super::naming::Naming;
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -21,9 +22,12 @@ struct Settings {
     topic: String,
 }
 
+pub const fn topic_char(char: char) -> bool {
+    char.is_ascii_alphanumeric() || matches!(char, '.' | '_' | '-')
+}
+
 pub fn checked_topic(topic: String) -> Result<String, Error> {
-    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
-    if !topic.is_empty() && topic.bytes().all(allowed) {
+    if !topic.is_empty() && topic.chars().all(topic_char) {
         Ok(topic)
     } else {
         Err(Error::Topic(topic.into()))
@@ -60,6 +64,7 @@ impl Fields for Beat {
 impl Heartbeat {
     pub async fn open(
         properties: &Properties,
+        naming: &Naming,
         layout: &Layout,
         slot: usize,
     ) -> Result<Option<Self>, Error> {
@@ -68,7 +73,7 @@ impl Heartbeat {
             return Ok(None);
         }
         let topic = checked_topic(if settings.topic.is_empty() {
-            format!("{}.{}", settings.prefix, settings.server)
+            naming.joined(&settings.prefix, &settings.server)
         } else {
             settings.topic
         })?;

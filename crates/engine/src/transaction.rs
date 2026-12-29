@@ -1,10 +1,11 @@
+use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::hash::{Hash, Hasher};
 
 use arrayvec::ArrayString;
 use indexmap::{Equivalent, IndexMap};
 use rivule_config::{Properties, flag};
-use rivule_core::{Description, Fields, Form, JavaOrder, Schema, Type, java_hash};
+use rivule_core::{Description, Fields, Form, JavaOrder, Schema, Type, java_compare, java_hash};
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::Error;
 use super::channel::{Channel, Layout};
 use super::heartbeat::checked_topic;
+use super::naming::Naming;
 
 pub const FIELDS: [&str; 3] = ["id", "total_order", "data_collection_order"];
 const ID: &str = "transaction_id";
@@ -23,8 +25,6 @@ type Id = ArrayString<64>;
 
 #[derive(Debug, Deserialize)]
 struct Settings {
-    #[serde(rename = "topic.prefix")]
-    prefix: String,
     #[serde(rename = "provide.transaction.metadata", default, deserialize_with = "flag")]
     provide: bool,
     #[serde(rename = "topic.transaction", default = "default_topic")]
@@ -39,6 +39,7 @@ fn default_topic() -> String {
 
 pub async fn open(
     properties: &Properties,
+    naming: &Naming,
     layout: &Layout,
     slot: usize,
 ) -> Result<Option<Channel>, Error> {
@@ -50,7 +51,7 @@ pub async fn open(
     if !settings.provide {
         return Ok(None);
     }
-    let topic = format!("{}.{topic}", settings.prefix);
+    let topic = naming.prefixed(&topic);
     let text = || Schema::from(Type::String);
     let count = || Schema::from(Type::Int64);
     let key = Schema::logical(Type::Struct, "io.debezium.connector.common.TransactionMetadataKey")
@@ -150,6 +151,13 @@ impl Serialize for Name {
 }
 
 impl Name {
+    fn compare(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Named(left), Self::Named(right)) => java_compare(left, right),
+            _ => java_compare(&self.to_string(), &other.to_string()),
+        }
+    }
+
     const fn lookup(&self) -> Lookup<'_> {
         match self {
             Self::Named(name) => Lookup::Named(name),
@@ -216,8 +224,13 @@ impl Transaction {
     }
 
     fn sort(&mut self) -> u32 {
-        let names = self.counts.keys().take(self.active);
-        self.order.sort(self.buckets, names.map(|name| java_hash(name).unwrap_or_default()))
+        let Self { counts, order, buckets, active, .. } = self;
+        let names = counts.keys().take(*active).map(|name| java_hash(name).unwrap_or_default());
+        let name = |at| counts.get_index(at).map(|(name, _)| name);
+        order.sort_by(*buckets, names, |left, right| match (name(left), name(right)) {
+            (Some(left), Some(right)) => left.compare(right),
+            _ => Ordering::Equal,
+        })
     }
 
     fn ordered(&self) -> impl Iterator<Item = (&Name, i64)> {
@@ -628,5 +641,21 @@ mod tests {
         let mut restarted = Transaction::default();
         restarted.assign(&context);
         assert_eq!(collections(&mut restarted), ["public.t3", "public.u"]);
+    }
+
+    #[test]
+    fn colliding_names_follow_java_tree_bins() {
+        let names: Vec<String> = (0..16_u32)
+            .map(|at| {
+                let parts = (0..4).rev().map(|bit| if at >> bit & 1 == 0 { "BB" } else { "Aa" });
+                format!("s.{}", parts.collect::<String>())
+            })
+            .collect();
+        let mut context = Transaction::default();
+        for name in &names {
+            event(&mut context, 1, Collection::Named(name));
+        }
+        let expected = [3, 0, 1, 2].into_iter().chain(4..16).map(|at| names[at].as_str());
+        assert_eq!(collections(&mut context), expected.collect::<Vec<_>>());
     }
 }

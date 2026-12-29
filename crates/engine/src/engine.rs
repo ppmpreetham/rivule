@@ -30,6 +30,7 @@ use super::enforce::Cuts;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
 use super::metrics::Meters;
+use super::naming::Naming;
 use super::neo4j::{CudValue, Verdict};
 use super::notification::{Notice, Notifier};
 use super::outbox::{Envelopes, Value};
@@ -93,6 +94,7 @@ pub struct Engine {
     namers: FieldNamers,
     scratch: Vec<u8>,
     meters: &'static Meters,
+    naming: Naming,
 }
 
 #[derive(Default)]
@@ -133,6 +135,12 @@ async fn announce(
     Ok(())
 }
 
+async fn close_sink(sink: &Sink) {
+    if let Err(error) = sink.close().await {
+        tracing::warn!(error = %rivule_sink::Chain(&error), "the sink was not closed");
+    }
+}
+
 const fn body(format: &Format) -> Body {
     match format {
         Format::Plain(PlainFormat::Json { .. }) | Format::Registered(_) => Body::Json,
@@ -145,7 +153,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 29] = [
+    pub const SHARED: [&'static str; 30] = [
         "key.converter",
         "value.converter",
         "offset.storage",
@@ -162,6 +170,7 @@ impl Engine {
         "field.name.adjustment.mode",
         "provide.transaction.metadata",
         "topic.transaction",
+        "topic.delimiter",
         "transaction.metadata.factory",
         "notification.enabled.channels",
         "notification.sink.topic.name",
@@ -206,23 +215,42 @@ impl Engine {
         let layout =
             Layout::new(properties, context, demands, schema_names.namer(), &settings.prefix)
                 .await?;
-        Ok(Self {
-            sink: Box::pin(Sink::connect(
-                properties,
-                [&layout.key, &layout.value, &layout.header].map(body),
+        let naming = Naming::new(properties)?;
+        let sink = Box::pin(Sink::connect(
+            properties,
+            [&layout.key, &layout.value, &layout.header].map(body),
+        ))
+        .await?;
+        let opened = async {
+            Ok::<_, Error>((
+                OffsetStore::open(properties).await?,
+                Heartbeat::open(properties, &naming, &layout, 0).await?,
+                transaction::open(properties, &naming, &layout, 1).await?,
+                Tracer::from_env()?,
+                Notifier::open(properties, &layout, 2).await?,
             ))
-            .await?,
-            store: OffsetStore::open(properties).await?,
+        };
+        let (store, heartbeat, transactions, tracer, notifier) = match opened.await {
+            Ok(opened) => opened,
+            Err(error) => {
+                close_sink(&sink).await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            sink,
+            store,
             batch: Batch::new(demands.raw_headers.then_some(NULL_HEADER)),
             limit: settings.batch.get(),
             tombstones: settings.tombstones && demands.tombstones,
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
-            heartbeat: Heartbeat::open(properties, &layout, 0).await?,
-            transactions: transaction::open(properties, &layout, 1).await?,
-            tracer: Tracer::from_env()?,
-            notifier: Notifier::open(properties, &layout, 2).await?,
+            heartbeat,
+            transactions,
+            tracer,
+            notifier,
+            naming,
             layout,
             arena: Bump::new(),
             lookup: Vec::new(),
@@ -305,9 +333,12 @@ impl Engine {
         if let Some(notifier) = self.notifier {
             notifier.close().await;
         }
-        if let Err(error) = self.sink.close().await {
-            tracing::warn!(error = %rivule_sink::Chain(&error), "the sink was not closed");
-        }
+        close_sink(&self.sink).await;
+    }
+
+    #[must_use]
+    pub fn data_topic(&self, schema: &str, table: &str) -> String {
+        self.naming.data(schema, table)
     }
 
     #[must_use]
