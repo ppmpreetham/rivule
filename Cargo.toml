@@ -59,6 +59,7 @@ num-bigint = "0.4"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+nix = { version = "0.31", default-features = false, features = ["user"] }
 p12-keystore = "0.4"
 parking_lot = "0.12"
 pem = "3"
@@ -112,6 +113,7 @@ zeroize = "1"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
+windows-permissions = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

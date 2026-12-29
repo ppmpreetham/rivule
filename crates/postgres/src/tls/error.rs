@@ -57,6 +57,14 @@ pub enum Error {
         "private key file \"{0}\" has group or world access; file must have permissions u=rw (0600) or less if owned by the current user, or permissions u=rw,g=r (0640) or less if owned by root. Current permissions: {1}"
     )]
     Permissions(Box<str>, String),
+    #[cfg(windows)]
+    #[error("Could not read ACL permissions for private key file \"{0}\"")]
+    AclUnreadable(Box<str>, #[source] io::Error),
+    #[cfg(windows)]
+    #[error(
+        "Private key file \"{0}\" has insecure permissions. Non-owner principal \"{1}\" has read access."
+    )]
+    Readable(Box<str>, String),
     #[error("the TLS settings cannot be used")]
     Unusable(#[from] rustls::Error),
     #[error("cannot write the TLS files of the replication connection")]
