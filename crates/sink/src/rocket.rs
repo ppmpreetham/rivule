@@ -21,6 +21,7 @@ const WRITABLE: u32 = 2;
 const ROUTES: Duration = Duration::from_secs(30);
 
 const SEND: i32 = 310;
+const ILLEGAL: i32 = 13;
 const STORED: [i32; 4] = [0, 10, 11, 12];
 
 #[derive(Deserialize)]
@@ -183,17 +184,27 @@ impl RocketMq {
     }
 
     pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
-        for message in batch.messages() {
-            java_string(message.key, self.key)?;
-            java_bytes(message.value)?;
-        }
         let mut pending = batch.messages().collect::<Vec<_>>();
-        if let Some(large) =
-            pending.iter().filter_map(|of| of.value).find(|value| value.len() > self.settings.size)
-        {
-            return Err(Error::TooLarge(large.len()));
+        let mut checked = Ok(());
+        if let Some(bad) = pending.iter().position(|message| {
+            checked = self.check(message);
+            checked.is_err()
+        }) {
+            pending.truncate(bad);
         }
-        RETRY.run(async || self.deliver(&mut pending).await, Error::is_remote).await
+        if !pending.is_empty() {
+            RETRY.run(async || self.deliver(&mut pending).await, Error::is_remote).await?;
+        }
+        checked
+    }
+
+    fn check(&self, message: &Message<'_>) -> Result<(), Error> {
+        java_string(message.key, self.key)?;
+        match java_bytes(message.value)?.len() {
+            0 => Err(Error::Rocket(ILLEGAL, "the message body length is zero".into())),
+            size if size > self.settings.size => Err(Error::TooLarge(size)),
+            _ => Ok(()),
+        }
     }
 
     async fn deliver(&mut self, pending: &mut Vec<Message<'_>>) -> Result<(), Error> {
@@ -274,7 +285,10 @@ mod tests {
 
     use super::*;
 
-    async fn serve(listener: TcpListener) -> Result<Vec<u8>, Box<dyn StdError + Send + Sync>> {
+    async fn serve(
+        listener: TcpListener,
+        connections: usize,
+    ) -> Result<Vec<u8>, Box<dyn StdError + Send + Sync>> {
         let address = listener.local_addr()?.to_string();
         let route = json!({
             "brokerDatas": [{"brokerName": "b", "brokerAddrs": {"0": address}}],
@@ -282,7 +296,7 @@ mod tests {
         });
         let mut stored = Vec::new();
         let mut seen = 0;
-        for _ in 0..4 {
+        for _ in 0..connections {
             let (stream, _) = listener.accept().await?;
             let mut stream = BufStream::new(stream);
             while let Ok(size) = stream.read_u32().await {
@@ -318,7 +332,7 @@ mod tests {
     -> Result<(), Box<dyn StdError + Send + Sync>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
-        let server = tokio::spawn(serve(listener));
+        let server = tokio::spawn(serve(listener, 4));
         let text = format!("{PREFIX}producer.name.srv.addr={address}\n{PREFIX}producer.group=g\n");
         let mut sink = RocketMq::new(&Properties::parse(&text)?, Body::Json)?;
         let mut batch = Batch::default();
@@ -332,6 +346,34 @@ mod tests {
         sink.write(&batch).await?;
         drop(sink);
         assert_eq!(server.await??, b"1323");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_messages_before_a_bad_one_are_sent_like_java()
+    -> Result<(), Box<dyn StdError + Send + Sync>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(serve(listener, 2));
+        let text = format!("{PREFIX}producer.name.srv.addr={address}\n{PREFIX}producer.group=g\n");
+        let mut sink = RocketMq::new(&Properties::parse(&text)?, Body::Text)?;
+        let mut batch = Batch::default();
+        for value in [Some("1"), Some(""), Some("3")] {
+            let mut draft = batch.draft("t");
+            draft.key(|out| to_writer(out, "k"))?;
+            if let Some(value) = value {
+                draft.value(|out| {
+                    out.extend_from_slice(value.as_bytes());
+                    Ok::<_, serde_json::Error>(())
+                })?;
+            }
+            draft.finish();
+        }
+        batch.seal();
+        let failed = sink.write(&batch).await.map_err(|error| error.to_string());
+        assert_eq!(failed, Err("RocketMQ answered 13: the message body length is zero".into()));
+        drop(sink);
+        assert_eq!(server.await??, b"1");
         Ok(())
     }
 

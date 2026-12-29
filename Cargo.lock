@@ -6917,6 +6917,7 @@ dependencies = [
  "bytes 1.12.2",
  "chrono",
  "diqwest",
+ "encoding_rs",
  "fe2o3-amqp",
  "fe2o3-amqp-management",
  "fluss-rs",
