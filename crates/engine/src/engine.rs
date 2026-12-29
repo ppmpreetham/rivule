@@ -35,7 +35,7 @@ use super::notification::{Notice, Notifier};
 use super::outbox::{Envelopes, Value};
 use super::settings::Settings;
 use super::span::{Carried, Tracer};
-use super::transaction::{self, Block, Part, Position, Status};
+use super::transaction::{self, Block, Collection, Part, Position, Status};
 use super::transform::Input;
 use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
@@ -221,6 +221,7 @@ impl Engine {
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
             heartbeat: Heartbeat::open(properties, &layout, 0).await?,
             transactions: transaction::open(properties, &layout, 1).await?,
+            tracer: Tracer::from_env()?,
             notifier: Notifier::open(properties, &layout, 2).await?,
             layout,
             arena: Bump::new(),
@@ -228,7 +229,6 @@ impl Engine {
             envelopes: Envelopes::default(),
             topics: HashMap::new(),
             slots: repeat_with(Slot::default).take(3).collect(),
-            tracer: Tracer::from_env()?,
             scratch: Vec::new(),
             schema_names,
             field_names,
@@ -458,12 +458,19 @@ impl Engine {
         source: S,
         part: Option<&mut Part<'_>>,
     ) -> Result<(), Error> {
+        let table = part.as_deref().and_then(|part| match part.collection {
+            Collection::Named(table) => Some(table),
+            Collection::Unnamed(_) => None,
+        });
         let transaction = match part {
             Some(part) => self.enter(part).await?,
             None => None,
         };
         let stamp = &Stamp { transaction, ..Stamp::now(source, event.op) };
         self.meters.event(event.op, source.metadata(), stamp.ts_ms);
+        if let Some(table) = table {
+            self.meters.changed(event.op, table);
+        }
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self { layout, slots, batch, arena, lookup, envelopes, tracer, scratch, .. } = self;
         let paths = Slot::paths(slots, channel);

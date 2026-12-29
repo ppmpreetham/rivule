@@ -7,7 +7,9 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Message, TopicPartitionList};
 use serde::de::IgnoredAny;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use serde_json::value::RawValue;
 use tokio::task::block_in_place;
 
 use super::process::InProcess;
@@ -103,6 +105,28 @@ fn complete(line: &str) -> bool {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct Record<'a> {
+    #[serde(default, deserialize_with = "string")]
+    id: Option<String>,
+    #[serde(rename = "type", default, deserialize_with = "string")]
+    kind: Option<String>,
+    #[serde(borrow)]
+    data: &'a RawValue,
+}
+
+fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn record(text: &str) -> String {
+    let record = serde_json::from_str::<Record<'_>>(text).ok();
+    record.and_then(|record| serde_json::to_string(&record).ok()).unwrap_or_else(|| text.into())
+}
+
 impl<'s> Kafka<'s> {
     fn open(settings: &'s Settings, name: &'s str) -> Result<Self, Error> {
         let mut config = ClientConfig::new();
@@ -133,14 +157,14 @@ impl<'s> Kafka<'s> {
                 tracing::info!("a signal for another connector was skipped");
                 return None;
             }
-            Some(str::from_utf8(message.payload()?).ok()?.into())
+            Some(record(str::from_utf8(message.payload()?).ok()?))
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::complete;
+    use super::{complete, record};
 
     #[test]
     fn file_signals_need_an_id_a_type_and_data() {
@@ -150,5 +174,19 @@ mod tests {
         assert!(complete(r#"{"id":null,"type":null,"data":null}"#));
         assert!(!complete("   "));
         assert!(complete("not json"));
+    }
+
+    #[test]
+    fn kafka_signals_read_fields_like_document_get_string() {
+        assert_eq!(
+            record(r#"{"id":7,"type":true,"data":{"a":1}}"#),
+            r#"{"id":null,"type":null,"data":{"a":1}}"#
+        );
+        assert_eq!(record(r#"{"data":{}}"#), r#"{"id":null,"type":null,"data":{}}"#);
+        assert_eq!(
+            record(r#"{"id":"1","type":"log","data":{}}"#),
+            r#"{"id":"1","type":"log","data":{}}"#
+        );
+        assert_eq!(record(r#"{"id":"1","type":"log"}"#), r#"{"id":"1","type":"log"}"#);
     }
 }

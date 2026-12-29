@@ -65,6 +65,8 @@ pub enum Failure<'h> {
     ConnectTimeout,
     #[error("request timed out")]
     Timeout,
+    #[error("null")]
+    ConnectRefused,
     #[error("invalid header value: \"{0}\"")]
     Header(&'h str),
     #[error(transparent)]
@@ -88,11 +90,21 @@ impl Display for JavaAddress {
     }
 }
 
+fn refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut causes = std::iter::successors(Some(error), |&error| error.source());
+    causes.any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io| io.kind() == io::ErrorKind::ConnectionRefused)
+    })
+}
+
 impl From<reqwest::Error> for Failure<'_> {
     fn from(error: reqwest::Error) -> Self {
         match (error.is_timeout(), error.is_connect()) {
             (true, true) => Self::ConnectTimeout,
             (true, false) => Self::Timeout,
+            (false, true) if refused(&error) => Self::ConnectRefused,
             (false, _) => Self::Http(error.without_url()),
         }
     }
@@ -323,6 +335,16 @@ mod tests {
         let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await;
         assert!(matches!(failure, Err(Failure::Refused(Refusal::Private(_)))));
         assert_eq!(server.await??, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_reads_null_like_java() -> Result<(), Box<dyn Error>> {
+        let address = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+        let target = Target::new(Some(&format!("http://{address}/hook")), true).await?;
+        let hook = Hook::new(target, Duration::from_secs(10), None, true)?;
+        let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await.err();
+        assert_eq!(failure.map(|failure| failure.to_string()).as_deref(), Some("null"));
         Ok(())
     }
 
