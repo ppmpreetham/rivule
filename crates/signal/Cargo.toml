@@ -8,6 +8,7 @@ license-file.workspace = true
 [dependencies]
 rdkafka.workspace = true
 regex.workspace = true
+rivule-client.workspace = true
 rivule-config.workspace = true
 rivule-core.workspace = true
 serde.workspace = true

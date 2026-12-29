@@ -1,3 +1,6 @@
+mod jaas;
+mod options;
+
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -7,6 +10,8 @@ use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer, ProducerContext};
 use tokio::task::{block_in_place, yield_now};
 use tokio::time::Instant;
+
+pub use options::{KafkaOptions, is_java_client_key};
 
 const DEFAULTS: [(&str, &str); 2] =
     [("enable.idempotence", "true"), ("partitioner", "murmur2_random")];

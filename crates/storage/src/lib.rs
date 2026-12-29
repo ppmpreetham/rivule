@@ -78,10 +78,7 @@ impl OffsetStore {
                 Self::ConfigMap(Box::new(ConfigMap::open(settings).await?))
             }
             "org.apache.kafka.connect.storage.KafkaOffsetBackingStore" | "kafka" => {
-                let servers = properties.get("debezium.source.bootstrap.servers");
-                Self::Kafka(
-                    Kafka::open(servers.unwrap_or_default(), properties.section(PREFIX)?).await?,
-                )
+                Self::Kafka(Kafka::open(properties, properties.section(PREFIX)?).await?)
             }
             "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" | "jdbc" => {
                 let settings = properties.section("debezium.source.offset.storage.jdbc.")?;

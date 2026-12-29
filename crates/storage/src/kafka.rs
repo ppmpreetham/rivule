@@ -8,10 +8,15 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::metadata::MetadataPartition;
 use rdkafka::producer::BaseRecord;
 use rdkafka::{Message, Offset, TopicPartitionList};
-use rivule_client::KafkaProducer;
+use rivule_client::{KafkaOptions, KafkaProducer, is_java_client_key};
+use rivule_config::Properties;
 use serde::Deserialize;
 
 use super::Error;
+
+fn owned((key, value): (&str, &str)) -> (String, String) {
+    (key.into(), value.into())
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -36,23 +41,34 @@ pub struct Kafka {
 }
 
 impl Kafka {
-    pub async fn open(servers: &str, settings: Settings) -> Result<Self, Error> {
+    pub async fn open(properties: &Properties, settings: Settings) -> Result<Self, Error> {
         let Settings { topic, partitions, replication } = settings;
-        let mut config = ClientConfig::new();
-        config.set("bootstrap.servers", servers).set("acks", "all");
-        let admin = config.create::<AdminClient<DefaultClientContext>>()?;
+        let originals = || {
+            let pairs = properties.pairs("debezium.source.");
+            pairs.filter(|(key, _)| *key != "heartbeat.interval.ms" && is_java_client_key(key))
+        };
+        let admin = KafkaOptions::from_java(originals())?;
+        let admin = admin.pairs().map(owned).collect::<ClientConfig>();
+        let created = admin.create::<AdminClient<DefaultClientContext>>()?;
         let compacted = NewTopic::new(&topic, partitions, TopicReplication::Fixed(replication))
             .set("cleanup.policy", "compact");
-        for created in admin.create_topics(&[compacted], &AdminOptions::new()).await? {
+        for created in created.create_topics(&[compacted], &AdminOptions::new()).await? {
             match created {
                 Ok(_) | Err((_, RDKafkaErrorCode::TopicAlreadyExists)) => {}
                 Err((_, code)) => return Err(KafkaError::AdminOp(code).into()),
             }
         }
-        let options = [("bootstrap.servers", servers)];
-        let producer = KafkaProducer::new(options, Some(TIMEOUT))?;
-        config.set("group.id", "rivule-offsets").set("enable.auto.commit", "false");
-        Ok(Self { producer, consumer: config.create()?, topic: topic.into() })
+        let forced = [("delivery.timeout.ms", "2147483647"), ("enable.idempotence", "false")];
+        let producing = KafkaOptions::from_java(originals().chain(forced))?;
+        let producer = KafkaProducer::new(producing.pairs(), Some(TIMEOUT))?;
+        let consuming =
+            KafkaOptions::from_java(originals().chain([("enable.auto.commit", "false")]))?;
+        let mut consumer =
+            [("group.id", "rivule-offsets")].into_iter().map(owned).collect::<ClientConfig>();
+        consuming.pairs().for_each(|(key, value)| {
+            consumer.set(key, value);
+        });
+        Ok(Self { producer, consumer: consumer.create()?, topic: topic.into() })
     }
 
     pub fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Error> {
