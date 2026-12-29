@@ -709,11 +709,10 @@ impl Transforms {
                     return Ok(Walk::Done(None));
                 }
                 (Action::Outbox(..), Value::Envelope) if delete => return Ok(Walk::Done(None)),
-                (Action::Outbox(..), Value::Envelope) if plan.changed.is_empty() => {
+                (Action::Outbox(..), Value::Envelope) => {
                     plan.outbox = Some(at);
                     break;
                 }
-                (Action::Outbox(..), Value::Envelope) => return Err(Error::OutboxCombined),
                 (Action::Changed(changed), Value::Envelope) => {
                     plan.changed.push(at);
                     headers.extend(

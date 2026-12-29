@@ -419,7 +419,8 @@ impl Layout {
         }
         if let Some((step, settings)) = plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
             let name = &plan.place.value_name;
-            let outbox = Outbox::plan(settings, step, name, row, self).await?;
+            let lists = self.empty_lists(&plan.changed).await?;
+            let outbox = Outbox::plan(settings, (step, lists), name, row, self).await?;
             return Ok(Path::Outbox(outbox, Routes::new()));
         }
         let partition = self.router::<S>(plan, channel);
@@ -527,6 +528,20 @@ impl Layout {
             outbox.outlet(topic, named, echoes, row, event, self).await.map(Some)
         };
         Ok(routes.find(0, ask, walk, build).await?.as_mut())
+    }
+
+    async fn empty_lists(&self, changed: &[usize]) -> Result<Box<[Constant]>, Error> {
+        let mut lists = Vec::new();
+        for names in changed.iter().filter_map(|&at| self.transforms.changed(at)) {
+            for name in [&names.different, &names.same].into_iter().flatten() {
+                let mut bytes = Vec::new();
+                self.header_codec(&list_schema(name))
+                    .await?
+                    .encode(|_| &[] as &[&str], &mut bytes)?;
+                lists.push((name.as_str().into(), bytes.into()));
+            }
+        }
+        Ok(lists.into())
     }
 
     async fn echoes<S: Source>(&self, unwraps: &[usize]) -> Result<Box<[Constant]>, Error> {
@@ -646,10 +661,7 @@ impl Layout {
         {
             for (name, changed) in [(&names.different, true), (&names.same, false)] {
                 let Some(name) = name else { continue };
-                let items = Schema::from(Type::String).optional();
-                let list = Schema::array(items).optional();
-                let list = Schema { name: Some(name.as_str().into()), ..list };
-                let codec = self.header_codec(&list).await?;
+                let codec = self.header_codec(&list_schema(name)).await?;
                 lists.push(List { step, name: name.as_str().into(), changed, codec });
             }
         }
@@ -1017,4 +1029,9 @@ pub fn chunk_headers(chunk: Option<&Chunk>) -> impl Iterator<Item = (&'static st
         let count = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
         CHUNK.into_iter().zip(values).take(count)
     })
+}
+
+fn list_schema(name: &str) -> Schema<'_> {
+    let list = Schema::array(Schema::from(Type::String).optional()).optional();
+    Schema { name: Some(name.into()), ..list }
 }

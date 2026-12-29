@@ -547,6 +547,7 @@ impl Engine {
         let mut draft = batch.draft(&outlet.topic);
         write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
         write_constants(&layout.context, &mut draft)?;
+        write_constants(&outbox.lists, &mut draft)?;
         if let Some(tracer) = tracer {
             for (name, value) in outbox.trace(tracer, row, stamp)? {
                 draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
@@ -1606,9 +1607,123 @@ mod tests {
         engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await?;
         let created = engine.emit(&channel, Change::Create(row), Origin { name: "n" }, None);
         assert!(
-            matches!(created.await, Err(Error::OutboxColumn(name)) if &*name == "aggregatetype")
+            matches!(created.await, Err(Error::OutboxColumn(text)) if &*text == "Unable to find payload field payload in event")
         );
         assert_eq!(engine.batch.len(), 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_columns_are_checked_in_java_order() -> Result<(), Box<dyn StdError>> {
+        let base = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.table.field.event.key=at\n";
+        for (more, expected) in [
+            (
+                "debezium.transforms.o.table.field.event.timestamp=x\n\
+                debezium.transforms.o.table.field.event.id=y\n",
+                "Unable to find timestamp field x in event",
+            ),
+            (
+                "debezium.transforms.o.table.field.event.timestamp=text\n",
+                "Field 'text' is not of type INT64",
+            ),
+            ("debezium.transforms.o.table.field.event.id=y\n", "y is not a valid field name"),
+            (
+                "debezium.transforms.o.route.by.field=id\n\
+                debezium.transforms.o.table.fields.additional.placement=z:envelope\n",
+                "Field 'id' is not of type STRING",
+            ),
+            (
+                "debezium.transforms.o.route.by.field=text\n\
+                debezium.transforms.o.table.fields.additional.placement=w:header,z:envelope\n\
+                debezium.transforms.o.table.field.event.key=v\n",
+                "Unable to find field z in event",
+            ),
+            (
+                "debezium.transforms.o.route.by.field=text\n\
+                debezium.transforms.o.table.fields.additional.placement=w:header\n\
+                debezium.transforms.o.table.field.event.key=v\n",
+                "w is not a valid field name",
+            ),
+            (
+                "debezium.transforms.o.route.by.field=text\n\
+                debezium.transforms.o.table.field.event.key=v\n",
+                "v is not a valid field name",
+            ),
+            (
+                "debezium.transforms.o.route.by.field=id\n\
+                debezium.transforms.o.table.fields.additional.placement=w:header\n",
+                "w is not a valid field name",
+            ),
+            ("debezium.transforms.o.route.by.field=id\n", "Field 'id' is not of type STRING"),
+        ] {
+            let text = format!("{base}{more}");
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema(),
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            let created =
+                engine.emit(&channel, Change::Create(Line("x")), Origin { name: "n" }, None);
+            match created.await {
+                Err(Error::OutboxColumn(text)) => assert_eq!(&*text, expected),
+                other => return Err(format!("{expected}: {:?}", other.err()).into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_events_carry_the_empty_lists_of_an_earlier_change_step()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=c,o,f\n\
+            debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+            debezium.transforms.c.header.changed.name=changed\n\
+            debezium.transforms.c.header.unchanged.name=same\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.key=at\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.f.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.f.regex=(.*)\n\
+            debezium.transforms.f.replacement=seen\n\
+            debezium.transforms.f.predicate=p\n\
+            debezium.predicates=p\n\
+            debezium.predicates.p.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.p.name=same\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let table = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(table).await?;
+        engine.emit(&channel, Change::Create(Line("r")), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        assert_eq!(message.topic, "seen");
+        let headers = message.headers().filter(|(name, _)| !name.starts_with("__debezium."));
+        let mut seen = Vec::new();
+        for (name, bytes) in headers {
+            seen.push((name.to_owned(), serde_json::from_slice::<Value>(bytes)?["payload"].take()));
+        }
+        let names = seen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["changed", "same", "id"]);
+        assert_eq!((&seen[0].1, &seen[1].1), (&json!([]), &json!([])));
         Ok(())
     }
 

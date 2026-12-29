@@ -159,6 +159,7 @@ impl Planned {
 pub struct Outbox {
     name: Box<str>,
     pub step: usize,
+    pub lists: Box<[Constant]>,
     route: usize,
     key: usize,
     payload: usize,
@@ -228,71 +229,137 @@ pub struct Value<'a, R> {
 
 struct Payload<'a, R>(&'a Value<'a, R>);
 
-fn position(row: &Schema<'_>, name: &str, kind: Option<Type>) -> Result<usize, Error> {
-    let fits = |schema: &Schema<'_>| kind.is_none_or(|kind| schema.r#type == kind);
-    let mut fields = row.fields.iter().flatten();
-    fields
-        .position(|field| field.name == name && fits(field.schema.as_ref()))
-        .ok_or_else(|| Error::OutboxColumn(name.into()))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Header,
+    Envelope,
+    Partition,
 }
 
-fn column<'s>(row: &'s Schema<'static>, at: usize) -> &'s Column<'static> {
+#[derive(Clone, Copy)]
+enum Role {
+    Payload,
+    Timestamp,
+    Envelope,
+    Field,
+}
+
+fn position(row: &Schema<'_>, name: &str, kind: Option<Type>, role: Role) -> Result<usize, Error> {
+    let Some(at) = row.fields.iter().flatten().position(|field| field.name == name) else {
+        return Err(Error::OutboxColumn(
+            match role {
+                Role::Payload => format!("Unable to find payload field {name} in event"),
+                Role::Timestamp => format!("Unable to find timestamp field {name} in event"),
+                Role::Envelope => format!("Unable to find field {name} in event"),
+                Role::Field => format!("{name} is not a valid field name"),
+            }
+            .into(),
+        ));
+    };
+    match kind {
+        Some(kind) if column(row, at).schema.as_ref().r#type != kind => {
+            let kind = serde_json::to_value(kind)?;
+            let kind = kind.as_str().unwrap_or_default().to_ascii_uppercase();
+            Err(Error::OutboxColumn(format!("Field '{name}' is not of type {kind}").into()))
+        }
+        _ => Ok(at),
+    }
+}
+
+fn timed(row: &Schema<'_>, name: &str) -> Result<(), Error> {
+    let at = position(row, name, Some(Type::Int64), Role::Timestamp)?;
+    match column(row, at).schema.as_ref().name.as_deref() {
+        Some(name) if TIMES.contains(&name) => Ok(()),
+        Some(name) => Err(Error::OutboxColumn(
+            format!("Unsupported field type {name} for event timestamp").into(),
+        )),
+        None => Err(Error::OutboxColumn(
+            "Unsupported field type INT64 (without logical schema name) for event timestamp".into(),
+        )),
+    }
+}
+
+fn column<'s, 'a>(row: &'s Schema<'a>, at: usize) -> &'s Column<'a> {
     &row.fields.as_deref().unwrap_or_default()[at]
 }
 
 impl Outbox {
     pub async fn new(
         settings: &Settings,
-        step: usize,
+        (step, lists): (usize, Box<[Constant]>),
         name: &str,
         row: &Schema<'static>,
         layout: &Layout,
     ) -> Result<Self, Error> {
         let schema = |at| column(row, at).schema.as_ref();
-        if let Some(name) = &settings.timestamp {
-            let at = position(row, name, Some(Type::Int64))?;
-            if !schema(at).name.as_deref().is_some_and(|name| TIMES.contains(&name)) {
-                return Err(Error::OutboxColumn(name.as_str().into()));
-            }
-        }
-        let id = Field { name: "id".into(), at: position(row, &settings.id, None)? };
-        let (mut headers, mut fields, mut partition) = (vec![id], None::<Vec<_>>, None);
+        let mut placements = Vec::new();
         for text in settings.additional.split(',').filter(|text| !text.trim().is_empty()) {
             let mut parts = text.split(':').map(str::trim);
             let column = parts.next().unwrap_or_default();
             let place = parts.next().map(str::to_ascii_lowercase);
-            let place = place.as_deref().filter(|_| text.matches(':').count() < 3);
-            let kind = (place == Some("partition")).then_some(Type::Int32);
-            if place == Some("envelope") {
-                fields.get_or_insert_default();
-            }
-            if settings.missing == Missing::Ignore && position(row, column, None).is_err() {
-                continue;
-            }
-            let at = position(row, column, kind)?;
-            let field = Field { name: parts.next().unwrap_or(column).into(), at };
-            match place {
-                Some("header") => headers.push(field),
-                Some("envelope") => fields.get_or_insert_default().push(field),
-                Some("partition") => partition = Some(at),
+            let place = match place.as_deref().filter(|_| text.matches(':').count() < 3) {
+                Some("header") => Place::Header,
+                Some("envelope") => Place::Envelope,
+                Some("partition") => Place::Partition,
                 _ => return Err(Error::Placement(text.into())),
+            };
+            placements.push((column, place, parts.next().unwrap_or(column)));
+        }
+        let payload = position(row, &settings.payload, None, Role::Payload)?;
+        if let Some(name) = &settings.timestamp {
+            timed(row, name)?;
+        }
+        let id = Field { name: "id".into(), at: position(row, &settings.id, None, Role::Field)? };
+        let enveloped = placements.iter().any(|&(_, place, _)| place == Place::Envelope);
+        let version = settings.version.as_deref().filter(|_| enveloped);
+        let version =
+            version.map(|name| position(row, name, Some(Type::Int32), Role::Field)).transpose()?;
+        let route = || position(row, &settings.route, Some(Type::String), Role::Field);
+        let routed = enveloped.then(route).transpose()?;
+        let ignores = |column| {
+            settings.missing == Missing::Ignore
+                && row.fields.iter().flatten().all(|field| field.name != column)
+        };
+        let mut fields = Vec::new();
+        for &(column, _, alias) in
+            placements.iter().filter(|(_, place, _)| *place == Place::Envelope)
+        {
+            if !ignores(column) {
+                let at = position(row, column, None, Role::Envelope)?;
+                fields.push(Field { name: alias.into(), at });
             }
         }
+        let (mut headers, mut partition) = (vec![id], None);
+        for &(column, place, alias) in &placements {
+            match place {
+                _ if ignores(column) => {}
+                Place::Envelope => {}
+                Place::Header => headers.push(Field {
+                    name: alias.into(),
+                    at: position(row, column, None, Role::Field)?,
+                }),
+                Place::Partition => {
+                    partition = Some(position(row, column, Some(Type::Int32), Role::Field)?);
+                }
+            }
+        }
+        let key = position(row, &settings.key, None, Role::Field)?;
+        let route = routed.map_or_else(route, Ok)?;
         let mut encoded = Vec::with_capacity(headers.len());
         for field in headers {
             let codec = layout.header_codec(schema(field.at)).await?;
             encoded.push((field, codec));
         }
-        let version = settings.version.as_deref().filter(|_| fields.is_some());
         Ok(Self {
             name: name.into(),
             step,
-            route: position(row, &settings.route, Some(Type::String))?,
-            key: position(row, &settings.key, None)?,
-            payload: position(row, &settings.payload, None)?,
-            version: version.map(|name| position(row, name, Some(Type::Int32))).transpose()?,
+            lists,
+            route,
+            key,
+            payload,
+            version,
             partition,
-            fields: fields.map(Into::into),
+            fields: enveloped.then(|| fields.into()),
             headers: encoded.into(),
             expansion: if settings.expand {
                 Some(Expansion {
@@ -307,7 +374,7 @@ impl Outbox {
             invalid: settings.invalid,
             tombstones: settings.tombstones,
             trace: Trace {
-                at: position(row, &settings.trace_field, Some(Type::String)).ok(),
+                at: position(row, &settings.trace_field, Some(Type::String), Role::Field).ok(),
                 encoding: settings.trace_encoding,
                 operation: settings.trace_operation.as_str().into(),
                 required: settings.trace_required,
@@ -317,7 +384,7 @@ impl Outbox {
 
     pub async fn plan(
         settings: &Settings,
-        step: usize,
+        step: (usize, Box<[Constant]>),
         name: &str,
         row: &Schema<'static>,
         layout: &Layout,
@@ -425,7 +492,8 @@ impl Outbox {
     }
 
     pub fn headers(&self) -> impl Iterator<Item = &str> {
-        self.headers.iter().map(|(field, _)| &*field.name)
+        let lists = self.lists.iter().map(|(name, _)| &**name);
+        lists.chain(self.headers.iter().map(|(field, _)| &*field.name))
     }
 
     pub async fn outlet<R>(

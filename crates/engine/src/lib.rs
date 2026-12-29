@@ -72,9 +72,7 @@ pub enum Error {
     NoType(Box<str>),
     #[error("the predicate {0} is not in debezium.predicates")]
     UnknownPredicate(Box<str>),
-    #[error(
-        "the EventRouter transform cannot follow ExtractChangedRecordState or come before a table router"
-    )]
+    #[error("the EventRouter transform cannot come before a table router")]
     OutboxCombined,
     #[error("{0} is not a valid topic name")]
     Topic(Box<str>),
@@ -86,7 +84,7 @@ pub enum Error {
     Tracing(#[from] opentelemetry_otlp::ExporterBuildError),
     #[error("negate must be true or false, not {0}")]
     Negate(Box<str>),
-    #[error("the outbox table has no column {0} of the right type")]
+    #[error("{0}")]
     OutboxColumn(Box<str>),
     #[error("{0} is not a valid placement of an outbox column")]
     Placement(Box<str>),
