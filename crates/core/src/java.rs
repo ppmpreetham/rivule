@@ -12,6 +12,7 @@ use chrono_tz::{OffsetComponents, OffsetName, Tz, TzOffset};
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
+use super::bins::Table;
 use super::{Form, serialize_text};
 
 const PLAIN_REALS: Range<f64> = 1e-3..1e7;
@@ -196,14 +197,25 @@ impl JavaOrder {
     }
 
     pub fn sort(&mut self, start: u32, hashes: impl Iterator<Item = i32>) -> u32 {
+        self.sort_by(start, hashes, |_, _| Ordering::Equal)
+    }
+
+    pub fn sort_by(
+        &mut self,
+        start: u32,
+        hashes: impl Iterator<Item = i32>,
+        compare: impl Fn(usize, usize) -> Ordering,
+    ) -> u32 {
         self.spreads.clear();
         self.spreads.extend(hashes.map(spread));
         let mut buckets = start;
+        let mut treed = false;
         self.count(buckets, 0);
         for at in 0..self.spreads.len() {
             let own = (self.spreads[at] & (buckets - 1)) as usize;
             let bin = self.bins[own];
             self.bins[own] += 1;
+            treed |= bin >= 8 && buckets >= 64;
             let wide = bin >= 8 && buckets < 64;
             buckets <<= u32::from(wide);
             let full = (at + 1) * 4 > buckets as usize * 3;
@@ -212,9 +224,14 @@ impl JavaOrder {
                 self.count(buckets, at + 1);
             }
         }
+        self.order.clear();
+        if treed {
+            let order = Table::order(start as usize, &self.spreads, compare);
+            self.order.extend(order.into_iter().map(|at| at as u32));
+            return buckets;
+        }
         let mut next = 0;
         self.bins.iter_mut().for_each(|bin| (*bin, next) = (next, next + *bin));
-        self.order.clear();
         self.order.resize(self.spreads.len(), 0);
         let mask = buckets - 1;
         for (at, spread) in self.spreads.iter().enumerate() {
@@ -515,6 +532,31 @@ mod tests {
         assert_eq!(ordered(16, &many), java);
         let java = ["t4", "t5", "t6", "t10", "t7", "t8", "t9", "t11", "t0", "t1", "t2", "t3"];
         assert_eq!(ordered(16, &many[..12]), java);
+    }
+
+    #[test]
+    fn crowded_buckets_follow_java_tree_bins() {
+        let halves = ["Aa", "BB"];
+        let mut keys = Vec::new();
+        for at in 0..60 {
+            keys.push(format!("k{at}"));
+            if at % 3 == 0 && at < 48 {
+                let pairs = (0..4).map(|bit| halves[((at / 3) >> bit) & 1]).collect::<String>();
+                keys.push(format!("p{pairs}"));
+                keys.push(format!("q{pairs}"));
+            }
+        }
+        let mut order = JavaOrder::default();
+        let hashes = keys.iter().map(|key| java_hash(key).unwrap_or_default());
+        order.sort_by(16, hashes, |left, right| java_compare(&keys[left], &keys[right]));
+        let java = "53,50,55,54,59,58,63,47,12,2,60,7,72,17,22,62,42,27,67,32,52,37,77,57,65,64,0,3,68,4,5,70,8,69,9,74,10,73,13,78,14,75,15,80,79,81,83,82,85,84,6,11,1,16,19,87,76,21,61,41,26,66,46,31,71,51,36,56,18,86,23,89,20,88,25,91,24,90,29,28,33,30,34,38,35,40,39,44,43,48,45,49";
+        assert!(order.order().map(|at| at.to_string()).eq(java.split(',')));
+        let shorts = (0..70)
+            .map(|at| if at % 5 == 0 { at / 5 * 64 + 3 } else { at * 7 + 1 })
+            .collect::<Vec<i32>>();
+        order.sort_by(16, shorts.iter().copied(), |left, right| shorts[left].cmp(&shorts[right]));
+        let java = "0,10,20,30,40,50,60,37,19,1,56,38,2,57,39,21,3,58,22,4,59,41,23,42,24,6,61,43,7,62,44,26,8,63,27,9,64,15,5,46,35,45,55,65,28,47,29,11,66,48,12,67,49,31,13,68,32,14,69,51,33,52,34,16,53,17,54,36,18";
+        assert!(order.order().map(|at| at.to_string()).eq(java.split(',')));
     }
 
     #[test]

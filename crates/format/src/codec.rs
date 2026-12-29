@@ -611,10 +611,10 @@ mod tests {
 
     use allocation_counter::measure;
     use chrono::NaiveDate;
-    use rivule_core::{Moment, Schema, Structure, Structured, Type};
+    use rivule_core::{Moment, RawBytes, Schema, Structure, Structured, Type};
     use serde::Serialize;
 
-    use super::{ApicurioText, Codec, Error, Headed, Names, Root};
+    use super::{ApicurioText, Codec, DECIMAL, Error, Headed, Names, Root};
     use crate::registry::Role;
 
     #[derive(Serialize)]
@@ -755,6 +755,62 @@ mod tests {
         let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
         assert!(Root::try_from(&Schema::from(Type::Struct).field("d", date)).is_err());
         Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Priced {
+        d: RawBytes<'static>,
+    }
+
+    #[test]
+    fn protobuf_decimals_carry_the_precision_of_the_value() -> Result<(), Box<dyn StdError>> {
+        let decimal = || {
+            Schema::logical(Type::Bytes, DECIMAL)
+                .parameter("scale", "2")
+                .parameter("connect.decimal.precision", "10")
+        };
+        let bare = Root::try_from(&decimal())?;
+        assert_eq!(bare.to_string(), Root::try_from(&Schema::from(Type::Bytes))?.to_string());
+        let bare = Codec::Protobuf { id: 5, root: bare };
+        let wrapped = Root::try_from(&Schema::from(Type::Struct).field("d", decimal()))?;
+        let wrapped = Codec::Protobuf { id: 5, root: wrapped };
+        for (bytes, value) in [
+            (&[0, 150][..], &b"\x0a\x02\0\x96\x10\x03\x18\x02"[..]),
+            (&[0], b"\x0a\x01\0\x10\x01\x18\x02"),
+            (&[0xff, 0x6a], b"\x0a\x02\xff\x6a\x10\x03\x18\x02"),
+        ] {
+            let mut out = Vec::new();
+            bare.encode(|form| RawBytes(bytes, form), &mut out)?;
+            assert_eq!(out, [&b"\0\0\0\0\x05\0"[..], value].concat());
+            out.clear();
+            wrapped.encode(|form| Priced { d: RawBytes(bytes, form) }, &mut out)?;
+            let length = u8::try_from(value.len())?;
+            assert_eq!(out, [&b"\0\0\0\0\x05\0\x0a"[..], &[length], value].concat());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decimal_precision_counts_digits_like_big_decimal() {
+        let wide = |digits: &str| {
+            let number = num_bigint::BigInt::parse_bytes(digits.as_bytes(), 10).unwrap_or_default();
+            crate::protobuf::precision(&number.to_signed_bytes_be())
+        };
+        for digits in [
+            "0",
+            "-1",
+            "9",
+            "10",
+            "99999999999999999999999999999999999999",
+            "170141183460469231731687303715884105727",
+            "-170141183460469231731687303715884105728",
+            "340282366920938463463374607431768211456",
+            "1000000000000000000000000000000000000000000000000000000000",
+            "-999999999999999999999999999999999999999999999999999999999999999999999999",
+        ] {
+            let expected = digits.trim_start_matches('-').len() as u64;
+            assert_eq!(wide(digits), expected, "{digits}");
+        }
     }
 
     fn text(headers: Option<&'static str>, use_id: Option<&'static str>) -> ApicurioText<'static> {

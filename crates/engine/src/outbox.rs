@@ -571,7 +571,7 @@ impl<R: Row> Serialize for Payload<'_, R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Value { outbox, event, form } = self.0;
         match &event.document {
-            Some(document) => document.serialize(serializer),
+            Some(document) => document.with(*form).serialize(serializer),
             None => event.row.value(outbox.payload, *form).serialize(serializer),
         }
     }

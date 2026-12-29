@@ -74,7 +74,8 @@ impl<'a> Sparse<'a> {
         let entries = self.entries().flatten().collect::<SmallVec<[_; 32]>>();
         let buckets = u32::try_from(entries.len()).unwrap_or(u32::MAX).next_power_of_two();
         let mut order = JavaOrder::default();
-        order.sort(buckets, entries.iter().map(|&(index, _)| i32::from(index)));
+        let hashes = entries.iter().map(|&(index, _)| i32::from(index));
+        order.sort_by(buckets, hashes, |left, right| entries[left].0.cmp(&entries[right].0));
         order.into_order().filter_map(move |at| entries.get(at).copied())
     }
 }

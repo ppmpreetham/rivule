@@ -77,7 +77,8 @@ impl Root {
                 Kind::Int8 | Kind::Int16 | Kind::Int32 => &[2, 8],
                 Kind::Bool => &[2, 12],
                 Kind::String => &[2, 14],
-                Kind::Bytes | Kind::Decimal { .. } | Kind::Entry | Kind::Message(_) => &[2, 16],
+                Kind::Decimal { .. } => &[0],
+                Kind::Bytes | Kind::Entry | Kind::Message(_) => &[2, 16],
             },
         }
     }

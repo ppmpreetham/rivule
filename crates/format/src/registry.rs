@@ -85,6 +85,7 @@ static ACCESS_TOKEN: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static EXPIRES_IN: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r#""expires_in"[ \t\n\x0B\f\r]*:[ \t\n\x0B\f\r]*([0-9]+)"#).ok());
 
+const CHECK_PERIOD: Duration = Duration::from_secs(30);
 const MARGIN: Duration = Duration::from_secs(30);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const LIFETIME: Duration = Duration::from_secs(3600);
@@ -171,7 +172,7 @@ pub struct Apicurio {
     pub global_id: bool,
     pub auth: Option<Auth>,
     pub headers: Option<[Box<str>; 2]>,
-    pub known: Mutex<HashMap<Box<str>, u32>>,
+    pub known: Mutex<HashMap<Box<str>, (u32, Instant)>>,
 }
 
 #[derive(Debug)]
@@ -192,6 +193,8 @@ struct Version {
     global_id: u32,
     content_id: u32,
     #[serde(default)]
+    group_id: Option<String>,
+    #[serde(default)]
     artifact_id: Option<String>,
     #[serde(default, rename = "version")]
     number: Option<String>,
@@ -208,22 +211,28 @@ const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'
 
 struct Reference {
     name: String,
+    group: Option<String>,
     artifact: String,
     version: String,
 }
 
+const NULL_HASH: i32 = 43;
+
 impl Reference {
-    fn java_hash(&self, group: &str) -> i32 {
-        [&*self.name, group, &self.artifact, &self.version].into_iter().fold(1, |hash, part| {
-            hash.wrapping_mul(59).wrapping_add(java_hash(part).unwrap_or_default())
+    fn java_hash(&self) -> i32 {
+        let parts =
+            [Some(&*self.name), self.group.as_deref(), Some(&self.artifact), Some(&self.version)];
+        parts.into_iter().fold(1, |hash, part| {
+            let own = part.map_or(NULL_HASH, |part| java_hash(part).unwrap_or_default());
+            hash.wrapping_mul(59).wrapping_add(own)
         })
     }
 }
 
-fn hashed<'k>(group: &str, known: &'k [Reference], references: &[usize]) -> Vec<&'k Reference> {
+fn hashed<'k>(known: &'k [Reference], references: &[usize]) -> Vec<&'k Reference> {
     let listed: Vec<_> = references.iter().filter_map(|&at| known.get(at)).collect();
     let mut order = JavaOrder::default();
-    order.sort(16, listed.iter().map(|reference| reference.java_hash(group)));
+    order.sort(16, listed.iter().map(|reference| reference.java_hash()));
     order.order().map(|at| listed[at]).collect()
 }
 
@@ -285,17 +294,22 @@ impl Registry {
         schema: &str,
     ) -> Result<u32, Error> {
         if let Some(apicurio) = &self.apicurio {
-            let known = apicurio.known.lock().ok().and_then(|known| known.get(schema).copied());
-            if let Some(id) = known {
-                return Ok(id);
-            }
             let artifact = match &apicurio.artifact {
                 Some(artifact) => Cow::Borrowed(&**artifact),
                 None => Cow::Owned(format!("{topic}-{}", role.suffix())),
             };
+            let cached = if apicurio.latest() { &*artifact } else { schema };
+            let fresh = |&(id, at): &(u32, Instant)| {
+                (!apicurio.latest() || at.elapsed() <= CHECK_PERIOD).then_some(id)
+            };
+            let known =
+                apicurio.known.lock().ok().and_then(|known| known.get(cached).and_then(fresh));
+            if let Some(id) = known {
+                return Ok(id);
+            }
             let id = self.artifacts(apicurio, &artifact, kind, schema).await?;
             if let Ok(mut known) = apicurio.known.lock() {
-                known.insert(schema.into(), id);
+                known.insert(cached.into(), (id, Instant::now()));
             }
             return Ok(id);
         }
@@ -323,7 +337,7 @@ impl Registry {
             let version = self.artifact(apicurio, artifact, kind, schema, (&[], &[])).await?;
             return Ok(version.content_id);
         }
-        if apicurio.find_latest && !apicurio.auto_register {
+        if apicurio.latest() {
             return Ok(self
                 .artifact(apicurio, artifact, kind, schema, (&[], &[]))
                 .await?
@@ -397,9 +411,10 @@ impl Registry {
                     let version = self.artifact(apicurio, &full, "AVRO", &text, (known, &nested));
                     let version = version.await?;
                     let artifact = version.artifact_id.ok_or(Error::Apicurio("artifactId"))?;
+                    let group = version.group_id;
                     let version = version.number.ok_or(Error::Apicurio("version"))?;
                     references.push(known.len());
-                    known.push(Reference { name: full.as_str().into(), artifact, version });
+                    known.push(Reference { name: full.as_str().into(), group, artifact, version });
                 }
                 *node = Value::String(if own == namespace { name } else { full });
             }
@@ -428,13 +443,13 @@ impl Registry {
         let url = &self.url;
         let version = if apicurio.auto_register {
             let listed = !references.is_empty();
-            let references = hashed(group, known, references).into_iter().map(|reference| {
-                json!({
-                    "artifactId": reference.artifact,
-                    "groupId": group,
-                    "name": reference.name,
-                    "version": reference.version,
-                })
+            let references = hashed(known, references).into_iter().map(|reference| {
+                let group = reference.group.as_deref().map(|group| ("groupId", group));
+                let entries = [("artifactId", &*reference.artifact)]
+                    .into_iter()
+                    .chain(group)
+                    .chain([("name", &*reference.name), ("version", &*reference.version)]);
+                Value::Object(entries.map(|(key, value)| (key.into(), value.into())).collect())
             });
             let mut content = json!({ "content": schema, "contentType": "application/json" });
             if listed {
@@ -479,6 +494,12 @@ impl Registry {
             found.versions.into_iter().next().ok_or_else(|| Error::NoArtifact(artifact.into()))?
         };
         Ok(version)
+    }
+}
+
+impl Apicurio {
+    const fn latest(&self) -> bool {
+        self.find_latest && !self.auto_register
     }
 }
 
@@ -533,12 +554,13 @@ pub mod tests {
         let known: Vec<_> = (0..14)
             .map(|at| Reference {
                 name: format!("io.x.Type{at}"),
+                group: Some("default".into()),
                 artifact: format!("io.x.Type{at}"),
                 version: "1".into(),
             })
             .collect();
         let listed: Vec<_> = (0..14).collect();
-        let names = hashed("default", &known, &listed).into_iter().map(|of| &of.name[9..]);
+        let names = hashed(&known, &listed).into_iter().map(|of| &of.name[9..]);
         let expected = "9,3,2,4,5,8,7,6,12,1,0,10,13,11".split(',');
         assert!(names.eq(expected));
     }
@@ -560,6 +582,7 @@ pub mod tests {
         let registry = Registry::apicurio(&url, apicurio);
         assert_eq!(registry.register("t", Role::Value, "AVRO", r#""string""#).await?, 3);
         assert_eq!(registry.register("t", Role::Value, "AVRO", r#""int""#).await?, 3);
+        assert_eq!(registry.register("u", Role::Value, "AVRO", r#""string""#).await?, 3);
         let seen = server.join().map_err(|_| "server panicked")??;
         assert!(seen[0].starts_with("POST /token "), "{}", seen[0]);
         assert!(
