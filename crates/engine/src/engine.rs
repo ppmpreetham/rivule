@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use bumpalo::Bump;
 use rivule_config::Properties;
 use rivule_core::{
-    Adjuster, Adjustment, Change, Description, Fields, Form, NameKind, Operation, Parent, Row,
-    Scalar, Source,
+    Adjuster, Adjustment, Change, Description, FieldNamers, Fields, Form, NameKind, Operation,
+    Parent, Row, Scalar, Source,
 };
 use rivule_format::{Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
@@ -89,7 +89,8 @@ pub struct Engine {
     notifier: Option<Notifier>,
     tracer: Option<Tracer>,
     schema_names: Adjuster,
-    field_names: Adjuster,
+    field_names: Adjustment,
+    namers: FieldNamers,
     scratch: Vec<u8>,
     meters: &'static Meters,
 }
@@ -202,7 +203,6 @@ impl Engine {
             Adjustment::None if avro => Adjustment::Avro,
             names => names,
         };
-        let field_names = Adjuster::new(field_names, NameKind::Field);
         let layout =
             Layout::new(properties, context, demands, schema_names.namer(), &settings.prefix)
                 .await?;
@@ -232,6 +232,7 @@ impl Engine {
             scratch: Vec::new(),
             schema_names,
             field_names,
+            namers: FieldNamers::default(),
             meters,
         })
     }
@@ -343,7 +344,7 @@ impl Engine {
     }
 
     pub fn field_name<'a>(&mut self, column: &'a str) -> Result<Cow<'a, str>, Error> {
-        Ok(self.field_names.adjust(column)?)
+        Ok(self.namers.adjust(self.field_names, column)?)
     }
 
     pub async fn define(&mut self, table: Description<'_>) -> Result<Channel, Error> {
@@ -465,7 +466,9 @@ impl Engine {
         let stamp = &Stamp { transaction, ..Stamp::now(source, event.op) };
         self.meters.event(event.op, source.metadata(), stamp.ts_ms);
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
-        let Self { layout, slots, batch, arena, lookup, envelopes, tracer, scratch, .. } = self;
+        let Self {
+            layout, slots, batch, arena, lookup, envelopes, tracer, scratch, namers, ..
+        } = self;
         let paths = Slot::paths(slots, channel);
         let ask = |question| layout.answer(question, event, stamp);
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
@@ -518,9 +521,7 @@ impl Engine {
                 }
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
-                (Operation::Read | Operation::Create, Some(row)) => {
-                    (outbox.ready(row)?, routes, row)
-                }
+                (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
                 (Operation::Truncate, _) => return Err(Error::OutboxTruncate),
                 _ => return Ok(()),
@@ -528,8 +529,9 @@ impl Engine {
             _ => return Ok(()),
         };
         let carried = tracer.as_ref().map(|tracer| outbox.trace(tracer, row, stamp)).transpose()?;
+        let outbox = outbox.ready(row)?;
         arena.reset();
-        let routed = &outbox.read(row, arena)?;
+        let routed = &outbox.read(row, arena, namers)?;
         let named = outbox.envelope(envelopes, &channel.row, routed, scratch)?;
         let shape = routed.document.map(|it| it.shape).filter(|_| layout.value.depends_on_schema());
         lookup.clear();
@@ -1676,6 +1678,10 @@ mod tests {
                 Schema::logical(Type::Int64, "io.debezium.time.Date"),
                 "Unsupported field type io.debezium.time.Date for event timestamp",
             ),
+            (
+                Schema::logical(Type::Int64, "org.apache.kafka.connect.data.Timestamp"),
+                "class java.util.Date cannot be cast to class java.lang.Long (java.util.Date and java.lang.Long are in module java.base of loader 'bootstrap')",
+            ),
         ] {
             let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
             let row = Schema::logical(Type::Struct, "t.Timed")
@@ -1861,6 +1867,45 @@ mod tests {
             engine.batch.seal();
             let message = engine.batch.messages().next().ok_or("no message")?;
             assert_eq!(message.topic, if traced { "seen" } else { "outbox.event.r" });
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn header_predicates_see_an_outbox_header_named_like_a_tracing_header()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o,f\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.key=at\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.table.fields.additional.placement=text:header:traceparent\n\
+            debezium.transforms.f.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.f.regex=(.*)\n\
+            debezium.transforms.f.replacement=seen\n\
+            debezium.transforms.f.predicate=p\n\
+            debezium.predicates=p\n\
+            debezium.predicates.p.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.p.name=traceparent\n";
+        for traced in [false, true] {
+            let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+            let provider = SdkTracerProvider::builder().build();
+            engine.tracer = traced.then(|| Tracer::new(&provider));
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema(),
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            engine.emit(&channel, Change::Create(Line("r")), Origin { name: "n" }, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            assert_eq!(message.topic, "seen");
         }
         Ok(())
     }

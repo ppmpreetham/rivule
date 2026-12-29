@@ -26,7 +26,7 @@ pub use java::{
     java_hash,
 };
 pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
-pub use names::{Adjuster, Adjustment, Conflict, Kind as NameKind, Namer};
+pub use names::{Adjuster, Adjustment, Conflict, FieldNamers, Kind as NameKind, Namer};
 pub use schema::{DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Type};
 pub use structured::{Moment, Structure, Structured, TimeOfDay};
 pub use text::serialize_text;

@@ -39,6 +39,7 @@ fe2o3-amqp-management = "0.18"
 fluss-rs = { version = "1", default-features = false, features = ["storage-memory"] }
 form_urlencoded = "1"
 flate2 = "1"
+hashlink = "0.11"
 hifijson = "0.5"
 hmac = "0.13"
 http = "1"

@@ -184,6 +184,7 @@ impl Condition {
             Predicate::Topic(pattern) => Ok(pattern.is_match(&plan.place.topic)),
             Predicate::Tombstone => Ok(value == Value::Null),
             Predicate::Header(name) if moved == Some(&**name) => ask(Question::Moved),
+            Predicate::Header(name) if headers.contains(&&**name) => Ok(true),
             Predicate::Header(name) if let Some(header) = tracing(name) => {
                 ask(Question::Traced(header))
             }

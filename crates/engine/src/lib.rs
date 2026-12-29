@@ -1,3 +1,4 @@
+mod blocks;
 mod channel;
 mod claim;
 mod cloud;
