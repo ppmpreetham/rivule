@@ -5,7 +5,7 @@ mod postgres;
 mod redis;
 pub mod rocket;
 
-pub use kafka::KafkaProducer;
+pub use kafka::{KafkaOptions, KafkaProducer, is_java_client_key};
 pub use keystore::{
     Keystore, KeystoreError, Names, Roots, certificates_pem, java_protocols, system_roots,
 };

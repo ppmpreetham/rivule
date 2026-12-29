@@ -24,8 +24,13 @@ impl<B: Bucket> Blob<B> {
         if !bucket.container_exists().await? {
             bucket.create_container().await?;
         }
-        let text = bucket.read().await?.map(Vec::from).unwrap_or_default();
-        each_line(&text, &mut |_| Ok::<_, Error>(()))?;
+        let stored = bucket.read().await?.unwrap_or_default();
+        let mut text = Vec::with_capacity(stored.len());
+        each_line(&stored, &mut |record| {
+            text.extend_from_slice(NEWLINE);
+            record.compact(&mut text);
+            Ok::<_, Error>(())
+        })?;
         Ok(Self { bucket, text })
     }
 }
@@ -57,5 +62,62 @@ impl<B: Bucket> Store for Blob<B> {
 
     async fn initialize(&mut self) -> Result<(), Error> {
         self.bucket.create_container().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+    use std::sync::Mutex;
+
+    use bytes::Bytes;
+
+    use super::{Blob, Bucket, Error, NEWLINE, Record, Store};
+
+    #[derive(Default)]
+    struct Fake {
+        stored: Option<&'static str>,
+        written: Mutex<Vec<u8>>,
+    }
+
+    impl Bucket for Fake {
+        fn container_exists(&self) -> impl Future<Output = Result<bool, Error>> {
+            ready(Ok(true))
+        }
+
+        fn create_container(&self) -> impl Future<Output = Result<(), Error>> {
+            ready(Ok(()))
+        }
+
+        fn read(&self) -> impl Future<Output = Result<Option<Bytes>, Error>> {
+            ready(Ok(self.stored.map(|text| Bytes::from_static(text.as_bytes()))))
+        }
+
+        fn write(&self, content: &Bytes) -> impl Future<Output = Result<(), Error>> {
+            if let Ok(mut written) = self.written.lock() {
+                *written = content.to_vec();
+            }
+            ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stored_records_are_written_again_like_javas_documents() -> Result<(), Error> {
+        let stored = "\r\n{ \"source\" : {}, \"position\" : {\"p\":1.50}, \"x\":\"\\/\" }\n\n{\"source\":null,\"position\":{},\"ts_ms\":\"t\"}\r";
+        let mut blob = Blob::start(Fake { stored: Some(stored), ..Fake::default() }).await?;
+        blob.record(&Record { ddl: Some("d".into()), ..Record::default() }).await?;
+        let written =
+            blob.bucket.written.lock().map(|written| written.to_vec()).unwrap_or_default();
+        let lines = [
+            r#"{"source":{},"position":{"p":1.5},"x":"/"}"#,
+            r#"{"source":null,"position":{},"ts_ms":"t"}"#,
+            r#"{"source":{},"position":{},"ddl":"d"}"#,
+        ];
+        let expected = lines.iter().flat_map(|line| [NEWLINE, line.as_bytes()]).flatten();
+        assert_eq!(
+            String::from_utf8_lossy(&written),
+            String::from_utf8_lossy(&expected.copied().collect::<Vec<_>>())
+        );
+        Ok(())
     }
 }

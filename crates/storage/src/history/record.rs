@@ -1,6 +1,9 @@
 use std::borrow::Cow;
+use std::fmt;
 use std::io::{self, Write};
 
+use rivule_core::JavaReal;
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
 use serde_json::value::RawValue;
@@ -12,41 +15,88 @@ const INDENT: &[u8] = b"  ";
 #[serde(transparent)]
 pub struct Document<'a>(#[serde(borrow)] pub Option<&'a RawValue>);
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct Record<'a> {
-    #[serde(borrow, default)]
     pub source: Document<'a>,
-    #[serde(borrow, default)]
     pub position: Document<'a>,
-    #[serde(rename = "ts_ms", default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ts_ms", skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<i64>,
-    #[serde(
-        rename = "databaseName",
-        default,
-        deserialize_with = "text",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "databaseName", skip_serializing_if = "Option::is_none")]
     pub database: Option<Cow<'a, str>>,
-    #[serde(
-        rename = "schemaName",
-        default,
-        deserialize_with = "text",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "schemaName", skip_serializing_if = "Option::is_none")]
     pub schema: Option<Cow<'a, str>>,
-    #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ddl: Option<Cow<'a, str>>,
-    #[serde(rename = "tableChanges", borrow, default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "tableChanges", skip_serializing_if = "Option::is_none")]
     pub changes: Option<&'a RawValue>,
+    #[serde(skip)]
+    pub(crate) stored: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
-fn text<'de: 'a, 'a, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Cow<'a, str>>, D::Error> {
-    Ok(Option::<Text<'a>>::deserialize(deserializer)?.map(|Text(text)| text))
+type Member<'a> = (Cow<'a, str>, &'a RawValue);
+
+struct Members<'a>(SmallVec<[Member<'a>; 8]>);
+
+impl<'de> Deserialize<'de> for Members<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Members<'de>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut members = SmallVec::<[Member<'de>; 8]>::new();
+                while let Some(Text(key)) = map.next_key::<Text<'de>>()? {
+                    let value = map.next_value::<&'de RawValue>()?;
+                    match members.iter_mut().find(|(known, _)| *known == key) {
+                        Some((_, old)) => *old = value,
+                        None => members.push((key, value)),
+                    }
+                }
+                Ok(Members(members))
+            }
+        }
+
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+struct Items<'o>(&'o mut Vec<u8>);
+
+impl<'de> DeserializeSeed<'de> for Items<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Items<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array")
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut items: S) -> Result<(), S::Error> {
+        self.0.push(b'[');
+        let mut first = true;
+        while let Some(item) = items.next_element::<&'de RawValue>()? {
+            if !std::mem::take(&mut first) {
+                self.0.push(b',');
+            }
+            jackson(item, self.0).map_err(de::Error::custom)?;
+        }
+        self.0.push(b']');
+        Ok(())
+    }
 }
 
 impl Serialize for Document<'_> {
@@ -79,9 +129,78 @@ impl Formatter for Jackson {
     }
 }
 
+fn string(out: &mut Vec<u8>, text: &str) {
+    let written = text.serialize(&mut serde_json::Serializer::with_formatter(&mut *out, Jackson));
+    debug_assert!(written.is_ok(), "writing into memory cannot fail");
+}
+
+fn number(out: &mut Vec<u8>, text: &str) -> serde_json::Result<()> {
+    if !text.contains(['.', 'e', 'E']) {
+        out.extend_from_slice(if text == "-0" { b"0" } else { text.as_bytes() });
+        return Ok(());
+    }
+    let value = text.parse::<f64>().map_err(de::Error::custom)?;
+    if value.is_infinite() {
+        string(out, if value > 0.0 { "Infinity" } else { "-Infinity" });
+    } else {
+        let written = write!(out, "{}", JavaReal(value));
+        debug_assert!(written.is_ok(), "writing into memory cannot fail");
+    }
+    Ok(())
+}
+
+fn jackson(raw: &RawValue, out: &mut Vec<u8>) -> serde_json::Result<()> {
+    let text = raw.get();
+    match text.as_bytes().first() {
+        Some(b'{') => {
+            let Members(members) = serde_json::from_str(text)?;
+            out.push(b'{');
+            for (at, (key, value)) in members.iter().enumerate() {
+                if at > 0 {
+                    out.push(b',');
+                }
+                string(out, key);
+                out.push(b':');
+                jackson(value, out)?;
+            }
+            out.push(b'}');
+        }
+        Some(b'[') => Items(out).deserialize(&mut serde_json::Deserializer::from_str(text))?,
+        Some(b'"') => {
+            let Text(value) = serde_json::from_str(text)?;
+            string(out, &value);
+        }
+        Some(b't' | b'f' | b'n') => out.extend_from_slice(text.as_bytes()),
+        _ => number(out, text)?,
+    }
+    Ok(())
+}
+
+fn text<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
+    serde_json::from_str::<Text<'a>>(raw.get()).ok().map(|Text(text)| text)
+}
+
 impl<'a> Record<'a> {
-    pub fn parse(text: &'a [u8]) -> serde_json::Result<Self> {
-        serde_json::from_slice(text)
+    pub fn parse(bytes: &'a [u8]) -> serde_json::Result<Self> {
+        let stored = serde_json::from_slice::<&'a RawValue>(bytes)?;
+        if !stored.get().starts_with('{') {
+            return Err(de::Error::custom("Expected data to start with an Object"));
+        }
+        let Members(members) = serde_json::from_str(stored.get())?;
+        let mut record = Self { stored: Some(stored), ..Self::default() };
+        for (key, value) in members {
+            match &*key {
+                "source" => record.source = Document(Some(value)),
+                "position" => record.position = Document(Some(value)),
+                "ts_ms" => record.timestamp = serde_json::from_str(value.get()).ok(),
+                "databaseName" => record.database = text(value),
+                "schemaName" => record.schema = text(value),
+                "ddl" => record.ddl = text(value),
+                "tableChanges" => record.changes = Some(value),
+                _ => {}
+            }
+        }
+        Ok(record)
     }
 
     #[must_use]
@@ -91,9 +210,15 @@ impl<'a> Record<'a> {
 
     pub fn compact(&self, out: &mut Vec<u8>) {
         let start = out.len();
-        let written =
-            self.serialize(&mut serde_json::Serializer::with_formatter(&mut *out, Jackson));
-        debug_assert!(written.is_ok(), "writing into memory cannot fail");
+        let written = match self.stored {
+            Some(stored) => jackson(stored, out),
+            None => self.serialize(&mut serde_json::Serializer::with_formatter(&mut *out, Jackson)),
+        };
+        if let (Err(error), Some(stored)) = (written, self.stored) {
+            tracing::warn!(%error, "a stored schema history record is written back as it was stored");
+            out.truncate(start);
+            out.extend_from_slice(stored.get().as_bytes());
+        }
         squeeze(out, start);
     }
 
@@ -262,6 +387,27 @@ mod tests {
         out.clear();
         record.pretty(&mut out, &mut scratch);
         assert_eq!(String::from_utf8_lossy(&out), lines(indented));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_record_is_written_back_as_javas_document() -> serde_json::Result<()> {
+        let stored = br#"{"zz":{"b":1,"a":[1.50,1E2,-0,1e-5,12345678.0,1e400,-0.0,123456789012345678901234567890]},"source":null,"ts_ms":"t","a":"\/\u00e9\u001f","a":2,"position":{"k":1,"k":{"x":true}},"ddl":7}"#;
+        let record = Record::parse(stored)?;
+        assert!(record.timestamp.is_none() && record.ddl.is_none() && !record.is_valid());
+        let mut out = Vec::new();
+        record.compact(&mut out);
+        let expected = r#"{"zz":{"b":1,"a":[1.5,100.0,0,1.0E-5,1.2345678E7,"Infinity",-0.0,123456789012345678901234567890]},"source":null,"ts_ms":"t","a":2,"position":{"k":{"x":true}},"ddl":7}"#;
+        assert_eq!(String::from_utf8_lossy(&out), expected);
+        let escaped =
+            Record::parse(br#"{"source":{"s":"\/\u00e9\u001f\ud83d\ude00"},"position":{}}"#)?;
+        out.clear();
+        escaped.compact(&mut out);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "{\"source\":{\"s\":\"/\u{e9}\\u001F\u{1f600}\"},\"position\":{}}"
+        );
+        assert!(Record::parse(b"[{}]").is_err());
         Ok(())
     }
 }

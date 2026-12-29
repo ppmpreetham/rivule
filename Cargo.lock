@@ -6904,6 +6904,7 @@ version = "0.1.0"
 dependencies = [
  "rdkafka",
  "regex",
+ "rivule-client",
  "rivule-config",
  "rivule-core",
  "serde",
@@ -6991,6 +6992,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rivule-client",
  "rivule-config",
+ "rivule-core",
  "ruzstd",
  "serde",
  "serde_json",

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use rdkafka::message::{Header, OwnedHeaders};
 use rdkafka::producer::BaseRecord;
-use rivule_client::KafkaProducer;
+use rivule_client::{KafkaOptions, KafkaProducer};
 use rivule_config::Properties;
 use serde::Deserialize;
 
@@ -11,7 +11,6 @@ use super::error::Error;
 
 const PREFIX: &str = "debezium.sink.kafka.";
 const PRODUCER: &str = "producer.";
-const JAVA_ONLY: [&str; 2] = ["key.serializer", "value.serializer"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,11 +24,9 @@ pub struct Kafka(KafkaProducer);
 impl Kafka {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
         let Settings { wait } = properties.section_without(PREFIX, &[PRODUCER])?;
-        let options = properties
-            .pairs("debezium.sink.kafka.producer.")
-            .filter(|(key, _)| !JAVA_ONLY.contains(key));
+        let options = KafkaOptions::from_java(properties.pairs("debezium.sink.kafka.producer."))?;
         let wait = Some(wait).filter(|&wait| wait > 0).map(Duration::from_millis);
-        Ok(Self(KafkaProducer::new(options, wait)?))
+        Ok(Self(KafkaProducer::new(options.pairs(), wait)?))
     }
 
     pub async fn write(&self, batch: &Batch) -> Result<(), Error> {

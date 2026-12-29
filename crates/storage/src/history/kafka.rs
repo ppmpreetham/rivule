@@ -8,7 +8,7 @@ use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::BaseRecord;
 use rdkafka::{Message, Offset, TopicPartitionList};
-use rivule_client::KafkaProducer;
+use rivule_client::{KafkaOptions, KafkaProducer};
 use rivule_config::{Masked, Properties};
 use serde::Deserialize;
 use tokio::task::{block_in_place, yield_now};
@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::{Error, PREFIX, Record, Store};
 
-const JAVA_ONLY: [&str; 4] =
-    ["key.serializer", "value.serializer", "key.deserializer", "value.deserializer"];
+const SERIALIZER: &str = "org.apache.kafka.common.serialization.StringSerializer";
+const DESERIALIZER: &str = "org.apache.kafka.common.serialization.StringDeserializer";
 const PARTITION: i32 = 0;
 const ANSWER: Duration = Duration::from_secs(60);
 const FIVE_YEARS: i64 = 5 * 365 * 24 * 60 * 60 * 1000;
@@ -72,8 +72,7 @@ pub struct Plan {
 fn options(properties: &Properties, section: &str) -> Vec<(Box<str>, Box<str>)> {
     properties
         .pairs(&format!("{PREFIX}{section}"))
-        .filter(|(key, _)| !JAVA_ONLY.contains(key))
-        .map(|(key, value)| (key.into(), value.trim().into()))
+        .map(|(key, value)| (key.into(), value.into()))
         .collect()
 }
 
@@ -113,6 +112,10 @@ fn owned((key, value): (&str, &str)) -> (String, String) {
     (key.into(), value.into())
 }
 
+fn client(options: &KafkaOptions) -> ClientConfig {
+    options.pairs().map(owned).collect()
+}
+
 impl Kafka {
     pub fn start(plan: Plan) -> Result<Self, Error> {
         let Plan { settings, name, producer, consumer } = plan;
@@ -123,7 +126,9 @@ impl Kafka {
             ("max.in.flight.requests.per.connection", "1"),
             ("enable.idempotence", "false"),
             ("batch.size", "32768"),
-            ("queue.buffering.max.kbytes", "1024"),
+            ("buffer.memory", "1048576"),
+            ("key.serializer", SERIALIZER),
+            ("value.serializer", SERIALIZER),
         ];
         let consume = [
             ("bootstrap.servers", servers),
@@ -133,6 +138,8 @@ impl Kafka {
             ("enable.auto.commit", "false"),
             ("session.timeout.ms", "10000"),
             ("auto.offset.reset", "earliest"),
+            ("key.deserializer", DESERIALIZER),
+            ("value.deserializer", DESERIALIZER),
         ];
         tracing::info!(
             "KafkaSchemaHistory Consumer config: {}",
@@ -142,16 +149,17 @@ impl Kafka {
             "KafkaSchemaHistory Producer config: {}",
             Masked(|| config(&produce, &producer))
         );
-        let admin = config(&produce[..2], &producer).map(owned).collect();
-        let check = format!("{name}-topic-check");
-        let checking = config(&[produce[0], ("client.id", &check)], &producer).map(owned).collect();
-        let consumer = config(&consume, &consumer).map(owned).collect();
-        let producer = KafkaProducer::new(config(&produce, &producer), None)?;
+        let producing = KafkaOptions::from_java(config(&produce, &producer))?;
+        let client_id = config(&produce, &producer).filter(|(key, _)| *key == "client.id").last();
+        let check = format!("{}-topic-check", client_id.map_or(&*name, |(_, id)| id));
+        let checking = config(&produce, &producer).chain([("client.id", &*check)]);
+        let checking = client(&KafkaOptions::from_java(checking)?);
+        let consumer = client(&KafkaOptions::from_java(config(&consume, &consumer))?);
         Ok(Self {
             settings,
-            producer,
+            producer: KafkaProducer::new(producing.pairs(), None)?,
             consumer,
-            admin,
+            admin: client(&producing),
             checking,
             buffered: None,
             checked: false,
@@ -426,6 +434,26 @@ mod tests {
             assert_eq!((topic, recovered.is_ok()), (topic, topic == "mended"));
             assert_eq!(seen, if topic == "mended" { 2 } else { 1 });
         }
+        Ok(())
+    }
+
+    #[test]
+    fn java_only_client_options_are_translated_for_librdkafka() -> Result<(), Box<dyn StdError>> {
+        let prefix = "debezium.source.schema.history.internal.";
+        let jaas = "org.apache.kafka.common.security.plain.PlainLoginModule required username=\"u\" password=\"p\";";
+        let text = format!(
+            "{prefix}kafka.topic=t\n{prefix}kafka.bootstrap.servers=localhost:1\n\
+             {prefix}producer.security.protocol=SASL_PLAINTEXT\n{prefix}producer.sasl.mechanism=PLAIN\n\
+             {prefix}producer.sasl.jaas.config={jaas}\n{prefix}producer.buffer.memory=2048\n\
+             {prefix}producer.max.block.ms=1\n{prefix}consumer.max.poll.records=5\n\
+             {prefix}consumer.security.protocol=SASL_PLAINTEXT\n{prefix}consumer.sasl.jaas.config={jaas}\n"
+        );
+        let store = Kafka::start(Plan::new(&Properties::parse(&text)?, Some("n"))?)?;
+        assert_eq!(store.consumer.get("sasl.username"), Some("u"));
+        assert_eq!(store.consumer.get("key.deserializer"), None);
+        assert_eq!(store.admin.get("queue.buffering.max.kbytes"), Some("2"));
+        assert_eq!(store.checking.get("client.id"), Some("n-topic-check"));
+        assert_eq!(store.checking.get("sasl.password"), Some("p"));
         Ok(())
     }
 }

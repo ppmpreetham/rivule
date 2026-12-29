@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Message, TopicPartitionList};
+use rivule_client::KafkaOptions;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -134,7 +135,8 @@ impl<'s> Kafka<'s> {
             .set("bootstrap.servers", settings.servers.as_deref().ok_or(Error::NoServers)?)
             .set("group.id", &settings.group)
             .set("auto.offset.reset", "earliest");
-        for (key, value) in &settings.consumer {
+        let consumer = settings.consumer.iter().map(|(key, value)| (key.as_str(), value.as_str()));
+        for (key, value) in KafkaOptions::from_java(consumer)?.pairs() {
             config.set(key, value);
         }
         let consumer = config.create::<BaseConsumer>()?;
