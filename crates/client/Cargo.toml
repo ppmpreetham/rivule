@@ -16,6 +16,7 @@ bytes.workspace = true
 http.workspace = true
 jks.workspace = true
 p12-keystore.workspace = true
+pkcs12.workspace = true
 pem.workspace = true
 rdkafka.workspace = true
 redis.workspace = true

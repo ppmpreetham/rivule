@@ -27,6 +27,8 @@ use indexmap::IndexMap;
 use rivule_config::{Properties, any_case};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::sleep_until;
 use uuid::Uuid;
 
 use super::batch::{Batch, Message};
@@ -114,11 +116,14 @@ struct Server {
     login: Login,
 }
 
+type Ask = (String, oneshot::Sender<Result<(), Error>>);
+
 struct Link {
     _connection: ConnectionHandle<()>,
     session: SessionHandle<()>,
-    cbs: Cbs,
-    senders: HashMap<Option<usize>, (Sender, Option<Instant>)>,
+    tokens: mpsc::Sender<Ask>,
+    lapsed: mpsc::UnboundedReceiver<String>,
+    senders: HashMap<Option<usize>, Sender>,
     partitions: Box<[String]>,
 }
 
@@ -244,11 +249,50 @@ impl Cbs {
         self.client.call(request).await.map_err(Error::events)?;
         Ok(renewal(&token))
     }
+
+    async fn renew(
+        mut self,
+        login: Login,
+        mut asks: mpsc::Receiver<Ask>,
+        lapsed: mpsc::UnboundedSender<String>,
+    ) {
+        let mut due = Vec::<(Instant, String)>::new();
+        loop {
+            let next = due.iter().enumerate().min_by_key(|(_, (at, _))| *at);
+            let next = next.map(|(index, (at, _))| (index, *at));
+            let wake = next.map_or_else(Instant::now, |(_, at)| at);
+            tokio::select! {
+                ask = asks.recv() => {
+                    let Some((address, reply)) = ask else { return };
+                    due.retain(|(_, of)| *of != address);
+                    let done = self.authorize(&login, &address).await;
+                    let done = done.map(|renewal| {
+                        due.extend(renewal.map(|at| (at, address)));
+                    });
+                    if let Err(Err(error)) = reply.send(done) {
+                        tracing::warn!(%error, "The Event Hubs token was put after the send gave up");
+                    }
+                }
+                () = sleep_until(wake.into()), if next.is_some() => {
+                    let Some((index, _)) = next else { continue };
+                    let (_, address) = due.swap_remove(index);
+                    match self.authorize(&login, &address).await {
+                        Ok(renewal) => due.extend(renewal.map(|at| (at, address))),
+                        Err(error) => {
+                            tracing::warn!(%error, %address, "Token renewal failure. Disposing send link.");
+                            if lapsed.send(address).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct EventHubs {
     settings: Settings,
-    server: Server,
     link: Option<Link>,
 }
 
@@ -406,7 +450,8 @@ impl Settings {
 }
 
 impl Link {
-    async fn open(server: &Server, hub: &str) -> Result<Self, Error> {
+    async fn open(connection: &str, hub: &str) -> Result<Self, Error> {
+        let server = connection.parse::<Server>()?;
         let connection = Connection::builder()
             .container_id(Uuid::now_v7().to_string())
             .sasl_profile(SaslProfile::Anonymous)
@@ -422,6 +467,9 @@ impl Link {
         let read = HubRead { hub, token: &token };
         let answer = manager.call(read).await.map_err(Error::events)?;
         manager.close().await.map_err(Error::events)?;
+        let (tokens, asks) = mpsc::channel(1);
+        let (renewals, lapsed) = mpsc::unbounded_channel();
+        tokio::spawn(cbs.renew(server.login, asks, renewals));
         let mut attributes = answer.entity_attributes.into_iter();
         let ids = attributes.find(|(name, _)| name == "partition_ids");
         let partitions = match ids {
@@ -433,7 +481,8 @@ impl Link {
             }
             _ => Box::default(),
         };
-        Ok(Self { _connection: connection, session, cbs, senders: HashMap::new(), partitions })
+        let senders = HashMap::new();
+        Ok(Self { _connection: connection, session, tokens, lapsed, senders, partitions })
     }
 
     fn address(&self, hub: &str, partition: Option<usize>) -> Result<String, Error> {
@@ -449,32 +498,33 @@ impl Link {
         })
     }
 
-    async fn sender(
-        &mut self,
-        (hub, login): (&str, &Login),
-        partition: Option<usize>,
-    ) -> Result<&mut Sender, Error> {
-        let due = match self.senders.get(&partition) {
-            Some((_, renewal)) => renewal.is_some_and(|renewal| renewal <= Instant::now()),
-            None => true,
-        };
-        if due {
-            let address = self.address(hub, partition)?;
-            let renewal = self.cbs.authorize(login, &address).await?;
-            if let Some(sender) = self.senders.get_mut(&partition) {
-                sender.1 = renewal;
-            } else {
-                let name = format!("rivule-{}", Uuid::now_v7().simple());
-                let sender = Sender::attach(&mut self.session, name, address).await;
-                self.senders.insert(partition, (sender.map_err(Error::events)?, renewal));
-            }
+    async fn sender(&mut self, hub: &str, partition: Option<usize>) -> Result<&mut Sender, Error> {
+        while let Ok(address) = self.lapsed.try_recv() {
+            let partitions = &self.partitions;
+            self.senders.retain(|at, _| match at {
+                Some(at) => {
+                    partitions.get(*at).is_none_or(|id| address != format!("{hub}/Partitions/{id}"))
+                }
+                None => address != hub,
+            });
         }
-        self.senders.get_mut(&partition).map(|(sender, _)| sender).ok_or(Error::NoServer)
+        if !self.senders.contains_key(&partition) {
+            let address = self.address(hub, partition)?;
+            let (reply, authorized) = oneshot::channel();
+            let asked = self.tokens.send((address, reply)).await;
+            asked.map_err(|_| Error::NoServer)?;
+            authorized.await.map_err(|_| Error::NoServer)??;
+            let address = self.address(hub, partition)?;
+            let name = format!("rivule-{}", Uuid::now_v7().simple());
+            let sender = Sender::attach(&mut self.session, name, address).await;
+            self.senders.insert(partition, sender.map_err(Error::events)?);
+        }
+        self.senders.get_mut(&partition).ok_or(Error::NoServer)
     }
 
     async fn emit(
         &mut self,
-        hub: (&str, &Login),
+        hub: &str,
         target: &Target<'_>,
         parcel: Parcel,
         sent: &mut [bool],
@@ -501,9 +551,9 @@ impl Link {
 impl EventHubs {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
         let settings = properties.section::<Settings>(PREFIX)?;
-        let server = settings.connectionstring.parse::<Server>()?;
-        let link = Some(within(TIMEOUT, Box::pin(Link::open(&server, &settings.hubname))).await?);
-        Ok(Self { settings, server, link })
+        let open = Link::open(&settings.connectionstring, &settings.hubname);
+        let link = Some(within(TIMEOUT, Box::pin(open)).await?);
+        Ok(Self { settings, link })
     }
 
     pub async fn write(&mut self, batch: &Batch) -> Result<(), Error> {
@@ -520,11 +570,11 @@ impl EventHubs {
     }
 
     async fn publish(&mut self, batch: &Batch, sent: &mut [bool]) -> Result<(), Error> {
-        let Self { settings, server, link } = self;
+        let Self { settings, link } = self;
         let hub = settings.hubname.as_str();
         let link = match link {
             Some(link) => link,
-            none => none.insert(Link::open(server, hub).await?),
+            none => none.insert(Link::open(&settings.connectionstring, hub).await?),
         };
         let mut parcels = IndexMap::<Target<'_>, Parcel>::new();
         for (at, message) in batch.messages().enumerate() {
@@ -534,7 +584,7 @@ impl EventHubs {
             let Some(value) = message.value else { continue };
             let (target, key) = settings.target(&message, link.partitions.len())?;
             let event = event(key.as_deref().or(target.key.as_deref()), value)?;
-            let limit = link.sender((hub, &server.login), target.partition).await?;
+            let limit = link.sender(hub, target.partition).await?;
             let limit = limit.max_message_size();
             let limit = limit.filter(|&limit| limit > 0).unwrap_or(SMALLEST_LIMIT) as usize;
             let limit =
@@ -547,7 +597,7 @@ impl EventHubs {
                 .get(&target)
                 .is_some_and(|of| of.size + size + LARGEST_KEY + OVERHEAD > limit);
             if full && let Some((_, _, parcel)) = parcels.shift_remove_full(&target) {
-                link.emit((hub, &server.login), &target, parcel, sent).await?;
+                link.emit(hub, &target, parcel, sent).await?;
             }
             let parcel = parcels.entry(target).or_default();
             parcel.size += size;
@@ -555,7 +605,7 @@ impl EventHubs {
             parcel.members.push(at);
         }
         for (target, parcel) in parcels {
-            link.emit((hub, &server.login), &target, parcel, sent).await?;
+            link.emit(hub, &target, parcel, sent).await?;
         }
         Ok(())
     }
@@ -601,7 +651,7 @@ mod tests {
             let expires = expiration(token)?.milliseconds() / 1000;
             Some(signed(("user", "key"), audience, expires).ok()? == token)
         };
-        token == TOKEN || signed() == Some(true)
+        token == TOKEN || token.starts_with(TIMED) || signed() == Some(true)
     }
 
     async fn authorize(
@@ -750,16 +800,18 @@ mod tests {
 
     const KEY: &str = "SharedAccessKeyName=user;SharedAccessKey=key";
     const TOKEN: &str = "SharedAccessSignature sr=hub&sig=s&se=1700000000";
+    const TIMED: &str = "SharedAccessSignature sr=hub&sig=t&se=";
 
     async fn publish(options: &str) -> Result<Vec<Received>, Box<dyn StdError>> {
         let (audiences, _names) = unbounded_channel();
-        publish_with(KEY, audiences, options).await
+        publish_with(KEY, audiences, options, Duration::ZERO).await
     }
 
     async fn publish_with(
         login: &str,
         audiences: UnboundedSender<String>,
         options: &str,
+        linger: Duration,
     ) -> Result<Vec<Received>, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let text = format!(
@@ -786,6 +838,7 @@ mod tests {
         batch.draft("t").finish();
         batch.seal();
         sink.write(&batch).await?;
+        tokio::time::sleep(linger).await;
         drop(sink);
         server.abort();
         let mut received = Vec::new();
@@ -835,7 +888,7 @@ mod tests {
         let signature = format!("SharedAccessSignature={TOKEN}");
         let (sender, mut audiences) = unbounded_channel();
         let partition = format!("{PREFIX}partitionid=1\n");
-        let fixed = publish_with(&signature, sender, &partition).await?;
+        let fixed = publish_with(&signature, sender, &partition, Duration::ZERO).await?;
         assert_eq!((fixed.len(), fixed[0].0.as_deref()), (1, Some("hub/Partitions/1")));
         let mut names = Vec::new();
         while let Ok(name) = audiences.try_recv() {
@@ -844,15 +897,33 @@ mod tests {
         assert_eq!(names, ["amqp://127.0.0.1/hub/Partitions/1"]);
         let (sender, _audiences) = unbounded_channel();
         let wrong = "SharedAccessSignature=SharedAccessSignature sr=hub&sig=x&se=1700000000";
-        assert!(publish_with(wrong, sender, &partition).await.is_err());
+        assert!(publish_with(wrong, sender, &partition, Duration::ZERO).await.is_err());
         let (sender, mut audiences) = unbounded_channel();
-        publish_with(KEY, sender, &partition).await?;
+        publish_with(KEY, sender, &partition, Duration::ZERO).await?;
         assert_eq!(audiences.try_recv().ok().as_deref(), Some("amqp://127.0.0.1/hub/Partitions/1"));
         let (sender, _audiences) = unbounded_channel();
         let wrong = "SharedAccessKeyName=user;SharedAccessKey=wrong";
-        assert!(publish_with(wrong, sender, &partition).await.is_err());
+        assert!(publish_with(wrong, sender, &partition, Duration::ZERO).await.is_err());
         assert_eq!(expiration(TOKEN), Some(Timestamp::from_milliseconds(1_700_000_000_000)));
         assert_eq!(expiration("SharedAccessSignature sr=hub&sig=s"), None);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tokens_are_put_again_on_a_timer_while_the_link_is_idle_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        let signature = format!("SharedAccessSignature={TIMED}{}", Utc::now().timestamp() + 4);
+        let (sender, mut audiences) = unbounded_channel();
+        let partition = format!("{PREFIX}partitionid=1\n");
+        let linger = Duration::from_millis(3500);
+        let sent = publish_with(&signature, sender, &partition, linger).await?;
+        assert_eq!(sent.len(), 1);
+        let mut puts = 0;
+        while let Ok(name) = audiences.try_recv() {
+            assert_eq!(name, "amqp://127.0.0.1/hub/Partitions/1");
+            puts += 1;
+        }
+        assert!(puts >= 2, "{puts}");
         Ok(())
     }
 
