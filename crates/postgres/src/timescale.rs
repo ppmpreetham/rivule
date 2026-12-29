@@ -1,4 +1,3 @@
-use std::env::var;
 use std::mem::replace;
 
 use hashbrown::{Equivalent, HashMap};
@@ -91,7 +90,7 @@ fn unset_database() -> String {
 }
 
 fn system_user() -> String {
-    var("USERNAME").or_else(|_| var("USER")).unwrap_or_default()
+    whoami::username().unwrap_or_else(|_| if cfg!(windows) { "unknown" } else { "?" }.into())
 }
 
 fn schemas(text: Option<&str>) -> Box<[Box<str>]> {

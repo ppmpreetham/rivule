@@ -3,12 +3,18 @@ use std::fmt::{self, Display, Formatter, Write};
 use std::mem::take;
 
 use regex::{Captures, Regex};
-use rivule_core::JavaReal;
+use rivule_core::{JavaReal, Operation};
 
 use super::metrics::{Common, Count, Meters, Phase, Progress, now};
 
 const MAP: &str = "java.util.Map<java.lang.String, java.lang.Long>";
 const ROWS: &str = "RowsScanned";
+const ACTIVITY: [(&str, Operation); 4] = [
+    ("NumberOfCreateEventsSeen", Operation::Create),
+    ("NumberOfUpdateEventsSeen", Operation::Update),
+    ("NumberOfDeleteEventsSeen", Operation::Delete),
+    ("NumberOfTruncateEventsSeen", Operation::Truncate),
+];
 
 struct Rule {
     pattern: &'static str,
@@ -304,6 +310,12 @@ impl Exposition {
             let name = bean_name(meters, Bean::Snapshot.context(), Some(&table));
             points.extend(self.point(&name, ROWS, MAP, Value::whole(rows)));
         }
+        for (attribute, operation) in ACTIVITY {
+            for (table, count) in meters.streaming.activity(operation) {
+                let name = bean_name(meters, Bean::Streaming.context(), Some(&table));
+                points.extend(self.point(&name, attribute, MAP, Value::whole(count)));
+            }
+        }
         points
     }
 
@@ -498,7 +510,7 @@ mod tests {
 
     use rivule_core::{Metadata, Operation};
 
-    use super::super::metrics::{leaked, now, tagged};
+    use super::super::metrics::{advanced, leaked, now, tagged};
     use super::{Exposition, safe_name};
 
     #[test]
@@ -620,6 +632,46 @@ mod tests {
         let help = "(debezium.test<type=connector-metrics, context=snapshot, server=srv, key=x, key_=s1.a><>RowsScanned)";
         let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",table=\"x, key_=s1.a\"} 2.0\n";
         assert!(text.contains(help) && text.contains(rows), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_metrics_count_streamed_changes_per_table() -> Result<(), Box<dyn StdError>> {
+        let meters = advanced();
+        meters.register();
+        for (operation, table) in [
+            (Operation::Create, "s1.b"),
+            (Operation::Create, "s1.a"),
+            (Operation::Create, "s1.b"),
+            (Operation::Truncate, "s1.a"),
+            (Operation::Read, "s1.a"),
+            (Operation::Message, "s1.a"),
+        ] {
+            meters.changed(operation, table);
+        }
+        let seen = |name: &str| {
+            name.starts_with("debezium_metrics_NumberOf") && name.ends_with("EventsSeen")
+        };
+        let text = Exposition::new()?.scrape(meters, seen).text();
+        let expected = "# HELP debezium_metrics_NumberOfCreateEventsSeen java.util.Map<java.lang.String, java.lang.Long> \
+            (debezium.test<type=connector-metrics, context=streaming, server=srv, key=s1.b><>NumberOfCreateEventsSeen)\n\
+            # TYPE debezium_metrics_NumberOfCreateEventsSeen gauge\n\
+            debezium_metrics_NumberOfCreateEventsSeen{context=\"streaming\",name=\"srv, key=s1.a\",plugin=\"test\"} 1.0\n\
+            debezium_metrics_NumberOfCreateEventsSeen{context=\"streaming\",name=\"srv, key=s1.b\",plugin=\"test\"} 2.0\n";
+        assert!(text.contains(expected), "{text}");
+        let truncated = "debezium_metrics_NumberOfTruncateEventsSeen{context=\"streaming\",name=\"srv, key=s1.a\",plugin=\"test\"} 1.0\n";
+        assert!(text.contains(truncated), "{text}");
+        assert!(
+            !text.contains("NumberOfUpdateEventsSeen")
+                && !text.contains("NumberOfDeleteEventsSeen")
+        );
+        meters.register();
+        assert_eq!(Exposition::new()?.scrape(meters, seen).text(), "");
+        let plain = leaked();
+        plain.register();
+        plain.changed(Operation::Create, "s1.a");
+        let text = Exposition::new()?.scrape(plain, |_| true).text();
+        assert!(!text.contains("NumberOfCreateEventsSeen"), "{text}");
         Ok(())
     }
 }

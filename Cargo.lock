@@ -6891,6 +6891,7 @@ dependencies = [
  "tokio-rustls 0.26.6",
  "tracing",
  "uuid 1.29.3",
+ "whoami",
  "windows-permissions",
  "x509-cert 0.3.2",
  "zeroize",

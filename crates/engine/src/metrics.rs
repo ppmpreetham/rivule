@@ -324,8 +324,43 @@ impl Lag {
     }
 }
 
+struct Activity(Mutex<IndexMap<Box<str>, [u64; 4]>>);
+
+impl Activity {
+    fn kind(operation: Operation) -> Option<usize> {
+        match operation {
+            Operation::Create => Some(0),
+            Operation::Update => Some(1),
+            Operation::Delete => Some(2),
+            Operation::Truncate => Some(3),
+            Operation::Read | Operation::Message => None,
+        }
+    }
+
+    fn seen(&self, operation: Operation, table: &str) {
+        let Some(kind) = Self::kind(operation) else { return };
+        let mut tables = self.0.lock();
+        let counts = match tables.get_mut(table) {
+            Some(counts) => counts,
+            None => tables.entry(table.into()).or_default(),
+        };
+        counts[kind] = counts[kind].wrapping_add(1);
+    }
+
+    fn counts(&self, operation: Operation) -> Vec<(Box<str>, u64)> {
+        let Some(kind) = Self::kind(operation) else { return Vec::new() };
+        let tables = self.0.lock();
+        let counts = tables.iter().map(|(table, counts)| (table, counts[kind]));
+        counts
+            .filter(|&(_, count)| count > 0)
+            .map(|(table, count)| (Box::from(&**table), count))
+            .collect()
+    }
+}
+
 pub struct Streaming {
     pub common: Common,
+    activity: Option<Activity>,
     connected: AtomicBool,
     pub lag: Lag,
     transactions: AtomicU64,
@@ -334,9 +369,10 @@ pub struct Streaming {
 }
 
 impl Streaming {
-    fn new(statistics: bool) -> Self {
+    fn new(statistics: bool, advanced: bool) -> Self {
         Self {
             common: Common::new(),
+            activity: advanced.then(|| Activity(Mutex::new(IndexMap::new()))),
             connected: AtomicBool::new(false),
             lag: Lag::new(statistics),
             transactions: AtomicU64::new(0),
@@ -347,6 +383,9 @@ impl Streaming {
 
     fn reset(&self) {
         self.common.reset();
+        if let Some(Activity(tables)) = &self.activity {
+            tables.lock().clear();
+        }
         self.connected.store(false, Relaxed);
         self.lag.reset();
         self.transactions.store(0, Relaxed);
@@ -372,6 +411,10 @@ impl Streaming {
         if operation == Operation::Message {
             add(&self.messages, 1);
         }
+    }
+
+    pub fn activity(&self, operation: Operation) -> Vec<(Box<str>, u64)> {
+        self.activity.as_ref().map(|activity| activity.counts(operation)).unwrap_or_default()
     }
 
     pub fn connected(&self, connected: bool) {
@@ -411,11 +454,8 @@ impl Meters {
         let capacity = queue_size(settings.queue.as_deref(), settings.batch);
         let capacity = problems.check(QUEUE_SIZE, capacity).unwrap_or(QUEUE);
         let bytes = problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref()));
-        let refused =
-            [(QUEUE_BYTES, bytes.unwrap_or(0) > 0), ("advanced.metrics.enable", settings.advanced)];
-        if let Some(name) = refused.into_iter().find_map(|(name, refused)| refused.then_some(name))
-        {
-            problems.refuse(Error::Metrics(name));
+        if bytes.unwrap_or(0) > 0 {
+            problems.refuse(Error::Metrics(QUEUE_BYTES));
         }
         let tags = match Tags::new(plugin, &settings.prefix, settings.tags.as_deref()) {
             Err(reserved @ (Error::ReservedTag(_) | Error::MetricName(_))) => {
@@ -425,10 +465,11 @@ impl Meters {
             tags => problems.check(TAGS, tags),
         };
         let tags = tags.map_or_else(|| Tags::new(plugin, &settings.prefix, None), Ok)?;
-        Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, settings.statistics))))
+        let streaming = Streaming::new(settings.statistics, settings.advanced);
+        Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, streaming))))
     }
 
-    fn new(plugin: &'static str, tags: Tags, capacity: i32, statistics: bool) -> Self {
+    fn new(plugin: &'static str, tags: Tags, capacity: i32, streaming: Streaming) -> Self {
         Self {
             plugin,
             tags,
@@ -436,7 +477,7 @@ impl Meters {
             registered: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             snapshot: Snapshot::new(),
-            streaming: Streaming::new(statistics),
+            streaming,
         }
     }
 
@@ -465,6 +506,12 @@ impl Meters {
         }
     }
 
+    pub fn changed(&self, operation: Operation, table: &str) {
+        if let Some(activity) = &self.streaming.activity {
+            activity.seen(operation, table);
+        }
+    }
+
     pub fn filtered(&self, operation: Operation) {
         self.streaming.common.filtered(operation, now());
         self.streaming.counted(operation);
@@ -487,7 +534,13 @@ pub fn leaked() -> &'static Meters {
 #[cfg(test)]
 pub fn tagged(tags: Option<&str>) -> &'static Meters {
     let tags = Tags::new("test", "srv", tags).expect("valid tags");
-    Box::leak(Box::new(Meters::new("test", tags, QUEUE, true)))
+    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, false))))
+}
+
+#[cfg(test)]
+pub fn advanced() -> &'static Meters {
+    let tags = Tags::new("test", "srv", None).expect("valid tags");
+    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, true))))
 }
 
 #[cfg(test)]
@@ -578,7 +631,7 @@ mod tests {
         );
         assert!(open("debezium.source.max.queue.size=0").is_err());
         assert!(open("debezium.source.statistics.metrics.enabled=false").is_ok());
-        assert!(open("debezium.source.advanced.metrics.enable=true").is_err());
+        assert!(open("debezium.source.advanced.metrics.enable=true").is_ok());
         assert!(open("debezium.source.max.queue.size.in.bytes=10").is_err());
         assert!(open("debezium.source.custom.metric.tags=type=v").is_err());
         assert_eq!(

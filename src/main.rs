@@ -71,6 +71,17 @@ impl Interrupts {
     }
 }
 
+#[cfg(unix)]
+fn dumps() -> io::Result<tokio::signal::unix::Signal> {
+    use tokio::signal::unix::{SignalKind, signal};
+    signal(SignalKind::quit())
+}
+
+#[cfg(windows)]
+fn dumps() -> io::Result<tokio::signal::windows::CtrlBreak> {
+    tokio::signal::windows::ctrl_break()
+}
+
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<ExitCode> {
     tracing_subscriber::fmt()
@@ -91,6 +102,12 @@ async fn main() -> Result<ExitCode> {
     let stop = CancellationToken::new();
     let signal = stop.child_token();
     let mut interrupts = Interrupts::listen().into_diagnostic()?;
+    let mut dumps = dumps().into_diagnostic()?;
+    tokio::spawn(async move {
+        while dumps.recv().await.is_some() {
+            tracing::warn!("a thread dump was requested; Rivule has no JVM threads to print");
+        }
+    });
     let interrupted = tokio::spawn(async move {
         let code = interrupts.next().await;
         stop.cancel();

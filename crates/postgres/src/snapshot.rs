@@ -274,12 +274,12 @@ impl<'c> Connector<'c, Connected> {
         kept: &'c mut Kept,
     ) -> Result<Option<Connector<'c, Positioned<'c>>>, Error> {
         let Kept { saved: last, replicated } = kept;
-        validate(&self.client, self.config, &self.filters).await?;
         let Policy { reads, streams, recovers } = self.config.policy();
         let resumes = reads != Reads::Always;
         let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
+            validate(&self.client, self.config, &self.filters).await?;
             let fresh = if reads != Reads::Never && !(resumes && saved.is_some()) {
                 Some(slot::state(&self.client, &self.config.slot).await?.is_none())
             } else {
@@ -293,8 +293,6 @@ impl<'c> Connector<'c, Connected> {
             }
             return Ok(None);
         }
-        *replicated = true;
-        let mut replication = self.replicate().await?;
         let found = slot::state(&self.client, &self.config.slot).await?;
         let checks = !self.config.mismatch.seeks_offset();
         let lost = saved.filter(|_| checks).and_then(|offset| match found {
@@ -302,16 +300,23 @@ impl<'c> Connector<'c, Connected> {
             Some(state) => Some(Error::SlotAhead { slot: state.restart, offset: offset.processed }),
             None => Some(Error::NoSlot(self.config.slot.as_str().into())),
         });
-        let saved = match lost {
-            None => saved.filter(|_| resumes),
-            Some(error) if recovers => {
-                tracing::warn!(%error, "changes are lost, the tables are read again if configured");
-                *last = None;
-                self.engine.commit(&None::<Offset>).await?;
-                None
-            }
-            Some(error) => return Err(error),
+        let lost = match lost {
+            Some(error) if !recovers => return Err(error),
+            lost => lost,
         };
+        if let Some(error) = &lost {
+            tracing::warn!(%error, "changes are lost, the tables are read again if configured");
+        }
+        validate(&self.client, self.config, &self.filters).await?;
+        let saved = if lost.is_some() {
+            *last = None;
+            self.engine.commit(&None::<Offset>).await?;
+            None
+        } else {
+            saved.filter(|_| resumes)
+        };
+        *replicated = true;
+        let mut replication = self.replicate().await?;
         let kept = saved.and_then(|_| last.take().or(stored));
         let (queue, transaction) =
             kept.map(|kept| (kept.queue, kept.transaction)).unwrap_or_default();
