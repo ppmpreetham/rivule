@@ -6826,6 +6826,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "form_urlencoded",
+ "num-bigint 0.4.8",
  "percent-encoding",
  "regex",
  "reqwest 0.13.5",

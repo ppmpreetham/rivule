@@ -331,6 +331,10 @@ impl Cloud {
 
     pub async fn codec(&self, topic: &str, shape: &Shape<'_>) -> Result<CloudCodec, Error> {
         let data_schema = self.data_schema(shape)?;
+        let subject = match self.serializer {
+            Serializer::Json => Cow::Borrowed(topic),
+            Serializer::Avro => Cow::Owned(format!("{topic}{DATA_SUFFIX}")),
+        };
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
                 let text = super::text::json_text(&data_schema)?;
@@ -350,10 +354,9 @@ impl Cloud {
             (Serializer::Json, _) => (Data::Json, None),
             (Serializer::Avro, Some(_)) if self.metadata.name == Origin::Header => {
                 let template = Names::default().convert(&data_schema).to_string().into();
-                (Data::Named { template, subject: format!("{topic}{DATA_SUFFIX}").into() }, None)
+                (Data::Named { template, subject: subject.into() }, None)
             }
             (Serializer::Avro, Some((registry, _))) => {
-                let subject = format!("{topic}{DATA_SUFFIX}");
                 let (codec, id) = avro(registry, &subject, Role::Value, &data_schema).await?;
                 (Data::Avro(codec), Some(id))
             }
@@ -527,6 +530,39 @@ mod tests {
         let seen = server.join().map_err(|_| "server panicked")??;
         assert!(seen[0].starts_with("POST /subjects/t-data-value/versions"), "{}", seen[0]);
         assert!(seen[0].contains(r#"\"name\":\"Order\",\"namespace\":\"my\""#), "{}", seen[0]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn json_events_register_avro_data_under_the_topic() -> Result<(), Box<dyn StdError>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = thread::spawn(move || serve(&listener, &[r#"{"id":42}"#]));
+        let settings = CloudSettings {
+            data: Some(Serializer::Avro),
+            registry: Some(url.as_str().into()),
+            ..CloudSettings::default()
+        };
+        let cloud = Cloud::new(settings, None)?;
+        let row = Schema::logical(Type::Struct, "t.Value").field("id", Schema::from(Type::Int32));
+        let value = Schema::logical(Type::Struct, "t.Envelope")
+            .field("before", row.optional())
+            .field("after", Schema::logical(Type::Struct, "t.Value").optional());
+        let source = Schema::logical(Type::Struct, "io.debezium.connector.test.Source");
+        let transaction = Schema::from(Type::Struct).optional();
+        let shape = Shape {
+            connector: "test",
+            server: "s",
+            database: "d",
+            source: &source,
+            transaction: &transaction,
+            value: &value,
+        };
+        let codec = cloud.codec("t", &shape).await?;
+        assert!(matches!(codec.data, Data::Avro(_)));
+        assert_eq!(codec.data_schema.as_deref(), Some(format!("{url}/schemas/ids/42").as_str()));
+        let seen = server.join().map_err(|_| "server panicked")??;
+        assert!(seen[0].starts_with("POST /subjects/t-value/versions"), "{}", seen[0]);
         Ok(())
     }
 }

@@ -1,3 +1,4 @@
+mod bins;
 mod blob;
 mod changes;
 mod event;

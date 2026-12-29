@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use arrayvec::{ArrayString, ArrayVec};
 use regex::Regex;
-use rivule_core::{JavaDecimal, JavaOrder, Structure, java_hash, serialize_text};
+use rivule_core::{JavaDecimal, JavaOrder, Structure, java_compare, java_hash, serialize_text};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
@@ -252,7 +252,10 @@ pub struct JavaMap<'a>(pub Hstore<'a>);
 fn ordered(hstore: Hstore<'_>) -> impl Iterator<Item = (Token<'_>, Option<Token<'_>>)> {
     let pairs = hstore.pairs().collect::<SmallVec<[_; 32]>>();
     let mut order = JavaOrder::default();
-    order.sort(16, pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
+    let hashes = pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default());
+    order.sort_by(16, hashes, |left, right| {
+        java_compare(&pairs[left].0.to_string(), &pairs[right].0.to_string())
+    });
     let order = order.order().collect::<SmallVec<[usize; 32]>>();
     order.into_iter().filter_map(move |at| pairs.get(at).copied())
 }

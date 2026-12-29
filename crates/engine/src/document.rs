@@ -11,11 +11,14 @@ use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex;
 use hifijson::{Error, Expect, Read as _, SliceLexer};
-use rivule_core::{Namer, Schema, Type};
+use rivule_core::{Form, Namer, Schema, Type};
 use serde::{Deserialize, Serialize, Serializer};
 
 const DEPTH: usize = 128;
 const SCAN: usize = 16;
+const NUMBER_DIGITS: usize = 1000;
+const NAME_UNITS: usize = 50_000;
+const TEXT_UNITS: usize = 20_000_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,6 +148,7 @@ pub enum Shape<'a> {
 pub struct Document<'a> {
     node: Node<'a>,
     pub shape: Shape<'a>,
+    form: Form,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -159,6 +163,8 @@ pub enum Invalid {
     NotAnObject,
     #[error("a number is too large")]
     Number,
+    #[error("a text is too long")]
+    Long,
     #[error("an array has no known type")]
     Unknown,
     #[error("the items of an array have different types")]
@@ -177,7 +183,16 @@ struct Parser<'a> {
     depth: usize,
 }
 
+fn longer(text: &str, units: usize) -> bool {
+    text.len() > units && text.encode_utf16().nth(units).is_some()
+}
+
 impl<'a> Parser<'a> {
+    fn bounded(self, lexer: &mut SliceLexer<'a>, units: usize) -> Result<&'a str, Invalid> {
+        let text = self.text(lexer)?;
+        if longer(text, units) { Err(Invalid::Long) } else { Ok(text) }
+    }
+
     fn text(self, lexer: &mut SliceLexer<'a>) -> Result<&'a str, Error> {
         let joined = String::new_in(self.arena.bump);
         let (plain, joined) = lexer.discarded().str_fold(
@@ -203,10 +218,15 @@ impl<'a> Parser<'a> {
 
     fn number(lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
         let (text, parts) = lexer.num_string().validated().map_err(Error::from)?;
+        let unsigned = text.strip_prefix('-').unwrap_or(text);
+        let counted = unsigned.strip_prefix('0').unwrap_or(unsigned);
+        if counted.bytes().filter(u8::is_ascii_digit).nth(NUMBER_DIGITS).is_some() {
+            return Err(Invalid::Number);
+        }
         let parsed = if parts.is_int() {
             text.parse().map(Node::Int).ok()
         } else {
-            text.parse::<f64>().ok().filter(|value| value.is_finite()).map(Node::Double)
+            text.parse().map(Node::Double).ok()
         };
         parsed.ok_or(Invalid::Number)
     }
@@ -221,7 +241,7 @@ impl<'a> Parser<'a> {
                 lexer.null_or_bool().ok_or(Expect::Value)?.map_or(Node::Null, Node::Bool)
             }
             b'0'..=b'9' | b'-' => Self::number(lexer)?,
-            b'"' => Node::Text(self.text(lexer)?),
+            b'"' => Node::Text(self.bounded(lexer, TEXT_UNITS)?),
             b'[' => {
                 let inner = inner()?;
                 let mut items = Vec::new_in(self.arena.bump);
@@ -238,7 +258,7 @@ impl<'a> Parser<'a> {
                     if next != b'"' {
                         return Err(Expect::String.into());
                     }
-                    let name = self.text(lexer)?;
+                    let name = self.bounded(lexer, NAME_UNITS)?;
                     lexer.expect(Lex::ws_peek, b':').ok_or(Expect::Colon)?;
                     let next = lexer.ws_peek().ok_or(Expect::Value)?;
                     let node = inner.node(next, lexer)?;
@@ -265,7 +285,7 @@ impl Expansion {
         let node =
             Parser { arena, depth: DEPTH }.node(b'{', &mut SliceLexer::new(text.as_bytes()))?;
         let shape = self.shape(node, arena)?.ok_or(Invalid::Unknown)?;
-        Ok(Document { node, shape })
+        Ok(Document { node, shape, form: Form::Binary })
     }
 
     fn shape<'a>(self, node: Node<'a>, arena: Arena<'a>) -> Result<Option<Shape<'a>>, Invalid> {
@@ -381,22 +401,35 @@ impl<'a> Shape<'a> {
     }
 }
 
+impl Document<'_> {
+    #[must_use]
+    pub const fn with(self, form: Form) -> Self {
+        Self { form, ..self }
+    }
+}
+
 impl Serialize for Document<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let form = self.form;
         match (self.node, self.shape) {
             (Node::Bool(value), _) => serializer.serialize_bool(value),
             (Node::Int(value), _) => serializer.serialize_i64(value),
-            (Node::Double(value), _) => serializer.serialize_f64(value),
+            (Node::Double(value), _) if value.is_finite() || form == Form::Binary => {
+                serializer.serialize_f64(value)
+            }
+            (Node::Double(value), _) => {
+                serializer.serialize_str(if value > 0.0 { "Infinity" } else { "-Infinity" })
+            }
             (Node::Text(text), _) => serializer.serialize_str(text),
             (Node::Array(items), Shape::Array(&shape)) => {
-                serializer.collect_seq(items.iter().map(|&node| Self { node, shape }))
+                serializer.collect_seq(items.iter().map(|&node| Self { node, shape, form }))
             }
             (Node::Array(_), _) => serializer.collect_seq([(); 0]),
             (Node::Object(fields, index), Shape::Object(shapes)) => {
                 serializer.collect_map(shapes.iter().enumerate().map(|(at, &(name, shape))| {
                     let found = near(index, fields, at, name).and_then(|at| fields.get(at));
                     let node = found.map_or(Node::Null, |&(_, node)| node);
-                    (name, Self { node, shape })
+                    (name, Self { node, shape, form })
                 }))
             }
             (Node::Null | Node::Object(..), _) => serializer.serialize_none(),
@@ -409,9 +442,9 @@ mod tests {
     use std::fmt::Write as _;
 
     use allocation_counter::measure;
-    use rivule_core::{Adjustment, NameKind as Kind, Namer};
+    use rivule_core::{Adjustment, Form, NameKind as Kind, Namer};
 
-    use super::{Bump, EmptyArrays, Expansion, Nulls};
+    use super::{Bump, EmptyArrays, Expansion, NAME_UNITS, NUMBER_DIGITS, Nulls};
 
     const DROP: Expansion =
         Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore, names: None };
@@ -482,11 +515,36 @@ mod tests {
             r#"{"a":[{"b":1},{"b":"c"}]}"#,
             r#"{"a":"\x"}"#,
             r#"{"a":01}"#,
-            r#"{"a":1e999}"#,
             r#"{"a":12345678901234567890}"#,
             r#"{"a":99999999999999999999999}"#,
         ];
         assert!(texts.iter().all(|text| expand(DROP, text).is_none()));
+    }
+
+    #[test]
+    fn numbers_beyond_a_double_expand_to_infinity_as_in_jackson() {
+        let arena = Bump::new();
+        let text = r#"{"a":1e999,"b":-1e999,"c":[1.5,2e400]}"#;
+        let document = DROP.parse(text, &arena).expect("expands");
+        let json = serde_json::to_string(&document.with(Form::Text)).unwrap_or_default();
+        assert_eq!(json, r#"{"a":"Infinity","b":"-Infinity","c":[1.5,"Infinity"]}"#);
+        let mut plain = Vec::new();
+        rivule_format::write_java(&document.with(Form::String), &mut plain).expect("text");
+        assert_eq!(
+            str::from_utf8(&plain).ok(),
+            Some("Struct{a=Infinity,b=-Infinity,c=[1.5, Infinity]}")
+        );
+        let number =
+            |whole: &str, digits: usize| format!(r#"{{"a":{whole}.{}1}}"#, "0".repeat(digits - 1));
+        assert!(expand(DROP, &number("1", NUMBER_DIGITS - 1)).is_some());
+        assert!(expand(DROP, &number("1", NUMBER_DIGITS)).is_none());
+        assert!(expand(DROP, &number("-0", NUMBER_DIGITS)).is_some());
+        assert!(expand(DROP, &number("0", NUMBER_DIGITS + 1)).is_none());
+        let exponent = format!(r#"{{"a":1.5e{}1}}"#, "0".repeat(NUMBER_DIGITS - 2));
+        assert!(expand(DROP, &exponent).is_none());
+        let name = |units: usize| format!(r#"{{"{}":1}}"#, r"\u00e9".repeat(units));
+        assert!(expand(DROP, &name(NAME_UNITS)).is_some());
+        assert!(expand(DROP, &name(NAME_UNITS + 1)).is_none());
     }
 
     #[test]

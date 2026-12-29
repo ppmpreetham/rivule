@@ -24,6 +24,7 @@ regex.workspace = true
 
 [dev-dependencies]
 allocation-counter = "0.8"
+num-bigint.workspace = true
 chrono.workspace = true
 
 [lints]

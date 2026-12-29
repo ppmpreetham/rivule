@@ -3,6 +3,7 @@ use std::slice::Iter;
 
 use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple};
 use serde::{Serialize, Serializer};
+use smallvec::SmallVec;
 
 use super::proto::{Kind, Message, Root, Slot};
 
@@ -11,6 +12,7 @@ const VARINT: u32 = 0;
 const FIXED64: u32 = 1;
 const DELIMITED: u32 = 2;
 const FIXED32: u32 = 5;
+const BILLION: u64 = 1_000_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,6 +34,7 @@ pub fn encode(root: &Root, value: &impl Serialize, out: &mut Vec<u8>) -> Result<
     out.extend_from_slice(root.index());
     let target = match root {
         Root::Record(message) => Target::Root(message),
+        Root::Wrapper(Slot { kind: Kind::Decimal { scale, .. }, .. }) => Target::Decimal(*scale),
         Root::Wrapper(slot) => Target::Field(slot),
     };
     value.serialize(Encoder { out, target })
@@ -47,6 +50,7 @@ enum Target<'m> {
     Field(&'m Slot),
     Element(&'m Slot),
     Packed(&'m Slot),
+    Decimal(u32),
     Text(u32),
     Byte,
     Raw,
@@ -94,13 +98,68 @@ fn delimited(out: &mut Vec<u8>, tag: u32, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+fn digits(value: u128) -> u64 {
+    value.checked_ilog10().map_or(1, |power| u64::from(power) + 1)
+}
+
+pub(crate) fn precision(bytes: &[u8]) -> u64 {
+    let negative = bytes.first().is_some_and(|byte| byte & 0x80 != 0);
+    let fill = if negative { 0xff } else { 0 };
+    if let Some(pad) = 16usize.checked_sub(bytes.len()) {
+        let mut wide = [fill; 16];
+        wide[pad..].copy_from_slice(bytes);
+        return digits(i128::from_be_bytes(wide).unsigned_abs());
+    }
+    let mut limbs = SmallVec::<[u32; 32]>::from_elem(0, bytes.len().div_ceil(4));
+    let mut carry = u16::from(negative);
+    for (at, &byte) in bytes.iter().rev().enumerate() {
+        let sum = u16::from(byte ^ fill) + carry;
+        carry = sum >> 8;
+        limbs[at / 4] |= u32::from(sum.to_le_bytes()[0]) << (at % 4 * 8);
+    }
+    let mut counted = 0;
+    loop {
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        if limbs.len() <= 4 {
+            let value = limbs.iter().rev().fold(0, |value, &limb| value << 32 | u128::from(limb));
+            return counted + digits(value);
+        }
+        let mut rest = 0;
+        for limb in limbs.iter_mut().rev() {
+            let current = rest << 32 | u64::from(*limb);
+            *limb = u32::try_from(current / BILLION).unwrap_or(u32::MAX);
+            rest = current % BILLION;
+        }
+        counted += 9;
+    }
+}
+
+fn decimal(out: &mut Vec<u8>, bytes: &[u8], scale: u32) {
+    if !bytes.is_empty() {
+        delimited(out, 1, bytes);
+    }
+    key(out, 2, VARINT);
+    varint(out, precision(bytes));
+    if scale > 0 {
+        key(out, 3, VARINT);
+        varint(out, scale.into());
+    }
+}
+
 impl<'m, 'o> Encoder<'m, 'o> {
     fn scalar<const N: usize>(self, wire: u32, bytes: [u8; N], varied: Option<u64>) {
         let empty = varied.map_or(bytes == [0; N], |value| value == 0);
         match self.target {
             Target::Field(_) if empty => return,
             Target::Field(slot) | Target::Element(slot) => key(self.out, slot.tag, wire),
-            Target::Packed(_) | Target::Root(_) | Target::Text(_) | Target::Byte | Target::Raw => {}
+            Target::Packed(_)
+            | Target::Root(_)
+            | Target::Decimal(_)
+            | Target::Text(_)
+            | Target::Byte
+            | Target::Raw => {}
         }
         match varied {
             Some(value) => varint(self.out, value),
@@ -118,7 +177,7 @@ impl<'m, 'o> Encoder<'m, 'o> {
     const fn slot(&self) -> Result<&'m Slot, Error> {
         match self.target {
             Target::Field(slot) | Target::Element(slot) | Target::Packed(slot) => Ok(slot),
-            Target::Root(_) | Target::Text(_) | Target::Byte | Target::Raw => {
+            Target::Root(_) | Target::Decimal(_) | Target::Text(_) | Target::Byte | Target::Raw => {
                 Err(Error::Mismatch("a record is expected"))
             }
         }
@@ -129,19 +188,22 @@ impl<'m, 'o> Encoder<'m, 'o> {
             self.out.extend_from_slice(bytes);
             return Ok(());
         }
-        if let Target::Text(tag) = self.target {
-            delimited(self.out, tag, bytes);
-            return Ok(());
+        match self.target {
+            Target::Text(tag) => {
+                delimited(self.out, tag, bytes);
+                return Ok(());
+            }
+            Target::Decimal(scale) => {
+                decimal(self.out, bytes, scale);
+                return Ok(());
+            }
+            _ => {}
         }
         let slot = self.slot()?;
-        if let Kind::Decimal { precision, scale } = slot.kind {
+        if let Kind::Decimal { scale, .. } = slot.kind {
             key(self.out, slot.tag, DELIMITED);
             let start = self.out.len();
-            delimited(self.out, 1, bytes);
-            for (tag, number) in [(2, precision), (3, scale)].into_iter().filter(|(_, n)| *n > 0) {
-                key(self.out, tag, VARINT);
-                varint(self.out, number.into());
-            }
+            decimal(self.out, bytes, scale);
             close(self.out, start);
         } else if !bytes.is_empty() || matches!(self.target, Target::Element(_)) {
             delimited(self.out, slot.tag, bytes);
@@ -244,7 +306,11 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
         match self.target {
             Target::Element(_) | Target::Packed(_) => Err(Error::NullElement),
             Target::Text(_) => self.blob(&[]),
-            Target::Root(_) | Target::Field(_) | Target::Byte | Target::Raw => Ok(()),
+            Target::Root(_)
+            | Target::Field(_)
+            | Target::Decimal(_)
+            | Target::Byte
+            | Target::Raw => Ok(()),
         }
     }
 
