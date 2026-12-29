@@ -10,7 +10,7 @@ use super::commands::remove;
 use super::config::Config;
 use super::connector::Connector;
 use super::error::Error;
-use super::offset::Saved;
+use super::offset::{Kept, Saved};
 use super::snapshot::interrupted;
 
 const SAVE: Duration = Duration::from_secs(5);
@@ -68,10 +68,11 @@ pub async fn run(
     mut engine: Engine,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
-    let result = retry(config, &mut engine, stop).await;
+    let mut kept = Kept::default();
+    let result = retry(config, &mut engine, &mut kept, stop).await;
     config.signals.close();
     engine.close().await;
-    if config.drop_slot && config.policy().streams {
+    if config.drop_slot && kept.replicated {
         remove(config).await;
     }
     result
@@ -80,24 +81,25 @@ pub async fn run(
 async fn retry(
     config: &Config,
     engine: &mut Engine,
+    kept: &mut Kept,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
     let wait = config.restart_wait.get();
     let limit = allowed(config.max_retries);
     let explained = if limit == u32::MAX { "infinity".into() } else { limit.to_string() };
     let mut delays = config.backoff.delays();
-    let (mut last, mut retries, mut failures) = (None, 0, 0_u32);
+    let (mut retries, mut failures) = (0, 0_u32);
     loop {
-        let before = progress(last.as_ref());
-        let (result, running) = Box::pin(attempt(config, engine, &mut last, stop)).await;
+        let before = progress(kept.saved.as_ref());
+        let (result, running) = Box::pin(attempt(config, engine, kept, stop)).await;
         let error = match result {
             Err(error) if error.is_retriable() => error,
             result => return result,
         };
-        retries = if progress(last.as_ref()) == before { retries + 1 } else { 1 };
+        retries = if progress(kept.saved.as_ref()) == before { retries + 1 } else { 1 };
         failures = failures.saturating_add(u32::from(running));
         if retries > limit || failures > limit {
-            save(engine, last.as_ref()).await;
+            save(engine, kept.saved.as_ref()).await;
             return Err(error);
         }
         let cause: &dyn std::error::Error = &error;
@@ -115,7 +117,7 @@ async fn retry(
         tokio::select! {
             () = sleep(wait) => {}
             () = stop.cancelled() => {
-                save(engine, last.as_ref()).await;
+                save(engine, kept.saved.as_ref()).await;
                 return Ok(());
             }
         }
@@ -138,11 +140,11 @@ fn progress(last: Option<&Saved>) -> Option<(Lsn, u64)> {
 async fn attempt(
     config: &Config,
     engine: &mut Engine,
-    last: &mut Option<Saved>,
+    kept: &mut Kept,
     stop: &CancellationToken,
 ) -> (Result<(), Error>, bool) {
     let meters = engine.meters();
-    let result = Box::pin(work(config, engine, last, stop)).await;
+    let result = Box::pin(work(config, engine, kept, stop)).await;
     let running = meters.is_registered();
     meters.unregister();
     (result, running)
@@ -151,11 +153,11 @@ async fn attempt(
 async fn work(
     config: &Config,
     engine: &mut Engine,
-    last: &mut Option<Saved>,
+    kept: &mut Kept,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
     engine.restart();
-    let positioned = async { Connector::connect(config, engine).await?.position(last).await };
+    let positioned = async { Connector::connect(config, engine).await?.position(kept).await };
     let connector = tokio::select! {
         connector = positioned => Some(connector?),
         () = stop.cancelled() => None,
@@ -173,7 +175,7 @@ async fn work(
             if meters.is_registered() && meters.snapshot.is_running() {
                 interrupted(engine, false).await;
             }
-            save(engine, last.as_ref()).await;
+            save(engine, kept.saved.as_ref()).await;
             Ok(())
         }
     }

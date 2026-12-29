@@ -24,7 +24,7 @@ use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, sel
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
-use super::offset::{Offset, Saved};
+use super::offset::{Kept, Offset, Saved};
 use super::pgoutput::Tuple;
 use super::slot::{self, Positions, allows_failover};
 use super::source::Source;
@@ -238,8 +238,9 @@ async fn initial(
 impl<'c> Connector<'c, Connected> {
     pub async fn position(
         mut self,
-        last: &'c mut Option<Saved>,
+        kept: &'c mut Kept,
     ) -> Result<Option<Connector<'c, Positioned<'c>>>, Error> {
+        let Kept { saved: last, replicated } = kept;
         validate(&self.client, self.config, &self.filters).await?;
         let Policy { reads, streams, recovers } = self.config.policy();
         let resumes = reads != Reads::Always;
@@ -259,6 +260,7 @@ impl<'c> Connector<'c, Connected> {
             }
             return Ok(None);
         }
+        *replicated = true;
         let mut replication = self.replicate().await?;
         let found = slot::state(&self.client, &self.config.slot).await?;
         let checks = !self.config.mismatch.seeks_offset();
@@ -292,7 +294,7 @@ impl<'c> Connector<'c, Connected> {
             }
             (None, Some(slot)) => self.first_offset(slot).await?,
             (None, None) => {
-                let start = found.map(|state| state.confirmed);
+                let start = found.map(|state| state.confirmed).filter(|_| reads == Reads::Never);
                 self.first_offset(&Slot { start, exported: None, fresh: false }).await?
             }
         };
@@ -303,7 +305,7 @@ impl<'c> Connector<'c, Connected> {
         let positions = Positions { existed, default: default.unwrap_or(wal), wal };
         let Self { config, filters, client, engine, hypertables, state: Connected(shutdown) } =
             self;
-        let stored = saved.is_some().then_some(&offset);
+        let stored = (saved.is_some() || reads != Reads::Never).then_some(&offset);
         let start = positions.start(&config.slot, stored, config.mismatch, config.flush);
         let saved = last.insert(Saved { offset, queue, transaction });
         let link = Link::new(replication, config.flush, start.from);

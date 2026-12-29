@@ -54,6 +54,7 @@ pub struct Progress<'s> {
     pub(super) tables: Relations,
     resume: Resume,
     open: bool,
+    idle: bool,
     messages: Option<Channel>,
     xmin: Option<Schedule>,
     drain: Option<Drain>,
@@ -277,6 +278,7 @@ impl Connector<'_, Positioned<'_>> {
             tables: Relations::default(),
             resume: Resume::Live,
             open: false,
+            idle: true,
             messages: None,
             xmin: self.config.xmin_interval().map(Schedule::new),
             drain: None,
@@ -289,7 +291,9 @@ impl Connector<'_, Positioned<'_>> {
         };
         loop {
             if progress.drain.is_none() {
-                self.beat(stop).await?;
+                if progress.idle {
+                    self.beat(stop).await?;
+                }
                 self.collect(&mut progress).await?;
                 self.advance(&mut progress).await?;
                 self.block(&mut progress).await?;
@@ -298,6 +302,7 @@ impl Connector<'_, Positioned<'_>> {
                 break;
             }
             let received = self.receive(&progress).await?;
+            progress.idle = true;
             if let Some(search) = &mut progress.search {
                 search.check();
             }
@@ -315,6 +320,7 @@ impl Connector<'_, Positioned<'_>> {
             };
             match Frame::try_from(&*bytes)? {
                 Frame::Wal { lsn, message } => {
+                    progress.idle = false;
                     self.state.link.feedback.receive(lsn);
                     if let Some(search) = &mut progress.search {
                         search.received(lsn);
@@ -405,14 +411,15 @@ impl Connector<'_, Positioned<'_>> {
         Err(Error::Disconnected)
     }
 
-    async fn beat(&mut self, stop: &CancellationToken) -> Result<(), Error> {
+    async fn beat(&mut self, stop: &CancellationToken) -> Result<bool, Error> {
         if self.engine.until_beat().is_none_or(|due| !due.is_zero()) {
-            return Ok(());
+            return Ok(false);
         }
         let Self { config, filters, client, engine, hypertables, state } = self;
         state.held = None;
         let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-        Self::attend(config, state, stop).during(catalog.beat()).await
+        Self::attend(config, state, stop).during(catalog.beat()).await?;
+        Ok(true)
     }
 
     async fn collect(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
@@ -479,6 +486,7 @@ impl Connector<'_, Positioned<'_>> {
                     self.state.held = None;
                     progress.backlog.note(true, beats);
                 }
+                self.beat(progress.stop).await?;
                 let Self { config, engine, state, .. } = self;
                 let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
                 let mark = Mark::new(offset, lsn);
@@ -547,9 +555,10 @@ impl Connector<'_, Positioned<'_>> {
             progress.backlog.note(false, beats);
         }
         progress.backlog.note(true, beats);
+        let beaten = !message.transactional && self.beat(progress.stop).await?;
         if !self.filters.message(message.prefix) {
             self.engine.meters().filtered(Operation::Message);
-            if !message.transactional {
+            if !message.transactional && !beaten {
                 self.state.held.get_or_insert(before);
             }
             return Ok(());
@@ -603,17 +612,30 @@ impl Connector<'_, Positioned<'_>> {
         change: RowChange<'_>,
     ) -> Result<(), Error> {
         let Some(signals) = progress.tables.get(relation).map(|table| table.signals) else {
-            if progress.resume.accepts(lsn) && !matches!(change, RowChange::Truncate) {
-                tracing::info!(
-                    "Received a NOOP event. This event is no longer processed, and ignored."
-                );
-                self.engine.meters().filtered(change.operation());
+            if matches!(change, RowChange::Truncate) || !progress.resume.accepts(lsn) {
+                return Ok(());
             }
-            return Ok(());
+            self.fetch_xmin(progress).await?;
+            self.state.offset.advance(lsn);
+            self.engine.meters().filtered(change.operation());
+            progress.backlog.note(false, self.engine.until_beat().is_some());
+            return self.beat(progress.stop).await.map(drop);
         };
         if !progress.resume.accepts(lsn) {
             return Ok(());
         }
+        self.dispatch(progress, lsn, relation, change, signals).await?;
+        self.beat(progress.stop).await.map(drop)
+    }
+
+    async fn dispatch(
+        &mut self,
+        progress: &mut Progress<'_>,
+        lsn: Lsn,
+        relation: u32,
+        change: RowChange<'_>,
+        signals: bool,
+    ) -> Result<(), Error> {
         self.fetch_xmin(progress).await?;
         progress.backlog.note(true, self.engine.until_beat().is_some());
         let config = self.config;

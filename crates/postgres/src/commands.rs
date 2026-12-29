@@ -16,11 +16,12 @@ pub async fn create(
     config: &Config,
     options: &ReplicationSlotOptions,
 ) -> Result<(String, Option<String>), Error> {
+    let limit = config.slot_command_timeout().map_err(Error::slot_failed)?;
     let delay = Duration::from_millis(config.slot_delay);
     let mut tries = 0;
     loop {
         tries += 1;
-        let error = match create_once(client, replication, config, options).await {
+        let error = match create_once(client, replication, (config, limit), options).await {
             Err(error) if error.timed_out() => error,
             Err(error) => return Err(error.slot_failed()),
             created => return created,
@@ -40,11 +41,10 @@ pub async fn create(
 async fn create_once(
     client: &Client,
     replication: &mut PgReplicationConnection,
-    config: &Config,
+    (config, limit): (&Config, Option<Duration>),
     options: &ReplicationSlotOptions,
 ) -> Result<(String, Option<String>), Error> {
     let slot = config.slot.as_str();
-    let limit = config.slot_command_timeout();
     let backend = match limit {
         Some(_) => {
             let found = replication.exec_async("SELECT pg_backend_pid()").await?;

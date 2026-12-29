@@ -34,6 +34,12 @@ pub struct Saved {
     pub transaction: Transaction,
 }
 
+#[derive(Default)]
+pub struct Kept {
+    pub saved: Option<Saved>,
+    pub replicated: bool,
+}
+
 impl Saved {
     pub fn settle(&mut self, offset: Offset, transaction: &Transaction) {
         self.offset = offset;

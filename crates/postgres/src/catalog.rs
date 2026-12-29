@@ -347,8 +347,7 @@ pub async fn ensure_publication(
     let options = options(config, !matches!(published, Published::Altered(_)));
     let (action, statement) = published.statement(&publication, &options);
     tracing::info!("{action} with statement '{statement}'");
-    let limit = config.slot_command_timeout().map_or(0, |limit| limit.as_millis());
-    let limit = limit.min(i32::MAX.cast_unsigned().into());
+    let limit = config.statement_timeout();
     let timed = format!("SET LOCAL statement_timeout = {limit}; {statement}");
     client.batch_execute(&timed).await.map_err(Error::from).map_err(|error| {
         if error.timed_out() { Error::PublicationTimeout(Box::new(error)) } else { error }
