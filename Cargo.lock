@@ -6729,6 +6729,7 @@ dependencies = [
  "jks",
  "p12-keystore 0.4.3",
  "pem 3.0.6",
+ "pkcs12 0.2.0-rc.0",
  "rdkafka",
  "redis",
  "reqsign",

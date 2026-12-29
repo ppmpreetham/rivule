@@ -3,7 +3,7 @@ mod driver;
 use std::fmt::Write;
 use std::time::Duration;
 
-use chrono::Local;
+use chrono::{Local, SubsecRound};
 use serde::Deserialize;
 use tokio::time::sleep;
 use tokio_postgres::{Client, Config, NoTls};
@@ -241,23 +241,20 @@ impl Jdbc {
             None => self.data.push((key.into(), value.into())),
         }
         let Self { link, delete, insert, data, sequence, .. } = self;
-        let first = *sequence;
         let written = async |driver: &mut Driver| {
             driver.begin().await?;
             driver.run(delete).await?;
-            let at = Local::now().naive_local();
-            let mut number = first;
             for (key, value) in data.iter() {
-                number = number.wrapping_add(1);
+                let at = Local::now().naive_local().trunc_subsecs(3);
+                *sequence = sequence.wrapping_add(1);
                 let id = Uuid::new_v4().to_string();
-                let row = Insert { id: &id, key, value, at, sequence: number };
+                let row = Insert { id: &id, key, value, at, sequence: *sequence };
                 driver.insert(insert, &row).await?;
             }
             driver.commit().await?;
-            Ok(number)
+            Ok(())
         };
-        *sequence = link.retried(written).await?;
-        Ok(())
+        link.retried(written).await
     }
 }
 
@@ -305,6 +302,38 @@ mod tests {
         let store = Jdbc::open(sqlite(&path)).await.expect("reopened");
         assert_eq!(store.load("a").as_deref(), Some(&b"3"[..]));
         assert_eq!(store.load("b").as_deref(), Some(&b"2"[..]));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_row_takes_the_next_sequence_number_even_after_a_failed_attempt_like_java() {
+        let path = std::env::temp_dir().join(format!("rivule-{}.db", uuid::Uuid::new_v4()));
+        let path = path.to_string_lossy().replace('\\', "/");
+        let text = format!(
+            "connection.url=jdbc:sqlite:{path}\ntable.name=offsets\n\
+             connection.wait.retry.delay.ms=1\n\
+             table.ddl=CREATE TABLE %s (id VARCHAR(36), offset_key VARCHAR(1255), \
+             offset_val VARCHAR(1255), record_insert_ts TIMESTAMP NOT NULL, \
+             record_insert_seq INTEGER NOT NULL CHECK (record_insert_seq > 1))\n"
+        );
+        let properties = rivule_config::Properties::parse(&text).expect("properties");
+        let mut store =
+            Jdbc::open(properties.section("").expect("settings")).await.expect("opened");
+        store.save("a", "1").await.expect("saved on the second attempt");
+        store.save("b", "2").await.expect("saved");
+        drop(store);
+        let mut seen = sqlite(&path);
+        seen.select = "SELECT CAST(record_insert_seq AS TEXT) AS offset_key, \
+            CAST(record_insert_ts AS TEXT) AS offset_val FROM %s"
+            .into();
+        let rows = Jdbc::open(seen).await.expect("reopened");
+        assert_eq!(rows.load("2"), None);
+        for sequence in ["3", "4"] {
+            let at = rows.load(sequence).expect("a row");
+            let at = String::from_utf8_lossy(&at).into_owned();
+            let fraction = at.rsplit_once('.').map_or(0, |(_, fraction)| fraction.len());
+            assert!(fraction <= 3, "{at}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 

@@ -75,11 +75,10 @@ impl ConfigMap {
     }
 
     pub async fn save(&mut self, key: &str, value: &str) -> Result<(), Error> {
-        let key = storable(key)?;
-        let patch = json!({ "binaryData": { &key: ByteString(value.as_bytes().into()) } });
+        self.data.insert(storable(key)?, ByteString(value.as_bytes().into()));
+        let patch = json!({ "binaryData": &self.data });
         let params = PatchParams::default();
         self.api.patch(&self.name, &params, &Patch::Merge(&patch)).await.map_err(failed)?;
-        self.data.insert(key, ByteString(value.as_bytes().into()));
         Ok(())
     }
 }
@@ -141,7 +140,11 @@ mod tests {
         assert!(seen[0].starts_with("GET /api/v1/namespaces/default/configmaps/offsets"));
         assert!(seen[1].starts_with("POST /api/v1/namespaces/default/configmaps"));
         assert!(seen[3].starts_with("PATCH /api/v1/namespaces/default/configmaps/offsets"));
-        assert!(seen[3].contains(r#""rivule.server-srv":"Mg==""#));
+        assert!(
+            seen[3].contains(
+                r#"{"binaryData":{"rivule.server-old":"MQ==","rivule.server-srv":"Mg=="}}"#
+            )
+        );
     }
 
     #[test]

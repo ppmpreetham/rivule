@@ -99,10 +99,6 @@ struct Wait {
     retry: bool,
 }
 
-fn given(path: &str) -> Option<&str> {
-    Some(path).filter(|path| !path.is_empty())
-}
-
 fn invalid(text: &'static str) -> RedisError {
     (ErrorKind::InvalidClientConfig, text).into()
 }
@@ -154,20 +150,24 @@ impl RedisSettings {
             let text = "cannot read a keystore";
             RedisError::from((ErrorKind::InvalidClientConfig, text, error.to_string()))
         };
-        let keys = given(&self.keystore).map(|keystore| {
-            Keystore::read(keystore, &self.keystore_password, &self.keystore_password)
-        });
-        let keys = keys.transpose().map_err(failed)?;
-        let trusted = given(&self.truststore).map(|truststore| match &*self.truststore_password {
-            "" => Keystore::read_without_password(truststore),
-            password => Keystore::read(truststore, password, password),
-        });
-        let trusted = trusted.transpose().map_err(failed)?;
+        if self.truststore.is_empty() && self.keystore.is_empty() {
+            return Ok(TlsCertificates { root_cert: None, client_tls: None });
+        }
+        let keys = match &*self.keystore_password {
+            "" => Keystore::read_without_password(&self.keystore),
+            password => Keystore::read(&self.keystore, password, password),
+        };
+        let keys = keys.map_err(failed)?;
+        let trusted = match &*self.truststore_password {
+            "" => Keystore::read_without_password(&self.truststore),
+            password => Keystore::read(&self.truststore, password, password),
+        };
+        let trusted = trusted.map_err(failed)?;
         Ok(TlsCertificates {
-            root_cert: trusted.map(|store| store.trusted.into()),
-            client_tls: keys.map(|store| ClientTlsConfig {
-                client_cert: store.chain.into(),
-                client_key: store.key.into(),
+            root_cert: Some(trusted.trusted.into()),
+            client_tls: (!keys.key.is_empty()).then(|| ClientTlsConfig {
+                client_cert: keys.chain.into(),
+                client_key: keys.key.into(),
             }),
         })
     }
@@ -544,6 +544,21 @@ mod tests {
         ping.cmd("PING").ignore();
         timeout(Duration::from_secs(5), client.run::<()>(&ping)).await??;
         assert_eq!(server.await??, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_truststore_alone_also_opens_the_empty_keystore_path_like_jedis()
+    -> Result<(), Box<dyn StdError>> {
+        let settings = |options: &str| -> Result<RedisSettings, Box<dyn StdError>> {
+            Ok(Properties::parse(&format!("address=localhost:6379\nssl.enabled=true\n{options}"))?
+                .section("")?)
+        };
+        let plain = settings("")?.certificates()?;
+        assert!(plain.root_cert.is_none() && plain.client_tls.is_none());
+        let truststore = concat!(env!("CARGO_MANIFEST_DIR"), "/src/testdata/ca.crt");
+        let failed = settings(&format!("ssl.truststore.path={truststore}"))?.certificates();
+        assert!(failed.is_err_and(|error| error.to_string().contains("cannot read a keystore")));
         Ok(())
     }
 

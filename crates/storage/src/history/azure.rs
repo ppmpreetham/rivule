@@ -25,7 +25,7 @@ fn delay(attempt: u32, _: Option<StatusCode>, _: &[u8]) -> Duration {
     Duration::from_secs(4).saturating_mul(factor).min(Duration::from_secs(120))
 }
 const ANSWER: Duration = Duration::from_secs(60);
-const VERSION: (&str, &str) = ("x-ms-version", "2021-08-06");
+const VERSION: (&str, &str) = ("x-ms-version", "2025-01-05");
 const NAME: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
 const DEVELOPMENT_KEY: &str =
@@ -230,7 +230,12 @@ impl Bucket for Azure {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{VERSION, parse};
+
+    #[test]
+    fn requests_name_the_latest_service_version_of_the_java_sdk() {
+        assert_eq!(VERSION, ("x-ms-version", "2025-01-05"));
+    }
 
     #[test]
     fn connection_strings_name_the_endpoint_and_the_key() -> Result<(), super::Error> {
