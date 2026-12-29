@@ -1,3 +1,4 @@
+mod connect;
 mod error;
 mod files;
 mod key;
@@ -6,6 +7,7 @@ mod settings;
 mod verifier;
 mod x509;
 
+use std::error::Error as StdError;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::fs::Permissions;
@@ -13,29 +15,29 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrayvec::ArrayVec;
 use pem::{Pem, encode};
 use rivule_client::{certificates_pem, system_roots};
-use rustls::client::ResolvesClientCert;
-use rustls::client::danger::ServerCertVerifier;
 use rustls::crypto::aws_lc_rs::default_provider;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 #[cfg(unix)]
 use tempfile::Builder;
 use tempfile::TempDir;
 #[cfg(not(unix))]
 use tempfile::tempdir;
+use tokio::sync::oneshot::{Receiver, channel};
 use tokio_postgres::config::{SslMode, SslNegotiation};
-use tokio_postgres_rustls::MakeRustlsConnect;
 use zeroize::Zeroizing;
 
+pub use connect::{Connector, Failure};
 pub use error::Error;
 
 pub use settings::{Raw, Settings, keys};
 
+use connect::Client;
 use settings::{Factory, TlsMode};
 use verifier::Verifier;
 
@@ -55,12 +57,17 @@ pub enum Fallback {
     Plain,
 }
 
-pub struct Session {
+#[derive(Clone, Copy)]
+pub struct Session<'s> {
+    settings: &'s Settings,
     mode: TlsMode,
     fallback: Fallback,
     direct: bool,
+}
+
+struct Trust {
     roots: Option<Vec<CertificateDer<'static>>>,
-    identity: Option<Identity>,
+    identity: Result<Option<Identity>, Error>,
 }
 
 pub struct Files {
@@ -71,46 +78,31 @@ pub struct Files {
 }
 
 impl Settings {
-    pub fn load(&self) -> Result<Session, Error> {
+    pub const fn load(&self) -> Session<'_> {
         self.load_as(self.mode)
     }
 
-    pub fn encrypted(&self) -> Result<Session, Error> {
+    pub const fn encrypted(&self) -> Session<'_> {
         self.load_as(TlsMode::Require)
     }
 
-    fn load_as(&self, requested: TlsMode) -> Result<Session, Error> {
-        let mode =
-            if self.direct && requested == TlsMode::Prefer { TlsMode::Require } else { requested };
-        let direct = self.direct && mode >= TlsMode::Require;
+    const fn load_as(&self, requested: TlsMode) -> Session<'_> {
+        let mode = if self.direct && matches!(requested, TlsMode::Prefer) {
+            TlsMode::Require
+        } else {
+            requested
+        };
+        let direct = self.direct && mode.encrypts();
         let fallback = match requested {
             TlsMode::Allow => Fallback::Encrypted,
             TlsMode::Prefer => Fallback::Plain,
             _ => Fallback::Never,
         };
-        if mode == TlsMode::Disable {
-            return Ok(Session { mode, fallback, direct, roots: None, identity: None });
-        }
-        let roots = match &self.factory {
-            Factory::LibPq(settings) if mode.verifies() => {
-                let path = settings.root.as_deref();
-                let path =
-                    path.map_or_else(|| format!("{}root.crt", files::directory()), str::to_owned);
-                Some(files::roots(&path)?)
-            }
-            Factory::LibPq(_) | Factory::NonValidating => None,
-            Factory::DefaultJava => Some(system_roots()),
-            Factory::SingleCertificate(source) => Some(vec![files::single(source)?]),
-        };
-        let identity = match &self.factory {
-            Factory::LibPq(settings) => key::identity(settings, &files::directory())?,
-            _ => None,
-        };
-        Ok(Session { mode, fallback, direct, roots, identity })
+        Session { settings: self, mode, fallback, direct }
     }
 }
 
-impl Session {
+impl<'s> Session<'s> {
     pub const fn ssl_mode(&self) -> SslMode {
         match self.mode {
             TlsMode::Disable | TlsMode::Allow => SslMode::Disable,
@@ -127,9 +119,40 @@ impl Session {
         if self.direct { SslNegotiation::Direct } else { SslNegotiation::Postgres }
     }
 
-    pub fn connector(self, host: &str) -> Result<MakeRustlsConnect, Error> {
+    pub const fn connector(self) -> Connector<'s> {
+        Connector(self)
+    }
+
+    const fn checks_name(&self) -> bool {
+        matches!(self.mode, TlsMode::VerifyFull)
+    }
+
+    fn trust(&self) -> Result<Trust, Error> {
+        if self.mode == TlsMode::Disable {
+            return Ok(Trust { roots: None, identity: Ok(None) });
+        }
+        let identity = match &self.settings.factory {
+            Factory::LibPq(settings) => key::identity(settings, &files::directory()),
+            _ => Ok(None),
+        };
+        let roots = match &self.settings.factory {
+            Factory::LibPq(settings) if self.mode.verifies() => {
+                let path = settings.root.as_deref();
+                let path =
+                    path.map_or_else(|| format!("{}root.crt", files::directory()), str::to_owned);
+                Some(files::roots(&path)?)
+            }
+            Factory::LibPq(_) | Factory::NonValidating => None,
+            Factory::DefaultJava => Some(system_roots()),
+            Factory::SingleCertificate(source) => Some(vec![files::single(source)?]),
+        };
+        Ok(Trust { roots, identity })
+    }
+
+    fn config(&self) -> Result<(ClientConfig, Receiver<Error>), Error> {
+        let Trust { roots, identity } = self.trust()?;
         let provider = default_provider();
-        let roots = self.roots.map(|roots| {
+        let roots = roots.map(|roots| {
             let mut store = RootCertStore::empty();
             let (_, ignored) = store.add_parsable_certificates(roots);
             if ignored > 0 {
@@ -137,42 +160,37 @@ impl Session {
             }
             store
         });
-        let host = (self.mode == TlsMode::VerifyFull).then(|| host.into());
+        let (refused, refusal) = channel();
+        let client = Client::new(identity, &provider, refused);
         let algorithms = provider.signature_verification_algorithms;
-        let resolver: Option<Box<dyn ResolvesClientCert>> = match self.identity {
-            Some(Identity { chain, key }) => {
-                let key = provider
-                    .key_provider
-                    .load_private_key(PrivatePkcs8KeyDer::from(key.to_vec()).into())?;
-                Some(Box::new(SingleCertAndKey::from(CertifiedKey::new(chain, key))))
-            }
-            None => None,
-        };
-        let verifier: Box<dyn ServerCertVerifier> = Box::new(Verifier { roots, host, algorithms });
-        let builder = ClientConfig::builder_with_provider(provider.into())
+        let verifier = Verifier { roots, algorithms };
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .dangerous()
-            .with_custom_certificate_verifier(verifier.into());
-        let mut config = match resolver {
-            Some(resolver) => builder.with_client_cert_resolver(resolver.into()),
-            None => builder.with_no_client_auth(),
-        };
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_client_cert_resolver(Arc::new(client));
         if self.direct {
             config.alpn_protocols = vec![ALPN.to_vec()];
         }
-        Ok(MakeRustlsConnect::new(config))
+        Ok((config, refusal))
     }
 
     pub fn files(self) -> Result<Files, Error> {
-        let mode = match (self.mode, &self.roots) {
+        let Trust { roots, identity } = self.trust()?;
+        let identity = identity.unwrap_or_else(|error| {
+            let error: &dyn StdError = &error;
+            tracing::warn!(error, "the replication connection sends no client certificate");
+            None
+        });
+        let mode = match (self.mode, &roots) {
             (TlsMode::Require | TlsMode::VerifyCa | TlsMode::VerifyFull, None) => TlsMode::Require,
             (TlsMode::Require, Some(_)) => TlsMode::VerifyCa,
             (mode, _) => mode,
         };
         let certificates = |chain: &[CertificateDer<'_>]| Zeroizing::new(certificates_pem(chain));
-        let roots = self.roots.filter(|_| mode.verifies());
+        let roots = roots.filter(|_| mode.verifies());
         let roots = roots.map(|roots| ("sslrootcert", "root.crt", certificates(&roots)));
-        let identity = self.identity.map(|Identity { chain, key }| {
+        let identity = identity.map(|Identity { chain, key }| {
             let key = Zeroizing::new(encode(&Pem::new("PRIVATE KEY", key.as_slice())));
             [("sslcert", "client.crt", certificates(&chain)), ("sslkey", "client.key", key)]
         });
@@ -240,7 +258,7 @@ mod tests {
     }
 
     fn written(settings: &Settings) -> (&'static str, Vec<(&'static str, String)>) {
-        let files = settings.load().expect("session").files().expect("files");
+        let files = settings.load().files().expect("files");
         let paths =
             files.paths().map(|(option, path)| (option, read_to_string(path).expect("file")));
         (files.mode, paths.collect())
@@ -249,8 +267,8 @@ mod tests {
     #[test]
     fn allow_starts_plain_and_prefer_falls_back_like_pgjdbc() {
         let session = |mode, direct| {
-            let session = Settings { mode, direct, factory: Factory::NonValidating }.load();
-            let session = session.expect("session");
+            let settings = Settings { mode, direct, factory: Factory::NonValidating };
+            let session = settings.load();
             (session.ssl_mode(), session.fallback())
         };
         assert_eq!(session(TlsMode::Allow, false), (SslMode::Disable, Fallback::Encrypted));
@@ -301,10 +319,26 @@ mod tests {
     #[test]
     fn direct_negotiation_turns_prefer_into_require() {
         let direct = Settings { mode: TlsMode::Prefer, direct: true, factory: Factory::default() };
-        let files = direct.load().expect("session").files().expect("files");
+        let files = direct.load().files().expect("files");
         assert_eq!((files.mode, files.direct), ("require", true));
         let allow = Settings { mode: TlsMode::Allow, direct: true, factory: Factory::default() };
-        let files = allow.load().expect("session").files().expect("files");
+        let files = allow.load().files().expect("files");
         assert_eq!((files.mode, files.direct), ("allow", false));
+    }
+
+    #[test]
+    fn a_broken_client_key_waits_for_the_server_to_ask_for_it() {
+        let broken = LibPq {
+            certificate: Some(format!("{DATA}rsa.crt")),
+            key: Some(format!("{DATA}missing.pk8")),
+            ..LibPq::default()
+        };
+        let keyed = settings(TlsMode::Require, Factory::LibPq(broken));
+        assert!(keyed.load().config().is_ok());
+        let files = keyed.load().files().expect("files");
+        assert_eq!((files.mode, files.paths().count()), ("require", 0));
+        let missing = LibPq { root: Some(format!("{DATA}missing.crt")), ..LibPq::default() };
+        let rooted = settings(TlsMode::VerifyCa, Factory::LibPq(missing));
+        assert!(matches!(rooted.load().config(), Err(super::Error::OpenRoot(..))));
     }
 }

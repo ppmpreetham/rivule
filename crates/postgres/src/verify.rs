@@ -11,7 +11,7 @@ use tokio_postgres::error::DbError;
 use super::catalog::{self, Usage};
 use super::config::Config;
 use super::error::Error;
-use super::tls::Error as TlsError;
+use super::tls::{Error as TlsError, Failure as TlsFailure};
 
 const HOST: &str = "database.hostname";
 const READ_ONLY_VERSION: i32 = 13;
@@ -27,7 +27,6 @@ const ROLES: &str = "SELECT r.rolcanlogin AS rolcanlogin, r.rolreplication AS ro
     FROM pg_roles r WHERE r.rolname = current_user";
 
 const REFUSED: &str = "Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.";
-const HOSTNAME: &str = "The hostname ";
 const NO_TLS: &str = "server does not support TLS";
 
 enum Failure {
@@ -76,7 +75,7 @@ enum Opening<'e> {
     Refused,
     Failed,
     NoTls,
-    Hostname(&'e str),
+    Handshake(&'e TlsFailure),
     Tls(&'e dyn std::error::Error),
 }
 
@@ -95,18 +94,22 @@ impl<'e> Opening<'e> {
                 Self::Refused
             }
             "error connecting to server" | "error communicating with the server" => Self::Failed,
-            "error performing TLS handshake" if source.to_string() == NO_TLS => Self::NoTls,
-            "error performing TLS handshake" => {
-                match io.and_then(io::Error::get_ref).and_then(|inner| inner.downcast_ref()) {
-                    Some(rustls::Error::General(text)) if text.starts_with(HOSTNAME) => {
-                        Self::Hostname(text)
-                    }
-                    _ => Self::Tls(source),
-                }
-            }
+            "error performing TLS handshake" => match source.downcast_ref::<TlsFailure>() {
+                Some(TlsFailure::Handshake(_)) => Self::Tls(source),
+                Some(failure) => Self::Handshake(failure),
+                None if source.to_string() == NO_TLS => Self::NoTls,
+                None => Self::Tls(source),
+            },
             _ => return None,
         };
         Some(opening)
+    }
+}
+
+fn handshake(formatter: &mut Formatter<'_>, failure: &TlsFailure) -> fmt::Result {
+    match failure {
+        TlsFailure::Settings(TlsError::Unusable(cause)) => write!(formatter, "{failure}: {cause}"),
+        _ => write!(formatter, "{failure}"),
     }
 }
 
@@ -133,7 +136,7 @@ impl Display for Cause<'_> {
                     }
                     Opening::Failed => formatter.write_str("The connection attempt failed."),
                     Opening::NoTls => formatter.write_str("The server does not support SSL."),
-                    Opening::Hostname(text) => formatter.write_str(text),
+                    Opening::Handshake(failure) => handshake(formatter, failure),
                     Opening::Tls(cause) => write!(formatter, "SSL error: {cause}"),
                 };
             }

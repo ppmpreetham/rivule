@@ -84,7 +84,7 @@ impl<'c> Connector<'c, Connected> {
         }
         let prepared = catalog::ensure_publication(&self.client, self.config, &self.filters);
         prepared.await.map_err(Error::setup)?;
-        let files = self.config.tls.load()?.files()?;
+        let files = self.config.tls.load().files()?;
         let connection =
             PgReplicationConnection::connect_async(&conninfo(self.config, &files)).await;
         files.close();

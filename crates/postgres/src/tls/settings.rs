@@ -75,6 +75,10 @@ impl TlsMode {
         }
     }
 
+    pub const fn encrypts(self) -> bool {
+        matches!(self, Self::Require | Self::VerifyCa | Self::VerifyFull)
+    }
+
     pub const fn verifies(self) -> bool {
         matches!(self, Self::VerifyCa | Self::VerifyFull)
     }

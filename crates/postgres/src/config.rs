@@ -1283,7 +1283,7 @@ mod tests {
     fn tls_options_come_from_the_database_then_the_driver_prefix() {
         let session = |options: &str| {
             let config = parse(&format!("{REQUIRED}{options}")).expect("config");
-            let session = config.tls.load().expect("session");
+            let session = config.tls.load();
             (session.ssl_mode(), session.negotiation())
         };
         let disabled = session("database.sslmode=disable\ndriver.sslmode=require");
