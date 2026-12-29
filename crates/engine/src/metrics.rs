@@ -327,7 +327,7 @@ impl Lag {
 struct Activity(Mutex<IndexMap<Box<str>, [u64; 4]>>);
 
 impl Activity {
-    fn kind(operation: Operation) -> Option<usize> {
+    const fn kind(operation: Operation) -> Option<usize> {
         match operation {
             Operation::Create => Some(0),
             Operation::Update => Some(1),
@@ -345,16 +345,20 @@ impl Activity {
             None => tables.entry(table.into()).or_default(),
         };
         counts[kind] = counts[kind].wrapping_add(1);
+        drop(tables);
     }
 
     fn counts(&self, operation: Operation) -> Vec<(Box<str>, u64)> {
         let Some(kind) = Self::kind(operation) else { return Vec::new() };
         let tables = self.0.lock();
-        let counts = tables.iter().map(|(table, counts)| (table, counts[kind]));
-        counts
+        let counts = tables
+            .iter()
+            .map(|(table, counts)| (table, counts[kind]))
             .filter(|&(_, count)| count > 0)
             .map(|(table, count)| (Box::from(&**table), count))
-            .collect()
+            .collect();
+        drop(tables);
+        counts
     }
 }
 

@@ -98,10 +98,6 @@ impl<'a, T: Copy> Entries<'a, T> {
         position(self.index.as_ref(), &self.list, name)
     }
 
-    fn get(&self, name: &str) -> Option<T> {
-        self.position(name).and_then(|at| self.list.get(at)).map(|&(_, value)| value)
-    }
-
     fn push(&mut self, name: &'a str, value: T) {
         let Arena { bump, hashing } = self.arena;
         let at = self.list.len();
@@ -529,7 +525,7 @@ mod tests {
     fn numbers_beyond_a_double_expand_to_infinity_as_in_jackson() {
         let arena = Bump::new();
         let text = r#"{"a":1e999,"b":-1e999,"c":[1.5,2e400]}"#;
-        let document = DROP.parse(text, &arena).expect("expands");
+        let document = DROP.parse(text, &arena, None).expect("expands");
         let json = serde_json::to_string(&document.with(Form::Text)).unwrap_or_default();
         assert_eq!(json, r#"{"a":"Infinity","b":"-Infinity","c":[1.5,"Infinity"]}"#);
         let mut plain = Vec::new();

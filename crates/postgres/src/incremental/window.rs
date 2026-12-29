@@ -65,7 +65,7 @@ impl Bounds {
         xid >= self.high.xmax.max(self.low.xmax)
     }
 
-    fn visible(&self, xid: u64) -> bool {
+    const fn visible(&self, xid: u64) -> bool {
         xid <= self.high.xmin
     }
 

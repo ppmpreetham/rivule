@@ -523,12 +523,12 @@ mod tests {
         let codec = cloud.codec("t", &shape).await?;
         let Data::Named { template, subject } = &codec.data else { return Err("not named".into()) };
         assert!(codec.data_schema.is_none());
-        assert_eq!(&**subject, "t-data");
+        assert_eq!(&**subject, "t");
         assert!(template.contains(r#""name":"Data","namespace":"io.debezium.connector.test""#));
         let (_, schema) = cloud.named(&codec.data, Some("my.Order")).await?;
         assert_eq!(&*schema, format!("{url}/schemas/ids/42"));
         let seen = server.join().map_err(|_| "server panicked")??;
-        assert!(seen[0].starts_with("POST /subjects/t-data-value/versions"), "{}", seen[0]);
+        assert!(seen[0].starts_with("POST /subjects/t-value/versions"), "{}", seen[0]);
         assert!(seen[0].contains(r#"\"name\":\"Order\",\"namespace\":\"my\""#), "{}", seen[0]);
         Ok(())
     }

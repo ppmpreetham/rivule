@@ -967,6 +967,7 @@ mod tests {
             declared: Cow::Borrowed("serial"),
             comment: Some("note"),
             measure: None,
+            untyped: false,
         };
         let column = RelationColumn { name: "id", oid: 20, modifier: -1 };
         let retyped = catalog.retyped(column, &[]);

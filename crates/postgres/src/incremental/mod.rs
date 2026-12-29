@@ -419,10 +419,7 @@ impl Connector<'_, Positioned<'_>> {
             if let Some(watermark) = &mut watermark {
                 emit(client, config, watermark, Mark::Open, &id).await?;
             }
-            let low = match config.read_only {
-                true => Some(current_snapshot(client).await?),
-                false => None,
-            };
+            let low = if config.read_only { Some(current_snapshot(client).await?) } else { None };
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let filled = read_next(&mut catalog, queue, scanned, relations).await?;
             let close = match (&mut watermark, low) {

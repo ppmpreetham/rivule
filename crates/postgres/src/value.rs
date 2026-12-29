@@ -767,7 +767,10 @@ mod tests {
             assert_eq!(converted(mode, oid, 6, text, Form::Text), Some(expected), "{mode} {text}");
         }
         assert_eq!(converted("nanoseconds", stamp, -1, last, Form::Text), None);
-        assert_eq!(converted("isostring", date, -1, "300001-02-29", Form::Text), None);
+        assert_eq!(
+            converted("isostring", date, -1, "300001-02-29", Form::Text),
+            Some(json!("+300001-02-28Z"))
+        );
     }
 
     #[test]

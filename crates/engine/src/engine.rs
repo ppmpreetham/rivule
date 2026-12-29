@@ -502,30 +502,8 @@ impl Engine {
                 {
                     layout.variant::<S>(table, channel).await?;
                 }
-                let mut claimed = None;
-                loop {
-                    let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
-                    match write(writing, table, channel, event, stamp, claimed.as_ref())? {
-                        None => return Ok(()),
-                        Some(Pending::Name(name)) => {
-                            let (Format::CloudEvents(format), Some(cloud)) =
-                                (&layout.value, table.cloud.as_deref_mut())
-                            else {
-                                return Err(rivule_format::Error::NoRegistry("cloudevents").into());
-                            };
-                            let named = format.named(&cloud.codec.data, name.as_deref()).await?;
-                            cloud.remember(name, named);
-                        }
-                        Some(Pending::Claim(_)) if claimed.is_some() => {
-                            return Err(Error::Claim(
-                                "the claim-check replacement was not written".into(),
-                            ));
-                        }
-                        Some(Pending::Claim(request)) => {
-                            claimed = Some(claim(layout, table, request).await?);
-                        }
-                    }
-                }
+                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref() };
+                return emit(writing, table, channel, event, stamp).await;
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
@@ -788,6 +766,38 @@ fn enforced<'c, R: Row, S: Source>(
             Ok(Enforced::Skip)
         }
         cuts => Ok(Enforced::Write(cuts?)),
+    }
+}
+
+async fn emit<R: Row, S: Source>(
+    writing: Writing<'_>,
+    table: &mut Table,
+    channel: &Channel,
+    event: &Event<R>,
+    stamp: &Stamp<S>,
+) -> Result<(), Error> {
+    let Writing { layout, batch, scratch, tracer } = writing;
+    let mut claimed = None;
+    loop {
+        let writing = Writing { layout, batch: &mut *batch, scratch: &mut *scratch, tracer };
+        match write(writing, table, channel, event, stamp, claimed.as_ref())? {
+            None => return Ok(()),
+            Some(Pending::Name(name)) => {
+                let (Format::CloudEvents(format), Some(cloud)) =
+                    (&layout.value, table.cloud.as_deref_mut())
+                else {
+                    return Err(rivule_format::Error::NoRegistry("cloudevents").into());
+                };
+                let named = format.named(&cloud.codec.data, name.as_deref()).await?;
+                cloud.remember(name, named);
+            }
+            Some(Pending::Claim(_)) if claimed.is_some() => {
+                return Err(Error::Claim("the claim-check replacement was not written".into()));
+            }
+            Some(Pending::Claim(request)) => {
+                claimed = Some(claim(layout, table, request).await?);
+            }
+        }
     }
 }
 

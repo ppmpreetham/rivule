@@ -167,14 +167,12 @@ async fn limited<T>(
 ) -> T {
     let mut work = pin!(work);
     let Some(at) = *deadline else { return work.await };
-    match timeout_at(at, work.as_mut()).await {
-        Ok(done) => done,
-        Err(_) => {
-            *deadline = None;
-            cancel(client, config).await;
-            work.await
-        }
+    if let Ok(done) = timeout_at(at, work.as_mut()).await {
+        return done;
     }
+    *deadline = None;
+    cancel(client, config).await;
+    work.await
 }
 
 fn first_rows_limit(query_timeout: u32) -> Option<Duration> {
@@ -595,14 +593,15 @@ impl Catalog<'_> {
             loop {
                 let next = rows.try_next();
                 let message = match deadline {
-                    Some(at) => match timeout_at(at, next).await {
-                        Ok(message) => message,
-                        Err(_) => {
+                    Some(at) => {
+                        if let Ok(message) = timeout_at(at, next).await {
+                            message
+                        } else {
                             deadline = None;
                             cancel(client, config).await;
                             rows.try_next().await
                         }
-                    },
+                    }
                     None => next.await,
                 };
                 let Some(message) = message? else { break };

@@ -374,8 +374,8 @@ mod tests {
     use jks::{Certificate, KeyStore, PrivateKeyEntry, TrustedCertificateEntry};
 
     use pkcs12::cms::content_info::ContentInfo;
-    use pkcs12::cms::der::asn1::{ContextSpecific, ObjectIdentifier, OctetString, SetOfVec};
-    use pkcs12::cms::der::{Any, Decode, Encode, TagMode, TagNumber};
+    use pkcs12::cms::der::asn1::{ObjectIdentifier, OctetString, SetOfVec};
+    use pkcs12::cms::der::{Any, Encode};
     use pkcs12::cms::spki::AlgorithmIdentifierOwned;
     use pkcs12::cms::x509_cert::attr::Attribute;
     use pkcs12::pfx::{Pfx, Version};
@@ -417,11 +417,8 @@ mod tests {
         value: &impl Encode,
         attributes: Vec<Attribute>,
     ) -> Result<SafeBag, Box<dyn std::error::Error>> {
-        let value = Any::from_der(&value.to_der()?)?;
-        let wrapped =
-            ContextSpecific { tag_number: TagNumber(0), tag_mode: TagMode::Explicit, value };
         let bag_attributes = Some(SetOfVec::try_from(attributes)?).filter(|of| !of.is_empty());
-        Ok(SafeBag { bag_id: id, bag_value: wrapped.to_der()?, bag_attributes })
+        Ok(SafeBag { bag_id: id, bag_value: value.to_der()?, bag_attributes })
     }
 
     fn certificate(

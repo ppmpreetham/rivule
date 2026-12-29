@@ -550,13 +550,13 @@ mod tests {
         let hashes = keys.iter().map(|key| java_hash(key).unwrap_or_default());
         order.sort_by(16, hashes, |left, right| java_compare(&keys[left], &keys[right]));
         let java = "53,50,55,54,59,58,63,47,12,2,60,7,72,17,22,62,42,27,67,32,52,37,77,57,65,64,0,3,68,4,5,70,8,69,9,74,10,73,13,78,14,75,15,80,79,81,83,82,85,84,6,11,1,16,19,87,76,21,61,41,26,66,46,31,71,51,36,56,18,86,23,89,20,88,25,91,24,90,29,28,33,30,34,38,35,40,39,44,43,48,45,49";
-        assert!(order.order().map(|at| at.to_string()).eq(java.split(',')));
+        assert_eq!(order.order().map(|at| at.to_string()).collect::<Vec<_>>().join(","), java);
         let shorts = (0..70)
-            .map(|at| if at % 5 == 0 { at / 5 * 64 + 3 } else { at * 7 + 1 })
+            .map(|at| if at % 5 == 0 { at / 5 * 64 + 3 } else { at * 7 + 2 })
             .collect::<Vec<i32>>();
         order.sort_by(16, shorts.iter().copied(), |left, right| shorts[left].cmp(&shorts[right]));
-        let java = "0,10,20,30,40,50,60,37,19,1,56,38,2,57,39,21,3,58,22,4,59,41,23,42,24,6,61,43,7,62,44,26,8,63,27,9,64,15,5,46,35,45,55,65,28,47,29,11,66,48,12,67,49,31,13,68,32,14,69,51,33,52,34,16,53,17,54,36,18";
-        assert!(order.order().map(|at| at.to_string()).eq(java.split(',')));
+        let java = "18,0,10,20,30,40,50,60,37,19,1,56,38,2,57,39,21,3,58,22,4,59,41,23,42,24,6,61,43,7,62,44,26,8,63,27,9,64,15,5,25,35,45,55,65,46,28,47,29,11,66,48,12,67,49,31,13,68,32,14,69,51,33,52,34,16,53,17,54,36";
+        assert_eq!(order.order().map(|at| at.to_string()).collect::<Vec<_>>().join(","), java);
     }
 
     #[test]

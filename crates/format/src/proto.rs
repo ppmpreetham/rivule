@@ -71,13 +71,12 @@ impl Root {
         match self {
             Self::Record(_) => &[0],
             Self::Wrapper(slot) => match slot.kind {
-                Kind::Double => &[0],
+                Kind::Double | Kind::Decimal { .. } => &[0],
                 Kind::Float => &[2, 2],
                 Kind::Int64 => &[2, 4],
                 Kind::Int8 | Kind::Int16 | Kind::Int32 => &[2, 8],
                 Kind::Bool => &[2, 12],
                 Kind::String => &[2, 14],
-                Kind::Decimal { .. } => &[0],
                 Kind::Bytes | Kind::Entry | Kind::Message(_) => &[2, 16],
             },
         }

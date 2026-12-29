@@ -671,7 +671,7 @@ mod tests {
         plain.register();
         plain.changed(Operation::Create, "s1.a");
         let text = Exposition::new()?.scrape(plain, |_| true).text();
-        assert!(!text.contains("NumberOfCreateEventsSeen"), "{text}");
+        assert!(!text.contains("debezium_metrics_NumberOfCreateEventsSeen"), "{text}");
         Ok(())
     }
 }

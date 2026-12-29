@@ -42,7 +42,7 @@ impl<C: Fn(usize, usize) -> Ordering> Table<C> {
         order
     }
 
-    fn index(&self, hash: i32) -> usize {
+    const fn index(&self, hash: i32) -> usize {
         hash.cast_unsigned() as usize & (self.heads.len() - 1)
     }
 
