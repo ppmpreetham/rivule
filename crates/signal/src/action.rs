@@ -9,11 +9,22 @@ use super::Error;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Signal {
-    #[serde(default, deserialize_with = "text")]
-    pub id: String,
+    #[serde(default, deserialize_with = "named", skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     #[serde(rename = "type", deserialize_with = "text")]
     pub kind: String,
     data: Box<RawValue>,
+}
+
+fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
+    })
+}
+
+fn named<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    text(deserializer).map(Some)
 }
 
 fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -62,14 +73,14 @@ struct Request {
 #[derive(Debug)]
 pub struct Execute {
     tables: Patterns,
-    conditions: Vec<(Pattern<true>, String)>,
+    conditions: Vec<(Pattern<true>, Option<String>)>,
     pub surrogate: Option<String>,
 }
 
 #[derive(Debug)]
 pub struct Blocking {
     tables: Vec<String>,
-    conditions: Selects,
+    conditions: Result<Selects, Error>,
 }
 
 #[derive(Debug, Default)]
@@ -88,8 +99,10 @@ pub struct Patterns(Vec<Pattern<false>>);
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Condition {
-    data_collection: String,
-    filter: String,
+    #[serde(default, deserialize_with = "string")]
+    data_collection: Option<String>,
+    #[serde(default, deserialize_with = "string")]
+    filter: Option<String>,
 }
 
 #[derive(Debug)]
@@ -158,9 +171,13 @@ impl Blocking {
         self.tables.iter().map(String::as_str)
     }
 
+    pub fn rejected(&self) -> Option<&Error> {
+        self.conditions.as_ref().err()
+    }
+
     #[must_use]
     pub fn select(&self, table: &str) -> Select<'_> {
-        self.conditions.select(table)
+        self.conditions.as_ref().map_or(Select::Columns, |conditions| conditions.select(table))
     }
 }
 
@@ -188,17 +205,31 @@ impl Execute {
     }
 
     #[must_use]
-    pub fn condition(&self, table: &str) -> Option<&str> {
+    pub fn condition(&self, table: &str) -> Result<Option<&str>, Error> {
         let mut conditions = self.conditions.iter();
-        let found = conditions.find(|(pattern, _)| pattern.0.is_match(table));
-        found.map(|(_, filter)| filter.as_str()).filter(|filter| !filter.is_empty())
+        let Some((_, filter)) = conditions.find(|(pattern, _)| pattern.0.is_match(table)) else {
+            return Ok(None);
+        };
+        let filter = filter.as_deref().ok_or(Error::NullPointer)?;
+        Ok(Some(filter).filter(|filter| !filter.is_empty()))
     }
 }
 
 impl Signal {
-    pub fn new(id: &str, kind: &str, data: &str) -> Result<Self, Error> {
+    pub fn new<'a>(id: impl Into<Option<&'a str>>, kind: &str, data: &str) -> Result<Self, Error> {
         let data = if data.is_empty() { "{}" } else { data };
-        Ok(Self { id: id.into(), kind: kind.into(), data: RawValue::from_string(data.into())? })
+        let (id, kind) = (id.into().map(Into::into), kind.into());
+        Ok(Self { id, kind, data: RawValue::from_string(data.into())? })
+    }
+
+    #[must_use]
+    pub fn id(&self) -> &str {
+        self.id.as_deref().unwrap_or("null")
+    }
+
+    #[must_use]
+    pub fn correlation(&self) -> Option<&str> {
+        self.id.as_deref()
     }
 
     pub fn action(&self) -> Result<Action, Error> {
@@ -248,27 +279,41 @@ impl Request {
         let conditions = additional_conditions.unwrap_or_default().into_iter();
         if kind == Kind::Incremental {
             let conditions = conditions.map(|Condition { data_collection, filter }| {
-                Pattern::try_from(data_collection.as_str()).map(|pattern| (pattern, filter))
+                let data_collection = data_collection.ok_or(Error::NullPointer)?;
+                Ok((Pattern::try_from(data_collection.as_str())?, filter))
             });
             return Ok(Action::Execute(Execute {
                 tables: Patterns::try_from(tables)?,
-                conditions: conditions.collect::<Result<_, _>>()?,
+                conditions: conditions.collect::<Result<_, Error>>()?,
                 surrogate: surrogate_key.filter(|key| !key.trim().is_empty()),
             }));
         }
-        let mut keyed = Vec::<(String, String)>::with_capacity(conditions.len());
-        for Condition { data_collection, filter } in conditions {
-            Pattern::<true>::try_from(data_collection.as_str())?;
-            let id =
-                table_id(&data_collection).ok_or_else(|| Error::TableId(data_collection.into()))?;
-            if keyed.iter().any(|(known, _)| *known == id) {
-                return Err(Error::DuplicateCondition(id.into()));
-            }
-            keyed.push((id, filter));
+        let conditions = conditions.collect::<Vec<_>>();
+        for Condition { data_collection, .. } in &conditions {
+            Pattern::<true>::try_from(data_collection.as_deref().ok_or(Error::NullPointer)?)?;
         }
         let tables = tables.iter().map(|table| java_trim(table).to_owned()).collect();
-        Ok(Action::Block(Blocking { tables, conditions: Selects(keyed) }))
+        Ok(Action::Block(Blocking { tables, conditions: keyed(conditions) }))
     }
+}
+
+fn keyed(conditions: Vec<Condition>) -> Result<Selects, Error> {
+    let mut keyed = Vec::<(String, String)>::with_capacity(conditions.len());
+    for Condition { data_collection, filter } in conditions {
+        let data_collection = data_collection.unwrap_or_default();
+        let id =
+            table_id(&data_collection).ok_or_else(|| Error::TableId(data_collection.into()))?;
+        let filter = filter.ok_or(Error::NullPointer)?;
+        if let Some((_, merged)) = keyed.iter().find(|(known, _)| *known == id) {
+            return Err(Error::DuplicateCondition(
+                id.into(),
+                merged.as_str().into(),
+                filter.into(),
+            ));
+        }
+        keyed.push((id, filter));
+    }
+    Ok(Selects(keyed))
 }
 
 #[cfg(test)]
@@ -286,7 +331,8 @@ mod tests {
         let Ok(Action::Execute(execute)) = act("execute-snapshot", data) else { unreachable!() };
         let tables = ["a.x", "a.y", "b.x", "c.x"].map(String::from);
         assert!(execute.tables().expand(&tables).eq(["b.x", "a.x", "a.y"]));
-        assert_eq!((execute.condition("a.y"), execute.condition("a.x")), (Some("n>1"), None));
+        let conditions = (execute.condition("a.y").ok(), execute.condition("a.x").ok());
+        assert_eq!(conditions, (Some(Some("n>1")), Some(None)));
         assert!(execute.surrogate.is_none());
     }
 
@@ -302,6 +348,47 @@ mod tests {
             selects,
             [Select::Statement("SELECT * FROM s1.a"), Select::Skipped, Select::Columns]
         );
+    }
+
+    #[test]
+    fn blocking_requests_java_rejects_in_its_snapshot_thread_are_kept() {
+        let request = |conditions: &str| {
+            let data = format!(
+                r#"{{"type":"blocking","data-collections":["s.a"],"additional-conditions":[{conditions}]}}"#
+            );
+            let Ok(Action::Block(blocking)) = act("execute-snapshot", &data) else {
+                unreachable!()
+            };
+            blocking.rejected().map(ToString::to_string)
+        };
+        let null = request(r#"{"data-collection":"s.a","filter":null}"#);
+        assert_eq!(null.as_deref(), Some("java.lang.NullPointerException"));
+        let missing = request(r#"{"data-collection":"s.b"}"#);
+        assert_eq!(missing.as_deref(), Some("java.lang.NullPointerException"));
+        assert_eq!(request(r#"{"data-collection":"s.a","filter":""}"#), None);
+        assert!(request(r#"{"data-collection":"\"s","filter":""}"#).is_some());
+        assert_eq!(
+            request(r#"{"data-collection":"s.a","filter":{}}"#).as_deref(),
+            Some("java.lang.NullPointerException")
+        );
+        let incremental = |conditions: &str| {
+            let data =
+                format!(r#"{{"data-collections":["s.a"],"additional-conditions":[{conditions}]}}"#);
+            let Ok(Action::Execute(execute)) = act("execute-snapshot", &data) else {
+                unreachable!()
+            };
+            execute.condition("s.a").map(|filter| filter.map(str::to_owned))
+        };
+        let null = incremental(
+            r#"{"data-collection":"s.b","filter":5},{"data-collection":"s.a","filter":null}"#,
+        );
+        assert!(matches!(null, Err(Error::NullPointer)));
+        let other = incremental(
+            r#"{"data-collection":"s.b","filter":null},{"data-collection":"s.a","filter":"x"}"#,
+        );
+        assert_eq!(other.ok(), Some(Some("x".into())));
+        let data = r#"{"data-collections":["s.a"],"additional-conditions":[{"data-collection":7,"filter":"x"}]}"#;
+        assert!(matches!(act("execute-snapshot", data), Err(Error::NullPointer)));
     }
 
     #[test]
@@ -329,7 +416,13 @@ mod tests {
         assert!(matches!(act("execute-snapshot", r#"{"type":"BLOCKING"}"#), Err(Error::NoTables)));
         let twice = r#"{"type":"blocking","data-collections":["s.a"],"additional-conditions":[
             {"data-collection":"s.a","filter":"x"},{"data-collection":"\"s\".a","filter":"y"}]}"#;
-        assert!(matches!(act("execute-snapshot", twice), Err(Error::DuplicateCondition(_))));
+        let Ok(Action::Block(blocking)) = act("execute-snapshot", twice) else { unreachable!() };
+        let rejected = blocking.rejected().map(ToString::to_string);
+        assert_eq!(
+            rejected.as_deref(),
+            Some("Duplicate key s.a (attempted merging values x and y)")
+        );
+        assert_eq!(blocking.select("s.a"), Select::Columns);
         let stop = r#"{"type":"blocking","data-collections":["s.a"]}"#;
         assert!(matches!(act("stop-snapshot", stop), Err(Error::Unstoppable)));
         assert!(matches!(act("custom", ""), Err(Error::UnknownType(_))));
@@ -338,11 +431,19 @@ mod tests {
 
     #[test]
     fn a_signal_line_needs_no_text_id() {
-        let ids = [(r#""id":"7","#, "7"), (r#""id":7,"#, "7"), (r#""id":null,"#, "null"), ("", "")];
+        let ids = [
+            (r#""id":"7","#, Some("7")),
+            (r#""id":7,"#, Some("7")),
+            (r#""id":null,"#, Some("null")),
+            (r#""id":"","#, Some("")),
+            ("", None),
+        ];
         for (id, expected) in ids {
             let line = format!(r#"{{{id}"type":"log","data":{{"message":"hi"}}}}"#);
             let signal = serde_json::from_str::<Signal>(&line).expect("a signal");
-            assert_eq!(signal.id, expected);
+            assert_eq!((signal.correlation(), signal.id()), (expected, expected.unwrap_or("null")));
+            let saved = serde_json::to_string(&signal).expect("a saved signal");
+            assert_eq!(saved.contains(r#""id""#), expected.is_some());
             assert!(matches!(signal.action(), Ok(Action::Log(text)) if text == "hi"));
         }
     }

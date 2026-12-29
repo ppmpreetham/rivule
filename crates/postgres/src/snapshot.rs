@@ -664,6 +664,11 @@ impl Catalog<'_> {
 impl Connector<'_, Positioned<'_>> {
     pub(super) async fn block(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         for blocking in take(&mut progress.blocking) {
+            if let Some(error) = blocking.rejected() {
+                let cause: &dyn std::error::Error = error;
+                tracing::warn!(error = cause, "Error while executing requested blocking snapshot.");
+                continue;
+            }
             let Self { config, filters, client, engine, hypertables, state } = self;
             state.held = None;
             let Positioned { offset, link, isolated, .. } = state;

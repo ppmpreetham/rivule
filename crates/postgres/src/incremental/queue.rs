@@ -40,7 +40,7 @@ pub struct Position {
 
 #[derive(Debug)]
 pub struct Request {
-    pub schema: Box<str>,
+    pub schema: Option<Box<str>>,
     pub table: Box<str>,
     pub condition: Option<Box<str>>,
     pub surrogate: Option<Box<str>>,
@@ -62,7 +62,7 @@ struct Collection<'a> {
 #[derive(Deserialize)]
 struct Pending {
     #[serde(default)]
-    id: serde_json::Value,
+    id: Option<serde_json::Value>,
     #[serde(rename = "type", default)]
     kind: serde_json::Value,
     #[serde(default)]
@@ -84,8 +84,12 @@ impl Request {
     fn stored(&self) -> Collection<'_> {
         let condition = self.condition.as_deref().map(|condition| format!("({condition})").into());
         let signal = Some(&*self.signal).filter(|signal| !signal.is_empty());
+        let id = match &self.schema {
+            Some(schema) => format!("{}.{}", quoted(schema), quoted(&self.table)).into(),
+            None => Cow::Borrowed(&*self.table),
+        };
         Collection {
-            id: format!("{}.{}", quoted(&self.schema), quoted(&self.table)).into(),
+            id,
             condition,
             surrogate: self.surrogate.as_deref().map(Into::into),
             correlation: signal.map(Into::into),
@@ -96,15 +100,23 @@ impl Request {
         self.to_string()
     }
 
+    pub fn names(&self) -> Option<(&str, &str)> {
+        self.schema.as_deref().map(|schema| (schema, &*self.table))
+    }
+
     pub fn is(&self, name: &str) -> bool {
-        let table = name.strip_prefix(&*self.schema).and_then(|rest| rest.strip_prefix('.'));
+        let Some(schema) = self.schema.as_deref() else { return name == &*self.table };
+        let table = name.strip_prefix(schema).and_then(|rest| rest.strip_prefix('.'));
         table == Some(&*self.table)
     }
 }
 
 impl Display for Request {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}", self.schema, self.table)
+        match &self.schema {
+            Some(schema) => write!(f, "{schema}.{}", self.table),
+            None => f.write_str(&self.table),
+        }
     }
 }
 
@@ -220,12 +232,13 @@ impl Stored {
             None => (VecDeque::new(), true),
         };
         let signals = self.signals.into_iter().filter_map(|Pending { id, kind, data }| {
-            let (id, kind) = (text(id), text(kind));
+            let (id, kind) = (id.map(text), text(kind));
             let data = if data.is_null() { String::new() } else { data.to_string() };
-            let signal = Signal::new(&id, &kind, &data);
+            let signal = Signal::new(id.as_deref(), &kind, &data);
             signal
                 .inspect_err(|error| {
                     let cause: &dyn std::error::Error = error;
+                    let id = id.as_deref().unwrap_or("null");
                     tracing::warn!(error = cause, id, kind, "a saved signal was dropped");
                 })
                 .ok()
@@ -304,18 +317,21 @@ fn requests(text: &str) -> Result<(VecDeque<Request>, bool), String> {
     for (at, Collection { id, condition, surrogate, correlation }) in
         collections.into_iter().enumerate()
     {
-        let parsed = TableId::parse(&id).ok();
-        let Some((schema, table)) = parsed.as_ref().and_then(TableId::names) else {
+        let Ok(parsed) = TableId::parse(&id) else {
             tracing::warn!(
                 id = &*id,
-                "a table of the saved incremental snapshot is not a schema.table name and is not read"
+                "a table of the saved incremental snapshot is not a valid table name and is not read"
             );
             current &= at > 0;
             continue;
         };
+        let (schema, table) = match parsed.names() {
+            Some((schema, table)) => (Some(schema.into()), table.into()),
+            None => (None, parsed.to_string().into()),
+        };
         requests.push_back(Request {
-            schema: schema.into(),
-            table: table.into(),
+            schema,
+            table,
             condition: condition.filter(|text| !text.is_empty()).map(Into::into),
             surrogate: surrogate.filter(|text| !text.is_empty()).map(Into::into),
             signal: correlation.as_deref().unwrap_or_default().into(),
@@ -336,7 +352,7 @@ mod tests {
         let position = Position { last: None, end: [None].into(), rows: None, classes: [].into() };
         let mut queue = Queue { position: Some(position), ..Queue::default() };
         for &table in tables {
-            let (schema, signal) = ("s".into(), "1".into());
+            let (schema, signal) = (Some("s".into()), "1".into());
             let table = table.into();
             queue.tables.push_back(Request {
                 schema,
@@ -394,7 +410,8 @@ mod tests {
     fn a_snapshot_left_by_debezium_is_continued() -> Result<(), serde_json::Error> {
         let queue = serde_json::from_value::<Queue>(java_offset())?;
         let first = queue.first().expect("a table");
-        assert_eq!((&*first.schema, &*first.table, &*first.signal), ("public", "a", "sig-1"));
+        assert_eq!(first.names(), Some(("public", "a")));
+        assert_eq!(&*first.signal, "sig-1");
         assert_eq!(first.condition.as_deref(), Some("(id > 1)"));
         let second = &queue.tables[1];
         assert_eq!((second.surrogate.as_deref(), &*second.signal), (Some("k"), ""));
@@ -415,6 +432,24 @@ mod tests {
         expected["incremental_snapshot_collections"] = collections.into();
         expected.as_object_mut().map(|map| map.remove("lsn"));
         assert_eq!(saved, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_signal_without_an_id_is_saved_without_one() -> Result<(), serde_json::Error> {
+        let mut queue = queue(&["a"]);
+        queue.tables[0].signal = "".into();
+        let signal = rivule_signal::Signal::new(None, "pause-snapshot", "");
+        queue.signals.push_back(signal.map_err(serde::ser::Error::custom)?);
+        let saved = serde_json::to_value(&queue)?;
+        assert_eq!(saved["incremental_snapshot_correlation_id"], Value::Null);
+        assert_eq!(
+            saved["incremental_snapshot_signals"],
+            json!([{"type":"pause-snapshot","data":{}}])
+        );
+        let read = serde_json::from_value::<Queue>(saved)?;
+        let signal = read.signals.front().expect("a saved signal");
+        assert_eq!((signal.correlation(), signal.id(), read.correlation), (None, "null", None));
         Ok(())
     }
 
@@ -443,7 +478,7 @@ mod tests {
         let mut offset = java_offset();
         let collections = offset["incremental_snapshot_collections"].as_str().unwrap_or_default();
         offset["incremental_snapshot_collections"] =
-            collections.replace("public.a", "x.y.z").into();
+            collections.replace("public.a", "x.\\\"y").into();
         let queue = serde_json::from_value::<Queue>(offset)?;
         assert_eq!(queue.first().map(|request| &*request.table), Some("b"));
         assert!(queue.position.is_none());
@@ -451,16 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn names_that_are_not_schema_and_table_are_kept_like_java() -> Result<(), serde_json::Error> {
+        let mut offset = java_offset();
+        let collections = offset["incremental_snapshot_collections"].as_str().unwrap_or_default();
+        offset["incremental_snapshot_collections"] =
+            collections.replace("public.a", "x.y.z").replace("public.b", "t").into();
+        let queue = serde_json::from_value::<Queue>(offset)?;
+        let names = queue.tables.iter().map(|request| (request.names(), request.name()));
+        assert!(names.eq([(None, "x.y.z".into()), (None, "t".into())]));
+        assert!(queue.position.is_some() && queue.tables[1].is("t") && !queue.tables[1].is("s.t"));
+        let saved = serde_json::to_value(&queue)?;
+        let collections = saved["incremental_snapshot_collections"].as_str().unwrap_or_default();
+        assert!(collections.contains(r#""incremental_snapshot_collections_id":"x.y.z""#));
+        assert!(collections.contains(r#""incremental_snapshot_collections_id":"t""#));
+        Ok(())
+    }
+
+    #[test]
     fn dotted_names_are_saved_quoted_and_read_back() -> Result<(), serde_json::Error> {
         let mut queue = queue(&["a.b"]);
-        queue.tables[0].schema = "s\"q".into();
+        queue.tables[0].schema = Some("s\"q".into());
         let saved = serde_json::to_value(&queue)?;
         let collections = saved["incremental_snapshot_collections"].as_str().unwrap_or_default();
         assert!(
             collections.contains(r#""incremental_snapshot_collections_id":"\"s\"\"q\".\"a.b\"""#)
         );
         let read = serde_json::from_value::<Queue>(saved)?;
-        assert_eq!((&*read.tables[0].schema, &*read.tables[0].table), ("s\"q", "a.b"));
+        assert_eq!(read.tables[0].names(), Some(("s\"q", "a.b")));
         Ok(())
     }
 }
