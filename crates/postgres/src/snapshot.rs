@@ -283,7 +283,7 @@ impl<'c> Connector<'c, Connected> {
             } else {
                 None
             };
-            self.engine.meters().register();
+            self.started()?;
             if let Some(fresh) = fresh {
                 self.first_offset(&Slot { start: None, exported: None, fresh }).await?;
             } else {
@@ -314,15 +314,17 @@ impl<'c> Connector<'c, Connected> {
             saved.filter(|_| resumes)
         };
         *replicated = true;
-        let mut replication = self.replicate().await?;
+        let mut replication = self.replicate(found.is_some()).await?;
         let kept = saved.and_then(|_| last.take().or(stored));
         let (queue, transaction) =
             kept.map(|kept| (kept.queue, kept.transaction)).unwrap_or_default();
         let created = match found {
             Some(_) => None,
-            None => Some(self.create_slot(&mut replication).await.map_err(Error::setup)?),
+            None => {
+                Some(self.create_slot(&mut replication).await.map_err(|error| error.setup(false))?)
+            }
         };
-        self.engine.meters().register();
+        self.started()?;
         let offset = match (saved, &created) {
             (Some(offset), _) => {
                 self.skipped().await?;
@@ -347,6 +349,12 @@ impl<'c> Connector<'c, Connected> {
         let link = Link::new(replication, config.flush, start.from);
         let state = Positioned::new(saved, link, (existed.is_none(), start), shutdown);
         Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
+    }
+
+    fn started(&self) -> Result<(), Error> {
+        self.config.backoff.checked()?;
+        self.engine.meters().register();
+        Ok(())
     }
 
     async fn first_offset(&mut self, slot: &Slot) -> Result<Offset, Error> {

@@ -5,12 +5,12 @@ use std::iter::successors;
 use std::time::Duration;
 
 use rivule_engine::Problems;
+use rustls::{AlertDescription, CertificateError};
 use tokio::time::timeout;
-use tokio_postgres::error::DbError;
 
 use super::catalog::{self, Usage};
 use super::config::Config;
-use super::error::Error;
+use super::error::{Error, Pgjdbc};
 use super::tls::{Error as TlsError, Failure as TlsFailure};
 
 const HOST: &str = "database.hostname";
@@ -55,35 +55,72 @@ impl Display for Jdbc<'_> {
     }
 }
 
-struct Server<'e>(&'e DbError);
-
-impl Display for Server<'_> {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let error = self.0;
-        write!(formatter, "{}: {}", error.severity(), error.message())?;
-        let parts = [("Detail", error.detail()), ("Hint", error.hint()), ("Where", error.where_())];
-        for (name, part) in parts {
-            if let Some(part) = part {
-                write!(formatter, "\n  {name}: {part}")?;
-            }
-        }
-        Ok(())
-    }
-}
+const PKIX: &str = "PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target";
 
 enum Opening<'e> {
     Refused,
     Failed,
+    Protocol,
     NoTls,
     Handshake(&'e TlsFailure),
+    Pkix,
+    Alert(&'static str),
     Tls(&'e dyn std::error::Error),
+}
+
+fn rustls_error(failure: &TlsFailure) -> Option<&rustls::Error> {
+    let TlsFailure::Handshake(io) = failure else { return None };
+    io.get_ref()?.downcast_ref()
+}
+
+const fn jsse(alert: AlertDescription) -> Option<&'static str> {
+    use AlertDescription as A;
+    Some(match alert {
+        A::CloseNotify => "close_notify",
+        A::UnexpectedMessage => "unexpected_message",
+        A::BadRecordMac => "bad_record_mac",
+        A::DecryptionFailed => "decryption_failed",
+        A::RecordOverflow => "record_overflow",
+        A::DecompressionFailure => "decompression_failure",
+        A::HandshakeFailure => "handshake_failure",
+        A::NoCertificate => "no_certificate",
+        A::BadCertificate => "bad_certificate",
+        A::UnsupportedCertificate => "unsupported_certificate",
+        A::CertificateRevoked => "certificate_revoked",
+        A::CertificateExpired => "certificate_expired",
+        A::CertificateUnknown => "certificate_unknown",
+        A::IllegalParameter => "illegal_parameter",
+        A::UnknownCA => "unknown_ca",
+        A::AccessDenied => "access_denied",
+        A::DecodeError => "decode_error",
+        A::DecryptError => "decrypt_error",
+        A::ExportRestriction => "export_restriction",
+        A::ProtocolVersion => "protocol_version",
+        A::InsufficientSecurity => "insufficient_security",
+        A::InternalError => "internal_error",
+        A::InappropriateFallback => "inappropriate_fallback",
+        A::UserCanceled => "user_canceled",
+        A::NoRenegotiation => "no_renegotiation",
+        A::MissingExtension => "missing_extension",
+        A::UnsupportedExtension => "unsupported_extension",
+        A::CertificateUnobtainable => "certificate_unobtainable",
+        A::UnrecognisedName => "unrecognized_name",
+        A::BadCertificateStatusResponse => "bad_certificate_status_response",
+        A::BadCertificateHashValue => "bad_certificate_hash_value",
+        A::UnknownPSKIdentity => "unknown_psk_identity",
+        A::CertificateRequired => "certificate_required",
+        A::NoApplicationProtocol => "no_application_protocol",
+        _ => return None,
+    })
 }
 
 impl<'e> Opening<'e> {
     fn of(error: &'e tokio_postgres::Error) -> Option<Self> {
         let text = error.to_string();
-        if text == "connection closed" {
-            return Some(Self::Failed);
+        match text.as_str() {
+            "connection closed" => return Some(Self::Failed),
+            "unexpected message from server" => return Some(Self::Protocol),
+            _ => {}
         }
         let source = error.source()?;
         let io = source.downcast_ref::<io::Error>();
@@ -95,7 +132,15 @@ impl<'e> Opening<'e> {
             }
             "error connecting to server" | "error communicating with the server" => Self::Failed,
             "error performing TLS handshake" => match source.downcast_ref::<TlsFailure>() {
-                Some(TlsFailure::Handshake(_)) => Self::Tls(source),
+                Some(failure @ TlsFailure::Handshake(_)) => match rustls_error(failure) {
+                    Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+                        Self::Pkix
+                    }
+                    Some(rustls::Error::AlertReceived(alert)) if let Some(name) = jsse(*alert) => {
+                        Self::Alert(name)
+                    }
+                    _ => Self::Tls(source),
+                },
                 Some(failure) => Self::Handshake(failure),
                 None if source.to_string() == NO_TLS => Self::NoTls,
                 None => Self::Tls(source),
@@ -123,8 +168,8 @@ impl Display for Cause<'_> {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let Config { host, port, .. } = self.config;
         match self.error {
-            Error::Query(error) if let Some(server) = error.as_db_error() => {
-                return Server(server).fmt(formatter);
+            Error::Query(error) if error.as_db_error().is_some() => {
+                return Pgjdbc(self.error).fmt(formatter);
             }
             Error::Query(error)
                 if self.opening
@@ -135,6 +180,13 @@ impl Display for Cause<'_> {
                         write!(formatter, "Connection to {host}:{port} refused. {REFUSED}")
                     }
                     Opening::Failed => formatter.write_str("The connection attempt failed."),
+                    Opening::Protocol => {
+                        formatter.write_str("Protocol error.  Session setup failed.")
+                    }
+                    Opening::Pkix => write!(formatter, "SSL error: {PKIX}"),
+                    Opening::Alert(alert) => {
+                        write!(formatter, "SSL error: Received fatal alert: {alert}")
+                    }
                     Opening::NoTls => formatter.write_str("The server does not support SSL."),
                     Opening::Handshake(failure) => handshake(formatter, failure),
                     Opening::Tls(cause) => write!(formatter, "SSL error: {cause}"),
@@ -227,7 +279,25 @@ mod tests {
     use rivule_config::Properties;
     use rivule_engine::Problems;
 
-    use super::Config;
+    use rustls::AlertDescription;
+
+    use super::{Config, jsse};
+
+    #[test]
+    fn alerts_are_named_like_jsse() {
+        let named = [
+            (AlertDescription::HandshakeFailure, "handshake_failure"),
+            (AlertDescription::UnknownCA, "unknown_ca"),
+            (AlertDescription::CertificateRequired, "certificate_required"),
+            (AlertDescription::NoApplicationProtocol, "no_application_protocol"),
+            (AlertDescription::UnknownPSKIdentity, "unknown_psk_identity"),
+            (AlertDescription::UnrecognisedName, "unrecognized_name"),
+        ];
+        for (alert, name) in named {
+            assert_eq!(jsse(alert), Some(name));
+        }
+        assert_eq!(jsse(AlertDescription::Unknown(200)), None);
+    }
 
     #[tokio::test]
     async fn a_bad_option_skips_the_connection_check() -> Result<(), Box<dyn std::error::Error>> {

@@ -52,6 +52,25 @@ impl Backoff {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Delays(Result<Backoff, &'static str>);
+
+impl Default for Delays {
+    fn default() -> Self {
+        Self(Ok(Backoff::default()))
+    }
+}
+
+impl Delays {
+    pub fn read(initial: Option<&str>, max: Option<&str>) -> Self {
+        Self(Backoff::new(initial, max))
+    }
+
+    pub fn checked(self) -> Result<Backoff, Error> {
+        self.0.map_err(Error::Backoff)
+    }
+}
+
 const fn pause(delay: u64, wait: u64) -> Duration {
     Duration::from_millis(if delay >= wait { delay } else { delay.saturating_add(wait) })
 }
@@ -87,7 +106,11 @@ async fn retry(
     let wait = config.restart_wait.get();
     let limit = allowed(config.max_retries);
     let explained = if limit == u32::MAX { "infinity".into() } else { limit.to_string() };
-    let mut delays = config.backoff.delays();
+    let (backoff, mut refused) = match config.backoff.checked() {
+        Ok(backoff) => (backoff, None),
+        Err(refused) => (Backoff::default(), Some(refused)),
+    };
+    let mut delays = backoff.delays();
     let (mut retries, mut failures) = (0, 0_u32);
     loop {
         let before = progress(kept.saved.as_ref());
@@ -97,6 +120,11 @@ async fn retry(
             Err(error) => return Err(deliver(engine, error).await),
             result => return result,
         };
+        if let Some(refused) = refused.take() {
+            let cause: &dyn std::error::Error = &error;
+            tracing::warn!(error = cause, "the connector failed to start");
+            return Err(deliver(engine, refused).await);
+        }
         retries = if progress(kept.saved.as_ref()) == before { retries + 1 } else { 1 };
         failures = failures.saturating_add(u32::from(running));
         if retries > limit || failures > limit {
@@ -196,7 +224,7 @@ async fn work(
 mod tests {
     use std::time::Duration;
 
-    use super::{Backoff, allowed, pause};
+    use super::{Backoff, Delays, allowed, pause};
 
     #[test]
     fn delays_double_up_to_the_maximum_as_java_exponential_delay() {
@@ -216,6 +244,16 @@ mod tests {
         assert_eq!(Backoff::new(Some("20000"), Some("-1")), greater);
         assert_eq!(Backoff::new(Some(" 5"), Some("x")), Ok(Backoff::default()));
         assert_eq!(Backoff::new(Some("+5"), None), Ok(Backoff { initial: 5, max: 10_000 }));
+    }
+
+    #[test]
+    fn refused_delays_are_raised_only_when_checked() {
+        let refused = Delays::read(Some("0"), None).checked().err().map(|error| error.to_string());
+        assert_eq!(refused.as_deref(), Some("Initial delay must be positive"));
+        assert_eq!(
+            Delays::read(Some("7"), Some("20")).checked().ok(),
+            Backoff::new(Some("7"), Some("20")).ok()
+        );
     }
 
     #[test]

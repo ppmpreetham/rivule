@@ -235,30 +235,28 @@ impl Connector<'_, Positioned<'_>> {
             identities.apply(&self.client, &self.filters).await?;
         }
         let Self { config, client, state: Positioned { link, start, .. }, .. } = self;
-        if let Some(lsn) = start.seek {
-            advance(client, &config.slot, lsn).await?;
-        }
         let delay = Duration::from_millis(config.slot_delay);
         for tries in 1.. {
-            let started =
-                link.connection.start_replication_async(&config.slot, start.from.0, &options);
-            let error = match started.await {
-                Ok(()) => break,
-                Err(error) => Error::from(error),
+            let started = async {
+                if let Some(lsn) = start.seek {
+                    advance(client, &config.slot, lsn).await?;
+                }
+                let started =
+                    link.connection.start_replication_async(&config.slot, start.from.0, &options);
+                Ok::<_, Error>(started.await?)
             };
-            if !error.is_retriable() || error.code().is_none() {
-                return Err(error);
-            }
+            let Err(error) = started.await else { break };
+            let error = error.startable(&config.slot)?;
             if tries > config.slot_retries {
                 return Err(error.not_started(start.from));
             }
+            let cause: &dyn std::error::Error = &error;
             tracing::warn!(
-                %error,
-                tries,
-                most = config.slot_retries,
-                "Failed to start replication stream at {}, waiting for {} ms and retrying",
+                error = cause,
+                "Failed to start replication stream at {}, waiting for {} ms and retrying, attempt number {tries} over {}",
                 start.from,
-                config.slot_delay
+                config.slot_delay,
+                config.slot_retries
             );
             sleep(delay).await;
         }

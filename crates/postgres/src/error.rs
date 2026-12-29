@@ -1,11 +1,11 @@
 use std::error::Error as _;
+use std::fmt::{self, Display, Formatter};
 use std::io::{self, ErrorKind};
 use std::iter::successors;
 
 use pg_walstream::{Lsn, ReplicationError};
-use rivule_client::is_temporary_state;
 use rivule_signal::Mark;
-use tokio_postgres::error::{DbError, SqlState};
+use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
 use super::tls::Error as TlsError;
 
@@ -43,6 +43,13 @@ pub enum Error {
     AfterSnapshotCompletion,
     #[error("Failed to start replication stream at {0}{hint}", hint = if *.1 { DISTINCT_SLOT } else { "" })]
     NotStarted(Lsn, bool, #[source] Box<Self>),
+    #[error(
+        "Cannot start streaming from replication slot '{0}' because prerequisite state is not met: {cause}",
+        cause = Pgjdbc(.1)
+    )]
+    Prerequisite(Box<str>, #[source] Box<Self>),
+    #[error("Failed to start replication stream due to a non-retriable error")]
+    Permanent(#[source] Box<Self>),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]
@@ -155,6 +162,39 @@ pub enum Error {
     Backoff(&'static str),
 }
 
+pub(super) struct Pgjdbc<'e>(pub(super) &'e Error);
+
+impl Display for Pgjdbc<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        fn line(
+            formatter: &mut Formatter<'_>,
+            name: &str,
+            part: Option<impl Display>,
+        ) -> fmt::Result {
+            part.map_or(Ok(()), |part| write!(formatter, "\n  {name}: {part}"))
+        }
+        match self.0 {
+            Error::Query(error) if let Some(server) = error.as_db_error() => {
+                write!(formatter, "{}: {}", server.severity(), server.message())?;
+                line(formatter, "Detail", server.detail())?;
+                line(formatter, "Hint", server.hint())?;
+                let position = match server.position() {
+                    Some(ErrorPosition::Original(position)) => Some(position),
+                    _ => None,
+                };
+                line(formatter, "Position", position)?;
+                line(formatter, "Where", server.where_())
+            }
+            Error::Replication(error) if let Some(server) = error.server_error() => {
+                write!(formatter, "{}: {}", server.severity, server.message)?;
+                line(formatter, "Detail", server.detail.as_deref())?;
+                line(formatter, "Hint", server.hint.as_deref())
+            }
+            error => write!(formatter, "{error}"),
+        }
+    }
+}
+
 fn lost(error: &tokio_postgres::Error) -> bool {
     let causes = successors(error.source(), |&cause| cause.source());
     let mut io = causes.filter_map(|cause| cause.downcast_ref::<io::Error>());
@@ -188,6 +228,18 @@ impl Error {
         Self::NotStarted(at, in_use, Box::new(self))
     }
 
+    pub(super) fn startable(self, slot: &str) -> Result<Self, Self> {
+        match self.code() {
+            Some(code) if code == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE => {
+                Err(Self::Prerequisite(slot.into(), Box::new(self)))
+            }
+            Some(code) if code.code().starts_with(AUTHORIZATION) => {
+                Err(Self::Permanent(Box::new(self)))
+            }
+            _ => Ok(self),
+        }
+    }
+
     pub(super) fn slot_failed(self) -> Self {
         if !matches!(
             self,
@@ -206,10 +258,14 @@ impl Error {
         })
     }
 
-    pub(super) fn setup(self) -> Self {
-        match self.code() {
-            Some(code) if !is_temporary_state(code.code()) => Self::Setup(Box::new(self)),
-            _ => self,
+    pub(super) fn setup(self, existing: bool) -> Self {
+        match self {
+            Self::Setup(_) | Self::SlotFailed(..) | Self::SlotStuck(_) => self,
+            Self::PublicationTimeout(cause) if !existing => {
+                Self::PublicationTimeout(Box::new(Self::Setup(cause)))
+            }
+            error if !existing && error.is_retriable() => Self::Setup(Box::new(error)),
+            error => error,
         }
     }
 
@@ -238,6 +294,9 @@ impl Error {
             Self::Query(_) | Self::Disconnected | Self::SlotStuck(_) => true,
             Self::Engine(error) => error.is_temporary(),
             Self::Timescale(_, error) => matches!(&**error, Self::Query(error) if lost(error)),
+            Self::NotStarted(_, _, error) | Self::PublicationTimeout(error) => {
+                return error.is_retriable();
+            }
             _ => false,
         };
         database
@@ -295,6 +354,64 @@ mod tests {
         assert!(matches!(negative, Error::SlotFailed(false, _)));
         assert!(matches!(Error::Overflow.slot_failed(), Error::Overflow));
         assert!(matches!(Error::SlotStuck("s".into()).slot_failed(), Error::SlotStuck(_)));
+    }
+
+    fn server(code: &str, message: &str) -> Error {
+        let mut server = ServerError::default();
+        (server.severity, server.message, server.code) =
+            ("ERROR".into(), message.into(), code.parse().ok());
+        server.detail = Some("the slot was invalidated".into());
+        Error::Replication(ReplicationError::Protocol("failed".into(), Some(Box::new(server))))
+    }
+
+    #[test]
+    fn a_stream_start_fails_fast_on_states_java_never_retries() {
+        let invalidated = server("55000", "cannot read from logical replication slot \"s\"")
+            .startable("s")
+            .err()
+            .map(|error| (error.to_string(), error.is_retriable()));
+        assert_eq!(
+            invalidated,
+            Some((
+                "Cannot start streaming from replication slot 's' because prerequisite state is not met: ERROR: cannot read from logical replication slot \"s\"\n  Detail: the slot was invalidated".into(),
+                false
+            ))
+        );
+        let refused = server("28000", "no pg_hba.conf entry").startable("s").err();
+        let refused = refused.map(|error| (error.to_string(), error.is_retriable()));
+        assert_eq!(
+            refused,
+            Some(("Failed to start replication stream due to a non-retriable error".into(), false))
+        );
+        assert!(server("42704", "missing").startable("s").is_ok());
+    }
+
+    #[test]
+    fn a_stream_that_did_not_start_is_retried_like_its_cause() {
+        let busy =
+            server("55006", "replication slot \"s\" is active for PID 7").not_started(Lsn(16));
+        assert!(busy.is_retriable());
+        let seek = Error::Seek(Lsn(16), "s".into(), "behind".into()).not_started(Lsn(16));
+        assert!(!seek.is_retriable());
+        let timeout = Error::PublicationTimeout(Box::new(server("57014", "canceled")));
+        assert!(timeout.is_retriable());
+    }
+
+    #[test]
+    fn publication_errors_are_retried_only_for_an_existing_slot() {
+        let lost = || server("08006", "lost");
+        assert!(lost().setup(true).is_retriable());
+        let created = lost().setup(false);
+        assert!(matches!(created, Error::Setup(_)) && !created.is_retriable());
+        let denied = server("42501", "denied").setup(false);
+        assert!(matches!(denied, Error::Setup(_)) && !denied.is_retriable());
+        let refused = server("28000", "refused").setup(false);
+        assert!(matches!(refused, Error::Replication(_)) && !refused.is_retriable());
+        assert!(matches!(Error::SlotStuck("s".into()).setup(false), Error::SlotStuck(_)));
+        let timeout = || Error::PublicationTimeout(Box::new(server("57014", "canceled")));
+        let created = timeout().setup(false);
+        assert!(matches!(created, Error::PublicationTimeout(_)) && !created.is_retriable());
+        assert!(timeout().setup(true).is_retriable());
     }
 
     #[test]

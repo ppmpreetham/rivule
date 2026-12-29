@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use super::catalog::{Endpoint, Usage};
 use super::error::Error;
 use super::identity::Identities;
-use super::session::Backoff;
+use super::session::Delays;
 use super::slot::{Flush, FlushTimeout, Mismatch};
 use super::timescale;
 use super::tls::{self, Raw, keys};
@@ -125,7 +125,7 @@ pub struct Config {
     #[serde(rename = "errors.retry.delay.max.ms")]
     retry_max: Option<String>,
     #[serde(skip)]
-    pub backoff: Backoff,
+    pub backoff: Delays,
     #[serde(rename = "slot.failover", default, deserialize_with = "flag")]
     pub failover: bool,
     #[serde(rename = "slot.drop.on.stop", default, deserialize_with = "flag")]
@@ -636,11 +636,7 @@ impl Config {
                 "The value for {POLL_INTERVAL} is bigger than the maximum allowed value: {POLL_CAPPED}. Using the maximum allowed value instead."
             );
         }
-        let backoff = Backoff::new(config.retry_initial.as_deref(), config.retry_max.as_deref())
-            .unwrap_or_else(|problem| {
-                problems.refuse(Error::Backoff(problem));
-                Backoff::default()
-            });
+        let backoff = Delays::read(config.retry_initial.as_deref(), config.retry_max.as_deref());
         let identities = config.identity_values.as_deref().map(Identities::new).transpose();
         let identities = problems.check("replica.identity.autoset.values", identities).flatten();
         let flush = deprecated(
@@ -1295,7 +1291,7 @@ mod tests {
         Action, Config, Converting, DecimalMode, Error, Flush, FlushTimeout, HEARTBEAT, Isolation,
         METADATA, Mismatch, Operation, Properties, RowOrder, TimeMode,
     };
-    use crate::session::Backoff;
+    use crate::session::{Backoff, Delays};
 
     fn parse(text: &str) -> Result<Config, Error> {
         let text = format!("debezium.source.{}", text.trim().replace('\n', "\ndebezium.source."));
@@ -1345,15 +1341,20 @@ mod tests {
     #[test]
     fn retry_delays_are_read_and_checked_like_the_embedded_engine() {
         let config = parse(&format!("{REQUIRED}errors.retry.delay.initial.ms=7")).expect("config");
-        assert_eq!(config.backoff, Backoff::new(Some("7"), None).expect("backoff"));
+        assert_eq!(config.backoff.checked().ok(), Backoff::new(Some("7"), None).ok());
+        let delays = |options: &str| {
+            let config = parse(&format!("{REQUIRED}{options}")).expect("config");
+            config.backoff.checked().err().map(|error| error.to_string())
+        };
+        let greater = "Maximum delay must be greater than initial delay";
+        assert_eq!(delays("errors.retry.delay.initial.ms=10000").as_deref(), Some(greater));
+        assert_eq!(delays("errors.retry.delay.max.ms=300").as_deref(), Some(greater));
+        let positive = "Initial delay must be positive";
+        assert_eq!(delays("errors.retry.delay.initial.ms=0").as_deref(), Some(positive));
+        assert_eq!(Delays::default().checked().ok(), Some(Backoff::default()));
         let refused = |options: &str| {
             parse(&format!("{REQUIRED}{options}")).err().map(|error| error.to_string())
         };
-        let greater = "Maximum delay must be greater than initial delay";
-        assert_eq!(refused("errors.retry.delay.initial.ms=10000").as_deref(), Some(greater));
-        assert_eq!(refused("errors.retry.delay.max.ms=300").as_deref(), Some(greater));
-        let positive = "Initial delay must be positive";
-        assert_eq!(refused("errors.retry.delay.initial.ms=0").as_deref(), Some(positive));
         let integer = "Connector configuration is not valid. The 'errors.max.retries' value is invalid: An integer is expected";
         assert_eq!(refused("errors.max.retries=2147483648").as_deref(), Some(integer));
     }
