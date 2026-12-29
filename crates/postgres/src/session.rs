@@ -94,13 +94,14 @@ async fn retry(
         let (result, running) = Box::pin(attempt(config, engine, kept, stop)).await;
         let error = match result {
             Err(error) if error.is_retriable() => error,
+            Err(error) => return Err(deliver(engine, error).await),
             result => return result,
         };
         retries = if progress(kept.saved.as_ref()) == before { retries + 1 } else { 1 };
         failures = failures.saturating_add(u32::from(running));
         if retries > limit || failures > limit {
             save(engine, kept.saved.as_ref()).await;
-            return Err(error);
+            return Err(deliver(engine, error).await);
         }
         let cause: &dyn std::error::Error = &error;
         let wait = match running.then(|| delays.next()).flatten() {
@@ -122,6 +123,16 @@ async fn retry(
             }
         }
     }
+}
+
+async fn deliver(engine: &mut Engine, error: Error) -> Error {
+    if !matches!(error, Error::Engine(rivule_engine::Error::Sink(_))) {
+        let written = timeout(SAVE, engine.flush()).await;
+        if !matches!(written, Ok(Ok(()))) {
+            tracing::warn!("the changes read before the failure were not written");
+        }
+    }
+    error
 }
 
 async fn save(engine: &mut Engine, last: Option<&Saved>) {

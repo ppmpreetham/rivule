@@ -6,6 +6,7 @@ use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{
     ColumnDefinition, Description, Form, JavaText, Schema, TableDefinition, Type as Connect,
+    same_name,
 };
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
@@ -492,7 +493,15 @@ impl Catalog<'_> {
         let types = self.types(oids).await?;
         let columns = table.columns.iter().enumerate();
         let of = columns.map(|(at, column)| Definition::listed(column, table.key(at), &types));
-        self.assemble(schema, name, &of.collect::<Vec<_>>()).await
+        let of = of.collect::<Vec<_>>();
+        let custom =
+            !self.filters.key_columns(schema, name, of.iter().map(|of| of.name)).is_empty();
+        let repeated =
+            repeated_key(table).filter(|&at| !custom && of[at].kind(self.config).is_some());
+        if let Some(at) = repeated {
+            return Err(Error::Duplicate(self.engine.field_name(of[at].name)?.into()));
+        }
+        self.assemble(schema, name, &of).await
     }
 
     async fn assemble(
@@ -510,7 +519,7 @@ impl Catalog<'_> {
         }
         let actions = of
             .iter()
-            .map(|of| self.filters.action(schema, name, of.name, of.type_name()))
+            .map(|of| self.filters.action(schema, name, of.name, of.matched_type()))
             .collect::<Box<[_]>>();
         for (at, column) in columns.iter_mut().enumerate() {
             if let Some(action) = actions[at].filter(|_| column.visible) {
@@ -527,7 +536,7 @@ impl Catalog<'_> {
             Some(field) => {
                 let column = field.schema(of[at].allowed, self.config)?;
                 let column = match actions[at].filter(|_| value) {
-                    Some(action) => of[at].altered(column, action),
+                    Some(action) => of[at].altered(column, action)?,
                     None => column,
                 };
                 let column = match (of[at].comment, &column.doc) {
@@ -584,6 +593,7 @@ struct Definition<'a> {
     declared: Cow<'a, str>,
     comment: Option<&'a str>,
     measure: Option<(i32, i32)>,
+    untyped: bool,
 }
 
 impl Definition<'_> {
@@ -622,15 +632,24 @@ impl Definition<'_> {
             && (self.base.class == ENUM || strings.iter().any(|kind| kind.oid() == self.base.oid))
     }
 
-    fn altered(&self, schema: Schema<'static>, action: Action<'_>) -> Schema<'static> {
-        match action {
+    fn altered(
+        &self,
+        schema: Schema<'static>,
+        action: Action<'_>,
+    ) -> Result<Schema<'static>, Error> {
+        Ok(match action {
+            Action::Propagate if self.untyped => return Err(Error::Untyped),
             Action::Propagate => self.propagated(schema),
             Action::Truncate(limit) if truncates(limit, self.length()) => {
                 schema.parameter("truncateLength", limit.to_string())
             }
             Action::Truncate(_) => schema,
             Action::Mask(_) | Action::Hash(_) => schema.parameter("masked", "true"),
-        }
+        })
+    }
+
+    fn matched_type(&self) -> &str {
+        if self.untyped { "null" } else { self.type_name() }
     }
 
     fn unbounded(&self) -> bool {
@@ -806,6 +825,7 @@ impl<'a> Definition<'a> {
             declared: Cow::Borrowed(column.type_name.as_deref().unwrap_or_default()),
             comment: column.comment.as_deref(),
             measure: Some((length, scale)),
+            untyped: column.type_name.is_none(),
         }
     }
 }
@@ -829,6 +849,7 @@ impl<'a> From<&'a Row> for Definition<'a> {
             declared: serial(Cow::Borrowed(row.get(13)), row.get(10)),
             comment: row.get(14),
             measure: None,
+            untyped: false,
         }
     }
 }
@@ -847,10 +868,19 @@ impl<'a> From<RelationColumn<'a>> for Definition<'a> {
             allowed: None,
             comment: None,
             measure: None,
+            untyped: false,
             declared: Type::from_oid(column.oid)
                 .map_or(Cow::Borrowed(""), |builtin| builtin.name().to_owned().into()),
         }
     }
+}
+
+fn repeated_key(table: &TableDefinition<'_>) -> Option<usize> {
+    let mut keys = table.keys.iter().enumerate();
+    let repeated = |&(at, key): &(usize, &Cow<'_, str>)| {
+        table.keys[..at].iter().any(|seen| same_name(seen, key))
+    };
+    keys.find_map(|pair| repeated(&pair).then(|| table.column(pair.1)).flatten())
 }
 
 fn registered(types: &[Row], oid: u32) -> Option<&Row> {
@@ -913,7 +943,8 @@ mod tests {
     use super::super::kind::Kind;
     use rivule_core::JavaText;
 
-    use super::{BASE, COLUMNS, Definition, Published, options, order};
+    use super::super::config::Action;
+    use super::{BASE, COLUMNS, Definition, Published, options, order, repeated_key};
 
     const WIDE: &str = include_str!("testdata/wide.json");
 
@@ -1023,5 +1054,28 @@ mod tests {
         let listed = Definition::listed(&table.columns[0], None, &[]);
         assert_eq!(listed.kind(&sample("")), Some((Kind::Unstreamed, false)));
         assert_eq!((listed.length(), listed.scale()), (64, -1));
+    }
+
+    #[test]
+    fn payload_edge_cases_fail_where_java_fails() {
+        let text = r#"{"type":"ALTER","id":"s.t","table":{"primaryKeyColumnNames":["A","b","a"],"columns":[
+            {"name":"a","jdbcType":4,"nativeType":23,"position":1,
+            "optional":false,"autoIncremented":false,"generated":false},
+            {"name":"b","jdbcType":4,"nativeType":23,"typeName":"int4","position":2,
+            "optional":false,"autoIncremented":false,"generated":false}]}}"#;
+        let table = TableChange::read(text).expect("a change").table.expect("a table");
+        assert_eq!(repeated_key(&table), Some(0));
+        let untyped = Definition::listed(&table.columns[0], table.key(0), &[]);
+        let typed = Definition::listed(&table.columns[1], table.key(1), &[]);
+        assert_eq!((untyped.matched_type(), typed.matched_type()), ("null", "int4"));
+        let schema = || rivule_core::Schema::from(rivule_core::Type::Int32);
+        let failed =
+            untyped.altered(schema(), Action::Propagate).map_err(|error| error.to_string());
+        assert!(failed.is_err_and(|error| error.contains("Column.typeName()\" is null")));
+        assert!(untyped.altered(schema(), Action::Mask(3)).is_ok());
+        assert!(typed.altered(schema(), Action::Propagate).is_ok());
+        let unique = text.replace(r#","a"]"#, "]");
+        let unique = TableChange::read(&unique).expect("a change").table.expect("a table");
+        assert_eq!(repeated_key(&unique), None);
     }
 }

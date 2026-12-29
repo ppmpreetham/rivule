@@ -253,6 +253,16 @@ enum Settled {
 }
 
 pub fn check(change: &Change<Row<'_>>) -> Result<(), Error> {
+    let rows = match *change {
+        Change::Read(row) | Change::Create(row) | Change::Delete(row) => [None, Some(row)],
+        Change::Update(old, new) => [old, Some(new)],
+        Change::Truncate => [None, None],
+    };
+    let tuples = rows.into_iter().flatten().flat_map(|row| [row.old, Some(row.tuple)]);
+    let length = rows.into_iter().flatten().next().map_or(0, |row| row.table.columns.len());
+    if tuples.flatten().any(|tuple| tuple.width() > length) {
+        return Err(Error::Bounds(length));
+    }
     let checked = match *change {
         Change::Read(row) | Change::Create(row) | Change::Delete(row) => row.check(true),
         Change::Update(old, new) => {
@@ -422,7 +432,9 @@ impl PartialEq for Key<'_> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Form, Reshape, Row as Record, Scalar, Spatial as Step, Structure, Type};
+    use rivule_core::{
+        Change, Form, Reshape, Row as Record, Scalar, Spatial as Step, Structure, Type,
+    };
     use rivule_engine::Channel;
     use serde_json::{Value as Json, json, to_value};
 
@@ -431,7 +443,7 @@ mod tests {
     use super::super::mapping::Mapping;
     use super::super::pgoutput::{Datum, Frame, Message};
     use super::super::value::{Failed, Setup, Site, Value};
-    use super::{Column, Field, Row, Table};
+    use super::{Column, Field, Row, Table, check};
 
     fn column(name: &str, field: Field) -> Column {
         Column { name: name.into(), label: None, visible: true, field: Some(field), mapping: None }
@@ -656,6 +668,27 @@ mod tests {
         let row = Row { table: &table, config: &config, tuple: new, old: None };
         let scalars = [0, 1, 2].map(|at| row.scalar(at));
         assert_eq!(scalars, [Scalar::Int(5), Scalar::Int(0), Scalar::Null]);
+    }
+
+    #[test]
+    fn a_tuple_wider_than_the_columns_fails_like_java() {
+        let config = sample("");
+        let int = Field::new((Kind::Int(Width::Int), false), (true, None), "", &config);
+        let table = table([column("a", int)].into());
+        let bytes = [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"I\0\0\0\x09N\0\x02nn"];
+        let bytes = bytes.concat();
+        let Ok(Frame::Wal { message: Message::Insert { new, .. }, .. }) =
+            Frame::try_from(bytes.as_slice())
+        else {
+            unreachable!()
+        };
+        let row = Row { table: &table, config: &config, tuple: new, old: None };
+        let failed = check(&Change::Create(row)).map_err(|error| error.to_string());
+        assert_eq!(
+            failed,
+            Err("java.lang.IndexOutOfBoundsException: Index 1 out of bounds for length 1".into())
+        );
+        assert!(check(&Change::Update(None, row)).is_err());
     }
 
     #[test]

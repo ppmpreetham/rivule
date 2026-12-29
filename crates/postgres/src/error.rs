@@ -95,6 +95,12 @@ pub enum Error {
     Algorithm(Box<str>),
     #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
     Documented(Box<str>),
+    #[error("java.lang.IndexOutOfBoundsException: Index {0} out of bounds for length {0}")]
+    Bounds(usize),
+    #[error(
+        "java.lang.NullPointerException: Cannot invoke \"String.toUpperCase(java.util.Locale)\" because the return value of \"io.debezium.relational.Column.typeName()\" is null"
+    )]
+    Untyped,
     #[error("Cannot create field because of field name duplication {0}")]
     Duplicate(Box<str>),
     #[error("Unable to find {0} snapshot lock mode. Please check your configuration.")]

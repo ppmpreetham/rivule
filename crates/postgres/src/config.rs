@@ -818,6 +818,11 @@ impl Config {
     }
 
     #[must_use]
+    pub fn fetch_size(&self) -> u32 {
+        self.fetch_size.map_or(10_240, |size| u32::try_from(size).unwrap_or_default())
+    }
+
+    #[must_use]
     pub fn signal_table(&self) -> Option<(&str, &str)> {
         match self.signal_parts()? {
             [schema, table] => Some((schema, table)),

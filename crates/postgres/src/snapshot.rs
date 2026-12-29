@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use chrono::Utc;
-use futures_util::{StreamExt, TryStreamExt, future};
+use futures_util::TryStreamExt;
 use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions};
 use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
@@ -138,6 +138,43 @@ fn unselected(select: Select<'_>, row: &Found) -> bool {
         tracing::warn!("For table '{table}' the select statement was not provided, skipping table");
     }
     skipped
+}
+
+const CURSOR: &str = "rivule_snapshot";
+const CLOSE: &str = "CLOSE rivule_snapshot";
+
+fn cursor(statement: &str, fetch_size: u32) -> Option<(String, String)> {
+    let query = statement.trim_end_matches(|char: char| char == ';' || char.is_whitespace());
+    let head = query.trim_start_matches(|char: char| char == '(' || char.is_whitespace());
+    let word = head.split(|char: char| !char.is_ascii_alphabetic()).next().unwrap_or_default();
+    let reads =
+        ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|known| known.eq_ignore_ascii_case(word));
+    (fetch_size > 0 && reads && !query.contains(';')).then(|| {
+        (
+            format!(
+                "SET LOCAL cursor_tuple_fraction = 1; DECLARE {CURSOR} NO SCROLL CURSOR FOR {query}"
+            ),
+            format!("FETCH FORWARD {fetch_size} FROM {CURSOR}"),
+        )
+    })
+}
+
+async fn limited<T>(
+    work: impl Future<Output = T>,
+    deadline: &mut Option<Instant>,
+    client: &Client,
+    config: &Config,
+) -> T {
+    let mut work = pin!(work);
+    let Some(at) = *deadline else { return work.await };
+    match timeout_at(at, work.as_mut()).await {
+        Ok(done) => done,
+        Err(_) => {
+            *deadline = None;
+            cancel(client, config).await;
+            work.await
+        }
+    }
 }
 
 fn first_rows_limit(query_timeout: u32) -> Option<Duration> {
@@ -536,62 +573,83 @@ impl Catalog<'_> {
             Select::Statement(statement) => Cow::Borrowed(statement),
             Select::Columns | Select::Skipped => Cow::Owned(table.select()),
         };
-        let rows = client.simple_query_raw(&statement).await?;
-        let mut rows = pin!(
-            rows.try_filter(|message| {
-                future::ready(matches!(
-                    message,
-                    SimpleQueryMessage::Row(_) | SimpleQueryMessage::RowDescription(_)
-                ))
-            })
-            .peekable()
-        );
-        let (mut scanned, mut picks, mut kept) = (0, None, None);
-        let mut due = Instant::now() + PROGRESS;
+        let declared = cursor(&statement, config.fetch_size());
         let mut deadline =
             first_rows_limit(config.query_timeout).map(|limit| Instant::now() + limit);
+        if let Some((declare, _)) = &declared {
+            limited(client.batch_execute(declare), &mut deadline, client, config).await?;
+        }
+        let query = declared.as_ref().map_or(&*statement, |(_, fetch)| fetch);
+        let (mut scanned, mut picks, mut pending) = (0, None, None);
+        let mut due = Instant::now() + PROGRESS;
         loop {
-            if let Some(at) = deadline
-                && timeout_at(at, rows.as_mut().peek()).await.is_err()
-            {
-                deadline = None;
-                cancel(client, config).await;
-            }
-            let Some(message) = rows.try_next().await? else { break };
-            let row = match message {
-                SimpleQueryMessage::RowDescription(columns)
-                    if matches!(select, Select::Statement(_)) =>
-                {
-                    let names = columns.iter().map(SimpleColumn::name).collect::<Vec<_>>();
-                    let picked = pick(&table.columns, &names);
-                    let unknown = |name: &str| Error::NoColumn(name.into(), (&*table.id).into());
-                    picks = Some(picked.map_err(unknown)?);
-                    continue;
+            let rows =
+                limited(client.simple_query_raw(query), &mut deadline, client, config).await?;
+            let mut rows = pin!(rows);
+            let mut fetched = 0_u32;
+            loop {
+                let next = rows.try_next();
+                let message = match deadline {
+                    Some(at) => match timeout_at(at, next).await {
+                        Ok(message) => message,
+                        Err(_) => {
+                            deadline = None;
+                            cancel(client, config).await;
+                            rows.try_next().await
+                        }
+                    },
+                    None => next.await,
+                };
+                let Some(message) = message? else { break };
+                let busy = Instant::now();
+                let row = match message {
+                    SimpleQueryMessage::RowDescription(columns)
+                        if picks.is_none() && matches!(select, Select::Statement(_)) =>
+                    {
+                        let names = columns.iter().map(SimpleColumn::name).collect::<Vec<_>>();
+                        let picked = pick(&table.columns, &names);
+                        let unknown =
+                            |name: &str| Error::NoColumn(name.into(), (&*table.id).into());
+                        picks = Some(picked.map_err(unknown)?);
+                        continue;
+                    }
+                    SimpleQueryMessage::Row(row) => row,
+                    _ => continue,
+                };
+                fetched += 1;
+                scanned += 1;
+                if Instant::now() >= due {
+                    engine.meters().snapshot.scanned(&table.id, scanned);
+                    due = Instant::now() + PROGRESS;
                 }
-                SimpleQueryMessage::Row(row) => row,
-                _ => continue,
-            };
+                if scanned == 1 {
+                    if picks
+                        .as_deref()
+                        .is_some_and(|picks| short(&table.columns, &table.keys, picks))
+                    {
+                        return Err(Error::RowSize);
+                    }
+                    release(engine, config, offset, held.take()).await?;
+                    timescale::refresh(hypertables.as_deref_mut(), engine, &mut table.channel)
+                        .await?;
+                }
+                if let Some(previous) = pending.replace(row) {
+                    let snapshot = marker(place, &Place { first: scanned == 2, last: false });
+                    send(engine, config, offset, &table, tuple(&previous, &picks), snapshot)
+                        .await?;
+                }
+                deadline = deadline.map(|at| at + busy.elapsed());
+            }
             deadline = None;
-            let last = rows.as_mut().peek().await.is_none();
-            scanned += 1;
-            if Instant::now() >= due {
-                engine.meters().snapshot.scanned(&table.id, scanned);
-                due = Instant::now() + PROGRESS;
-            }
-            let snapshot = marker(place, &Place { first: scanned == 1, last });
-            if scanned == 1 {
-                if picks.as_deref().is_some_and(|picks| short(&table.columns, &table.keys, picks)) {
-                    return Err(Error::RowSize);
-                }
-                release(engine, config, offset, held.take()).await?;
-                timescale::refresh(hypertables.as_deref_mut(), engine, &mut table.channel).await?;
-            }
-            if last {
-                kept = Some((row, snapshot));
-            } else {
-                send(engine, config, offset, &table, tuple(&row, &picks), snapshot).await?;
+            if declared.is_none() || fetched < config.fetch_size() {
+                break;
             }
         }
+        if declared.is_some() {
+            client.batch_execute(CLOSE).await?;
+        }
+        let kept =
+            pending.map(|row| (row, marker(place, &Place { first: scanned == 1, last: true })));
         if let Some((row, snapshot)) = kept {
             *held = Some(Held { table, row, picks, snapshot });
         }
@@ -642,7 +700,7 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{Column, Place, first_rows_limit, locking, marker, pick, short};
+    use super::{Column, Place, cursor, first_rows_limit, locking, marker, pick, short};
 
     #[test]
     fn the_query_timeout_counts_whole_seconds_like_jdbc() {
@@ -650,6 +708,25 @@ mod tests {
         assert_eq!(first_rows_limit(1_999), Some(Duration::from_secs(1)));
         assert_eq!(first_rows_limit(999), None);
         assert_eq!(first_rows_limit(0), None);
+    }
+
+    #[test]
+    fn single_queries_are_fetched_through_a_cursor_like_jdbc_fetch_sizes() {
+        let declared = cursor(" SELECT * FROM \"s\".\"t\" ; ;\n", 10_240);
+        assert_eq!(
+            declared,
+            Some((
+                "SET LOCAL cursor_tuple_fraction = 1; DECLARE rivule_snapshot NO SCROLL CURSOR FOR  SELECT * FROM \"s\".\"t\"".into(),
+                "FETCH FORWARD 10240 FROM rivule_snapshot".into()
+            ))
+        );
+        assert!(cursor("(select 1) union (select 2)", 1).is_some());
+        assert!(cursor("WITH a AS (SELECT 1) SELECT * FROM a", 1).is_some());
+        assert!(cursor("values (1)", 5).is_some() && cursor("TABLE t", 5).is_some());
+        assert_eq!(cursor("SELECT 1", 0), None);
+        assert_eq!(cursor("SELECT 1; SELECT 2", 5), None);
+        assert_eq!(cursor("SHOW x", 5), None);
+        assert_eq!(cursor("SELECTED", 5), None);
     }
 
     #[test]

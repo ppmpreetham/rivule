@@ -23,13 +23,20 @@ pub enum Tuple<'a> {
 }
 
 impl<'a> Tuple<'a> {
+    pub fn width(self) -> usize {
+        match self {
+            Self::Wire { count, .. } => usize::from(count),
+            Self::Row(row) => row.len(),
+            Self::Picked(_, at) => at.len(),
+        }
+    }
+
     pub fn data(self) -> impl Iterator<Item = Datum<'a>> {
-        let (count, mut body) = match self {
-            Self::Wire { count, body } => (usize::from(count), body),
-            Self::Row(row) => (row.len(), Reader(&[])),
-            Self::Picked(_, at) => (at.len(), Reader(&[])),
+        let mut body = match self {
+            Self::Wire { body, .. } => body,
+            Self::Row(_) | Self::Picked(..) => Reader(&[]),
         };
-        (0..count).map(move |column| match self {
+        (0..self.width()).map(move |column| match self {
             Self::Wire { .. } => body.datum().unwrap_or(Datum::Null),
             Self::Row(row) => row.get(column).map_or(Datum::Null, Datum::Text),
             Self::Picked(row, at) => at

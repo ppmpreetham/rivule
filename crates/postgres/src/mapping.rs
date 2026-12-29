@@ -53,24 +53,26 @@ enum Algorithm {
 impl Algorithm {
     fn named(name: &str) -> Option<Self> {
         let names = [
-            (Self::Md2, &["MD2"][..]),
-            (Self::Md5, &["MD5"]),
-            (Self::Sha1, &["SHA-1", "SHA", "SHA1"]),
-            (Self::Sha224, &["SHA-224", "SHA224"]),
-            (Self::Sha256, &["SHA-256", "SHA256"]),
-            (Self::Sha384, &["SHA-384", "SHA384"]),
-            (Self::Sha512, &["SHA-512", "SHA512"]),
-            (Self::Sha512By224, &["SHA-512/224", "SHA512/224"]),
-            (Self::Sha512By256, &["SHA-512/256", "SHA512/256"]),
-            (Self::Sha3By224, &["SHA3-224"]),
-            (Self::Sha3By256, &["SHA3-256"]),
-            (Self::Sha3By384, &["SHA3-384"]),
-            (Self::Sha3By512, &["SHA3-512"]),
+            (Self::Md2, &["MD2"][..], "1.2.840.113549.2.2"),
+            (Self::Md5, &["MD5"], "1.2.840.113549.2.5"),
+            (Self::Sha1, &["SHA-1", "SHA", "SHA1"], "1.3.14.3.2.26"),
+            (Self::Sha224, &["SHA-224", "SHA224"], "2.16.840.1.101.3.4.2.4"),
+            (Self::Sha256, &["SHA-256", "SHA256"], "2.16.840.1.101.3.4.2.1"),
+            (Self::Sha384, &["SHA-384", "SHA384"], "2.16.840.1.101.3.4.2.2"),
+            (Self::Sha512, &["SHA-512", "SHA512"], "2.16.840.1.101.3.4.2.3"),
+            (Self::Sha512By224, &["SHA-512/224", "SHA512/224"], "2.16.840.1.101.3.4.2.5"),
+            (Self::Sha512By256, &["SHA-512/256", "SHA512/256"], "2.16.840.1.101.3.4.2.6"),
+            (Self::Sha3By224, &["SHA3-224"], "2.16.840.1.101.3.4.2.7"),
+            (Self::Sha3By256, &["SHA3-256"], "2.16.840.1.101.3.4.2.8"),
+            (Self::Sha3By384, &["SHA3-384"], "2.16.840.1.101.3.4.2.9"),
+            (Self::Sha3By512, &["SHA3-512"], "2.16.840.1.101.3.4.2.10"),
         ];
-        let known = |(_, aliases): &&(Self, &[&str])| {
-            aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
+        let known = |(_, aliases, oid): &&(Self, &[&str], &str)| {
+            let prefixed = name.get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case("OID."));
+            *oid == if prefixed { name.get(4..).unwrap_or(name) } else { name }
+                || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(name))
         };
-        names.iter().find(known).map(|(algorithm, _)| *algorithm)
+        names.iter().find(known).map(|(algorithm, ..)| *algorithm)
     }
 }
 
@@ -422,6 +424,11 @@ mod tests {
     fn algorithms_use_java_names() {
         assert!(Algorithm::named("sha-512/256").is_some() && Algorithm::named("SHA").is_some());
         assert!(Algorithm::named("SHA3256").is_none() && Algorithm::named("BLAKE2").is_none());
+        let oid = |name: &str| Algorithm::named(name).map(|algorithm| format!("{algorithm:?}"));
+        assert_eq!(oid("2.16.840.1.101.3.4.2.1").as_deref(), Some("Sha256"));
+        assert_eq!(oid("oid.2.16.840.1.101.3.4.2.10").as_deref(), Some("Sha3By512"));
+        assert_eq!(oid("OID.1.3.14.3.2.26").as_deref(), Some("Sha1"));
+        assert_eq!(oid("OID.").as_deref(), None);
         let hashing = Hashing { algorithm: "BLAKE2".into(), salt: String::new(), v2: false };
         let error = Hash::new(&hashing, -1).map(|_| ()).map_err(|error| error.to_string());
         assert_eq!(

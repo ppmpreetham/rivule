@@ -1,4 +1,5 @@
 use std::fmt::{Display, Formatter, Result};
+use std::ops::RangeInclusive;
 
 use chrono::{Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use serde::{Serialize, Serializer};
@@ -106,16 +107,25 @@ impl Stamp {
     }
 }
 
+fn digits<T: std::str::FromStr>(text: &str, widths: RangeInclusive<usize>) -> Option<T> {
+    let plain = widths.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
+    plain.then(|| text.parse().ok()).flatten()
+}
+
 fn civil(date: &str, before_christ: bool) -> Option<Civil> {
     let mut parts = date.splitn(3, '-');
-    let year = parts.next()?.parse::<i32>().ok()?;
-    let month = parts.next()?.parse().ok()?;
-    let day = parts.next()?.parse().ok()?;
-    Civil::new(if before_christ { 1_i32.checked_sub(year)? } else { year }, month, day)
+    let era_year = digits::<i32>(parts.next()?, 4..=10).filter(|year| *year >= 1)?;
+    let month = digits::<u32>(parts.next()?, 2..=2).filter(|month| (1..=12).contains(month))?;
+    let day = digits::<u32>(parts.next()?, 2..=2).filter(|day| (1..=31).contains(day))?;
+    let year = if before_christ { 1_i32.checked_sub(era_year)? } else { era_year };
+    (day.saturating_sub(3)..=day).rev().find_map(|day| Civil::new(year, month, day))
 }
 
 fn split_era(text: &str) -> (&str, bool) {
-    text.strip_suffix(" BC").map_or((text, false), |text| (text, true))
+    match text.strip_suffix(" BC") {
+        Some(text) => (text, true),
+        None => (text.strip_suffix(" AD").unwrap_or(text), false),
+    }
 }
 
 #[must_use]
@@ -296,7 +306,7 @@ mod tests {
         assert_eq!(iso("12024-01-02 03:04:05+00", None), "+12024-01-02T03:04:05Z");
         assert_eq!(iso("0044-03-15 12:00:00+00 BC", None), "-0043-03-15T12:00:00Z");
         assert!(parse_date("0001-02-29 BC").is_some());
-        assert!(parse_date("2023-02-29").is_none());
+        assert_eq!(parse_date("2023-02-29"), parse_date("2023-02-28"));
         assert_eq!(iso("294276-12-31 23:59:59.999999+00", None), "+294276-12-31T23:59:59.999999Z");
         assert_eq!(iso("262143-12-31 23:00:00-02", Some(0)), "+262144-01-01T01:00:00Z");
         assert_eq!(parse_date("5874897-12-31").map(Civil::epoch_days), Some(2_145_042_905));
@@ -306,6 +316,30 @@ mod tests {
             parse_date("4713-01-01 BC").map(|date| date.to_string()).as_deref(),
             Some("-4712-01-01")
         );
+    }
+
+    #[test]
+    fn dates_parse_like_the_java_iso_date_format() {
+        for refused in [
+            "123-01-01",
+            "0000-01-01",
+            "0000-01-01 BC",
+            "+2023-01-01",
+            "12345678901-01-01",
+            "1000000000-01-01",
+            "2023-1-01",
+            "2023-01-1",
+            "2023-13-01",
+            "2023-04-32",
+            "2023-04-00",
+        ] {
+            assert_eq!(parse_date(refused), None, "{refused}");
+        }
+        assert_eq!(parse_date("2023-04-31"), parse_date("2023-04-30"));
+        assert_eq!(parse_date("2024-02-31"), parse_date("2024-02-29"));
+        assert_eq!(parse_date("2023-01-01 AD"), parse_date("2023-01-01"));
+        assert_eq!(parse_date("1000000000-01-01 BC").map(Civil::year), Some(-999_999_999));
+        assert_eq!(iso("2023-02-30 01:02:03+00", None), "2023-02-28T01:02:03Z");
     }
 
     #[test]
