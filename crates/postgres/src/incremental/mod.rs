@@ -5,6 +5,7 @@ mod serial;
 mod window;
 
 use std::collections::VecDeque;
+use std::iter::repeat;
 use std::mem::take;
 use std::time::Duration;
 
@@ -21,8 +22,9 @@ use tokio_postgres::{Client, Row};
 use uuid::Uuid;
 
 use self::chunk::{Chunk, Filled};
+use self::key::{Class, Shown};
 use self::queue::{Edge, Position, Request};
-use self::window::Window;
+use self::window::{Bounds, Close, Snapshot, Window};
 use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect};
 use super::changes::Relations;
 use super::config::{Config, Watermarks};
@@ -38,6 +40,8 @@ use super::timescale;
 pub use self::queue::Queue;
 
 const STOP: &str = "stop-snapshot";
+const NEW_TRANSACTION: &str = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN NULL::xid8 ELSE pg_current_xact_id() END) AS txid";
+const CURRENT_SNAPSHOT: &str = "SELECT pg_current_snapshot()::text";
 
 #[derive(Default)]
 pub struct Incremental {
@@ -159,6 +163,14 @@ async fn write(client: &mut Client, config: &Config, statement: &str) -> Result<
     Ok(client.batch_execute(statement).await?)
 }
 
+async fn current_snapshot(client: &Client) -> Result<Snapshot, Error> {
+    let row = client.query_one(CURRENT_SNAPSHOT, &[]).await?;
+    let text = row.get::<_, Option<&str>>(0).unwrap_or_default();
+    Snapshot::parse(text).ok_or_else(|| {
+        Error::Converting(format!("Unable to parse PgCurrentSnapshot result {text}.").into())
+    })
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
@@ -207,8 +219,9 @@ async fn notify_listed(engine: &mut Engine, queue: &Queue, status: Status) -> Re
     notify(engine, queue, status, &[(Key::DataCollections, Value::Text(&names))]).await
 }
 
-fn keyed(edge: &Edge) -> String {
-    listed(edge.iter().map(|value| value.as_deref().unwrap_or("<null>")))
+fn keyed(edge: &Edge, classes: &[Class]) -> String {
+    let classes = classes.iter().chain(repeat(&Class::Text));
+    listed(edge.iter().zip(classes).map(|(value, class)| Shown(value.as_deref(), class)))
 }
 
 async fn notify_chunk(
@@ -223,7 +236,8 @@ async fn notify_chunk(
         return Ok(());
     }
     let (names, current) = (listed(&queue.tables), request.name());
-    let (maximum, last) = (keyed(&position.end), keyed(&filled.end));
+    let classes = &position.classes;
+    let (maximum, last) = (keyed(&position.end, classes), keyed(&filled.end, classes));
     let mut data = ArrayVec::<_, 7>::from_iter([
         (Key::DataCollections, Value::Text(&names)),
         (Key::CurrentCollectionInProgress, Value::Text(&current)),
@@ -405,16 +419,23 @@ impl Connector<'_, Positioned<'_>> {
             if let Some(watermark) = &mut watermark {
                 emit(client, config, watermark, Mark::Open, &id).await?;
             }
+            let low = match config.read_only {
+                true => Some(current_snapshot(client).await?),
+                false => None,
+            };
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let filled = read_next(&mut catalog, queue, scanned, relations).await?;
-            let until = match &mut watermark {
-                Some(watermark) => {
+            let close = match (&mut watermark, low) {
+                (Some(watermark), _) => {
                     emit(client, config, watermark, Mark::Close, &id).await?;
-                    None
+                    Close::Signal
                 }
-                None => Some(current_lsn(client).await?),
+                (None, Some(low)) => {
+                    Close::Transactions(Bounds { low, high: current_snapshot(client).await? })
+                }
+                (None, None) => Close::Position(current_lsn(client).await?),
             };
-            Ok::<_, Error>(filled.map(|filled| (filled, until)))
+            Ok::<_, Error>(filled.map(|filled| (filled, close)))
         };
         let attendance = Attendance::new(config, link, progress.stop);
         match attendance.unless_stopped(Box::pin(read)).await {
@@ -441,8 +462,8 @@ impl Connector<'_, Positioned<'_>> {
             read => {
                 let read = read?.flatten();
                 let tables = &progress.tables;
-                let window = read.map(|((place, filled), until)| {
-                    Window::new(until, filled, (place, tables.at(place)), config)
+                let window = read.map(|((place, filled), close)| {
+                    Window::new(close, filled, (place, tables.at(place)), config)
                 });
                 progress.incremental.window = window;
             }
@@ -461,6 +482,51 @@ impl Connector<'_, Positioned<'_>> {
             self.release(progress, &offset).await?;
         }
         Ok(())
+    }
+
+    pub(super) async fn prepare(&mut self) -> Result<(), Error> {
+        if self.config.read_only && !self.state.saved.queue.tables.is_empty() {
+            self.client.batch_execute(NEW_TRANSACTION).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn witness(
+        &mut self,
+        progress: &mut Progress<'_>,
+        offset: &Offset,
+    ) -> Result<bool, Error> {
+        let window = progress.incremental.window.as_mut();
+        if !window.is_some_and(|window| window.sees(offset.xid)) {
+            return Ok(true);
+        }
+        let released = self.release(progress, offset).await?;
+        if released {
+            self.advance(progress).await?;
+        }
+        Ok(released)
+    }
+
+    pub(super) fn settles(&self, progress: &Progress<'_>) -> bool {
+        let window = progress.incremental.window.as_ref();
+        window.and_then(|window| window.settles(self.state.offset.xid)).is_some()
+    }
+
+    pub(super) async fn settle(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
+        let offset = self.state.offset;
+        loop {
+            let Some(window) = progress.incremental.window.as_mut() else { return Ok(()) };
+            let Some(passed) = window.settles(offset.xid) else { return Ok(()) };
+            let previous = window.take_bounds();
+            if !self.release(progress, &offset).await? {
+                return Ok(());
+            }
+            self.advance(progress).await?;
+            let current = progress.incremental.window.as_ref().and_then(Window::bounds);
+            if passed || current != previous.as_ref() {
+                return Ok(());
+            }
+        }
     }
 
     async fn release(

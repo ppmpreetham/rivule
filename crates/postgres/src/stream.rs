@@ -297,6 +297,7 @@ impl Connector<'_, Positioned<'_>> {
             backlog: Backlog::default(),
         };
         progress.pause.restart();
+        self.prepare().await?;
         loop {
             if progress.idle && progress.pause.elapsed() {
                 self.beat(&progress).await?;
@@ -320,6 +321,9 @@ impl Connector<'_, Positioned<'_>> {
                 self.probe(&mut progress).await?;
             }
             let Some(received) = received else {
+                if progress.drain.is_none() {
+                    self.settle(&mut progress).await?;
+                }
                 self.checkpoint(stop, false).await?;
                 continue;
             };
@@ -343,6 +347,9 @@ impl Connector<'_, Positioned<'_>> {
                     if !progress.open {
                         self.reach(&mut progress, end).await?;
                     }
+                    if progress.drain.is_none() {
+                        self.settle(&mut progress).await?;
+                    }
                     self.checkpoint(stop, reply).await?;
                 }
             }
@@ -356,6 +363,7 @@ impl Connector<'_, Positioned<'_>> {
         if let Some(received) = poll_immediate(next).await {
             return Ok(Some(received));
         }
+        let settles = progress.drain.is_none() && self.settles(progress);
         let Self { config, engine, state, .. } = self;
         Self::attend(config, state, stop).during(engine.flush()).await?;
         let unsaved = state.saved.queue.changed || state.saved.offset != state.kept();
@@ -365,6 +373,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.drain.is_none().then(|| progress.probe.until(Duration::ZERO)),
             progress.inbox.until_due(),
             progress.incremental.is_ready(&state.saved.queue).then_some(Duration::ZERO),
+            settles.then_some(Duration::ZERO),
             progress.drain.zip(config.drain).map(|(drain, timeout)| {
                 drain.wake(Duration::from_millis(config.status_interval), timeout)
             }),
@@ -514,6 +523,7 @@ impl Connector<'_, Positioned<'_>> {
                 let mark = Mark::new(offset, lsn);
                 attendance.during(engine.committed(mark.position(transaction))).await?;
                 self.reach(progress, lsn).await?;
+                self.settle(progress).await?;
                 self.checkpoint(progress.stop, false).await
             }
             Message::Origin { lsn, name } => {
@@ -670,12 +680,15 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         self.state.offset = offset;
+        if progress.tables.place(relation).is_none() || config.skips(change.operation()) {
+            return Ok(());
+        }
+        if !self.witness(progress, &offset).await? {
+            return Ok(());
+        }
         let Progress { tables, incremental, origin, stop, .. } = progress;
         let Some(place) = tables.place(relation) else { return Ok(()) };
         let table = tables.at_mut(place);
-        if config.skips(change.operation()) {
-            return Ok(());
-        }
         let hypertables = self.hypertables.as_deref_mut();
         timescale::refresh(hypertables, self.engine, &mut table.channel).await?;
         let table = &*table;
