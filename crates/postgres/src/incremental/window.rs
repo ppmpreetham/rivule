@@ -12,7 +12,6 @@ use crate::pgoutput::Tuple;
 use crate::table::{Row, Table};
 
 pub struct Window {
-    id: String,
     until: Option<Lsn>,
     opened: bool,
     relation: u32,
@@ -28,7 +27,7 @@ const fn row<'a>(table: &'a Table, config: &'a Config, row: &'a SimpleQueryRow) 
 }
 
 impl Window {
-    pub fn new(id: String, until: Option<Lsn>, filled: Filled, config: &Config) -> Self {
+    pub fn new(until: Option<Lsn>, filled: Filled, config: &Config) -> Self {
         let Filled { relation, table, rows, end } = filled;
         let hasher = RandomState::new();
         let mut places = HashTable::with_capacity(rows.len());
@@ -39,11 +38,7 @@ impl Window {
         }
         let rows = rows.into_iter().map(Some).collect();
         let opened = until.is_some();
-        Self { id, until, opened, relation, table, rows, end, places, hasher }
-    }
-
-    pub fn expects(&self, id: &str) -> bool {
-        id.starts_with(&self.id)
+        Self { until, opened, relation, table, rows, end, places, hasher }
     }
 
     pub const fn open(&mut self) {

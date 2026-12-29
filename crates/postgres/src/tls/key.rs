@@ -55,16 +55,16 @@ pub fn identity(settings: &LibPq, directory: &str) -> Result<Option<Identity>, E
     let found = if ends_with(&key, ".p12") || ends_with(&key, ".pfx") {
         pkcs12(&key, contents(), password)?
     } else if ends_with(&key, ".pem") {
-        pem(contents(), &certificate, algorithm)?
+        pem(contents(), &certificate, algorithm, Some(&key))?
     } else {
         let exists = !ends_with(&key, ".der") && !key.is_empty() && Path::new(&*key).exists();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if exists {
             permissions(&key)?;
         }
         let contents = contents();
         if exists && contents.as_ref().is_ok_and(|bytes| looks_like_pem(bytes)) {
-            pem(contents, &certificate, algorithm)?
+            pem(contents, &certificate, algorithm, None)?
         } else {
             der(&certificate, &key, contents, password, defaulted)?
         }
@@ -149,11 +149,16 @@ fn pem(
     contents: io::Result<Secret>,
     certificate: &str,
     algorithm: &str,
+    unchecked: Option<&str>,
 ) -> Result<Option<Identity>, Error> {
     let chain = read(certificate).ok().and_then(|bytes| certificates(&bytes).ok());
     let chain = chain.ok_or(Error::CertificateChain)?;
     if chain.is_empty() {
         return Ok(None);
+    }
+    #[cfg(any(unix, windows))]
+    if let Some(key) = unchecked {
+        permissions(key)?;
     }
     let contents = contents.map_err(|_| Error::PemKey)?;
     let text = str::from_utf8(&contents).map_err(|_| Error::PemKey)?;
@@ -213,6 +218,42 @@ fn permissions(path: &str) -> Result<(), Error> {
     Err(Error::Permissions(path.into(), letters.collect()))
 }
 
+#[cfg(windows)]
+fn permissions(path: &str) -> Result<(), Error> {
+    use windows_permissions::constants::{AceType, SeObjectType, SecurityInformation};
+    use windows_permissions::wrappers::{GetNamedSecurityInfo, LookupAccountSid};
+    use windows_permissions::{Ace, Sid};
+
+    fn decoded(ace: &Ace) -> Option<(&Sid, u32)> {
+        let kind = ace.ace_type();
+        let decoded =
+            matches!(kind, AceType::ACCESS_ALLOWED_ACE_TYPE | AceType::ACCESS_DENIED_ACE_TYPE);
+        decoded.then(|| ace.sid().map(|sid| (sid, ace.mask().bits()))).flatten()
+    }
+
+    const READS: u32 = 0x0001 | 0x0008 | 0x0080;
+    let unreadable = |source| Error::AclUnreadable(path.into(), source);
+    let wanted = SecurityInformation::Owner | SecurityInformation::Dacl;
+    let found =
+        GetNamedSecurityInfo(path, SeObjectType::SE_FILE_OBJECT, wanted).map_err(unreadable)?;
+    let Some(acl) = found.dacl() else { return Ok(()) };
+    let name = |sid: &Sid| match LookupAccountSid(sid) {
+        Ok((name, domain)) => format!("{}\\{}", domain.to_string_lossy(), name.to_string_lossy()),
+        Err(_) => sid.to_string(),
+    };
+    for (sid, mask) in (0..acl.len()).filter_map(|at| acl.get_ace(at)).filter_map(decoded) {
+        let principal = name(sid);
+        let trusted = found.owner() == Some(sid)
+            || principal == "NT AUTHORITY\\SYSTEM"
+            || principal == "BUILTIN\\Administrators"
+            || principal.ends_with("\\Administrators");
+        if !trusted && mask & READS != 0 {
+            return Err(Error::Readable(path.into(), principal));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::copy;
@@ -226,6 +267,17 @@ mod tests {
 
     use super::{Error, Identity, LibPq, identity};
 
+    #[cfg(windows)]
+    fn owner() -> String {
+        std::env::var("USERNAME").expect("USERNAME")
+    }
+
+    #[cfg(windows)]
+    fn icacls(path: &Path, arguments: &[&str]) {
+        let run = std::process::Command::new("icacls").arg(path).args(arguments).output();
+        assert!(run.expect("icacls").status.success());
+    }
+
     const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tls/testdata/");
 
     struct Files(TempDir);
@@ -238,6 +290,10 @@ mod tests {
                 copy(Path::new(DATA).join(name), &target).expect("copy");
                 #[cfg(unix)]
                 set_permissions(&target, Permissions::from_mode(0o600)).expect("mode");
+                #[cfg(windows)]
+                let owner = owner();
+                icacls(&target, &["/setowner", &owner]);
+                icacls(&target, &["/inheritance:r", "/grant:r", &format!("{owner}:F")]);
             }
             Self(folder)
         }
@@ -346,8 +402,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn readable_keys_are_refused() {
-        let files = Files::new(&["rsa.crt", "rsa.pk8"]);
-        set_permissions(files.path("rsa.pk8"), Permissions::from_mode(0o644)).expect("mode");
-        assert!(matches!(files.load("rsa.crt", "rsa.pk8", None), Err(Error::Permissions(..))));
+        let files = Files::new(&["rsa.crt", "rsa.pk8", "rsa.pem"]);
+        for key in ["rsa.pk8", "rsa.pem"] {
+            set_permissions(files.path(key), Permissions::from_mode(0o644)).expect("mode");
+            assert!(matches!(files.load("rsa.crt", key, None), Err(Error::Permissions(..))));
+        }
+        let missing = files.load("rsa.crt", "none.pem", None);
+        assert!(matches!(missing, Err(Error::PermissionsUnreadable(..))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn keys_readable_by_other_principals_are_refused() {
+        let files = Files::new(&["rsa.crt", "rsa.pk8", "rsa.pem"]);
+        for key in ["rsa.pk8", "rsa.pem"] {
+            assert!(loaded(files.load("rsa.crt", key, None)));
+            icacls(Path::new(&files.path(key)), &["/grant", "*S-1-1-0:R"]);
+            assert!(matches!(files.load("rsa.crt", key, None), Err(Error::Readable(..))));
+        }
+        let missing = files.load("rsa.crt", "none.pem", None);
+        assert!(matches!(missing, Err(Error::AclUnreadable(..))));
     }
 }

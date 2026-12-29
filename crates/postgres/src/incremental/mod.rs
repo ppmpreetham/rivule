@@ -42,6 +42,7 @@ const STOP: &str = "stop-snapshot";
 #[derive(Default)]
 pub struct Incremental {
     pub window: Option<Window>,
+    chunk: Option<String>,
     paused: bool,
     closed: bool,
     scanned: u64,
@@ -58,6 +59,17 @@ struct Watermark {
 impl Incremental {
     pub fn is_ready(&self, queue: &Queue) -> bool {
         self.window.is_none() && !self.paused && !queue.tables.is_empty()
+    }
+
+    fn expects(&self, id: &str) -> bool {
+        self.window.is_some() && self.chunk.as_deref().is_some_and(|chunk| id.starts_with(chunk))
+    }
+
+    fn unexpected(&self, mark: &str, id: &str) {
+        let expected = self.chunk.as_deref().unwrap_or("null");
+        tracing::info!(
+            "Received request to {mark} window with id = '{id}', expected = '{expected}', request ignored"
+        );
     }
 }
 
@@ -422,10 +434,11 @@ impl Connector<'_, Positioned<'_>> {
             }
             read => {
                 let read = read?.flatten();
-                let window = read.map(|(filled, until)| Window::new(id, until, filled, config));
+                let window = read.map(|(filled, until)| Window::new(until, filled, config));
                 progress.incremental.window = window;
             }
         }
+        progress.incremental.chunk = Some(id);
         self.reach(progress, self.state.offset.processed).await
     }
 
@@ -479,24 +492,27 @@ impl Connector<'_, Positioned<'_>> {
     ) -> Result<bool, Error> {
         match signal.action() {
             Ok(Action::Window(Mark::Close)) => {
-                let window = progress.incremental.window.as_ref();
-                if window.is_some_and(|window| window.expects(&signal.id)) {
+                if progress.incremental.expects(&signal.id) {
                     let released = self.release(progress, offset).await?;
                     if released {
                         self.advance(progress).await?;
                     }
                     return Ok(released);
                 }
+                progress.incremental.unexpected("close", &signal.id);
             }
             Ok(Action::Window(Mark::Open)) => {
-                let window = progress.incremental.window.as_mut();
-                if let Some(window) = window.filter(|window| window.expects(&signal.id)) {
+                let incremental = &mut progress.incremental;
+                if !incremental.expects(&signal.id) {
+                    incremental.unexpected("open", &signal.id);
+                } else if let Some(window) = incremental.window.as_mut() {
                     window.open();
                 }
             }
             Ok(Action::Block(blocking)) => progress.blocking.push(blocking),
             Ok(Action::Log(message)) => tracing::info!(?offset, "{message}"),
             Ok(Action::Changes) => self.change_schema(progress, &signal).await?,
+            Ok(Action::Stop(_)) if self.state.saved.queue.tables.is_empty() => {}
             Ok(_) => {
                 let queue = &mut self.state.saved.queue;
                 queue.signals.push_back(signal);
@@ -572,7 +588,11 @@ impl Connector<'_, Positioned<'_>> {
         let signals = take(&mut queue.signals).into_iter();
         let (stops, kept): (VecDeque<_>, _) = signals.partition(|signal| signal.kind == STOP);
         (queue.signals, queue.changed) = (kept, true);
-        let Some(captured) = captured else { return Ok(true) };
+        let Some(captured) = captured else {
+            tracing::warn!("No active incremental snapshot, stop ignored");
+            queue.correlation = None;
+            return Ok(true);
+        };
         let names = names(&known(&captured));
         let stops = stops.iter().filter_map(|signal| match signal.action() {
             Ok(Action::Stop(tables)) => Some(tables),
