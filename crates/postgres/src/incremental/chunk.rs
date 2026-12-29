@@ -5,19 +5,15 @@ use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
 
 use super::key::Class;
 use super::queue::{Edge, Request};
-use crate::catalog::{Catalog, relation};
 use crate::error::Error;
 use crate::table::{Column, Table};
 
 const ESTIMATE: &str = "SELECT c.reltuples::bigint FROM pg_class c \
     JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2";
 
-pub struct Described {
-    relation: u32,
-}
+pub struct Described;
 
 pub struct Bounded<'q> {
-    relation: u32,
     last: Option<&'q Edge>,
     end: &'q Edge,
 }
@@ -25,28 +21,22 @@ pub struct Bounded<'q> {
 pub struct Chunk<'q, S> {
     client: &'q Client,
     request: &'q Request,
-    table: Table,
+    table: &'q Table,
     keys: Box<[usize]>,
     state: S,
 }
 
 pub struct Filled {
-    pub relation: u32,
-    pub table: Table,
     pub rows: Vec<SimpleQueryRow>,
     pub end: Edge,
 }
 
 impl<'q> Chunk<'q, Described> {
-    pub async fn describe<'c: 'q>(
-        catalog: &mut Catalog<'c>,
+    pub fn describe(
+        client: &'q Client,
         request: &'q Request,
+        table: &'q Table,
     ) -> Result<Self, Error> {
-        let (client, schema, name) = (catalog.client, &*request.schema, &*request.table);
-        let found =
-            relation(client, schema, name).await?.filter(|_| catalog.filters.table(schema, name));
-        let relation = found.ok_or(Error::NoTable)?;
-        let table = catalog.table(relation, schema, name).await?;
         let keys = match &request.surrogate {
             Some(key) => {
                 table.columns.iter().position(|column| column.name == *key).into_iter().collect()
@@ -56,7 +46,7 @@ impl<'q> Chunk<'q, Described> {
         if keys.is_empty() {
             return Err(Error::NoKey);
         }
-        Ok(Self { client, request, table, keys, state: Described { relation } })
+        Ok(Self { client, request, table, keys, state: Described })
     }
 
     pub async fn last_edge(&self) -> Result<Option<Edge>, Error> {
@@ -130,14 +120,14 @@ impl<'q> Chunk<'q, Described> {
     }
 
     pub fn between(self, last: Option<&'q Edge>, end: &'q Edge) -> Chunk<'q, Bounded<'q>> {
-        let Self { client, request, table, keys, state: Described { relation } } = self;
-        Chunk { client, request, table, keys, state: Bounded { relation, last, end } }
+        let Self { client, request, table, keys, state: Described } = self;
+        Chunk { client, request, table, keys, state: Bounded { last, end } }
     }
 }
 
 impl Chunk<'_, Bounded<'_>> {
     pub async fn read(self, size: NonZeroU32) -> Result<Option<Filled>, Error> {
-        let Bounded { relation, last, end } = self.state;
+        let Bounded { last, end } = self.state;
         let window = Window {
             after: last.map(|last| bound(self.columns(), ">", last)),
             until: bound(self.columns(), "<=", end),
@@ -149,7 +139,7 @@ impl Chunk<'_, Bounded<'_>> {
         let Some(end) = rows.last().map(|row| edge(row, self.keys.iter().copied())) else {
             return Ok(None);
         };
-        Ok(Some(Filled { relation, table: self.table, rows, end }))
+        Ok(Some(Filled { rows, end }))
     }
 }
 

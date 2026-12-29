@@ -649,7 +649,8 @@ impl Connector<'_, Positioned<'_>> {
         }
         self.state.offset = offset;
         let Progress { tables, incremental, origin, stop, .. } = progress;
-        let Some(table) = tables.get_mut(relation) else { return Ok(()) };
+        let Some(place) = tables.place(relation) else { return Ok(()) };
+        let table = tables.at_mut(place);
         if config.skips(change.operation()) {
             return Ok(());
         }
@@ -671,9 +672,9 @@ impl Connector<'_, Positioned<'_>> {
                 RowChange::Update(old, new) => (Some(new), old),
                 RowChange::Truncate => (None, None),
             };
-            window.forget(relation, first.map(|tuple| row(tuple, second)));
+            window.forget(place, first.map(|tuple| row(tuple, second)));
             if let Some(old) = second {
-                window.forget(relation, Some(row(old, None)));
+                window.forget(place, Some(row(old, None)));
             }
         }
         let source = origin.mark(Source::new(config, table.names(), &offset));

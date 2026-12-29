@@ -633,7 +633,7 @@ impl Connector<'_, Positioned<'_>> {
                     );
                 }
             }
-            progress.tables.restore(|_| true);
+            self.reread(progress).await?;
             self.checkpoint(progress.stop, true).await?;
         }
         Ok(())

@@ -50,18 +50,20 @@ const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
 const COLUMNS: &str = concat!(
     "WITH RECURSIVE base AS ( \
     SELECT a.attnum, a.attname, a.atttypid AS declared, a.atttypid AS oid, a.atttypmod AS modifier, \
-        a.attnotnull AS required \
+        a.attnotnull AS required, a.attgenerated <> '' AS generated \
     FROM pg_attribute a WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
     UNION ALL \
     SELECT b.attnum, b.attname, b.declared, t.typbasetype, \
-        CASE WHEN b.modifier = -1 THEN t.typtypmod ELSE b.modifier END, b.required OR t.typnotnull \
+        CASE WHEN b.modifier = -1 THEN t.typtypmod ELSE b.modifier END, b.required OR t.typnotnull, \
+        b.generated \
     FROM base b JOIN pg_type t ON t.oid = b.oid WHERE t.typtype = 'd') \
     SELECT b.attname, b.declared, b.oid, b.modifier, b.required, t.typname, t.typtype, \
         e.oid, e.typname, e.typtype, pg_get_expr(d.adbin, d.adrelid), \
         array_position((k.indkey::int2[])[0:k.indnkeyatts - 1], b.attnum), \
         ",
     labels!(),
-    ", (SELECT typname FROM pg_type WHERE oid = b.declared), col_description($1, b.attnum) \
+    ", (SELECT typname FROM pg_type WHERE oid = b.declared), col_description($1, b.attnum), \
+        b.generated \
     FROM base b JOIN pg_type t ON t.oid = b.oid AND t.typtype <> 'd' \
     ",
     element!(),
@@ -428,9 +430,26 @@ pub struct Catalog<'c> {
 
 impl Catalog<'_> {
     pub async fn table(&mut self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
+        self.columns(id, schema, name, true).await
+    }
+
+    pub async fn current(&mut self, schema: &str, name: &str) -> Result<Table, Error> {
+        let found = relation(self.client, schema, name).await?;
+        let id = found.filter(|_| self.filters.table(schema, name)).ok_or(Error::NoTable)?;
+        self.columns(id, schema, name, false).await
+    }
+
+    async fn columns(
+        &mut self,
+        id: u32,
+        schema: &str,
+        name: &str,
+        generated: bool,
+    ) -> Result<Table, Error> {
         let rows = self.client.query(COLUMNS, &[&id]).await?;
         let comments = self.config.comments;
-        let of = rows.iter().map(|row| Definition::from(row).noted(comments));
+        let rows = rows.iter().filter(|row| generated || !row.get::<_, bool>(15));
+        let of = rows.map(|row| Definition::from(row).noted(comments));
         self.assemble(schema, name, &of.collect::<Vec<_>>()).await
     }
 

@@ -14,8 +14,7 @@ use crate::table::{Row, Table};
 pub struct Window {
     until: Option<Lsn>,
     opened: bool,
-    relation: u32,
-    pub table: Table,
+    pub place: usize,
     rows: Vec<Option<SimpleQueryRow>>,
     pub end: Edge,
     places: HashTable<usize>,
@@ -27,18 +26,23 @@ const fn row<'a>(table: &'a Table, config: &'a Config, row: &'a SimpleQueryRow) 
 }
 
 impl Window {
-    pub fn new(until: Option<Lsn>, filled: Filled, config: &Config) -> Self {
-        let Filled { relation, table, rows, end } = filled;
+    pub fn new(
+        until: Option<Lsn>,
+        filled: Filled,
+        (place, table): (usize, &Table),
+        config: &Config,
+    ) -> Self {
+        let Filled { rows, end } = filled;
         let hasher = RandomState::new();
         let mut places = HashTable::with_capacity(rows.len());
-        let keys = || rows.iter().map_while(|found| row(&table, config, found).key());
+        let keys = || rows.iter().map_while(|found| row(table, config, found).key());
         let hashes = keys().map(|key| hasher.hash_one(key)).collect::<Box<[_]>>();
         for (at, hash) in hashes.iter().enumerate() {
             places.insert_unique(*hash, at, |&at| hashes[at]);
         }
         let rows = rows.into_iter().map(Some).collect();
         let opened = until.is_some();
-        Self { until, opened, relation, table, rows, end, places, hasher }
+        Self { until, opened, place, rows, end, places, hasher }
     }
 
     pub const fn open(&mut self) {
@@ -49,15 +53,15 @@ impl Window {
         self.until.is_some_and(|until| until <= lsn)
     }
 
-    pub fn forget(&mut self, relation: u32, changed: Option<Row<'_>>) {
-        if !self.opened || self.relation != relation {
+    pub fn forget(&mut self, place: usize, changed: Option<Row<'_>>) {
+        if !self.opened || self.place != place {
             return;
         }
         let Some(changed) = changed else { return };
         let Some(key) = changed.key() else { return };
-        let Self { table, rows, places, hasher, .. } = self;
+        let Self { rows, places, hasher, .. } = self;
         let same = |at: &usize| {
-            let found = rows[*at].as_ref().map(|found| row(table, changed.config, found));
+            let found = rows[*at].as_ref().map(|found| row(changed.table, changed.config, found));
             found.and_then(Row::key) == Some(key)
         };
         if let Ok(place) = places.find_entry(hasher.hash_one(key), same) {
@@ -66,7 +70,11 @@ impl Window {
         }
     }
 
-    pub fn rows<'a>(&'a self, config: &'a Config) -> impl Iterator<Item = Row<'a>> {
-        self.rows.iter().flatten().map(move |found| row(&self.table, config, found))
+    pub fn rows<'a>(
+        &'a self,
+        table: &'a Table,
+        config: &'a Config,
+    ) -> impl Iterator<Item = Row<'a>> {
+        self.rows.iter().flatten().map(move |found| row(table, config, found))
     }
 }

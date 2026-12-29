@@ -280,16 +280,21 @@ async fn read_first(
     catalog: &mut Catalog<'_>,
     queue: &mut Queue,
     relations: &mut Relations,
-) -> Result<Option<Filled>, Error> {
+) -> Result<Option<(usize, Filled)>, Error> {
     let size = catalog.config.chunk_size;
     let notifies = catalog.engine.notifies();
     let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
-    let chunk = Chunk::describe(catalog, request).await?;
+    let (schema, name) = (&*request.schema, &*request.table);
+    let place = match relations.find(schema, name).filter(|_| position.is_some()) {
+        Some(place) => place,
+        None => relations.put(catalog.current(schema, name).await?),
+    };
+    let table = relations.at(place);
+    let chunk = Chunk::describe(catalog.client, request, table)?;
     if let Some(current) = position.as_mut() {
         current.classes = chunk.classes(false);
     } else {
-        relations.restore(|table| table.names() == (&request.schema, &request.table));
         let end = chunk.last_edge().await?;
         let rows = match &end {
             Some(end) if notifies => chunk.total(end).await,
@@ -302,7 +307,8 @@ async fn read_first(
     if last.is_some() {
         chunk.fits(end)?;
     }
-    chunk.between(last.as_ref(), end).read(size).await
+    let filled = chunk.between(last.as_ref(), end).read(size).await?;
+    Ok(filled.map(|filled| (place, filled)))
 }
 
 async fn read_next(
@@ -310,15 +316,15 @@ async fn read_next(
     queue: &mut Queue,
     scanned: &mut u64,
     relations: &mut Relations,
-) -> Result<Option<Filled>, Error> {
+) -> Result<Option<(usize, Filled)>, Error> {
     while let Some(table) = queue.first().map(Request::name) {
         let completion = match read_first(catalog, queue, relations).await {
-            Ok(Some(filled)) => {
+            Ok(Some((place, filled))) => {
                 *scanned += filled.rows.len() as u64;
                 catalog.engine.meters().snapshot.scanned(&table, *scanned);
                 let size = u64::from(catalog.config.chunk_size.get());
                 notify_chunk(catalog.engine, queue, &filled, *scanned, size).await?;
-                return Ok(Some(filled));
+                return Ok(Some((place, filled)));
             }
             Ok(None) if queue.position.is_none() => Completion::Empty,
             Ok(None) => Completion::Succeeded,
@@ -434,7 +440,10 @@ impl Connector<'_, Positioned<'_>> {
             }
             read => {
                 let read = read?.flatten();
-                let window = read.map(|(filled, until)| Window::new(until, filled, config));
+                let tables = &progress.tables;
+                let window = read.map(|((place, filled), until)| {
+                    Window::new(until, filled, (place, tables.at(place)), config)
+                });
                 progress.incremental.window = window;
             }
         }
@@ -459,22 +468,24 @@ impl Connector<'_, Positioned<'_>> {
         progress: &mut Progress<'_>,
         offset: &Offset,
     ) -> Result<bool, Error> {
-        let Some(mut window) = progress.incremental.window.take() else { return Ok(true) };
+        let Some(window) = progress.incremental.window.take() else { return Ok(true) };
         progress.incremental.closed = true;
         let config = self.config;
-        if window.rows(config).next().is_some() {
+        let Progress { tables, origin, stop, .. } = progress;
+        let table = tables.at_mut(window.place);
+        if window.rows(table, config).next().is_some() {
             let hypertables = self.hypertables.as_deref_mut();
-            timescale::refresh(hypertables, self.engine, &mut window.table.channel).await?;
+            timescale::refresh(hypertables, self.engine, &mut table.channel).await?;
         }
-        for row in window.rows(config) {
-            if progress.stop.is_cancelled() {
+        let table = &*table;
+        for row in window.rows(table, config) {
+            if stop.is_cancelled() {
                 return Ok(false);
             }
             let offset = Offset { micros: Utc::now().timestamp_micros(), ..*offset };
-            let source = progress.origin.mark(Source::new(config, window.table.names(), &offset));
+            let source = origin.mark(Source::new(config, table.names(), &offset));
             let source = Source { snapshot: SnapshotRecord::Incremental, ..source };
-            self.send(progress.stop, &window.table.channel, Change::Read(row), source, None)
-                .await?;
+            self.send(stop, &table.channel, Change::Read(row), source, None).await?;
         }
         let queue = &mut self.state.saved.queue;
         if let Some(position) = &mut queue.position {
