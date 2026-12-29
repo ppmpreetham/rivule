@@ -204,6 +204,25 @@ impl Schedule {
         self.elapsed_at(Instant::now())
     }
 
+    pub fn restart(&mut self) {
+        self.next = Instant::now();
+    }
+
+    pub fn until(&self, due: Duration) -> Duration {
+        self.until_at(Instant::now(), due)
+    }
+
+    fn until_at(&self, now: Instant, due: Duration) -> Duration {
+        if due.is_zero() && self.next <= now {
+            return Duration::ZERO;
+        }
+        let late = (now + due.min(LONGEST)).saturating_duration_since(self.next);
+        let steps = late.as_nanos().div_ceil(self.every.as_nanos().max(1));
+        let ahead = self.every.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX));
+        let turn = self.next.checked_add(ahead.min(LONGEST)).unwrap_or(now + LONGEST);
+        turn.saturating_duration_since(now)
+    }
+
     fn elapsed_at(&mut self, now: Instant) -> bool {
         if now < self.next {
             return false;
@@ -416,6 +435,22 @@ mod tests {
         assert!(schedule.elapsed_at(start + Duration::from_millis(500)));
         assert_eq!(schedule.next, start + Duration::from_millis(600));
         assert!(!Schedule::new(Duration::MAX).elapsed());
+    }
+
+    #[test]
+    fn a_due_time_waits_for_the_next_turn_of_the_schedule() {
+        let every = Duration::from_millis(500);
+        let schedule = Schedule::new(every);
+        let start = schedule.next - every;
+        let at = |millis| Duration::from_millis(millis);
+        assert_eq!(schedule.until_at(start, at(0)), at(500));
+        assert_eq!(schedule.until_at(start, at(500)), at(500));
+        assert_eq!(schedule.until_at(start, at(501)), at(1000));
+        assert_eq!(schedule.until_at(start + at(200), at(1300)), at(1300));
+        assert_eq!(schedule.until_at(start + at(200), at(1301)), at(1800));
+        assert_eq!(schedule.until_at(start + at(700), at(10)), at(300));
+        assert_eq!(schedule.until_at(start + at(1000), at(0)), at(0));
+        assert_eq!(schedule.until_at(start + at(700), at(0)), at(0));
     }
 
     #[test]

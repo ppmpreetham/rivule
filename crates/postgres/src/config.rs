@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexBuilder, RegexSet};
-use rivule_config::{Entries, Properties, any_case, flag, java_split, java_trim};
+use rivule_config::{Entries, Properties, any_case, flag, java_int, java_split, java_trim};
 use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
 use rivule_engine::{Engine, Problems};
 use rivule_signal::{Selects, Settings};
@@ -31,6 +31,9 @@ const LOCK_NAME: &str = "snapshot.locking.mode.custom.name";
 const EMPTY_LOCK_NAME: &str = "snapshot.locking.mode.custom.name cannot be empty when snapshot.locking.mode 'custom' is defined";
 const NON_NEGATIVE_LONG: &str = "A non-negative long value is expected";
 const NON_NEGATIVE_INT: &str = "An non-negative integer is expected";
+const POLL_INTERVAL: &str = "poll.interval.ms";
+const POLL_MILLIS: u32 = 500;
+const POLL_CAPPED: u32 = 5000;
 const POSITIVE_INT: &str = "A positive, non-zero integer value is expected";
 const POSITIVE_LONG: &str = "A positive, non-zero long value is expected";
 const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
@@ -219,6 +222,8 @@ pub struct Config {
     _allow_schema_changes: String,
     #[serde(rename = "status.update.interval.ms", default = "default::status_interval")]
     pub status_interval: u64,
+    #[serde(rename = "poll.interval.ms")]
+    poll_interval: Option<String>,
     #[serde(rename = "skipped.operations")]
     skipped: Option<Skipped>,
     #[serde(rename = "decimal.handling.mode", default, deserialize_with = "any_case")]
@@ -626,6 +631,11 @@ impl Config {
             None
         });
         config.check_ranges(problems);
+        if config.poll_millis().is_some_and(|millis| millis > POLL_CAPPED) {
+            tracing::warn!(
+                "The value for {POLL_INTERVAL} is bigger than the maximum allowed value: {POLL_CAPPED}. Using the maximum allowed value instead."
+            );
+        }
         let backoff = Backoff::new(config.retry_initial.as_deref(), config.retry_max.as_deref())
             .unwrap_or_else(|problem| {
                 problems.refuse(Error::Backoff(problem));
@@ -717,6 +727,7 @@ impl Config {
                 !(1..=u64::from(i32::MAX.cast_unsigned())).contains(&self.status_interval),
                 POSITIVE_INT,
             ),
+            (POLL_INTERVAL, self.poll_millis().is_none(), POSITIVE_INT),
         ];
         for (field, _, problem) in ranges.into_iter().filter(|(_, wrong, _)| *wrong) {
             problems.invalid(field, problem);
@@ -782,6 +793,16 @@ impl Config {
             ),
         };
         Policy { reads, streams, recovers }
+    }
+
+    fn poll_millis(&self) -> Option<u32> {
+        let Some(text) = self.poll_interval.as_deref() else { return Some(POLL_MILLIS) };
+        java_int(text).filter(|&millis: &u32| millis > 0)
+    }
+
+    #[must_use]
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_millis(self.poll_millis().unwrap_or(POLL_MILLIS).into())
     }
 
     #[must_use]
@@ -1283,6 +1304,25 @@ mod tests {
 
     const REQUIRED: &str =
         "topic.prefix=t\ndatabase.hostname=h\ndatabase.user=u\ndatabase.dbname=d\n";
+
+    #[test]
+    fn the_poll_interval_is_a_positive_integer_as_java() {
+        let poll = |options: &str| {
+            parse(&format!("{REQUIRED}{options}")).map(|config| config.poll_interval())
+        };
+        assert_eq!(poll("").ok(), Some(Duration::from_millis(500)));
+        assert_eq!(poll("poll.interval.ms=9000").ok(), Some(Duration::from_millis(9000)));
+        for bad in ["0", "-1", "x", "2147483648"] {
+            let error =
+                poll(&format!("poll.interval.ms={bad}")).err().map(|error| error.to_string());
+            assert!(
+                error.is_some_and(|error| error.contains(
+                    "The 'poll.interval.ms' value is invalid: A positive, non-zero integer value is expected"
+                )),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn tls_options_come_from_the_database_then_the_driver_prefix() {
