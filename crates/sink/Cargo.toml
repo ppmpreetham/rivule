@@ -21,6 +21,7 @@ futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
+hyper.workspace = true
 indexmap.workspace = true
 iso8601-duration.workspace = true
 lapin.workspace = true

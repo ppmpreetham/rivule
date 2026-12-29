@@ -1,7 +1,7 @@
 use std::error::Error as StdError;
 use std::fmt::Display;
 
-use rivule_core::{JavaOrder, java_hash};
+use rivule_core::{JavaOrder, java_compare, java_hash};
 
 use super::Error;
 
@@ -48,7 +48,8 @@ impl Problems {
             return refused.map_or(Ok(()), |refusal| Err(Error::Refused(refusal)));
         }
         let mut order = JavaOrder::default();
-        order.sort(BUCKETS, found.iter().map(|(field, _)| java_hash(field).unwrap_or_default()));
+        let hashes = found.iter().map(|(field, _)| java_hash(field).unwrap_or_default());
+        order.sort_by(BUCKETS, hashes, |left, right| java_compare(found[left].0, found[right].0));
         let mut text = String::from(PREFIX);
         for at in order.order() {
             text.push(' ');

@@ -6932,6 +6932,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http 1.6.0",
+ "hyper 1.13.1",
  "indexmap 2.15.0",
  "iso8601-duration",
  "lapin",

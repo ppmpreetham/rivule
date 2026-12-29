@@ -416,11 +416,6 @@ pub fn qualified(schema: &str, table: &str) -> String {
     format!("{}.{}", escape_identifier(schema), escape_identifier(table))
 }
 
-fn topic(prefix: &str, schema: &str, table: &str) -> String {
-    format!("{prefix}.{schema}.{table}")
-        .replace(|char: char| !char.is_ascii_alphanumeric() && !"._-".contains(char), "_")
-}
-
 pub struct Catalog<'c> {
     pub client: &'c Client,
     pub config: &'c Config,
@@ -561,7 +556,7 @@ impl Catalog<'_> {
             _ => None,
         };
         let description = Description {
-            topic: &topic(&self.config.topic_prefix, schema, name),
+            topic: &self.engine.data_topic(schema, name),
             database: Some(&self.config.database),
             table: Some(name),
             key: (!keys.is_empty()).then_some(key),
