@@ -36,6 +36,55 @@ fn java_home(entry: Option<String>, home: Option<String>) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+#[cfg(windows)]
+const SEPARATORS: [char; 2] = ['/', '\\'];
+#[cfg(not(windows))]
+const SEPARATORS: [char; 1] = ['/'];
+
+pub fn java_path(path: &str) -> String {
+    let (mut root, rest) = root(path);
+    let names = rest.split(SEPARATORS).filter(|name| !name.is_empty());
+    for (at, name) in names.enumerate() {
+        if at > 0 {
+            root.push(MAIN_SEPARATOR);
+        }
+        root.push_str(name);
+    }
+    root
+}
+
+#[cfg(windows)]
+fn root(path: &str) -> (String, &str) {
+    let separated = |text: &str| text.starts_with(SEPARATORS);
+    if let Some(rest) =
+        path.get(2..).filter(|_| path.starts_with(SEPARATORS) && separated(&path[1..]))
+    {
+        let mut parts = rest.splitn(3, SEPARATORS);
+        if let (Some(server), Some(share)) = (parts.next(), parts.next())
+            && !server.is_empty()
+            && !share.is_empty()
+        {
+            return (format!("\\\\{server}\\{share}\\"), parts.next().unwrap_or_default());
+        }
+    }
+    let drive = path.as_bytes();
+    if drive.len() >= 2 && drive[0].is_ascii_alphabetic() && drive[1] == b':' {
+        let rest = &path[2..];
+        let root = if separated(rest) { format!("{}\\", &path[..2]) } else { path[..2].to_owned() };
+        return (root, rest);
+    }
+    if separated(path) { (MAIN_SEPARATOR.to_string(), path) } else { (String::new(), path) }
+}
+
+#[cfg(not(windows))]
+fn root(path: &str) -> (String, &str) {
+    if path.starts_with(SEPARATORS) {
+        (MAIN_SEPARATOR.to_string(), path)
+    } else {
+        (String::new(), path)
+    }
+}
+
 pub fn roots(path: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
     let bytes = read(path).map_err(|source| Error::OpenRoot(path.into(), source))?;
     let chain = certificates(&bytes).ok().filter(|chain| !chain.is_empty());
@@ -54,8 +103,37 @@ pub fn single(source: &Source) -> Result<CertificateDer<'static>, Error> {
     certificate(&bytes).map_err(|_| Error::SingleCertificate)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use super::java_path;
+
+    #[cfg(windows)]
+    #[test]
+    fn key_paths_print_like_a_windows_java_path() {
+        assert_eq!(java_path("C:/keys//client.pk8"), "C:\\keys\\client.pk8");
+        assert_eq!(java_path("C:\\keys\\"), "C:\\keys");
+        assert_eq!(java_path("C:/"), "C:\\");
+        assert_eq!(java_path("c:keys/a"), "c:keys\\a");
+        assert_eq!(java_path("//server/share//keys/a"), "\\\\server\\share\\keys\\a");
+        assert_eq!(java_path("/keys/a/"), "\\keys\\a");
+        assert_eq!(java_path("keys/a"), "keys\\a");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn key_paths_print_like_a_unix_java_path() {
+        assert_eq!(
+            java_path("//home//u/.postgresql/postgresql.pk8"),
+            "/home/u/.postgresql/postgresql.pk8"
+        );
+        assert_eq!(java_path("keys/a/"), "keys/a");
+        assert_eq!(java_path("/"), "/");
+        assert_eq!(java_path("a\\b"), "a\\b");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod home {
     use super::java_home;
 
     #[test]

@@ -151,11 +151,7 @@ fn locking<'t>(timeout: i64, tables: impl Iterator<Item = &'t String>) -> String
 }
 
 async fn cancel(client: &Client, config: &Config) {
-    let connector = config.tls.load().and_then(|session| session.connector(&config.host));
-    let sent = match connector {
-        Ok(tls) => client.cancel_token().cancel_query(tls).await.map_err(Error::from),
-        Err(error) => Err(Error::from(error)),
-    };
+    let sent = client.cancel_token().cancel_query(config.tls.load().connector()).await;
     if let Err(error) = sent {
         let cause: &dyn std::error::Error = &error;
         tracing::warn!(error = cause, "the timed out snapshot query could not be cancelled");

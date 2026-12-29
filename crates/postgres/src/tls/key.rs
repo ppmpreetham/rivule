@@ -17,6 +17,8 @@ use x509_cert::Certificate;
 use zeroize::Zeroizing;
 
 use super::error::Error;
+#[cfg(any(unix, windows))]
+use super::files::java_path;
 use super::pbe;
 use super::settings::{LibPq, ends_with};
 use super::x509::{JAVA, certificates};
@@ -205,8 +207,8 @@ fn owned(entry: &PrivateKeyChain) -> Identity {
 
 #[cfg(unix)]
 fn permissions(path: &str) -> Result<(), Error> {
-    let found =
-        metadata(path).map_err(|source| Error::PermissionsUnreadable(path.into(), source))?;
+    let found = metadata(path)
+        .map_err(|source| Error::PermissionsUnreadable(java_path(path).into(), source))?;
     let mode = found.mode() & 0o777;
     let forbidden = if found.uid() == 0 { 0o037 } else { 0o077 };
     if mode & forbidden == 0 {
@@ -215,7 +217,7 @@ fn permissions(path: &str) -> Result<(), Error> {
     let letters = (0..9)
         .rev()
         .map(|bit| if (mode >> bit) & 1 == 1 { char::from(b"rwx"[(8 - bit) % 3]) } else { '-' });
-    Err(Error::Permissions(path.into(), letters.collect()))
+    Err(Error::Permissions(java_path(path).into(), letters.collect()))
 }
 
 #[cfg(windows)]
@@ -232,7 +234,7 @@ fn permissions(path: &str) -> Result<(), Error> {
     }
 
     const READS: u32 = 0x0001 | 0x0008 | 0x0080;
-    let unreadable = |source| Error::AclUnreadable(path.into(), source);
+    let unreadable = |source| Error::AclUnreadable(java_path(path).into(), source);
     let wanted = SecurityInformation::Owner | SecurityInformation::Dacl;
     let found =
         GetNamedSecurityInfo(path, SeObjectType::SE_FILE_OBJECT, wanted).map_err(unreadable)?;
@@ -248,7 +250,7 @@ fn permissions(path: &str) -> Result<(), Error> {
             || principal == "BUILTIN\\Administrators"
             || principal.ends_with("\\Administrators");
         if !trusted && mask & READS != 0 {
-            return Err(Error::Readable(path.into(), principal));
+            return Err(Error::Readable(java_path(path).into(), principal));
         }
     }
     Ok(())
@@ -291,9 +293,11 @@ mod tests {
                 #[cfg(unix)]
                 set_permissions(&target, Permissions::from_mode(0o600)).expect("mode");
                 #[cfg(windows)]
-                let owner = owner();
-                icacls(&target, &["/setowner", &owner]);
-                icacls(&target, &["/inheritance:r", "/grant:r", &format!("{owner}:F")]);
+                {
+                    let owner = owner();
+                    icacls(&target, &["/setowner", &owner]);
+                    icacls(&target, &["/inheritance:r", "/grant:r", &format!("{owner}:F")]);
+                }
             }
             Self(folder)
         }

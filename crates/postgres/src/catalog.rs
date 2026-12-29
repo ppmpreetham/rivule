@@ -138,7 +138,7 @@ pub async fn connect(config: &Config, usage: Usage) -> Result<(Client, Shutdown)
 }
 
 pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
-    let session = to.tls.load()?;
+    let session = to.tls.load();
     let mut client = ClientConfig::new();
     client
         .host(to.host)
@@ -158,9 +158,7 @@ pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
     let fallback = session.fallback();
     let first = match fallback {
         Fallback::Encrypted => start(&client, NoTls, usage).await,
-        Fallback::Never | Fallback::Plain => {
-            start(&client, session.connector(to.host)?, usage).await
-        }
+        Fallback::Never | Fallback::Plain => start(&client, session.connector(), usage).await,
     };
     let error = match first {
         Ok(connected) => return Ok(connected),
@@ -188,9 +186,9 @@ async fn upgraded(
     to: &Endpoint<'_>,
     usage: Usage,
 ) -> Result<(Client, Shutdown), Error> {
-    let session = to.tls.encrypted()?;
+    let session = to.tls.encrypted();
     client.ssl_mode(SslMode::Require).ssl_negotiation(session.negotiation());
-    Ok(start(client, session.connector(to.host)?, usage).await?)
+    Ok(start(client, session.connector(), usage).await?)
 }
 
 fn refused(error: &PgError) -> bool {

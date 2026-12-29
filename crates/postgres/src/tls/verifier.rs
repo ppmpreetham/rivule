@@ -16,12 +16,9 @@ use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::{DirectoryString, GeneralName};
 
-const VERIFIER: &str = "PgjdbcHostnameVerifier";
-
 #[derive(Debug)]
 pub struct Verifier {
     pub roots: Option<RootCertStore>,
-    pub host: Option<Box<str>>,
     pub algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -64,12 +61,7 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         self.trusts(end_entity, intermediates, now)?;
-        match &self.host {
-            Some(host) if !matches(host, end_entity) => Err(Error::General(format!(
-                "The hostname {host} could not be verified by hostnameverifier {VERIFIER}."
-            ))),
-            _ => Ok(ServerCertVerified::assertion()),
-        }
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -111,7 +103,7 @@ fn canonical(host: &str) -> Option<Cow<'_, str>> {
     ascii
 }
 
-fn matches(host: &str, end_entity: &[u8]) -> bool {
+pub fn matches(host: &str, end_entity: &[u8]) -> bool {
     let Some(host) = canonical(host) else { return false };
     let host = &*host;
     let Ok(certificate) = Certificate::from_der(end_entity) else { return false };
@@ -183,7 +175,7 @@ mod tests {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
     use super::super::x509::certificate;
-    use super::{Verifier, canonical, java_ipv6, verify_host_name};
+    use super::{Verifier, canonical, java_ipv6, matches, verify_host_name};
 
     #[test]
     fn non_ascii_host_names_are_compared_in_ascii_like_idn() {
@@ -205,14 +197,14 @@ mod tests {
     const SELF: &[u8] = include_bytes!("testdata/self.crt");
     const NOW: u64 = 1_800_000_000;
 
-    fn verifier(root: Option<&[u8]>, host: Option<&str>) -> Verifier {
+    fn verifier(root: Option<&[u8]>) -> Verifier {
         let roots = root.map(|root| {
             let mut store = RootCertStore::empty();
             store.add_parsable_certificates([certificate(root).expect("root")]);
             store
         });
         let algorithms = default_provider().signature_verification_algorithms;
-        Verifier { roots, host: host.map(Into::into), algorithms }
+        Verifier { roots, algorithms }
     }
 
     fn accepts(verifier: &Verifier, server: &[u8]) -> bool {
@@ -224,24 +216,27 @@ mod tests {
 
     #[test]
     fn the_chain_is_checked_against_the_roots() {
-        assert!(accepts(&verifier(Some(CA), None), SERVER));
-        assert!(!accepts(&verifier(Some(SELF), None), SERVER));
-        assert!(accepts(&verifier(None, None), SERVER));
+        assert!(accepts(&verifier(Some(CA)), SERVER));
+        assert!(!accepts(&verifier(Some(SELF)), SERVER));
+        assert!(accepts(&verifier(None), SERVER));
     }
 
     #[test]
     fn a_trusted_server_certificate_is_its_own_root() {
-        assert!(accepts(&verifier(Some(SELF), Some("LOCALHOST")), SELF));
-        assert!(!accepts(&verifier(Some(CA), None), SELF));
+        assert!(accepts(&verifier(Some(SELF)), SELF));
+        assert!(!accepts(&verifier(Some(CA)), SELF));
     }
 
     #[test]
     fn the_host_name_follows_pgjdbc() {
-        assert!(accepts(&verifier(Some(CA), Some("localhost")), SERVER));
-        assert!(accepts(&verifier(Some(CA), Some("127.0.0.1")), SERVER));
-        assert!(!accepts(&verifier(Some(CA), Some("db.example.com")), SERVER));
-        assert!(accepts(&verifier(None, Some("localhost")), SELF));
-        assert!(!accepts(&verifier(None, Some("127.0.0.1")), SELF));
+        let named = |host, certificate| {
+            matches(host, &super::super::x509::certificate(certificate).expect("certificate"))
+        };
+        assert!(named("localhost", SERVER));
+        assert!(named("127.0.0.1", SERVER));
+        assert!(!named("db.example.com", SERVER));
+        assert!(named("LOCALHOST", SELF));
+        assert!(!named("127.0.0.1", SELF));
     }
 
     #[test]
