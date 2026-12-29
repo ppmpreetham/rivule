@@ -273,13 +273,14 @@ pub async fn has_messages(client: &Client) -> Result<bool, Error> {
 }
 
 pub async fn current_lsn(client: &Client) -> Result<Lsn, Error> {
-    let row = client.query_one("SELECT pg_current_wal_lsn()::text", &[]).await?;
-    Ok(row.get::<_, &str>(0).parse()?)
+    let query = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN pg_last_wal_receive_lsn() ELSE pg_current_wal_lsn() END)::text";
+    let row = client.query_one(query, &[]).await?;
+    Ok(row.get::<_, Option<&str>>(0).ok_or(Error::Malformed)?.parse()?)
 }
 
 pub async fn current_xid(client: &Client) -> Result<u32, Error> {
-    let row = client.query_one("SELECT (txid_current() % (2^32)::int8)::oid", &[]).await?;
-    Ok(row.get(0))
+    let query = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN 0 ELSE txid_current() % (2^32)::int8 END)::oid";
+    Ok(client.query_one(query, &[]).await?.get(0))
 }
 
 pub async fn transaction_micros(client: &Client) -> Result<i64, Error> {

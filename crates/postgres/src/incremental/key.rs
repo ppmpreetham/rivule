@@ -1,8 +1,10 @@
-use std::fmt::Write;
+use std::fmt::{self, Display, Formatter, Write};
 
 use chrono::Timelike;
 use num_bigint::{BigInt, BigUint, Sign};
-use rivule_core::{Stamp, Structure, parse_date, parse_timestamp};
+use rivule_core::{
+    JavaBytes, JavaDecimal, JavaReal, Stamp, Structure, parse_date, parse_timestamp,
+};
 use uuid::Uuid;
 
 use super::queue::Edge;
@@ -91,6 +93,74 @@ impl Class {
             }
             _ => return None,
         })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Shown<'a>(pub Option<&'a str>, pub &'a Class);
+
+impl Display for Shown<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Self(value, class) = *self;
+        let Some(text) = value else { return f.write_str("<null>") };
+        let shown = match class {
+            Class::Boolean => {
+                return f.write_str(if matches!(text, "t" | "true") { "true" } else { "false" });
+            }
+            Class::Float => text.parse::<f32>().ok().map(|value| real(f, value)),
+            Class::Double => text.parse::<f64>().ok().map(|value| real(f, value)),
+            Class::Decimal => SPECIALS
+                .iter()
+                .find(|(name, _)| *name == text)
+                .map(|(_, constant)| f.write_str(constant)),
+            Class::Money => Money { text, scale: None }
+                .amount()
+                .map(|amount| JavaDecimal { text: &amount, scale: 0 }.fmt(f)),
+            Class::Bytes => bytes(text).map(|bytes| JavaBytes::new(bytes).fmt(f)),
+            Class::Date => date(text).map(|at| local_date(f, at)),
+            Class::DateTime => stamp(text).map(|at| local_date_time(f, at)),
+            Class::Instant => {
+                stamp(text).map(|at| local_date_time(f, at).and_then(|()| f.write_str("Z")))
+            }
+            _ => None,
+        };
+        shown.unwrap_or_else(|| f.write_str(text))
+    }
+}
+
+fn real<T: Copy + fmt::Debug + fmt::UpperExp + Into<f64>>(
+    f: &mut Formatter<'_>,
+    value: T,
+) -> fmt::Result {
+    match value.into() {
+        wide if wide.is_nan() => f.write_str("NaN"),
+        f64::INFINITY => f.write_str("Infinity"),
+        f64::NEG_INFINITY => f.write_str("-Infinity"),
+        _ => JavaReal(value).fmt(f),
+    }
+}
+
+fn local_date(f: &mut Formatter<'_>, at: Moment) -> fmt::Result {
+    match at.year {
+        year @ 10_000.. => write!(f, "+{year}")?,
+        year @ ..0 => write!(f, "-{:04}", year.unsigned_abs())?,
+        year => write!(f, "{year:04}")?,
+    }
+    write!(f, "-{:02}-{:02}", at.month, at.day)
+}
+
+fn local_date_time(f: &mut Formatter<'_>, at: Moment) -> fmt::Result {
+    local_date(f, at)?;
+    write!(f, "T{:02}:{:02}", at.hour, at.minute)?;
+    if at.second == 0 && at.nano == 0 {
+        return Ok(());
+    }
+    write!(f, ":{:02}", at.second)?;
+    match at.nano {
+        0 => Ok(()),
+        nano if nano % 1_000_000 == 0 => write!(f, ".{:03}", nano / 1_000_000),
+        nano if nano % 1000 == 0 => write!(f, ".{:06}", nano / 1000),
+        nano => write!(f, ".{nano:09}"),
     }
 }
 
@@ -648,6 +718,42 @@ mod tests {
             let mut known = classes.iter().zip(&read_classes).filter(|(_, read)| **read != Text);
             assert!(known.all(|(class, read)| class == read), "{values}");
         }
+    }
+
+    #[test]
+    fn keys_are_shown_as_the_java_objects_to_string() {
+        let shown = |class: &Class, text: Option<&str>| super::Shown(text, class).to_string();
+        let cases: [(Class, &str, &str); 24] = [
+            (Boolean, "t", "true"),
+            (Boolean, "f", "false"),
+            (Integer, "-7", "-7"),
+            (Float, "1", "1.0"),
+            (Float, "1e+20", "1.0E20"),
+            (Double, "0.0001", "1.0E-4"),
+            (Double, "-Infinity", "-Infinity"),
+            (Double, "NaN", "NaN"),
+            (Decimal, "0.0000001", "0.0000001"),
+            (Decimal, "NaN", "NAN"),
+            (Decimal, "-Infinity", "NEGATIVE_INFINITY"),
+            (Money, "-$1,000.50", "-1000.50"),
+            (Bytes, "\\x01ff", "[B@3df"),
+            (Date, "2024-01-02", "2024-01-02"),
+            (Date, "0044-03-15 BC", "-0043-03-15"),
+            (Date, "infinity", "+5877611-06-21"),
+            (DateTime, "2024-01-02 03:00:00", "2024-01-02T03:00"),
+            (DateTime, "2024-01-02 03:04:05", "2024-01-02T03:04:05"),
+            (DateTime, "2024-01-02 03:04:05.12", "2024-01-02T03:04:05.120"),
+            (DateTime, "2024-01-02 03:04:00.1234", "2024-01-02T03:04:00.123400"),
+            (DateTime, "-infinity", "-292275055-05-16T23:00"),
+            (Instant, "2024-01-02 05:04:05.000000007+02", "2024-01-02T03:04:05.000000007Z"),
+            (Uuid, "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-12d3-a456-426614174000"),
+            (Text, "x", "x"),
+        ];
+        for (class, text, java) in cases {
+            assert_eq!(shown(&class, Some(text)), java, "{text}");
+        }
+        assert_eq!(shown(&Text, None), "<null>");
+        assert_eq!(shown(&Date, Some("garbage")), "garbage");
     }
 
     #[test]
