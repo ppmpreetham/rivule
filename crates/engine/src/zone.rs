@@ -582,7 +582,7 @@ fn parse_time(text: &str) -> Option<(NaiveTime, i32)> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::Form;
+    use rivule_core::{Form, JavaDate};
     use serde::{Serialize, Serializer};
     use serde_json::{Value, json};
 
@@ -601,7 +601,7 @@ mod tests {
         let zone = Zone::parse("+02:00").unwrap_or(Zone::Named(chrono_tz::UTC));
         let shifted =
             |unit, form| serde_json::to_value(Shifted(Shift { zone, unit }, 0, form)).ok();
-        let date = Value::from("Wed Dec 31 22:00:00 UTC 1969");
+        let date = Value::from(JavaDate::millis(-7_200_000, Form::String).to_string());
         assert_eq!(shifted(Unit::Date, Form::String), Some(date));
         assert_eq!(shifted(Unit::Date, Form::Text), Some(json!(-7_200_000)));
         assert_eq!(shifted(Unit::Milli, Form::String), Some(json!(-7_200_000)));

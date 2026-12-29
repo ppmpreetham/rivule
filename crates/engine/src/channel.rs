@@ -301,6 +301,7 @@ impl Layout {
     ) -> Result<bool, Error> {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
+            Question::Traced(_) => Ok(false),
             Question::Field { step, unwrap } => {
                 let (edits, lifts) = (&Edits::default(), &Lifts::default());
                 let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: false };
@@ -489,7 +490,7 @@ impl Layout {
         value: &impl Fields,
     ) -> Result<Option<&'t mut Path>, Error> {
         let ask = |question| match question {
-            Question::Moved => Ok(false),
+            Question::Moved | Question::Traced(_) => Ok(false),
             Question::Field { step, .. } => {
                 self.transforms.test(step, &PlainFields(value, Form::Java))
             }
@@ -512,13 +513,13 @@ impl Layout {
         outbox: &Outbox,
         row: &Schema<'static>,
         event: &Routed<'_, impl Row>,
-        named: &str,
+        (named, traced): (&str, bool),
         ask: impl FnMut(Question) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Outlet>, Error> {
         let walk = |answers: &[bool]| {
             let topic = self.transforms.route(outbox.step, event.route);
             let headers = self.headers().chain(outbox.headers()).collect::<Vec<_>>();
-            let start = Start::outbox(&topic, outbox.step, event.dead, &headers);
+            let start = Start::outbox(&topic, (outbox.step, event.dead, traced), &headers);
             self.transforms.follow(start, answers)
         };
         let build = async |plan: &Option<Plan>| {

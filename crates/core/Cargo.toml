@@ -10,7 +10,9 @@ unicode-properties = { version = "0.1", default-features = false, features = ["g
 arrayvec.workspace = true
 base64.workspace = true
 chrono.workspace = true
+chrono-tz.workspace = true
 hex.workspace = true
+iana-time-zone.workspace = true
 num-bigint.workspace = true
 serde.workspace = true
 serde_json.workspace = true

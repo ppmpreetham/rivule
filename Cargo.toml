@@ -45,6 +45,7 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+iana-time-zone = "0.1"
 idna = "1"
 indexmap = "2"
 itoa = "1"

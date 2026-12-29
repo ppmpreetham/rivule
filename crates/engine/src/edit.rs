@@ -7,7 +7,7 @@ use rivule_core::{
     DOUBLE_VECTOR, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, Reshape, Row, SPARSE_VECTOR, Schema,
     Source, Spatial, Type,
 };
-use rivule_format::{write_java, write_json};
+use rivule_format::{JavaSink, write_java, write_json};
 use serde::Deserialize;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -109,6 +109,8 @@ struct EditMap<'m, M, R> {
 struct Text<'a, T>(&'a T, bool);
 
 struct Sink<'f, 'g>(&'f mut Formatter<'g>);
+
+impl JavaSink for Sink<'_, '_> {}
 
 impl Stringify {
     pub fn new(settings: &StringifySettings) -> Result<Self, Error> {

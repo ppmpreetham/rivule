@@ -59,6 +59,8 @@ impl ActivateSettings {
     }
 }
 
+pub const HEADERS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
+
 fn context_field() -> String {
     "tracingspancontext".into()
 }
@@ -124,7 +126,7 @@ impl Tracer {
         Ok(Some(Self::new(&provider)))
     }
 
-    fn new(provider: &SdkTracerProvider) -> Self {
+    pub fn new(provider: &SdkTracerProvider) -> Self {
         let propagator = TextMapCompositePropagator::new(vec![
             Box::new(TraceContextPropagator::new()),
             Box::new(BaggagePropagator::new()),

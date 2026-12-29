@@ -135,23 +135,24 @@ impl Invalid {
     }
 }
 
-pub enum Planned {
-    Ready(Box<Outbox>),
-    Missing { invalid: Invalid, column: Box<str> },
+pub struct Planned {
+    invalid: Invalid,
+    stamp: Option<(usize, Box<str>)>,
+    outbox: Result<Box<Outbox>, Box<str>>,
 }
 
 impl Planned {
     pub fn refuse(&self) -> Result<(), Error> {
-        match self {
-            Self::Ready(outbox) => outbox.invalid.refuse(),
-            Self::Missing { invalid, .. } => invalid.refuse(),
-        }
+        self.invalid.refuse()
     }
 
-    pub fn ready(&self) -> Result<&Outbox, Error> {
-        match self {
-            Self::Ready(outbox) => Ok(outbox),
-            Self::Missing { column, .. } => Err(Error::OutboxColumn(Box::from(&**column))),
+    pub fn ready<R: Row>(&self, row: &R) -> Result<&Outbox, Error> {
+        match (&self.stamp, &self.outbox) {
+            (Some((at, unsupported)), _) if row.scalar(*at) != Scalar::Null => {
+                Err(Error::OutboxColumn(Box::from(&**unsupported)))
+            }
+            (_, Ok(outbox)) => Ok(outbox),
+            (_, Err(column)) => Err(Error::OutboxColumn(Box::from(&**column))),
         }
     }
 }
@@ -168,7 +169,6 @@ pub struct Outbox {
     fields: Option<Box<[Field]>>,
     headers: Box<[(Field, Codec)]>,
     expansion: Option<Expansion>,
-    invalid: Invalid,
     tombstones: bool,
     trace: Trace,
 }
@@ -266,17 +266,20 @@ fn position(row: &Schema<'_>, name: &str, kind: Option<Type>, role: Role) -> Res
     }
 }
 
-fn timed(row: &Schema<'_>, name: &str) -> Result<(), Error> {
+fn stamp(settings: &Settings, row: &Schema<'_>) -> Result<Option<(usize, Box<str>)>, Error> {
+    position(row, &settings.payload, None, Role::Payload)?;
+    let Some(name) = &settings.timestamp else { return Ok(None) };
     let at = position(row, name, Some(Type::Int64), Role::Timestamp)?;
-    match column(row, at).schema.as_ref().name.as_deref() {
-        Some(name) if TIMES.contains(&name) => Ok(()),
-        Some(name) => Err(Error::OutboxColumn(
-            format!("Unsupported field type {name} for event timestamp").into(),
-        )),
-        None => Err(Error::OutboxColumn(
+    Ok(match column(row, at).schema.as_ref().name.as_deref() {
+        Some(name) if TIMES.contains(&name) => None,
+        Some(name) => {
+            Some((at, format!("Unsupported field type {name} for event timestamp").into()))
+        }
+        None => Some((
+            at,
             "Unsupported field type INT64 (without logical schema name) for event timestamp".into(),
         )),
-    }
+    })
 }
 
 fn column<'s, 'a>(row: &'s Schema<'a>, at: usize) -> &'s Column<'a> {
@@ -306,9 +309,6 @@ impl Outbox {
             placements.push((column, place, parts.next().unwrap_or(column)));
         }
         let payload = position(row, &settings.payload, None, Role::Payload)?;
-        if let Some(name) = &settings.timestamp {
-            timed(row, name)?;
-        }
         let id = Field { name: "id".into(), at: position(row, &settings.id, None, Role::Field)? };
         let enveloped = placements.iter().any(|&(_, place, _)| place == Place::Envelope);
         let version = settings.version.as_deref().filter(|_| enveloped);
@@ -371,7 +371,6 @@ impl Outbox {
             } else {
                 None
             },
-            invalid: settings.invalid,
             tombstones: settings.tombstones,
             trace: Trace {
                 at: position(row, &settings.trace_field, Some(Type::String), Role::Field).ok(),
@@ -389,13 +388,18 @@ impl Outbox {
         row: &Schema<'static>,
         layout: &Layout,
     ) -> Result<Planned, Error> {
-        match Self::new(settings, step, name, row, layout).await {
-            Ok(outbox) => Ok(Planned::Ready(Box::new(outbox))),
-            Err(Error::OutboxColumn(column)) => {
-                Ok(Planned::Missing { invalid: settings.invalid, column })
-            }
-            Err(error) => Err(error),
-        }
+        let invalid = settings.invalid;
+        let outbox = match Self::new(settings, step, name, row, layout).await {
+            Ok(outbox) => Ok(Box::new(outbox)),
+            Err(Error::OutboxColumn(column)) => Err(column),
+            Err(error) => return Err(error),
+        };
+        let (stamp, outbox) = match stamp(settings, row) {
+            Ok(stamp) => (stamp, outbox),
+            Err(Error::OutboxColumn(column)) => (None, Err(column)),
+            Err(error) => return Err(error),
+        };
+        Ok(Planned { invalid, stamp, outbox })
     }
 
     pub fn trace<R: Row, S: Source>(

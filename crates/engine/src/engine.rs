@@ -518,13 +518,16 @@ impl Engine {
                 }
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
-                (Operation::Read | Operation::Create, Some(row)) => (outbox.ready()?, routes, row),
+                (Operation::Read | Operation::Create, Some(row)) => {
+                    (outbox.ready(row)?, routes, row)
+                }
                 (Operation::Update, _) => return outbox.refuse(),
                 (Operation::Truncate, _) => return Err(Error::OutboxTruncate),
                 _ => return Ok(()),
             },
             _ => return Ok(()),
         };
+        let carried = tracer.as_ref().map(|tracer| outbox.trace(tracer, row, stamp)).transpose()?;
         arena.reset();
         let routed = &outbox.read(row, arena)?;
         let named = outbox.envelope(envelopes, &channel.row, routed, scratch)?;
@@ -537,22 +540,20 @@ impl Engine {
         let outlets = routes.entry_ref(lookup.as_slice()).or_default();
         let ask = |question| match question {
             Question::Moved => Ok(event.moved.is_some()),
+            Question::Traced(name) => Ok(carried.as_ref().is_some_and(|it| it.contains_key(name))),
             Question::Field { step, .. } => {
                 let value = Value { outbox, event: routed, form: Form::Java };
                 layout.transforms.test(step, &value)
             }
         };
-        let outlet = layout.outlet::<S>(outlets, outbox, &channel.row, routed, named, ask).await?;
+        let traced = (named, tracer.is_some());
+        let outlet = layout.outlet::<S>(outlets, outbox, &channel.row, routed, traced, ask).await?;
         let Some(outlet) = outlet else { return Ok(()) };
         let mut draft = batch.draft(&outlet.topic);
         write_moved(&mut draft, event.moved, channel.key_header.as_ref())?;
         write_constants(&layout.context, &mut draft)?;
         write_constants(&outbox.lists, &mut draft)?;
-        if let Some(tracer) = tracer {
-            for (name, value) in outbox.trace(tracer, row, stamp)? {
-                draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
-            }
-        }
+        write_traced(layout, &mut draft, carried.unwrap_or_default())?;
         outbox.write(routed, outlet, draft)
     }
 
@@ -590,6 +591,13 @@ impl Engine {
         draft.finish();
         Ok(())
     }
+}
+
+fn write_traced(layout: &Layout, draft: &mut Draft<'_>, carried: Carried) -> Result<(), Error> {
+    for (name, value) in carried {
+        draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
+    }
+    Ok(())
 }
 
 fn write_additions<R: Row, S: Source>(
@@ -839,9 +847,7 @@ fn write<R: Row, S: Source>(
             };
             carried.extend(tracer.record(stamp, &settings.operation, text, settings.encoding)?);
         }
-        for (name, value) in carried {
-            draft.header(&name, |out| layout.text.encode(|_| &*value, out))?;
-        }
+        write_traced(layout, &mut draft, carried)?;
     }
     let skip = dropped.as_ref().map_or(&[][..], |dropped| dropped.mask);
     let variant = dropped.as_ref().and_then(|dropped| dropped.variant);
@@ -892,8 +898,11 @@ mod tests {
     use serde::ser::SerializeMap;
     use serde_json::{Value, json, to_value};
 
+    use opentelemetry_sdk::trace::SdkTracerProvider;
+
     use super::{Change, Channel, Description, Engine, Properties};
     use crate::metrics::leaked;
+    use crate::span::Tracer;
     use crate::{Collection, Error, Part, Position, Transaction};
 
     source! {
@@ -1064,6 +1073,40 @@ mod tests {
 
         fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
             Some(self.0)
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Timed(Scalar<'static>);
+
+    impl Fields for Timed {
+        fn write<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("text", "x")?;
+            map.serialize_entry("stamp", &matches!(self.0, Scalar::Int(_)).then_some(5))
+        }
+    }
+
+    impl Row for Timed {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            Some(self)
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("text", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, _: Form) -> Option<impl serde::Serialize> {
+            Some("x")
+        }
+
+        fn scalar(&self, at: usize) -> Scalar<'_> {
+            if at == 1 { self.0 } else { Scalar::Text("x") }
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            Some("x")
         }
     }
 
@@ -1614,6 +1657,56 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_null_timestamps_of_any_type_fall_back() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.table.field.event.id=text\n\
+            debezium.transforms.o.table.field.event.key=text\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.timestamp=stamp\n";
+        for (stamp, expected) in [
+            (
+                Schema::from(Type::Int64),
+                "Unsupported field type INT64 (without logical schema name) for event timestamp",
+            ),
+            (
+                Schema::logical(Type::Int64, "io.debezium.time.Date"),
+                "Unsupported field type io.debezium.time.Date for event timestamp",
+            ),
+        ] {
+            let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+            let row = Schema::logical(Type::Struct, "t.Timed")
+                .field("text", Schema::from(Type::String))
+                .field("stamp", stamp.optional());
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(
+                    Schema::logical(Type::Struct, "t.Key")
+                        .field("text", Schema::from(Type::String)),
+                ),
+                row,
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            let origin = Origin { name: "n" };
+            engine.emit(&channel, Change::Create(Timed(Scalar::Null)), origin, None).await?;
+            assert_eq!(engine.batch.len(), 1);
+            let created =
+                engine.emit(&channel, Change::Create(Timed(Scalar::Int(5))), origin, None);
+            match created.await {
+                Err(Error::OutboxColumn(text)) => assert_eq!(&*text, expected),
+                other => return Err(format!("{expected}: {:?}", other.err()).into()),
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn outbox_columns_are_checked_in_java_order() -> Result<(), Box<dyn StdError>> {
         let base = "debezium.source.topic.prefix=t\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
@@ -1724,6 +1817,51 @@ mod tests {
         let names = seen.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["changed", "same", "id"]);
         assert_eq!((&seen[0].1, &seen[1].1), (&json!([]), &json!([])));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn header_predicates_after_the_router_see_the_tracing_headers()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o,f,b\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.key=at\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.tracing.with.context.field.only=false\n\
+            debezium.transforms.f.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.f.regex=(.*)\n\
+            debezium.transforms.f.replacement=seen\n\
+            debezium.transforms.f.predicate=p\n\
+            debezium.transforms.b.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.b.regex=(.*)\n\
+            debezium.transforms.b.replacement=baggage\n\
+            debezium.transforms.b.predicate=b\n\
+            debezium.predicates=p,b\n\
+            debezium.predicates.p.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.p.name=traceparent\n\
+            debezium.predicates.b.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.b.name=baggage\n";
+        for traced in [false, true] {
+            let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+            let provider = SdkTracerProvider::builder().build();
+            engine.tracer = traced.then(|| Tracer::new(&provider));
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema(),
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            engine.emit(&channel, Change::Create(Line("r")), Origin { name: "n" }, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            assert_eq!(message.topic, if traced { "seen" } else { "outbox.event.r" });
+        }
         Ok(())
     }
 

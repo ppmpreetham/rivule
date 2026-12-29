@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use regex::Regex;
 use reqwest::Client;
+use rivule_core::{JavaOrder, java_hash};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -211,6 +212,21 @@ struct Reference {
     version: String,
 }
 
+impl Reference {
+    fn java_hash(&self, group: &str) -> i32 {
+        [&*self.name, group, &self.artifact, &self.version].into_iter().fold(1, |hash, part| {
+            hash.wrapping_mul(59).wrapping_add(java_hash(part).unwrap_or_default())
+        })
+    }
+}
+
+fn hashed<'k>(group: &str, known: &'k [Reference], references: &[usize]) -> Vec<&'k Reference> {
+    let listed: Vec<_> = references.iter().filter_map(|&at| known.get(at)).collect();
+    let mut order = JavaOrder::default();
+    order.sort(16, listed.iter().map(|reference| reference.java_hash(group)));
+    order.order().map(|at| listed[at]).collect()
+}
+
 fn merge(list: &mut Vec<usize>, found: Vec<usize>) {
     for at in found {
         if !list.contains(&at) {
@@ -412,7 +428,7 @@ impl Registry {
         let url = &self.url;
         let version = if apicurio.auto_register {
             let listed = !references.is_empty();
-            let references = references.iter().filter_map(|&at| known.get(at)).map(|reference| {
+            let references = hashed(group, known, references).into_iter().map(|reference| {
                 json!({
                     "artifactId": reference.artifact,
                     "groupId": group,
@@ -479,7 +495,7 @@ pub mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::{Apicurio, Auth, Registry, Role, Token};
+    use super::{Apicurio, Auth, Reference, Registry, Role, Token, hashed};
 
     pub fn serve(listener: &TcpListener, replies: &[&str]) -> Result<Vec<String>, std::io::Error> {
         let mut seen = Vec::new();
@@ -510,6 +526,21 @@ pub mod tests {
             reader.get_mut().write_all(response.as_bytes())?;
         }
         Ok(seen)
+    }
+
+    #[test]
+    fn references_follow_the_order_of_a_java_hash_set() {
+        let known: Vec<_> = (0..14)
+            .map(|at| Reference {
+                name: format!("io.x.Type{at}"),
+                artifact: format!("io.x.Type{at}"),
+                version: "1".into(),
+            })
+            .collect();
+        let listed: Vec<_> = (0..14).collect();
+        let names = hashed("default", &known, &listed).into_iter().map(|of| &of.name[9..]);
+        let expected = "9,3,2,4,5,8,7,6,12,1,0,10,13,11".split(',');
+        assert!(names.eq(expected));
     }
 
     #[tokio::test]

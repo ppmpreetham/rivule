@@ -1,5 +1,7 @@
-use std::io::{Result, Write};
+use std::fmt::Display;
+use std::io::{self, Result, Write};
 
+use arrayvec::ArrayVec;
 use rivule_core::{JavaBytes, JavaReal};
 use serde::Serialize;
 use serde_json::Serializer;
@@ -8,9 +10,36 @@ use smallvec::SmallVec;
 
 use super::Error;
 
-#[derive(Default)]
-struct JavaText {
-    name: SmallVec<[u8; 64]>,
+pub trait JavaSink: Write {
+    fn mark(&self) -> Option<usize> {
+        None
+    }
+
+    fn rewind(&mut self, _: usize) {}
+}
+
+impl JavaSink for Vec<u8> {
+    fn mark(&self) -> Option<usize> {
+        Some(self.len())
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        self.truncate(mark);
+    }
+}
+
+impl<const N: usize> JavaSink for ArrayVec<u8, N> {}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Written(usize),
+    Held,
+}
+
+struct JavaText<'o, O: ?Sized> {
+    out: &'o mut O,
+    held: SmallVec<[u8; 64]>,
+    named: Option<Pending>,
     naming: bool,
     begun: u128,
     bare: bool,
@@ -19,39 +48,52 @@ struct JavaText {
 
 pub const NULL_HEADER: &[u8] = b"\xFF";
 
-pub fn encode(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {
-    Ok(value.serialize(&mut Serializer::with_formatter(out, JavaText::default()))?)
-}
-
-pub fn encode_header(
+pub fn encode<O: JavaSink + ?Sized>(
     value: &impl Serialize,
-    out: &mut impl Write,
+    out: &mut O,
 ) -> std::result::Result<(), Error> {
-    let text = JavaText { bare: true, ..JavaText::default() };
-    Ok(value.serialize(&mut Serializer::with_formatter(out, text))?)
+    let text = JavaText::new(out, false);
+    Ok(value.serialize(&mut Serializer::with_formatter(io::sink(), text))?)
 }
 
-impl JavaText {
-    fn start<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
-        if self.name.is_empty() {
-            return Ok(());
-        }
-        if self.begun & 1 == 1 {
-            writer.write_all(b",")?;
-        }
-        self.begun |= 1;
-        writer.write_all(&self.name)?;
-        self.name.clear();
-        writer.write_all(b"=")
+pub fn encode_header<O: JavaSink + ?Sized>(
+    value: &impl Serialize,
+    out: &mut O,
+) -> std::result::Result<(), Error> {
+    let text = JavaText::new(out, true);
+    Ok(value.serialize(&mut Serializer::with_formatter(io::sink(), text))?)
+}
+
+impl<'o, O: JavaSink + ?Sized> JavaText<'o, O> {
+    fn new(out: &'o mut O, bare: bool) -> Self {
+        let held = SmallVec::new();
+        Self { out, held, named: None, naming: false, begun: 0, bare, depth: 0 }
     }
 
-    fn real<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        value: impl Copy + std::fmt::Debug + std::fmt::UpperExp + Into<f64>,
-    ) -> Result<()> {
-        self.start(writer)?;
-        write!(writer, "{}", JavaReal(value))
+    fn put(&mut self, bytes: &[u8]) -> Result<()> {
+        match self.named {
+            Some(Pending::Held) => {
+                self.held.extend_from_slice(bytes);
+                Ok(())
+            }
+            _ => self.out.write_all(bytes),
+        }
+    }
+
+    fn show(&mut self, value: impl Display) -> Result<()> {
+        let mut text = ArrayVec::<u8, 64>::new();
+        write!(text, "{value}")?;
+        self.put(&text)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        if self.naming || self.named.take().is_none() {
+            return Ok(());
+        }
+        self.begun |= 1;
+        let written = self.out.write_all(&self.held);
+        self.held.clear();
+        written
     }
 }
 
@@ -90,76 +132,83 @@ pub fn json_text(value: &impl Serialize) -> std::result::Result<String, Error> {
 
 macro_rules! integers {
     ($($method:ident: $type:ty),+) => {
-        $(fn $method<W: Write + ?Sized>(&mut self, writer: &mut W, value: $type) -> Result<()> {
-            self.start(writer)?;
-            write!(writer, "{value}")
+        $(fn $method<W: Write + ?Sized>(&mut self, _: &mut W, value: $type) -> Result<()> {
+            self.start()?;
+            self.show(value)
         })+
     };
 }
 
-impl Formatter for JavaText {
+impl<O: JavaSink + ?Sized> Formatter for JavaText<'_, O> {
     integers!(
         write_bool: bool, write_i8: i8, write_i16: i16, write_i32: i32, write_i64: i64,
-        write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64
+        write_i128: i128, write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64,
+        write_u128: u128
     );
 
-    fn write_null<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
-        if self.name.is_empty() {
-            return writer.write_all(if self.bare && self.depth == 0 {
-                NULL_HEADER
-            } else {
-                b"null"
-            });
+    fn write_null<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        match self.named.take() {
+            Some(pending) => {
+                self.held.clear();
+                if let Pending::Written(mark) = pending {
+                    self.out.rewind(mark);
+                }
+                Ok(())
+            }
+            None if self.bare && self.depth == 0 => self.out.write_all(NULL_HEADER),
+            None => self.out.write_all(b"null"),
         }
-        self.name.clear();
-        Ok(())
     }
 
-    fn write_f32<W: Write + ?Sized>(&mut self, writer: &mut W, value: f32) -> Result<()> {
-        self.real(writer, value)
+    fn write_f32<W: Write + ?Sized>(&mut self, _: &mut W, value: f32) -> Result<()> {
+        self.start()?;
+        self.show(JavaReal(value))
     }
 
-    fn write_f64<W: Write + ?Sized>(&mut self, writer: &mut W, value: f64) -> Result<()> {
-        self.real(writer, value)
+    fn write_f64<W: Write + ?Sized>(&mut self, _: &mut W, value: f64) -> Result<()> {
+        self.start()?;
+        self.show(JavaReal(value))
     }
 
-    fn write_byte_array<W: Write + ?Sized>(&mut self, writer: &mut W, value: &[u8]) -> Result<()> {
-        self.start(writer)?;
+    fn write_number_str<W: Write + ?Sized>(&mut self, _: &mut W, value: &str) -> Result<()> {
+        self.start()?;
+        self.put(value.as_bytes())
+    }
+
+    fn write_raw_fragment<W: Write + ?Sized>(&mut self, _: &mut W, fragment: &str) -> Result<()> {
+        self.start()?;
+        self.put(fragment.as_bytes())
+    }
+
+    fn write_byte_array<W: Write + ?Sized>(&mut self, _: &mut W, value: &[u8]) -> Result<()> {
+        self.start()?;
         if !self.bare || self.depth > 0 {
-            return write!(writer, "{}", JavaBytes::new(value.iter().copied()));
+            return self.show(JavaBytes::new(value.iter().copied()));
         }
         value.utf8_chunks().try_for_each(|chunk| {
-            writer.write_all(chunk.valid().as_bytes())?;
+            self.put(chunk.valid().as_bytes())?;
             if chunk.invalid().is_empty() {
                 return Ok(());
             }
-            writer.write_all(char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]).as_bytes())
+            self.put(char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]).as_bytes())
         })
     }
 
-    fn begin_string<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
-        if self.naming { Ok(()) } else { self.start(writer) }
+    fn begin_string<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        self.start()
     }
 
     fn end_string<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
         Ok(())
     }
 
-    fn write_string_fragment<W: Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        text: &str,
-    ) -> Result<()> {
-        if self.naming {
-            self.name.extend_from_slice(text.as_bytes());
-            return Ok(());
-        }
-        writer.write_all(text.as_bytes())
+    fn write_string_fragment<W: Write + ?Sized>(&mut self, _: &mut W, text: &str) -> Result<()> {
+        self.put(text.as_bytes())
     }
 
     fn write_char_escape<W: Write + ?Sized>(
         &mut self,
-        writer: &mut W,
+        _: &mut W,
         escape: CharEscape,
     ) -> Result<()> {
         let byte = match escape {
@@ -173,44 +222,41 @@ impl Formatter for JavaText {
             CharEscape::Tab => b'\t',
             CharEscape::AsciiControl(byte) => byte,
         };
-        if self.naming {
-            self.name.push(byte);
-            return Ok(());
-        }
-        writer.write_all(&[byte])
+        self.put(&[byte])
     }
 
-    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
-        self.start(writer)?;
+    fn begin_array<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        self.start()?;
         self.depth += 1;
-        writer.write_all(b"[")
+        self.put(b"[")
     }
 
-    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+    fn end_array<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
         self.depth -= 1;
-        writer.write_all(b"]")
+        self.put(b"]")
     }
 
-    fn begin_array_value<W: Write + ?Sized>(&mut self, writer: &mut W, first: bool) -> Result<()> {
-        if first { Ok(()) } else { writer.write_all(b", ") }
+    fn begin_array_value<W: Write + ?Sized>(&mut self, _: &mut W, first: bool) -> Result<()> {
+        if first { Ok(()) } else { self.put(b", ") }
     }
 
-    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
-        self.start(writer)?;
+    fn begin_object<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
+        self.start()?;
         self.begun <<= 1;
         self.depth += 1;
-        writer.write_all(b"Struct{")
+        self.put(b"Struct{")
     }
 
-    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+    fn end_object<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
         self.begun >>= 1;
         self.depth -= 1;
-        writer.write_all(b"}")
+        self.put(b"}")
     }
 
     fn begin_object_key<W: Write + ?Sized>(&mut self, _: &mut W, _: bool) -> Result<()> {
+        self.named = Some(self.out.mark().map_or(Pending::Held, Pending::Written));
         self.naming = true;
-        Ok(())
+        if self.begun & 1 == 1 { self.put(b",") } else { Ok(()) }
     }
 
     fn end_object_key<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
@@ -219,7 +265,7 @@ impl Formatter for JavaText {
     }
 
     fn begin_object_value<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
-        Ok(())
+        self.put(b"=")
     }
 }
 
@@ -231,7 +277,9 @@ mod tests {
     use rivule_core::{Form, RawBytes};
     use serde::Serialize;
 
-    use super::{NULL_HEADER, encode, encode_header};
+    use std::io::Write;
+
+    use super::{JavaSink, NULL_HEADER, encode, encode_header};
 
     #[derive(Serialize)]
     struct Event<'a> {
@@ -246,6 +294,14 @@ mod tests {
     #[derive(Serialize)]
     struct Holder<'a> {
         bits: RawBytes<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct Long {
+        #[serde(rename = "field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x1")]
+        none: Option<i32>,
+        #[serde(rename = "field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x2")]
+        some: Option<i32>,
     }
 
     #[derive(Serialize)]
@@ -273,6 +329,39 @@ mod tests {
         assert_eq!((str::from_utf8(&out)?, heap.count_total), (expected, 0));
         Ok(())
     }
+
+    #[test]
+    fn long_field_names_use_no_heap() -> Result<(), Box<dyn StdError>> {
+        let long = Long { none: None, some: Some(3) };
+        let mut out = Vec::with_capacity(256);
+        let mut result = Ok(());
+        let heap = measure(|| result = encode(&[long], &mut out));
+        result?;
+        let expected =
+            "[Struct{field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x2=3}]";
+        assert_eq!((str::from_utf8(&out)?, heap.count_total), (expected, 0));
+        let mut streamed = Streamed(Vec::new());
+        let both = (Long { none: Some(1), some: None }, Long { none: None, some: Some(3) });
+        encode(&both, &mut streamed)?;
+        let name = "field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x";
+        let expected = format!("[Struct{{{name}1=1}}, Struct{{{name}2=3}}]");
+        assert_eq!(str::from_utf8(&streamed.0)?, expected);
+        Ok(())
+    }
+
+    struct Streamed(Vec<u8>);
+
+    impl Write for Streamed {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl JavaSink for Streamed {}
 
     #[test]
     fn headers_mark_a_null_value_apart_from_the_text_null() -> Result<(), Box<dyn StdError>> {
