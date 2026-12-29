@@ -767,10 +767,8 @@ impl Definition<'_> {
 
 impl<'a> Definition<'a> {
     fn retyped(self, column: RelationColumn<'a>, types: &'a [Row]) -> Self {
-        let Self { required, default, key, comment, .. } = self;
-        let streamed = Self::related(column, types);
-        let declared = serial(streamed.declared, default);
-        Self { required, default, key, declared, comment, ..streamed }
+        let Self { required, default, key, declared, comment, .. } = self;
+        Self { required, default, key, declared, comment, ..Self::related(column, types) }
     }
 
     fn related(column: RelationColumn<'a>, types: &'a [Row]) -> Self {
@@ -913,9 +911,34 @@ mod tests {
     use super::super::kind::Kind;
     use rivule_core::JavaText;
 
-    use super::{BASE, COLUMNS, Definition, Published, options, order};
+    use std::borrow::Cow;
+
+    use super::{BASE, COLUMNS, Definition, Published, RelationColumn, TypeName, options, order};
 
     const WIDE: &str = include_str!("testdata/wide.json");
+
+    #[test]
+    fn a_column_retyped_since_its_relation_message_keeps_the_catalog_type_name() {
+        let catalog = Definition {
+            name: "id",
+            base: TypeName { oid: 23, name: "int4", class: BASE },
+            element: None,
+            modifier: -1,
+            required: true,
+            default: Some("nextval('t_id_seq'::regclass)"),
+            key: Some(0),
+            streamed: false,
+            allowed: None,
+            declared: Cow::Borrowed("serial"),
+            comment: Some("note"),
+            measure: None,
+        };
+        let column = RelationColumn { name: "id", oid: 20, modifier: -1 };
+        let retyped = catalog.retyped(column, &[]);
+        assert_eq!((retyped.type_name(), retyped.base.oid), ("serial", 20));
+        assert_eq!((retyped.required, retyped.key, retyped.comment), (true, Some(0), Some("note")));
+        assert!(retyped.streamed);
+    }
 
     #[test]
     fn generated_columns_are_read_without_naming_a_column_missing_before_postgres_12() {

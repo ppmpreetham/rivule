@@ -9,6 +9,8 @@ use rivule_core::{Change, Operation, Source as _};
 use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Blocking, Inbox, Signal};
 use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio_postgres::Error as PgError;
+use tokio_postgres::error::SqlState;
 
 use super::catalog::{Catalog, has_messages, limit};
 use super::changes::Relations;
@@ -30,6 +32,7 @@ type Received = Reply<Bytes>;
 
 const GRACE: Duration = Duration::from_secs(5);
 const BACKLOG: u64 = 10_000;
+const PROBE: &str = "SELECT 1";
 const MESSAGE_ID: &str =
     "io.debezium.connector.postgresql.LogicalDecodingMessageMonitor$LogicalDecodingMessageId";
 
@@ -57,6 +60,8 @@ pub struct Progress<'s> {
     idle: bool,
     messages: Option<Channel>,
     xmin: Option<Schedule>,
+    pause: Schedule,
+    probe: Schedule,
     drain: Option<Drain>,
     search: Option<Search>,
     backlog: Backlog,
@@ -281,6 +286,8 @@ impl Connector<'_, Positioned<'_>> {
             idle: true,
             messages: None,
             xmin: self.config.xmin_interval().map(Schedule::new),
+            pause: Schedule::new(self.config.poll_interval()),
+            probe: Schedule::new(Duration::from_millis(self.config.status_interval)),
             drain: None,
             search: self
                 .config
@@ -289,11 +296,12 @@ impl Connector<'_, Positioned<'_>> {
                 .map(|every| Search::new(every, self.state.offset.processed)),
             backlog: Backlog::default(),
         };
+        progress.pause.restart();
         loop {
+            if progress.idle && progress.pause.elapsed() {
+                self.beat(&progress).await?;
+            }
             if progress.drain.is_none() {
-                if progress.idle {
-                    self.beat(stop).await?;
-                }
                 self.collect(&mut progress).await?;
                 self.advance(&mut progress).await?;
                 self.block(&mut progress).await?;
@@ -308,6 +316,8 @@ impl Connector<'_, Positioned<'_>> {
             }
             if let Some(drain) = &mut progress.drain {
                 self.drained(drain, received.is_some(), stop).await?;
+            } else if progress.probe.elapsed() {
+                self.probe(&mut progress).await?;
             }
             let Some(received) = received else {
                 self.checkpoint(stop, false).await?;
@@ -321,6 +331,7 @@ impl Connector<'_, Positioned<'_>> {
             match Frame::try_from(&*bytes)? {
                 Frame::Wal { lsn, message } => {
                     progress.idle = false;
+                    progress.pause.restart();
                     self.state.link.feedback.receive(lsn);
                     if let Some(search) = &mut progress.search {
                         search.received(lsn);
@@ -333,9 +344,6 @@ impl Connector<'_, Positioned<'_>> {
                         self.reach(&mut progress, end).await?;
                     }
                     self.checkpoint(stop, reply).await?;
-                    if self.client.is_closed() && progress.drain.is_none() {
-                        progress.drain = Some(self.drain().await?);
-                    }
                 }
             }
         }
@@ -353,7 +361,8 @@ impl Connector<'_, Positioned<'_>> {
         let unsaved = state.saved.queue.changed || state.saved.offset != state.kept();
         let due = [
             unsaved.then(|| engine.until_due()),
-            engine.until_beat(),
+            engine.until_beat().map(|due| progress.pause.until(due)),
+            progress.drain.is_none().then(|| progress.probe.until(Duration::ZERO)),
             progress.inbox.until_due(),
             progress.incremental.is_ready(&state.saved.queue).then_some(Duration::ZERO),
             progress.drain.zip(config.drain).map(|(drain, timeout)| {
@@ -369,10 +378,22 @@ impl Connector<'_, Positioned<'_>> {
         }
     }
 
-    async fn drain(&mut self) -> Result<Drain, Error> {
-        let Some(timeout) = self.config.drain else { return Err(Error::Disconnected) };
-        if !self.state.shutdown.happened().await {
-            return Err(Error::Disconnected);
+    async fn probe(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
+        let Self { config, client, state, .. } = self;
+        let probed = Self::attend(config, state, progress.stop).during(client.batch_execute(PROBE));
+        match probed.await {
+            Err(Error::Query(error)) => progress.drain = Some(self.drain(error).await?),
+            probed => probed?,
+        }
+        Ok(())
+    }
+
+    async fn drain(&mut self, error: PgError) -> Result<Drain, Error> {
+        let Some(timeout) = self.config.drain else { return Err(error.into()) };
+        let shutdown = error.code() == Some(&SqlState::ADMIN_SHUTDOWN)
+            || self.client.is_closed() && self.state.shutdown.happened().await;
+        if !shutdown {
+            return Err(error.into());
         }
         tracing::warn!(
             "The database server terminated the connector's regular connection (terminating connection due to administrator command). Continuing to read the replication stream for up to {} ms so that delivered changes can be confirmed before the server shuts down.",
@@ -411,15 +432,16 @@ impl Connector<'_, Positioned<'_>> {
         Err(Error::Disconnected)
     }
 
-    async fn beat(&mut self, stop: &CancellationToken) -> Result<bool, Error> {
+    async fn beat(&mut self, progress: &Progress<'_>) -> Result<bool, Error> {
         if self.engine.until_beat().is_none_or(|due| !due.is_zero()) {
             return Ok(false);
         }
         let Self { config, filters, client, engine, hypertables, state } = self;
         state.held = None;
+        let lost = config.heartbeat_query.is_some() && progress.drain.is_some();
         let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-        Self::attend(config, state, stop).during(catalog.beat()).await?;
-        Ok(true)
+        Self::attend(config, state, progress.stop).during(catalog.beat()).await?;
+        if lost { Err(Error::Disconnected) } else { Ok(true) }
     }
 
     async fn collect(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
@@ -486,7 +508,7 @@ impl Connector<'_, Positioned<'_>> {
                     self.state.held = None;
                     progress.backlog.note(true, beats);
                 }
-                self.beat(progress.stop).await?;
+                self.beat(progress).await?;
                 let Self { config, engine, state, .. } = self;
                 let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
                 let mark = Mark::new(offset, lsn);
@@ -555,7 +577,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.backlog.note(false, beats);
         }
         progress.backlog.note(true, beats);
-        let beaten = !message.transactional && self.beat(progress.stop).await?;
+        let beaten = !message.transactional && self.beat(progress).await?;
         if !self.filters.message(message.prefix) {
             self.engine.meters().filtered(Operation::Message);
             if !message.transactional && !beaten {
@@ -619,13 +641,13 @@ impl Connector<'_, Positioned<'_>> {
             self.state.offset.advance(lsn);
             self.engine.meters().filtered(change.operation());
             progress.backlog.note(false, self.engine.until_beat().is_some());
-            return self.beat(progress.stop).await.map(drop);
+            return self.beat(progress).await.map(drop);
         };
         if !progress.resume.accepts(lsn) {
             return Ok(());
         }
         self.dispatch(progress, lsn, relation, change, signals).await?;
-        self.beat(progress.stop).await.map(drop)
+        self.beat(progress).await.map(drop)
     }
 
     async fn dispatch(
