@@ -80,13 +80,13 @@ impl Connector<'_, Positioned<'_>> {
             Err(error @ (Error::Query(_) | Error::Engine(_))) => return Err(error),
             Err(Error::Signal(SignalError::Missing(field))) => tracing::warn!(
                 "Table changes signal '{}' has arrived but the requested field '{field}' is missing from data",
-                signal.id
+                signal.id()
             ),
             Err(error) => tracing::warn!(
                 error = &error as &dyn Cause,
                 "Action {} failed. The signal {} may not have been processed.",
                 signal.kind,
-                signal.id
+                signal.id()
             ),
             Ok(()) => {}
         }
@@ -101,7 +101,7 @@ impl Connector<'_, Positioned<'_>> {
         for TableChange { id, table, .. } in &signal.changes()? {
             tracing::info!(
                 "Executing schema change for table '{id}' requested by signal '{}'",
-                signal.id
+                signal.id()
             );
             let (Some(table), Some((schema, name))) = (table, id.names()) else { continue };
             if !self.filters.table(schema, name) {

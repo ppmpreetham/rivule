@@ -73,9 +73,9 @@ mod tests {
         channel.signaler().signal("1", "log", r#"{"message":"a"}"#).expect("open");
         channel.signaler().signal("2", "pause-snapshot", "").expect("open");
         let first = channel.read().expect("first");
-        assert_eq!((first.id.as_str(), first.kind.as_str()), ("1", "log"));
+        assert_eq!((first.id(), first.kind.as_str()), ("1", "log"));
         let second = channel.read().expect("second");
-        assert_eq!((second.id.as_str(), second.kind.as_str()), ("2", "pause-snapshot"));
+        assert_eq!((second.id(), second.kind.as_str()), ("2", "pause-snapshot"));
         assert!(channel.read().is_none());
     }
 

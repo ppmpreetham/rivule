@@ -107,7 +107,7 @@ fn complete(line: &str) -> bool {
 
 #[derive(Deserialize, Serialize)]
 struct Record<'a> {
-    #[serde(default, deserialize_with = "string")]
+    #[serde(default, deserialize_with = "string", skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(rename = "type", default, deserialize_with = "string")]
     kind: Option<String>,
@@ -180,9 +180,9 @@ mod tests {
     fn kafka_signals_read_fields_like_document_get_string() {
         assert_eq!(
             record(r#"{"id":7,"type":true,"data":{"a":1}}"#),
-            r#"{"id":null,"type":null,"data":{"a":1}}"#
+            r#"{"type":null,"data":{"a":1}}"#
         );
-        assert_eq!(record(r#"{"data":{}}"#), r#"{"id":null,"type":null,"data":{}}"#);
+        assert_eq!(record(r#"{"id":null,"data":{}}"#), r#"{"type":null,"data":{}}"#);
         assert_eq!(
             record(r#"{"id":"1","type":"log","data":{}}"#),
             r#"{"id":"1","type":"log","data":{}}"#

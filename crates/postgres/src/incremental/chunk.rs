@@ -66,7 +66,7 @@ impl<'q> Chunk<'q, Described> {
         let total = self.count(end).await;
         let total = total.inspect_err(|error| {
             let cause: &dyn std::error::Error = error;
-            let (schema, table) = (&self.request.schema, &self.request.table);
+            let (schema, table) = self.table.names();
             tracing::warn!(
                 error = cause,
                 "Failed to count rows for table '{schema}.{table}' during incremental snapshot; total row count will be omitted"
@@ -76,9 +76,10 @@ impl<'q> Chunk<'q, Described> {
     }
 
     async fn count(&self, end: &Edge) -> Result<i64, Error> {
-        let Request { schema, table, condition, .. } = self.request;
+        let condition = &self.request.condition;
+        let (schema, table) = self.table.names();
         if condition.is_none() {
-            match self.client.query_opt(ESTIMATE, &[&&**schema, &&**table]).await {
+            match self.client.query_opt(ESTIMATE, &[&schema, &table]).await {
                 Ok(estimate) => {
                     let estimate = estimate.map(|row| row.get(0)).filter(|&rows: &i64| rows > 0);
                     if let Some(estimate) = estimate {
@@ -103,7 +104,7 @@ impl<'q> Chunk<'q, Described> {
         let classes = self.columns().map(|column| {
             Class::of(column).unwrap_or_else(|| {
                 if warn {
-                    let (schema, table) = (&self.request.schema, &self.request.table);
+                    let (schema, table) = self.table.names();
                     tracing::warn!(
                         column = &*column.name,
                         "the key column of '{schema}.{table}' is saved in the incremental snapshot offset as text, which Debezium would not compare as its type"

@@ -26,8 +26,10 @@ pub enum Error {
     TableId(Box<str>),
     #[error("a blocking snapshot cannot be stopped")]
     Unstoppable,
-    #[error("Duplicate key {0}")]
-    DuplicateCondition(Box<str>),
+    #[error("Duplicate key {0} (attempted merging values {1} and {2})")]
+    DuplicateCondition(Box<str>, Box<str>, Box<str>),
+    #[error("java.lang.NullPointerException")]
+    NullPointer,
     #[error("data-collections is missing or empty")]
     NoTables,
     #[error("Channel already closed")]

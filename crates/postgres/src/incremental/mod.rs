@@ -25,7 +25,7 @@ use self::chunk::{Chunk, Filled};
 use self::key::{Class, Shown};
 use self::queue::{Edge, Position, Request};
 use self::window::{Bounds, Close, Snapshot, Window};
-use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect};
+use super::catalog::{Catalog, captured_tables, current_lsn, qualified, reconnect, relation};
 use super::changes::Relations;
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
@@ -299,7 +299,7 @@ async fn read_first(
     let notifies = catalog.engine.notifies();
     let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
-    let (schema, name) = (&*request.schema, &*request.table);
+    let (schema, name) = request.names().ok_or(Error::NoTable)?;
     let place = match relations.find(schema, name).filter(|_| position.is_some()) {
         Some(place) => place,
         None => relations.put(catalog.current(schema, name).await?),
@@ -342,8 +342,12 @@ async fn read_next(
             }
             Ok(None) if queue.position.is_none() => Completion::Empty,
             Ok(None) => Completion::Succeeded,
+            Err(Error::NoTable) => {
+                unknown_schema(catalog, queue.first()).await;
+                Completion::UnknownSchema
+            }
             Err(error) if error.skips_table() => {
-                skipped(&table, &error);
+                skipped(queue.first(), &error);
                 Completion::failed(&error)
             }
             Err(error) => return Err(error),
@@ -354,6 +358,34 @@ async fn read_next(
         finish(catalog.engine, queue, scanned, completion).await?;
     }
     Ok(None)
+}
+
+async fn unknown_schema(catalog: &Catalog<'_>, request: Option<&Request>) {
+    let Some(request) = request else { return };
+    let tables = captured_tables(catalog.client, catalog.filters).await;
+    let tables = tables.unwrap_or_else(|error| {
+        let cause: &dyn std::error::Error = &error;
+        tracing::warn!(error = cause, "the captured tables were not read for the log line below");
+        Vec::new()
+    });
+    let known = names(&known(&tables)).join(", ");
+    tracing::info!(
+        "Schema not found for table '{request}', known tables [{known}]. Will attempt to retrieve this schema"
+    );
+    let exists = match request.names() {
+        Some((schema, table)) => {
+            relation(catalog.client, schema, table).await.map(|found| found.is_some())
+        }
+        None => Ok(false),
+    };
+    let cause = match exists {
+        Ok(true) => r#"java.lang.NullPointerException: Cannot invoke "io.debezium.relational.Table.id()" because "table" is null"#.to_owned(),
+        Ok(false) => format!(
+            "io.debezium.DebeziumException: Failed to populate table with schema for {request}"
+        ),
+        Err(error) => format!("io.debezium.DebeziumException: {error}"),
+    };
+    tracing::warn!(error = cause, "Schema retrieval failed due to an exception for {request}");
 }
 
 fn known(tables: &[Row]) -> Vec<(&str, &str)> {
@@ -389,21 +421,46 @@ fn table_names(
     known: &[(&str, &str)],
     names: &[String],
     name: &str,
-) -> Option<(Box<str>, Box<str>)> {
+) -> Option<(Option<Box<str>>, Box<str>)> {
     if let Some(at) = names.iter().position(|known| known == name) {
-        return Some((known[at].0.into(), known[at].1.into()));
+        return Some((Some(known[at].0.into()), known[at].1.into()));
     }
-    let parsed = TableId::parse(name).ok();
-    let found = parsed.as_ref().and_then(TableId::names);
-    if found.is_none() {
+    let Ok(parsed) = TableId::parse(name) else {
         tracing::warn!("Unable to parse table identifier from {name}. Skipping it.");
-    }
-    found.map(|(schema, table)| (schema.into(), table.into()))
+        return None;
+    };
+    Some(match parsed.names() {
+        Some((schema, table)) => (Some(schema.into()), table.into()),
+        None => (None, parsed.to_string().into()),
+    })
 }
 
-fn skipped(table: &str, error: &Error) {
-    let cause: &dyn std::error::Error = error;
-    tracing::warn!(error = cause, table, "the incremental snapshot of a table was given up");
+fn skipped(request: Option<&Request>, error: &Error) {
+    let table = request.map(Request::name).unwrap_or_default();
+    let surrogate = request.is_some_and(|request| request.surrogate.is_some());
+    match *error {
+        Error::NoKey => tracing::warn!(
+            "Incremental snapshot for table '{table}' skipped because the table has no primary keys"
+        ),
+        Error::KeyLength(found, keys) if found > keys => tracing::warn!(
+            error = if surrogate {
+                format!("java.lang.IndexOutOfBoundsException: Index: {keys}, Size: {keys}")
+            } else {
+                format!(
+                    "java.lang.IndexOutOfBoundsException: Index {keys} out of bounds for length {keys}"
+                )
+            },
+            "Error while executing incremental snapshot for table '{table}', skipping and continuing streaming"
+        ),
+        _ => {
+            let cause: &dyn std::error::Error = error;
+            tracing::warn!(
+                error = cause,
+                table,
+                "the incremental snapshot of a table was given up"
+            );
+        }
+    }
 }
 
 impl Connector<'_, Positioned<'_>> {
@@ -438,7 +495,7 @@ impl Connector<'_, Positioned<'_>> {
         match attendance.unless_stopped(Box::pin(read)).await {
             Err(error) if error.skips_table() => {
                 let queue = &mut saved.queue;
-                skipped(&queue.first().map(Request::name).unwrap_or_default(), &error);
+                skipped(queue.first(), &error);
                 if !queue.tables.is_empty() {
                     let scanned = &mut progress.incremental.scanned;
                     finish(engine, queue, scanned, Completion::failed(&error)).await?;
@@ -566,19 +623,19 @@ impl Connector<'_, Positioned<'_>> {
     ) -> Result<bool, Error> {
         match signal.action() {
             Ok(Action::Window(Mark::Close)) => {
-                if progress.incremental.expects(&signal.id) {
+                if progress.incremental.expects(signal.id()) {
                     let released = self.release(progress, offset).await?;
                     if released {
                         self.advance(progress).await?;
                     }
                     return Ok(released);
                 }
-                progress.incremental.unexpected("close", &signal.id);
+                progress.incremental.unexpected("close", signal.id());
             }
             Ok(Action::Window(Mark::Open)) => {
                 let incremental = &mut progress.incremental;
-                if !incremental.expects(&signal.id) {
-                    incremental.unexpected("open", &signal.id);
+                if !incremental.expects(signal.id()) {
+                    incremental.unexpected("open", signal.id());
                 } else if let Some(window) = incremental.window.as_mut() {
                     window.open();
                 }
@@ -593,7 +650,7 @@ impl Connector<'_, Positioned<'_>> {
                 queue.changed = true;
                 self.advance(progress).await?;
             }
-            Err(error) => ignored(&signal.id, &signal.kind, &error),
+            Err(error) => ignored(signal.id(), &signal.kind, &error),
         }
         Ok(true)
     }
@@ -728,15 +785,30 @@ impl Connector<'_, Positioned<'_>> {
         let Self { engine, state, .. } = self;
         let (known, queue) = (known(&tables), &mut state.saved.queue);
         let names = names(&known);
-        let signal = queue.signals.get(at).map(|signal| &*signal.id).unwrap_or_default();
+        let expanded = expand([Some(execute.tables())], &names);
+        let conditions = expanded.iter().map(|name| execute.condition(name));
+        let conditions = match conditions.collect::<Result<Vec<_>, _>>() {
+            Ok(conditions) => conditions,
+            Err(error) => {
+                let cause: &dyn std::error::Error = &error;
+                let id = queue.signals.get(at).map_or("null", Signal::id);
+                tracing::warn!(
+                    error = cause,
+                    "Action execute-snapshot failed. The signal {id} may not have been processed."
+                );
+                return Ok(true);
+            }
+        };
+        let correlation = queue.signals.get(at).and_then(Signal::correlation);
+        let signal = correlation.unwrap_or_default();
         let started = queue.tables.is_empty();
-        queue.correlation = Some(signal.into());
-        for name in expand([Some(execute.tables())], &names) {
+        queue.correlation = correlation.map(Into::into);
+        for (name, condition) in expanded.into_iter().zip(conditions) {
             let Some((schema, table)) = table_names(&known, &names, name) else { continue };
             queue.tables.push_back(Request {
                 schema,
                 table,
-                condition: execute.condition(name).map(Into::into),
+                condition: condition.map(Into::into),
                 surrogate: execute.surrogate.as_deref().map(Into::into),
                 signal: signal.into(),
             });
@@ -784,9 +856,11 @@ mod tests {
         let known = [("s", "a.b")];
         let names = ["s.a.b".to_owned()];
         let found = |name| table_names(&known, &names, name);
-        assert_eq!(found("s.a.b"), Some(("s".into(), "a.b".into())));
-        assert_eq!(found("s.missing"), Some(("s".into(), "missing".into())));
-        assert_eq!(found("\"S\".\"T\""), Some(("S".into(), "T".into())));
-        assert_eq!(found("lonely"), None);
+        assert_eq!(found("s.a.b"), Some((Some("s".into()), "a.b".into())));
+        assert_eq!(found("s.missing"), Some((Some("s".into()), "missing".into())));
+        assert_eq!(found("\"S\".\"T\""), Some((Some("S".into()), "T".into())));
+        assert_eq!(found("lonely"), Some((None, "lonely".into())));
+        assert_eq!(found("d.\"s\".t"), Some((None, "d.s.t".into())));
+        assert_eq!(found("\"open"), None);
     }
 }
