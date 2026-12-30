@@ -23,7 +23,7 @@ use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
-use super::slot::{Schedule, advance, catalog_xmin};
+use super::slot::{Resumed, Schedule, advance, catalog_xmin};
 use super::source::Source;
 use super::table::{Row, check};
 use super::timescale;
@@ -65,6 +65,14 @@ pub struct Progress<'s> {
     drain: Option<Drain>,
     search: Option<Search>,
     backlog: Backlog,
+}
+
+impl Progress<'_> {
+    fn found(&mut self, lsn: Lsn) {
+        if self.search.take().is_some() {
+            tracing::info!("WAL resume position '{lsn}' discovered");
+        }
+    }
 }
 
 #[derive(Default)]
@@ -287,11 +295,11 @@ impl Connector<'_, Positioned<'_>> {
             pause: Schedule::new(self.config.poll_interval()),
             probe: Schedule::new(Duration::from_millis(self.config.status_interval)),
             drain: None,
-            search: self
-                .config
-                .search_warning_interval()
-                .filter(|_| self.state.start.mismatched)
-                .map(|every| Search::new(every, self.state.offset.processed)),
+            search: (self.state.start.resumed != Resumed::Fresh).then(|| {
+                let mismatched = self.state.start.resumed == Resumed::Mismatched;
+                let every = self.config.search_warning_interval();
+                Search::new(every, self.state.offset.processed, mismatched)
+            }),
             backlog: Backlog::default(),
         };
         progress.pause.restart();
@@ -375,7 +383,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.drain.zip(config.drain).map(|(drain, timeout)| {
                 drain.wake(Duration::from_millis(config.status_interval), timeout)
             }),
-            progress.search.as_ref().map(Search::until_due),
+            progress.search.as_ref().and_then(Search::until_due),
         ];
         let due = due.into_iter().flatten().min();
         let next = state.link.connection.get_copy_data_async(stop);
@@ -486,7 +494,7 @@ impl Connector<'_, Positioned<'_>> {
                     return Ok(());
                 }
                 self.fetch_xmin(progress).await?;
-                progress.search = None;
+                progress.found(lsn);
                 if self.engine.tracks_transactions() {
                     self.state.held = None;
                     progress.backlog.note(true, self.engine.until_beat().is_some());
@@ -581,7 +589,7 @@ impl Connector<'_, Positioned<'_>> {
             offset.advance(lsn);
         } else {
             offset.pass(lsn);
-            progress.search = None;
+            progress.found(lsn);
             progress.backlog.note(false, beats);
         }
         progress.backlog.note(true, beats);
@@ -755,9 +763,14 @@ impl Connector<'_, Positioned<'_>> {
         let lsn = kept.flushed();
         link.feedback.confirm(lsn);
         let limit = config.flush_timeout();
-        match timeout(limit, link.report()).await {
-            Ok(reported) => reported,
-            Err(_) => config.flush_timeout_action.expire(lsn, limit),
+        let mut report = pin!(link.report());
+        if let Ok(reported) = timeout(limit, &mut report).await {
+            return reported;
+        }
+        config.flush_timeout_action.expire(lsn, limit)?;
+        tokio::select! {
+            reported = report => reported,
+            () = stop.cancelled() => Ok(()),
         }
     }
 }

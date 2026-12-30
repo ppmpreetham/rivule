@@ -235,10 +235,17 @@ impl Schedule {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resumed {
+    Fresh,
+    Stored,
+    Mismatched,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Start {
     pub from: Lsn,
     pub seek: Option<Lsn>,
-    pub mismatched: bool,
+    pub resumed: Resumed,
 }
 
 pub struct Positions {
@@ -256,7 +263,7 @@ impl Positions {
         flush: Flush,
     ) -> Start {
         let Some(offset) = offset else {
-            return Start { from: self.default, seek: None, mismatched: false };
+            return Start { from: self.default, seek: None, resumed: Resumed::Fresh };
         };
         let stored = offset.processed;
         let ahead = self.existed.filter(|&confirmed| {
@@ -273,11 +280,15 @@ impl Positions {
                 self.wal
             );
         }
-        let mismatched = ahead.is_some() || stored > self.wal;
+        let resumed = if ahead.is_some() || stored > self.wal {
+            Resumed::Mismatched
+        } else {
+            Resumed::Stored
+        };
         let from =
             if stored < self.default && mismatch.seeks_offset() { self.default } else { stored };
         let behind = mismatch.seeks_slot() && from > self.default && flush != Flush::Manual;
-        Start { from, seek: behind.then(|| offset.flushed()), mismatched }
+        Start { from, seek: behind.then(|| offset.flushed()), resumed }
     }
 }
 
@@ -365,7 +376,9 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Schedule, Start};
+    use super::{
+        Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Resumed, Schedule, Start,
+    };
     use crate::offset::Offset;
 
     const STORED: Offset = Offset::starting(Lsn(500), 7, 0);
@@ -378,27 +391,28 @@ mod tests {
     #[test]
     fn a_slot_ahead_of_the_offset_is_trusted_only_when_configured() {
         let ahead = |mismatch| start(700, 700, mismatch, Flush::Connector);
-        let at = |from, mismatched| Start { from: Lsn(from), seek: None, mismatched };
-        assert_eq!(ahead(Mismatch::NoValidation), at(500, true));
-        assert_eq!(ahead(Mismatch::TrustOffset), at(500, true));
-        assert_eq!(ahead(Mismatch::TrustSlot), at(700, false));
-        assert_eq!(ahead(Mismatch::TrustGreaterLsn), at(700, false));
+        let at = |from, resumed| Start { from: Lsn(from), seek: None, resumed };
+        assert_eq!(ahead(Mismatch::NoValidation), at(500, Resumed::Mismatched));
+        assert_eq!(ahead(Mismatch::TrustOffset), at(500, Resumed::Mismatched));
+        assert_eq!(ahead(Mismatch::TrustSlot), at(700, Resumed::Stored));
+        assert_eq!(ahead(Mismatch::TrustGreaterLsn), at(700, Resumed::Stored));
         let driver = start(700, 700, Mismatch::NoValidation, Flush::ConnectorAndDriver);
-        assert!(!driver.mismatched);
-        assert!(!start(500, 500, Mismatch::NoValidation, Flush::Connector).mismatched);
+        assert_eq!(driver.resumed, Resumed::Stored);
+        let matched = start(500, 500, Mismatch::NoValidation, Flush::Connector);
+        assert_eq!(matched.resumed, Resumed::Stored);
     }
 
     #[test]
     fn without_a_saved_offset_streaming_starts_at_the_slot() {
         let found = Positions { existed: Some(Lsn(950)), default: Lsn(900), wal: Lsn(900) };
         let start = found.start("s", None, Mismatch::TrustOffset, Flush::Connector);
-        assert_eq!(start, Start { from: Lsn(900), seek: None, mismatched: false });
+        assert_eq!(start, Start { from: Lsn(900), seek: None, resumed: Resumed::Fresh });
     }
 
     #[test]
     fn a_slot_behind_the_offset_is_advanced_unless_flushing_is_manual() {
         let behind = |mismatch, flush| start(300, 300, mismatch, flush);
-        let seek = Start { from: Lsn(500), seek: Some(Lsn(500)), mismatched: false };
+        let seek = Start { from: Lsn(500), seek: Some(Lsn(500)), resumed: Resumed::Stored };
         assert_eq!(behind(Mismatch::TrustOffset, Flush::Connector), seek);
         assert_eq!(behind(Mismatch::TrustGreaterLsn, Flush::ConnectorAndDriver), seek);
         assert_eq!(behind(Mismatch::TrustOffset, Flush::Manual).seek, None);
@@ -410,7 +424,7 @@ mod tests {
     fn an_offset_past_the_server_wal_is_a_mismatch() {
         let found = Positions { existed: None, default: Lsn(400), wal: Lsn(450) };
         let start = found.start("s", Some(&STORED), Mismatch::NoValidation, Flush::Connector);
-        assert!(start.mismatched);
+        assert_eq!(start.resumed, Resumed::Mismatched);
     }
 
     #[test]

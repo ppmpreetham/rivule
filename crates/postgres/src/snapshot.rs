@@ -26,7 +26,7 @@ use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{Kept, Offset, Saved};
 use super::pgoutput::Tuple;
-use super::slot::{self, Positions, allows_failover};
+use super::slot::{self, Positions, Resumed, allows_failover};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table, check};
@@ -344,7 +344,10 @@ impl<'c> Connector<'c, Connected> {
         let Self { config, filters, client, engine, hypertables, state: Connected(shutdown) } =
             self;
         let stored = (saved.is_some() || reads != Reads::Never).then_some(&offset);
-        let start = positions.start(&config.slot, stored, config.mismatch, config.flush);
+        let mut start = positions.start(&config.slot, stored, config.mismatch, config.flush);
+        if saved.is_none() || offset.commit.is_none() && offset.events == 0 {
+            start.resumed = Resumed::Fresh;
+        }
         let saved = last.insert(Saved { offset, queue, transaction });
         let link = Link::new(replication, config.flush, start.from);
         let state = Positioned::new(saved, link, (existed.is_none(), start), shutdown);

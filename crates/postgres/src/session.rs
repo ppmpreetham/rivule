@@ -1,10 +1,12 @@
+use std::fmt::Display;
 use std::iter::successors;
+use std::mem::replace;
 use std::time::Duration;
 
-use pg_walstream::{CancellationToken, Lsn};
+use pg_walstream::CancellationToken;
 use rivule_config::java_int;
 use rivule_engine::Engine;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use super::commands::remove;
 use super::config::Config;
@@ -71,8 +73,71 @@ impl Delays {
     }
 }
 
-const fn pause(delay: u64, wait: u64) -> Duration {
-    Duration::from_millis(if delay >= wait { delay } else { delay.saturating_add(wait) })
+struct Restarts {
+    every: Duration,
+    limit: i64,
+    next: Option<Instant>,
+    failed: i64,
+    first: bool,
+}
+
+impl Restarts {
+    const fn new(config: &Config) -> Self {
+        let every = Duration::from_millis(config.restart_wait.get());
+        Self { every, limit: config.max_retries, next: None, failed: 0, first: true }
+    }
+
+    fn fail(
+        &mut self,
+        running: bool,
+        now: Instant,
+        cause: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        let restarted = !replace(&mut self.first, false);
+        if running {
+            (self.next, self.failed) = (None, 0);
+        } else if restarted {
+            self.failed += 1;
+            if self.limit != -1 && self.failed >= self.limit {
+                tracing::error!(
+                    "The maximum number of {} restart retries has been attempted",
+                    self.limit
+                );
+                return false;
+            }
+            self.failed += 1;
+            let limit: &dyn Display = if self.limit == -1 { &"unlimited" } else { &self.limit };
+            tracing::warn!("Restart retry {} of {limit} will be attempted", self.failed);
+            tracing::warn!(
+                error = cause,
+                "Failed to restart connector, will re-attempt during next polling."
+            );
+        } else {
+            tracing::warn!(
+                error = cause,
+                "Failed to start connector, will re-attempt during polling."
+            );
+        }
+        if running || restarted {
+            tracing::warn!(
+                "Going to restart connector after {} sec. after a retriable exception",
+                self.every.as_secs()
+            );
+        }
+        self.next.get_or_insert(now + self.every);
+        true
+    }
+
+    fn wait(&self, at: Instant) -> Duration {
+        if self.next.is_some_and(|next| at >= next) { Duration::ZERO } else { self.every }
+    }
+
+    fn elapse(&mut self, now: Instant) {
+        let Some(next) = self.next.as_mut().filter(|next| now >= **next) else { return };
+        let steps = (now - *next).as_nanos() / self.every.as_nanos().max(1) + 1;
+        let ahead = self.every.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX));
+        *next = next.checked_add(ahead).unwrap_or(now + self.every);
+    }
 }
 
 fn allowed(max_retries: i64) -> u32 {
@@ -103,7 +168,6 @@ async fn retry(
     kept: &mut Kept,
     stop: &CancellationToken,
 ) -> Result<(), Error> {
-    let wait = config.restart_wait.get();
     let limit = allowed(config.max_retries);
     let explained = if limit == u32::MAX { "infinity".into() } else { limit.to_string() };
     let (backoff, mut refused) = match config.backoff.checked() {
@@ -111,9 +175,9 @@ async fn retry(
         Err(refused) => (Backoff::default(), Some(refused)),
     };
     let mut delays = backoff.delays();
-    let (mut retries, mut failures) = (0, 0_u32);
+    let mut restarts = Restarts::new(config);
+    let mut failures = 0_u32;
     loop {
-        let before = progress(kept.saved.as_ref());
         let (result, running) = Box::pin(attempt(config, engine, kept, stop)).await;
         let error = match result {
             Err(error) if error.is_retriable() => error,
@@ -125,31 +189,40 @@ async fn retry(
             tracing::warn!(error = cause, "the connector failed to start");
             return Err(deliver(engine, refused).await);
         }
-        retries = if progress(kept.saved.as_ref()) == before { retries + 1 } else { 1 };
+        let now = Instant::now();
+        if running {
+            let cause: &dyn std::error::Error = &error;
+            tracing::error!(error = cause, "Producer failure");
+        }
         failures = failures.saturating_add(u32::from(running));
-        if retries > limit || failures > limit {
+        if failures > limit || !restarts.fail(running, now, &error) {
             save(engine, kept.saved.as_ref()).await;
             return Err(deliver(engine, error).await);
         }
-        let cause: &dyn std::error::Error = &error;
-        let wait = match running.then(|| delays.next()).flatten() {
+        let delay = match running.then(|| delays.next()).flatten() {
             Some(delay) => {
+                let cause: &dyn std::error::Error = &error;
                 tracing::info!(
                     error = cause,
                     "Callable failed with retriable exception, will retry later; attempt #{failures} out of {explained}"
                 );
-                pause(delay, wait)
+                Duration::from_millis(delay)
             }
-            None => Duration::from_millis(wait),
+            None => Duration::ZERO,
         };
-        tracing::warn!(error = cause, ?wait, "the database connection failed, trying again");
+        let parked = restarts.wait(now + delay);
+        if !parked.is_zero() {
+            tracing::info!("Awaiting end of restart backoff period after a retriable error");
+        }
         tokio::select! {
-            () = sleep(wait) => {}
+            () = sleep(delay + parked) => {}
             () = stop.cancelled() => {
                 save(engine, kept.saved.as_ref()).await;
                 return Ok(());
             }
         }
+        restarts.elapse(Instant::now());
+        tracing::info!("Attempting to restart task.");
     }
 }
 
@@ -170,10 +243,6 @@ async fn save(engine: &mut Engine, last: Option<&Saved>) {
             tracing::warn!("the last offset was not saved, some changes are sent again");
         }
     }
-}
-
-fn progress(last: Option<&Saved>) -> Option<(Lsn, u64)> {
-    last.map(|Saved { offset, .. }| (offset.lsn, offset.events))
 }
 
 async fn attempt(
@@ -222,9 +291,80 @@ async fn work(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Error as Cause;
     use std::time::Duration;
 
-    use super::{Backoff, Delays, allowed, pause};
+    use tokio::time::Instant;
+
+    use super::{Backoff, Delays, Restarts, allowed};
+
+    fn restarts(limit: i64) -> Restarts {
+        let every = Duration::from_secs(10);
+        Restarts { every, limit, next: None, failed: 0, first: true }
+    }
+
+    fn failed_restarts(limit: i64) -> usize {
+        let mut restarts = restarts(limit);
+        let now = Instant::now();
+        assert!(restarts.fail(false, now, &Cause));
+        (0..10).take_while(|_| restarts.fail(false, now, &Cause)).count()
+    }
+
+    #[test]
+    fn each_failed_restart_is_counted_twice_as_java() {
+        assert_eq!(failed_restarts(4), 2);
+        assert_eq!(failed_restarts(5), 2);
+        assert_eq!(failed_restarts(6), 3);
+        assert_eq!(failed_restarts(1), 0);
+        assert_eq!(failed_restarts(0), 0);
+        assert_eq!(failed_restarts(-2), 0);
+        assert_eq!(failed_restarts(-1), 10);
+    }
+
+    #[test]
+    fn a_started_connector_counts_its_restarts_again() {
+        let mut restarts = restarts(3);
+        let now = Instant::now();
+        assert!(restarts.fail(false, now, &Cause));
+        assert!(restarts.fail(false, now, &Cause));
+        assert_eq!(restarts.failed, 2);
+        assert!(restarts.fail(true, now, &Cause));
+        assert_eq!(restarts.failed, 0);
+        assert!(restarts.fail(false, now, &Cause));
+        assert!(!restarts.fail(false, now, &Cause));
+    }
+
+    #[test]
+    fn restarts_keep_their_schedule_after_a_failed_restart() {
+        let mut restarts = restarts(-1);
+        let every = restarts.every;
+        let start = Instant::now();
+        assert!(restarts.fail(false, start, &Cause));
+        assert_eq!(restarts.wait(start), every);
+        restarts.elapse(start + every);
+        assert_eq!(restarts.next, Some(start + every * 2));
+        let slow = start + every * 2 + Duration::from_secs(3);
+        assert!(restarts.fail(false, slow, &Cause));
+        assert_eq!(restarts.wait(slow), Duration::ZERO);
+        restarts.elapse(slow);
+        assert_eq!(restarts.next, Some(start + every * 3));
+        let quick = slow + Duration::from_secs(1);
+        assert!(restarts.fail(false, quick, &Cause));
+        assert_eq!(restarts.wait(quick), every);
+    }
+
+    #[test]
+    fn a_failure_while_running_starts_a_new_schedule() {
+        let mut restarts = restarts(-1);
+        let start = Instant::now();
+        assert!(restarts.fail(false, start, &Cause));
+        restarts.elapse(start + restarts.every);
+        let later = start + Duration::from_secs(95);
+        assert!(restarts.fail(true, later, &Cause));
+        assert_eq!(restarts.next, Some(later + restarts.every));
+        assert_eq!(restarts.wait(later + Duration::from_millis(300)), restarts.every);
+        assert_eq!(restarts.wait(later + restarts.every), Duration::ZERO);
+    }
 
     #[test]
     fn delays_double_up_to_the_maximum_as_java_exponential_delay() {
@@ -254,13 +394,6 @@ mod tests {
             Delays::read(Some("7"), Some("20")).checked().ok(),
             Backoff::new(Some("7"), Some("20")).ok()
         );
-    }
-
-    #[test]
-    fn the_restart_wait_follows_a_delay_shorter_than_it() {
-        assert_eq!(pause(300, 10_000), Duration::from_millis(10_300));
-        assert_eq!(pause(10_000, 10_000), Duration::from_millis(10_000));
-        assert_eq!(pause(800, 500), Duration::from_millis(800));
     }
 
     #[test]
