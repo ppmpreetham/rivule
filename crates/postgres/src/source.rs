@@ -19,7 +19,7 @@ source! {
         ts_ns: i64 => Schema::from(Type::Int64).optional(),
         schema: &'a str => Schema::from(Type::String),
         table: &'a str => Schema::from(Type::String),
-        xid as "txId": Option<u32> => Schema::from(Type::Int64).optional(),
+        xid as "txId": Option<u64> => Schema::from(Type::Int64).optional(),
         lsn: Lsn => Schema::from(Type::Int64).optional(),
         xmin: Option<u32> => Schema::from(Type::Int64).optional(),
         origin: Option<&'a str> => Schema::from(Type::String).optional(),
@@ -32,7 +32,7 @@ source! {
     metadata |source| {
         Metadata {
             millis: Some(source.ts_ms),
-            transaction: source.xid.map(u64::from),
+            transaction: source.xid,
             incremental: source.snapshot == SnapshotRecord::Incremental,
         }
     }
