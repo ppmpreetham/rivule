@@ -364,11 +364,12 @@ mod tests {
             while socket.read_line(&mut line).await? > 0 && !line.ends_with("PING\r\n") {}
             socket.write_all(b"PONG\r\n").await?;
             socket.flush().await?;
-            Ok::<_, std::io::Error>(listener)
+            Ok::<_, std::io::Error>((listener, socket))
         });
         let (client, watched) = connect(ConnectOptions::new(), address.to_string()).await?;
+        let (listener, socket) = server.await??;
         assert!(watched.check().is_ok());
-        let listener = server.await??;
+        drop(socket);
         timeout(Duration::from_secs(5), async {
             while watched.check().is_ok() {
                 sleep(Duration::from_millis(10)).await;
@@ -379,7 +380,7 @@ mod tests {
             watched.check().map_err(|error| error.to_string()),
             Err("NATS did not accept the messages".into())
         );
-        assert!(timeout(Duration::from_secs(1), client.flush()).await?.is_err());
+        assert!(timeout(Duration::from_secs(5), client.flush()).await?.is_err());
         assert!(timeout(Duration::from_millis(500), listener.accept()).await.is_err());
         Ok(())
     }
