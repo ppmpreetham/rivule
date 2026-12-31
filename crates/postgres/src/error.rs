@@ -164,6 +164,10 @@ pub enum Error {
     TimescaleVersion(Box<str>),
     #[error("{0}")]
     Backoff(&'static str),
+    #[error(
+        "The connector previously stopped while taking a snapshot, but now the connector is configured to never allow snapshots. Reconfigure the connector to use snapshots initially or when needed."
+    )]
+    StoppedSnapshot,
 }
 
 pub(super) struct Pgjdbc<'e>(pub(super) &'e Error);

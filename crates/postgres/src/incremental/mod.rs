@@ -215,7 +215,7 @@ async fn notify(
     data: &[(Key, Value<'_>)],
 ) -> Result<(), Error> {
     let aggregate = Aggregate::Incremental(queue.correlation.as_deref());
-    Ok(engine.notice(Notice { aggregate, status, data }).await?)
+    Ok(engine.notice(Notice { aggregate, status, data }, None).await?)
 }
 
 async fn notify_listed(engine: &mut Engine, queue: &Queue, status: Status) -> Result<(), Error> {

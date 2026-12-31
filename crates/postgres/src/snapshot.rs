@@ -24,7 +24,7 @@ use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, sel
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
-use super::offset::{Kept, Offset, Saved};
+use super::offset::{Kept, Offset, Saved, Stored};
 use super::pgoutput::Tuple;
 use super::slot::{self, Positions, Resumed, allows_failover};
 use super::source::Source;
@@ -42,14 +42,17 @@ const FATAL: [SqlState; 3] =
 
 #[derive(Clone, Copy)]
 pub enum Scope<'s> {
-    Captured(&'s Selects, bool),
+    Captured(&'s Selects, bool, bool),
     Requested(&'s Blocking, bool),
 }
+
+const EMPTY: &str = "{}";
+pub(super) const RUNNING: &str = r#"{"snapshot":"INITIAL","snapshot_completed":false}"#;
 
 impl<'s> Scope<'s> {
     fn select(self, table: &str) -> Select<'s> {
         match self {
-            Self::Captured(overrides, _) => overrides.select(table),
+            Self::Captured(overrides, ..) => overrides.select(table),
             Self::Requested(blocking, _) => blocking.select(table),
         }
     }
@@ -60,8 +63,36 @@ impl<'s> Scope<'s> {
     }
 
     const fn is_consistent(self) -> bool {
-        matches!(self, Self::Captured(_, true) | Self::Requested(_, true))
+        matches!(self, Self::Captured(_, true, _) | Self::Requested(_, true))
     }
+
+    const fn started(self) -> Option<&'static str> {
+        match self {
+            Self::Captured(_, _, false) => Some(EMPTY),
+            _ => None,
+        }
+    }
+
+    const fn running(self) -> Option<&'static str> {
+        match self {
+            Self::Captured(..) => Some(RUNNING),
+            Self::Requested(..) => None,
+        }
+    }
+
+    const fn aborted(self, locked: bool) -> Option<&'static str> {
+        match self {
+            Self::Captured(..) if locked => Some(RUNNING),
+            Self::Captured(..) => Some(EMPTY),
+            Self::Requested(..) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Start {
+    reads: bool,
+    previous: bool,
 }
 
 const fn opening(isolation: Isolation, fresh: bool) -> (&'static str, bool) {
@@ -248,7 +279,7 @@ pub(super) async fn interrupted(engine: &mut Engine, requested: bool) {
     tracing::info!("Snapshot - Final stage");
     not_completed(requested);
     engine.meters().snapshot.aborted();
-    match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[])).await {
+    match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[], None)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             let cause: &dyn std::error::Error = &error;
@@ -262,8 +293,19 @@ async fn initial(
     engine: &mut Engine,
     status: Status,
     data: &[(Key, Value<'_>)],
+    offset: Option<&'static str>,
 ) -> Result<(), Error> {
-    Ok(engine.notice(Notice { aggregate: Aggregate::Initial, status, data }).await?)
+    Ok(engine.notice(Notice { aggregate: Aggregate::Initial, status, data }, offset).await?)
+}
+
+async fn written(engine: &mut Engine, error: &Error) {
+    if matches!(error, Error::Engine(rivule_engine::Error::Sink(_))) {
+        return;
+    }
+    if let Err(cause) = engine.flush().await {
+        let cause: &dyn std::error::Error = &cause;
+        tracing::warn!(error = cause, "the events of the failed snapshot were not written");
+    }
 }
 
 impl<'c> Connector<'c, Connected> {
@@ -274,7 +316,19 @@ impl<'c> Connector<'c, Connected> {
         let Kept { saved: last, replicated } = kept;
         let Policy { reads, streams, recovers } = self.config.policy();
         let resumes = reads != Reads::Always;
-        let stored = if last.is_none() { self.engine.load::<Saved>().await? } else { None };
+        let stored = if last.is_none() { self.engine.load::<Stored>().await? } else { None };
+        let empty = matches!(stored, Some(Stored::Empty));
+        let running = matches!(stored, Some(Stored::Running));
+        if running && reads == Reads::Never {
+            return Err(Error::StoppedSnapshot);
+        }
+        if running {
+            tracing::info!(
+                "Previous snapshot was cancelled before completion; a new snapshot will be taken."
+            );
+        }
+        let stored = stored.and_then(Stored::saved);
+        let reads = if empty && resumes { Reads::Never } else { reads };
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
         if !streams {
             validate(&self.client, self.config, &self.filters).await?;
@@ -285,9 +339,10 @@ impl<'c> Connector<'c, Connected> {
             };
             self.started()?;
             if let Some(fresh) = fresh {
-                self.first_offset(&Slot { start: None, exported: None, fresh }).await?;
+                let start = Start { reads: true, previous: running || saved.is_some() };
+                self.first_offset(&Slot { start: None, exported: None, fresh }, start).await?;
             } else {
-                self.skipped().await?;
+                self.skipped(saved.is_none().then_some(EMPTY)).await?;
             }
             return Ok(None);
         }
@@ -306,6 +361,10 @@ impl<'c> Connector<'c, Connected> {
             tracing::warn!(%error, "changes are lost, the tables are read again if configured");
         }
         validate(&self.client, self.config, &self.filters).await?;
+        let first = Start {
+            reads: reads != Reads::Never,
+            previous: lost.is_none() && (running || saved.is_some()),
+        };
         let saved = if lost.is_some() {
             *last = None;
             self.engine.commit(&None::<Offset>).await?;
@@ -327,13 +386,13 @@ impl<'c> Connector<'c, Connected> {
         self.started()?;
         let offset = match (saved, &created) {
             (Some(offset), _) => {
-                self.skipped().await?;
+                self.skipped(None).await?;
                 offset
             }
-            (None, Some(slot)) => self.first_offset(slot).await?,
+            (None, Some(slot)) => self.first_offset(slot, first).await?,
             (None, None) => {
                 let start = found.map(|state| state.confirmed).filter(|_| reads == Reads::Never);
-                self.first_offset(&Slot { start, exported: None, fresh: false }).await?
+                self.first_offset(&Slot { start, exported: None, fresh: false }, first).await?
             }
         };
         let wal = wal_end(&mut replication).await?;
@@ -360,8 +419,8 @@ impl<'c> Connector<'c, Connected> {
         self.config.overrides().map(drop)
     }
 
-    async fn first_offset(&mut self, slot: &Slot) -> Result<Offset, Error> {
-        let reads = self.config.policy().reads != Reads::Never;
+    async fn first_offset(&mut self, slot: &Slot, first: Start) -> Result<Offset, Error> {
+        let Start { reads, previous } = first;
         if reads {
             pause(self.config.snapshot_delay()).await;
         }
@@ -372,19 +431,19 @@ impl<'c> Connector<'c, Connected> {
         let xid = current_xid(&self.client).await?;
         let mut offset = Offset::starting(start, xid, Utc::now().timestamp_micros());
         if reads {
-            if let Some(micros) = self.snapshot(slot, &offset).await? {
+            if let Some(micros) = self.snapshot(slot, &offset, previous).await? {
                 offset.micros = micros;
             }
         } else {
-            self.skipped().await?;
+            self.skipped(Some(EMPTY)).await?;
         }
         self.engine.commit(&offset).await?;
         Ok(offset)
     }
 
-    async fn skipped(&mut self) -> Result<(), Error> {
+    async fn skipped(&mut self, offset: Option<&'static str>) -> Result<(), Error> {
         self.engine.meters().snapshot.skipped();
-        initial(self.engine, Status::Skipped, &[]).await?;
+        initial(self.engine, Status::Skipped, &[], offset).await?;
         Ok(self.engine.flush().await?)
     }
 
@@ -396,7 +455,12 @@ impl<'c> Connector<'c, Connected> {
         Ok(Slot { start: Some(start.parse()?), exported, fresh: true })
     }
 
-    async fn snapshot(&mut self, slot: &Slot, offset: &Offset) -> Result<Option<i64>, Error> {
+    async fn snapshot(
+        &mut self,
+        slot: &Slot,
+        offset: &Offset,
+        previous: bool,
+    ) -> Result<Option<i64>, Error> {
         let (begin, consistent) = opening(self.config.isolation, slot.fresh);
         let (begin, consistent) = if let Some(id) = &slot.exported {
             let begin =
@@ -405,7 +469,7 @@ impl<'c> Connector<'c, Connected> {
         } else {
             (Cow::Borrowed(begin), consistent)
         };
-        let scope = Scope::Captured(self.config.overrides()?, consistent);
+        let scope = Scope::Captured(self.config.overrides()?, consistent, previous);
         self.catalog().snapshot(&begin, scope, offset).await
     }
 }
@@ -419,8 +483,9 @@ impl Catalog<'_, '_> {
     ) -> Result<Option<i64>, Error> {
         let snapshot = &self.engine.meters().snapshot;
         snapshot.started();
-        initial(self.engine, Status::Started, &[]).await?;
-        let read = match self.read_tables(begin, scope, offset).await {
+        initial(self.engine, Status::Started, &[], scope.started()).await?;
+        let mut locked = false;
+        let read = match self.read_tables(begin, scope, offset, &mut locked).await {
             Ok(micros) => {
                 self.client.batch_execute("ROLLBACK").await.map(|()| micros).map_err(Error::from)
             }
@@ -440,16 +505,19 @@ impl Catalog<'_, '_> {
             tracing::error!(error = cause, "Error during snapshot");
         }
         tracing::info!("Snapshot - Final stage");
-        let status = if read.is_ok() {
+        let (status, carried) = if read.is_ok() {
             tracing::info!("Snapshot completed");
             snapshot.completed();
-            Status::Completed
+            (Status::Completed, None)
         } else {
             not_completed(matches!(scope, Scope::Requested(..)));
             snapshot.aborted();
-            Status::Aborted
+            (Status::Aborted, scope.aborted(locked))
         };
-        let notified = initial(self.engine, status, &[]).await;
+        let notified = initial(self.engine, status, &[], carried).await;
+        if let Err(error) = &read {
+            written(self.engine, error).await;
+        }
         read.and_then(|micros| notified.map(|()| micros))
     }
 
@@ -466,6 +534,7 @@ impl Catalog<'_, '_> {
         begin: &str,
         scope: Scope<'_>,
         offset: &Offset,
+        locked: &mut bool,
     ) -> Result<Option<i64>, Error> {
         let requested = scope.patterns()?;
         self.client.batch_execute(begin).await?;
@@ -488,9 +557,10 @@ impl Catalog<'_, '_> {
             names.sort_unstable_by(|left, right| java_compare(left, right));
             let resolved = listed(&names);
             let data = [(Key::DataCollections, Value::Text(&resolved))];
-            initial(self.engine, Status::DataCollectionsResolved, &data).await?;
+            initial(self.engine, Status::DataCollectionsResolved, &data, scope.started()).await?;
         }
         self.lock(&tables).await?;
+        *locked = true;
         tables.retain(|row| {
             let signal = self.filters.is_signal(row.get(1), row.get(2));
             let skipped = !signal && unselected(scope.select(&table_name(row)), row);
@@ -516,7 +586,7 @@ impl Catalog<'_, '_> {
                 (Key::CurrentCollectionInProgress, current),
                 (Key::DataCollections, Value::Text(&progress)),
             ];
-            initial(self.engine, Status::InProgress, &data).await?;
+            initial(self.engine, Status::InProgress, &data, scope.running()).await?;
             let read = if rows {
                 let table = self.table(row.get(0), row.get(1), row.get(2)).await?;
                 let place = Place { first: index == 0, last: Some(index) == last };
@@ -529,7 +599,8 @@ impl Catalog<'_, '_> {
                 Err(error @ Error::Query(_)) => {
                     let failed = Value::Text(Completion::SqlException.name());
                     let data = [(Key::ScannedCollection, current), (Key::Status, failed)];
-                    initial(self.engine, Status::TableScanCompleted, &data).await?;
+                    initial(self.engine, Status::TableScanCompleted, &data, scope.running())
+                        .await?;
                     return Err(error);
                 }
                 read => read?,
@@ -541,7 +612,7 @@ impl Catalog<'_, '_> {
                 (Key::TotalRowsScanned, Value::Count(scanned)),
                 (Key::Status, Value::Text(Completion::Succeeded.name())),
             ];
-            initial(self.engine, Status::TableScanCompleted, &data).await?;
+            initial(self.engine, Status::TableScanCompleted, &data, scope.running()).await?;
         }
         let micros = held.is_some().then_some(offset.micros);
         let held = held.map(|held| Held { snapshot: SnapshotRecord::Last, ..held });
@@ -728,7 +799,25 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{Column, Place, cursor, first_rows_limit, locking, marker, pick, short};
+    use rivule_signal::Selects;
+
+    use super::{
+        Column, EMPTY, Place, RUNNING, Scope, cursor, first_rows_limit, locking, marker, pick,
+        short,
+    };
+
+    #[test]
+    fn initial_snapshot_notifications_carry_java_offsets() {
+        let selects = Selects::default();
+        let fresh = Scope::Captured(&selects, true, false);
+        assert_eq!(fresh.started(), Some(EMPTY));
+        assert_eq!(fresh.running(), Some(RUNNING));
+        assert_eq!(fresh.aborted(false), Some(EMPTY));
+        assert_eq!(fresh.aborted(true), Some(RUNNING));
+        let again = Scope::Captured(&selects, true, true);
+        assert_eq!(again.started(), None);
+        assert_eq!(again.aborted(false), Some(EMPTY));
+    }
 
     #[test]
     fn the_query_timeout_counts_whole_seconds_like_jdbc() {
