@@ -104,7 +104,6 @@ pub enum Interning {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Recovery {
     pub name: Option<Box<str>>,
     #[serde(rename = "skip.unparseable.ddl", default, deserialize_with = "flag")]
@@ -223,7 +222,7 @@ fn each_line<E: From<Error>>(
 
 impl Configured {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let mut recovery: Recovery = properties.section_without(PREFIX, &STORES)?;
+        let mut recovery: Recovery = properties.lenient(PREFIX, &STORES)?;
         let prefix = properties.get("debezium.source.topic.prefix").map(str::trim);
         if recovery.name.is_none() {
             recovery.name = prefix.map(|prefix| format!("{prefix}-schemahistory").into());
@@ -239,25 +238,25 @@ impl Configured {
         let plan = match properties.get(CLASS).map_or(KAFKA, str::trim) {
             "io.debezium.relational.history.MemorySchemaHistory" => Plan::Memory,
             "io.debezium.storage.file.history.FileSchemaHistory" => {
-                Plan::File(properties.section(&format!("{PREFIX}file."))?)
+                Plan::File(properties.lenient(&format!("{PREFIX}file."), &[])?)
             }
             "io.debezium.storage.redis.history.RedisSchemaHistory" => {
                 Plan::Redis(Box::new(redis::Plan::new(properties, &format!("{PREFIX}redis."))?))
             }
             "io.debezium.storage.jdbc.history.JdbcSchemaHistory" => {
-                Plan::Jdbc(Box::new(properties.section(&format!("{PREFIX}jdbc."))?))
+                Plan::Jdbc(Box::new(properties.lenient(&format!("{PREFIX}jdbc."), &[])?))
             }
             "io.debezium.storage.nats.history.NatsSchemaHistory" => {
                 Plan::Nats(Box::new(nats::Plan::new(properties, &format!("{PREFIX}nats."))?))
             }
             "io.debezium.storage.s3.history.S3SchemaHistory" => {
-                Plan::S3(Box::new(properties.section(&format!("{PREFIX}s3."))?))
+                Plan::S3(Box::new(properties.lenient(&format!("{PREFIX}s3."), &[])?))
             }
             "io.debezium.storage.azure.blob.history.AzureBlobSchemaHistory" => {
-                Plan::Azure(Box::new(properties.section(&format!("{PREFIX}azure."))?))
+                Plan::Azure(Box::new(properties.lenient(&format!("{PREFIX}azure."), &[])?))
             }
             "io.debezium.storage.rocketmq.history.RocketMqSchemaHistory" => {
-                Plan::RocketMq(Box::new(properties.section(&format!("{PREFIX}rocketmq."))?))
+                Plan::RocketMq(Box::new(properties.lenient(&format!("{PREFIX}rocketmq."), &[])?))
             }
             KAFKA => Plan::Kafka(Box::new(kafka::Plan::new(properties, recovery_name)?)),
             other => return Err(Error::Unknown(other.into())),
@@ -356,6 +355,23 @@ mod tests {
             (recovery.connector_class.as_deref(), recovery.connector_id.as_deref()),
             (Some("c"), Some("i"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_like_java() -> Result<(), Box<dyn std::error::Error>> {
+        let history = "debezium.source.schema.history.internal";
+        for (class, store) in [
+            ("io.debezium.relational.history.MemorySchemaHistory", "x"),
+            ("io.debezium.storage.file.history.FileSchemaHistory", "file"),
+            ("io.debezium.storage.redis.history.RedisSchemaHistory", "redis"),
+            ("io.debezium.storage.nats.history.NatsSchemaHistory", "nats"),
+        ] {
+            let text = format!(
+                "{history}={class}\n{history}.file.filename=h.dat\n{history}.redis.address=h:1\n{history}.unknown.key=1\n{history}.{store}.Unknown=2\n"
+            );
+            Configured::new(&Properties::parse(&text)?)?;
+        }
         Ok(())
     }
 }

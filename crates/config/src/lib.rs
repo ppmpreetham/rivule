@@ -56,11 +56,54 @@ impl Properties {
         prefix: &str,
         excluded: &[&str],
     ) -> Result<T, Error> {
+        self.filtered(prefix, |key| !excluded.iter().any(|name| is_under(key, name)))
+    }
+
+    pub fn section_within<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        included: &[&str],
+    ) -> Result<T, Error> {
+        self.filtered(prefix, |key| included.iter().any(|name| is_under(key, name)))
+    }
+
+    fn filtered<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<T, Error> {
         let pairs = self
             .pairs(prefix)
-            .filter(|(key, _)| !excluded.iter().any(|name| is_under(key, name)))
+            .filter(|(key, _)| keep(key))
             .map(|(key, value)| (key.to_owned(), java_trim(value).to_owned()));
         envy::from_iter(pairs).map_err(|error| Error::Section(prefix.into(), error))
+    }
+
+    pub fn lenient<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        excluded: &[&str],
+    ) -> Result<T, Error> {
+        let Lenient(value, ignored) = self.section_without(prefix, excluded)?;
+        for key in ignored {
+            let key = self
+                .pairs(prefix)
+                .find(|(name, _)| name.eq_ignore_ascii_case(&key))
+                .map_or(key.as_str(), |(name, _)| name);
+            tracing::warn!("the option {prefix}{key} is not known and is ignored");
+        }
+        Ok(value)
+    }
+}
+
+struct Lenient<T>(T, Vec<String>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut ignored = Vec::new();
+        let value =
+            serde_ignored::deserialize(deserializer, |path| ignored.push(path.to_string()))?;
+        Ok(Self(value, ignored))
     }
 }
 
@@ -398,6 +441,22 @@ mod tests {
     #[test]
     fn values_are_trimmed_like_java() {
         assert_eq!(super::java_trim("\u{1} a\u{a0} \t"), "a\u{a0}");
+    }
+
+    #[derive(Debug, PartialEq, Eq, Deserialize)]
+    struct Loose {
+        port: u16,
+    }
+
+    #[test]
+    fn lenient_sections_ignore_unknown_keys_like_java() {
+        let properties =
+            Properties::parse("x.port=5\nx.Other.Key=1\nx.skip.me=2").expect("properties");
+        let loose: Loose = properties.lenient("x.", &["skip."]).expect("lenient");
+        assert_eq!(loose, Loose { port: 5 });
+        let within: Loose = properties.section_within("x.", &["port"]).expect("within");
+        assert_eq!(within, Loose { port: 5 });
+        assert!(properties.lenient::<Loose>("y.", &[]).is_err());
     }
 
     #[test]

@@ -9,7 +9,6 @@ use tokio::io::AsyncWriteExt;
 use super::{Error, NEWLINE, Record, Store, each_line};
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     filename: PathBuf,
 }

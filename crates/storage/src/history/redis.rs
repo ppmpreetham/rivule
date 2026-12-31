@@ -11,7 +11,6 @@ use super::{Error, Record, Store};
 const PAGE: usize = 1000;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default = "default_key")]
     key: Box<str>,
@@ -64,7 +63,7 @@ fn after(id: &[u8]) -> Option<(u64, u64)> {
 
 impl Plan {
     pub fn new(properties: &Properties, prefix: &str) -> Result<Self, Error> {
-        let own = properties.section_without(prefix, &RedisSettings::KEYS)?;
+        let own = properties.lenient(prefix, &RedisSettings::KEYS)?;
         Ok(Self(properties.section(prefix)?, own))
     }
 }

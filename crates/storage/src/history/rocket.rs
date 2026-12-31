@@ -38,7 +38,6 @@ const BATCH: i64 = 10;
 const LITE_PULL: i64 = 22;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     topic: Box<str>,
     #[serde(rename = "name.srv.addr")]

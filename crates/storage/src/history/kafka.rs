@@ -25,7 +25,6 @@ const FIVE_YEARS: i64 = 5 * 365 * 24 * 60 * 60 * 1000;
 const MAX_RETENTION: &str = "9223372036854775807";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     topic: Box<str>,
     #[serde(rename = "bootstrap.servers")]
@@ -80,7 +79,7 @@ impl Plan {
     pub fn new(properties: &Properties, name: Option<&str>) -> Result<Self, Error> {
         let name = name.map_or_else(|| Uuid::new_v4().to_string().into(), Into::into);
         Ok(Self {
-            settings: properties.section(&format!("{PREFIX}kafka."))?,
+            settings: properties.lenient(&format!("{PREFIX}kafka."), &[])?,
             name,
             producer: options(properties, "producer."),
             consumer: options(properties, "consumer."),
