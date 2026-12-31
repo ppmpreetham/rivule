@@ -104,6 +104,8 @@ pub enum Error {
     Option(Box<str>),
     #[error("java.security.NoSuchAlgorithmException: {0} MessageDigest not available")]
     Algorithm(Box<str>),
+    #[error("java.util.NoSuchElementException: No value present (column {0})")]
+    Unscaled(Box<str>),
     #[error("Invalid SchemaBuilder call: doc has already been set (column {0})")]
     Documented(Box<str>),
     #[error("java.lang.IndexOutOfBoundsException: Index {0} out of bounds for length {0}")]
