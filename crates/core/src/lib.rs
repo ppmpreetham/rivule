@@ -1,6 +1,7 @@
 mod bins;
 mod blob;
 mod changes;
+mod deep;
 mod event;
 mod geometry;
 mod java;
@@ -20,6 +21,7 @@ pub use changes::{
     ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, identifier_parts,
     same_name, table_id,
 };
+pub use deep::deep;
 pub use event::{
     Change, Chunk, Description, Fields, Metadata, Operation, Parent, Reshape, Row, Scalar,
     SnapshotRecord, Source, TableName,

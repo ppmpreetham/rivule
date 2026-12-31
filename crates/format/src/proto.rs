@@ -1,6 +1,6 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
 
-use rivule_core::{Field, Schema, Type};
+use rivule_core::{Field, Schema, Type, deep};
 
 use super::{DECIMAL, Error};
 
@@ -89,14 +89,13 @@ impl TryFrom<&Schema<'_>> for Message {
     fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
         let full = schema.name.as_deref().unwrap_or_default();
         let (package, name) = full.rsplit_once('.').unwrap_or(("", full));
-        Ok(Self {
-            name: name.into(),
-            package: package.into(),
-            fields: (1..)
+        let fields = deep(|| {
+            (1..)
                 .zip(schema.fields.iter().flatten())
                 .map(|(tag, field)| Slot::new(tag, field))
-                .collect::<Result<_, _>>()?,
-        })
+                .collect::<Result<_, _>>()
+        })?;
+        Ok(Self { name: name.into(), package: package.into(), fields })
     }
 }
 
@@ -169,7 +168,7 @@ impl Kind {
     fn has_decimal(&self) -> bool {
         match self {
             Self::Decimal { .. } => true,
-            Self::Message(message) => message.has_decimal(),
+            Self::Message(message) => deep(|| message.has_decimal()),
             _ => false,
         }
     }
@@ -191,7 +190,7 @@ impl Message {
             let first =
                 !self.fields[..index].iter().any(|seen| seen.kind.name() == field.kind.name());
             match &field.kind {
-                Kind::Message(message) if first => message.write(f, depth + 1)?,
+                Kind::Message(message) if first => deep(|| message.write(f, depth + 1))?,
                 Kind::Entry if first => {
                     let pad = pad + 2;
                     writeln!(f, "{:pad$}message {ENTRY} {{", "")?;

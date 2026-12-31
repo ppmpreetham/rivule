@@ -6,7 +6,7 @@ use rivule_core::{Decimals, Form, JsonOptions, Schema, Type};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
 
-use super::avro::Names;
+use super::avro;
 use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
 use super::proto::Root;
 use super::protobuf;
@@ -514,7 +514,7 @@ impl Plain {
             Self::Header => Codec::Header,
             Self::Json { schemas: false, options } => Codec::Json(options),
             Self::Json { schemas: true, options } => {
-                let schema = text::json_text(&schema.shown(options.decimals))?;
+                let schema = text::json_text(&schema.shown(options.decimals), text::NESTING - 1)?;
                 Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into(), options)
             }
         })
@@ -584,7 +584,7 @@ impl Format {
             }
             Self::CloudEvents(_) => Ok(Codec::Null),
             Self::Registered(registry) => {
-                let text = text::json_text(schema)?;
+                let text = text::json_text(schema, text::NESTING)?;
                 let id = registry.register(topic, role, "KCONNECT", &text).await?;
                 let prefix = format!(r#"{{"schemaId":{id},"payload":"#).into();
                 Ok(Codec::JsonSchema(prefix, JsonOptions::KAFKA))
@@ -633,7 +633,7 @@ impl Codec {
             Self::Json(_) => text::write_json(value, out)?,
             Self::JsonSchema(prefix, _) => {
                 out.extend_from_slice(prefix.as_bytes());
-                text::write_json(value, &mut *out)?;
+                text::json_within(value, &mut *out, text::NESTING - 1)?;
                 out.push(b'}');
             }
             Self::Text => text::encode(value, out)?,
@@ -666,7 +666,7 @@ pub async fn avro(
     role: Role,
     schema: &Schema<'_>,
 ) -> Result<(Codec, u32), Error> {
-    registered(registry, topic, role, &Names::default().convert(schema).to_string()).await
+    registered(registry, topic, role, &avro::schema_text(schema)?).await
 }
 
 pub async fn registered(
@@ -675,9 +675,9 @@ pub async fn registered(
     role: Role,
     text: &str,
 ) -> Result<(Codec, u32), Error> {
+    let schema = Box::new(text.replace(DECIMAL_TAG, "").parse()?);
     let id = registry.register(topic, role, "AVRO", text).await?;
-    let physical = text.replace(DECIMAL_TAG, "");
-    Ok((Codec::Avro { id, schema: Box::new(physical.parse()?), header: None }, id))
+    Ok((Codec::Avro { id, schema, header: None }, id))
 }
 
 fn header_id(id: u32, bytes: bool) -> ArrayVec<u8, 24> {
@@ -750,14 +750,66 @@ mod tests {
     use serde::Serialize;
 
     use super::{
-        ApicurioText, Codec, DECIMAL, Error, Format, Headed, Names, Plain, Root, Settings,
-        header_id,
+        ApicurioText, Codec, DECIMAL, Error, Format, Headed, Plain, Root, Settings, header_id,
     };
+    use crate::avro::{self, Names};
     use crate::registry::Role;
 
     fn settings(entries: &[(&str, &str)]) -> Result<Settings, serde_json::Error> {
         let map = entries.iter().map(|&(key, value)| (key.into(), value.into()));
         serde_json::from_value(serde_json::Value::Object(map.collect()))
+    }
+
+    struct Nest(usize);
+
+    impl Serialize for Nest {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap as _;
+            rivule_core::deep(|| match self.0 {
+                0 => serializer.serialize_i32(1),
+                depth => {
+                    let mut map = serializer.serialize_map(Some(1))?;
+                    map.serialize_entry("a", &Self(depth - 1))?;
+                    map.end()
+                }
+            })
+        }
+    }
+
+    fn nested(depth: usize) -> Schema<'static> {
+        (0..depth).fold(Schema::from(Type::Int32).optional(), |inner, level| {
+            Schema { name: Some(format!("n{level}").into()), ..Type::Struct.into() }
+                .field("a", inner)
+                .optional()
+        })
+    }
+
+    #[test]
+    fn deep_values_follow_the_nesting_limits_of_java() -> Result<(), Box<dyn StdError>> {
+        let mut out = Vec::new();
+        let json = Codec::Json(JsonOptions::KAFKA);
+        json.encode(|_| Nest(1000), &mut out)?;
+        assert_eq!((out.len(), out.get(4995..5003)), (6001, Some(&b"{\"a\":1}}"[..])));
+        assert!(json.encode(|_| Nest(1001), &mut Vec::new()).is_err());
+        let schemas = Plain::Json { schemas: true, options: JsonOptions::KAFKA };
+        let codec = schemas.codec(&nested(400))?;
+        out.clear();
+        codec.encode(|_| Nest(400), &mut out)?;
+        assert!(out.starts_with(br#"{"schema":{"type":"struct","fields":[{"type":"struct","#));
+        assert!(schemas.codec(&nested(600)).is_err());
+        let enveloped = Codec::JsonSchema(r#"{"schema":{},"payload":"#.into(), JsonOptions::KAFKA);
+        assert!(enveloped.encode(|_| Nest(999), &mut Vec::new()).is_ok());
+        assert!(enveloped.encode(|_| Nest(1000), &mut Vec::new()).is_err());
+        let schema = nested(1000);
+        let root = Root::try_from(&schema)?;
+        assert!(root.to_string().contains("message n0 {"));
+        let protobuf = Codec::Protobuf { id: 5, root };
+        out.clear();
+        protobuf.encode(|_| Nest(1000), &mut out)?;
+        assert_eq!(out.len(), 6 + 128 + 936 * 3);
+        assert!(matches!(avro::schema_text(&schema), Err(Error::AvroDepth(64))));
+        assert!(avro::schema_text(&nested(63)).is_ok());
+        Ok(())
     }
 
     #[test]

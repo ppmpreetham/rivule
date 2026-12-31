@@ -82,12 +82,23 @@ impl Namer {
 
     #[must_use]
     pub fn is_valid(self, name: &str) -> bool {
-        let mut units = name.encode_utf16();
+        self.is_valid_units(name.encode_utf16())
+    }
+
+    pub fn is_valid_units(self, mut units: impl Iterator<Item = u16>) -> bool {
         units.next().is_none_or(|unit| self.first(unit)) && units.all(|unit| self.rest(unit))
     }
 
     pub fn write(self, name: &str, out: &mut impl Write) -> fmt::Result {
-        for (at, unit) in name.encode_utf16().enumerate() {
+        self.write_units(name.encode_utf16(), out)
+    }
+
+    pub fn write_units(
+        self,
+        units: impl Iterator<Item = u16>,
+        out: &mut impl Write,
+    ) -> fmt::Result {
+        for (at, unit) in units.enumerate() {
             let valid = if at == 0 { self.first(unit) } else { self.rest(unit) };
             match char::from_u32(u32::from(unit)) {
                 Some(char) if valid => out.write_char(char)?,

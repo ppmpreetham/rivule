@@ -2,14 +2,30 @@ use std::borrow::Cow;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use rivule_core::{Schema, Type};
+use rivule_core::{Schema, Type, deep};
 use serde_json::{Map, Value, json};
 
-use super::DECIMAL;
+use super::{DECIMAL, Error};
 
 const DEFAULT_PRECISION: &str = "64";
 pub const ANONYMOUS: &str = "io.confluent.connect.avro.ConnectDefault";
 const MAP_ENTRY: &str = "io.confluent.connect.avro.MapEntry";
+const LEVELS: usize = 64;
+
+pub fn schema_text(schema: &Schema<'_>) -> Result<String, Error> {
+    if levels(schema) > LEVELS {
+        return Err(Error::AvroDepth(LEVELS));
+    }
+    Ok(Names::default().convert(schema).to_string())
+}
+
+fn levels(schema: &Schema<'_>) -> usize {
+    deep(|| {
+        let inner = [&schema.keys, &schema.values, &schema.items].into_iter().flatten();
+        let fields = schema.fields.iter().flatten().map(|field| field.schema.as_ref());
+        1 + inner.map(AsRef::as_ref).chain(fields).map(levels).max().unwrap_or(0)
+    })
+}
 
 #[derive(Default)]
 pub struct Names<'s> {

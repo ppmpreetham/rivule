@@ -1,5 +1,7 @@
 use std::fmt::{Debug, Formatter, Result as Formatted};
-use std::hash::BuildHasher as _;
+use std::hash::{BuildHasher as _, Hash};
+use std::io::Write as _;
+use std::iter::from_fn;
 use std::mem::take;
 
 use bumpalo::Bump;
@@ -11,10 +13,12 @@ use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex;
 use hifijson::{Error, Expect, Read as _, SliceLexer};
-use rivule_core::{Adjuster, Conflict, Form, Schema, Type};
+use rivule_core::{Adjuster, Conflict, Form, Schema, Type, deep};
+use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_json::value::RawValue;
 
-const DEPTH: usize = 128;
+const DEPTH: usize = 1000;
 const SCAN: usize = 16;
 const NUMBER_DIGITS: usize = 1000;
 const NAME_UNITS: usize = 50_000;
@@ -42,15 +46,113 @@ pub struct Expansion {
     pub empty_arrays: EmptyArrays,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Text<'a> {
+    Plain(&'a str),
+    Wide(&'a [u8]),
+}
+
+enum Piece<'a> {
+    Run(&'a str),
+    Lone(u16),
+}
+
+fn pieces(bytes: &[u8]) -> impl Iterator<Item = Piece<'_>> {
+    let mut rest = bytes;
+    from_fn(move || {
+        let lone = |pair: &[u8]| pair[0] == 0xED && pair[1] >= 0xA0;
+        let at = rest.windows(2).position(lone).unwrap_or(rest.len());
+        if at > 0 {
+            let (run, tail) = rest.split_at(at);
+            rest = tail;
+            return str::from_utf8(run).ok().map(Piece::Run);
+        }
+        let (&[_, high, low], tail) = rest.split_first_chunk::<3>()?;
+        rest = tail;
+        Some(Piece::Lone(0xD000 | u16::from(high & 0x3F) << 6 | u16::from(low & 0x3F)))
+    })
+}
+
+impl<'a> Text<'a> {
+    fn units(self) -> impl Iterator<Item = u16> + 'a {
+        let (plain, wide) = match self {
+            Self::Plain(text) => (text, &[][..]),
+            Self::Wide(bytes) => ("", bytes),
+        };
+        plain.encode_utf16().chain(pieces(wide).flat_map(|piece| {
+            let (run, lone) = match piece {
+                Piece::Run(run) => (run, None),
+                Piece::Lone(unit) => ("", Some(unit)),
+            };
+            run.encode_utf16().chain(lone)
+        }))
+    }
+
+    fn longer(self, units: usize) -> bool {
+        let bytes = match self {
+            Self::Plain(text) => text.as_bytes(),
+            Self::Wide(bytes) => bytes,
+        };
+        bytes.len() > units && self.units().nth(units).is_some()
+    }
+
+    fn escaped(self, bump: &'a Bump) -> &'a str {
+        let bytes = match self {
+            Self::Plain(text) => return text,
+            Self::Wide(bytes) => bytes,
+        };
+        let mut out = String::with_capacity_in(bytes.len() + 3, bump);
+        for piece in pieces(bytes) {
+            match piece {
+                Piece::Run(run) => out.push_str(run),
+                Piece::Lone(unit) => {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "\\u{unit:04X}");
+                }
+            }
+        }
+        out.into_bump_str()
+    }
+}
+
+fn lossy(bytes: &[u8]) -> std::string::String {
+    pieces(bytes).fold(std::string::String::with_capacity(bytes.len()), |mut out, piece| {
+        match piece {
+            Piece::Run(run) => out.push_str(run),
+            Piece::Lone(_) => out.push('?'),
+        }
+        out
+    })
+}
+
+fn json_text(bytes: &[u8]) -> Result<Box<RawValue>, rivule_format::Error> {
+    let mut out = std::vec::Vec::with_capacity(bytes.len() + 8);
+    out.push(b'"');
+    for piece in pieces(bytes) {
+        match piece {
+            Piece::Run(run) => {
+                let start = out.len();
+                rivule_format::write_json(&run, &mut out)?;
+                out.pop();
+                out.remove(start);
+            }
+            Piece::Lone(unit) => write!(out, "\\u{unit:04X}").map_err(serde_json::Error::io)?,
+        }
+    }
+    out.push(b'"');
+    let text = std::string::String::from_utf8(out).map_err(serde_json::Error::custom)?;
+    Ok(RawValue::from_string(text)?)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Node<'a> {
     Null,
     Bool(bool),
     Int(i64),
     Double(f64),
-    Text(&'a str),
+    Text(Text<'a>),
     Array(&'a [Self]),
-    Object(&'a [(&'a str, Self)], Option<&'a Index<'a>>),
+    Object(&'a [(Text<'a>, Self)], Option<&'a Index<'a>>),
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +172,11 @@ impl Debug for Index<'_> {
     }
 }
 
-fn position<T>(index: Option<&Index<'_>>, list: &[(&str, T)], name: &str) -> Option<usize> {
+fn position<K: Copy + Eq + Hash, T>(
+    index: Option<&Index<'_>>,
+    list: &[(K, T)],
+    name: K,
+) -> Option<usize> {
     let same = |at: usize| list.get(at).is_some_and(|&(known, _)| known == name);
     match index {
         Some(index) => index.table.find(index.hashing.hash_one(name), |&at| same(at)).copied(),
@@ -78,27 +184,32 @@ fn position<T>(index: Option<&Index<'_>>, list: &[(&str, T)], name: &str) -> Opt
     }
 }
 
-fn near<T>(index: Option<&Index<'_>>, list: &[(&str, T)], at: usize, name: &str) -> Option<usize> {
+fn near<K: Copy + Eq + Hash, T>(
+    index: Option<&Index<'_>>,
+    list: &[(K, T)],
+    at: usize,
+    name: K,
+) -> Option<usize> {
     let here = list.get(at).is_some_and(|&(known, _)| known == name);
     if here { Some(at) } else { position(index, list, name) }
 }
 
-struct Entries<'a, T> {
-    list: Vec<'a, (&'a str, T)>,
+struct Entries<'a, K, T> {
+    list: Vec<'a, (K, T)>,
     index: Option<Index<'a>>,
     arena: Arena<'a>,
 }
 
-impl<'a, T: Copy> Entries<'a, T> {
+impl<'a, K: Copy + Eq + Hash, T: Copy> Entries<'a, K, T> {
     fn new(arena: Arena<'a>, capacity: usize) -> Self {
         Self { list: Vec::with_capacity_in(capacity, arena.bump), index: None, arena }
     }
 
-    fn position(&self, name: &str) -> Option<usize> {
+    fn position(&self, name: K) -> Option<usize> {
         position(self.index.as_ref(), &self.list, name)
     }
 
-    fn push(&mut self, name: &'a str, value: T) {
+    fn push(&mut self, name: K, value: T) {
         let Arena { bump, hashing } = self.arena;
         let at = self.list.len();
         self.list.push((name, value));
@@ -119,11 +230,15 @@ impl<'a, T: Copy> Entries<'a, T> {
         }
     }
 
-    fn finish(self) -> (&'a [(&'a str, T)], Option<&'a Index<'a>>) {
+    fn finish(self) -> (&'a [(K, T)], Option<&'a Index<'a>>) {
         let bump = self.arena.bump;
         let index = self.index.map(|index| &*bump.alloc(index));
         (self.list.into_bump_slice(), index)
     }
+}
+
+fn deeply<T: Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    deep(|| value.serialize(serializer))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -135,8 +250,8 @@ pub enum Shape<'a> {
     Double,
     Text,
     EmptyArray,
-    Array(&'a Self),
-    Object(&'a [(&'a str, Self)]),
+    Array(#[serde(serialize_with = "deeply")] &'a Self),
+    Object(#[serde(serialize_with = "deeply")] &'a [(&'a str, Self)]),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +277,8 @@ pub enum Invalid {
     Unknown,
     #[error("the items of an array have different types")]
     Mixed,
+    #[error("a field name holds half a surrogate pair and field names are not adjusted")]
+    Surrogate,
 }
 
 impl From<Expect> for Invalid {
@@ -176,37 +293,88 @@ struct Parser<'a> {
     depth: usize,
 }
 
-fn longer(text: &str, units: usize) -> bool {
-    text.len() > units && text.encode_utf16().nth(units).is_some()
+struct Joined<'a> {
+    plain: &'a str,
+    bytes: Vec<'a, u8>,
+    high: Option<u16>,
+    wide: bool,
+}
+
+impl Joined<'_> {
+    fn flush(&mut self) {
+        if let Some(unit) = self.high.take() {
+            self.lone(unit);
+        }
+    }
+
+    fn lone(&mut self, unit: u16) {
+        self.wide = true;
+        let (high, low) = ((unit >> 6) as u8 & 0x3F, unit as u8 & 0x3F);
+        self.bytes.extend_from_slice(&[0xED, 0x80 | high, 0x80 | low]);
+    }
+
+    fn push(&mut self, char: char) {
+        self.bytes.extend_from_slice(char.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    fn unit(&mut self, unit: u16) {
+        if let Some(high) = self.high.take() {
+            match char::decode_utf16([high, unit]).next() {
+                Some(Ok(char)) => return self.push(char),
+                _ => self.lone(high),
+            }
+        }
+        match char::from_u32(u32::from(unit)) {
+            Some(char) => self.push(char),
+            None if unit < 0xDC00 => self.high = Some(unit),
+            None => self.lone(unit),
+        }
+    }
 }
 
 impl<'a> Parser<'a> {
-    fn bounded(self, lexer: &mut SliceLexer<'a>, units: usize) -> Result<&'a str, Invalid> {
+    fn bounded(self, lexer: &mut SliceLexer<'a>, units: usize) -> Result<Text<'a>, Invalid> {
         let text = self.text(lexer)?;
-        if longer(text, units) { Err(Invalid::Long) } else { Ok(text) }
+        if text.longer(units) { Err(Invalid::Long) } else { Ok(text) }
     }
 
-    fn text(self, lexer: &mut SliceLexer<'a>) -> Result<&'a str, Error> {
-        let joined = String::new_in(self.arena.bump);
-        let (plain, joined) = lexer.discarded().str_fold(
-            ("", joined),
-            |bytes, (plain, joined)| {
+    fn text(self, lexer: &mut SliceLexer<'a>) -> Result<Text<'a>, Error> {
+        let bytes = Vec::new_in(self.arena.bump);
+        let start = Joined { plain: "", bytes, high: None, wide: false };
+        let mut joined = lexer.discarded().str_fold(
+            start,
+            |bytes, joined| {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
                 let part = str::from_utf8(bytes).map_err(Utf8)?;
-                if joined.is_empty() && plain.is_empty() {
-                    *plain = part;
+                joined.flush();
+                if joined.bytes.is_empty() && joined.plain.is_empty() {
+                    joined.plain = part;
                 } else {
-                    joined.push_str(part);
+                    joined.bytes.extend_from_slice(part.as_bytes());
                 }
                 Ok::<_, Error>(())
             },
-            |lexer, (plain, joined)| {
-                joined.push_str(take(plain));
+            |lexer, joined| {
+                joined.bytes.extend_from_slice(take(&mut joined.plain).as_bytes());
                 let kind = lexer.take_next().ok_or(Escape::Eof).map_err(Escaped)?;
-                joined.push(lexer.escape(kind).map_err(Escaped)?);
+                if kind == b'u' {
+                    joined.unit(lexer.hex().map_err(Escaped)?);
+                } else {
+                    joined.flush();
+                    joined.push(lexer.escape(kind).map_err(Escaped)?);
+                }
                 Ok(())
             },
         )?;
-        Ok(if joined.is_empty() { plain } else { joined.into_bump_str() })
+        joined.flush();
+        let Joined { plain, bytes, wide, .. } = joined;
+        Ok(match (bytes.is_empty(), wide) {
+            (true, _) => Text::Plain(plain),
+            (false, true) => Text::Wide(bytes.into_bump_slice()),
+            (false, false) => Text::Plain(str::from_utf8(bytes.into_bump_slice()).map_err(Utf8)?),
+        })
     }
 
     fn number(lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
@@ -225,6 +393,10 @@ impl<'a> Parser<'a> {
     }
 
     fn node(self, next: u8, lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
+        deep(|| self.node_here(next, lexer))
+    }
+
+    fn node_here(self, next: u8, lexer: &mut SliceLexer<'a>) -> Result<Node<'a>, Invalid> {
         let inner = || {
             let depth = self.depth.checked_sub(1).ok_or(Invalid::Syntax(Error::Depth))?;
             Ok::<_, Invalid>(Self { depth, ..self })
@@ -290,6 +462,15 @@ impl Expansion {
         self,
         node: Node<'a>,
         arena: Arena<'a>,
+        names: Option<&mut Adjuster>,
+    ) -> Result<Option<Shape<'a>>, Invalid> {
+        deep(|| self.shape_here(node, arena, names))
+    }
+
+    fn shape_here<'a>(
+        self,
+        node: Node<'a>,
+        arena: Arena<'a>,
         mut names: Option<&mut Adjuster>,
     ) -> Result<Option<Shape<'a>>, Invalid> {
         Ok(Some(match node {
@@ -320,10 +501,7 @@ impl Expansion {
             Node::Object(fields, _) => {
                 let mut shapes = Entries::new(arena, fields.len());
                 for &(original, node) in fields {
-                    let name = match names.as_deref_mut() {
-                        Some(names) => adjusted(names, original, arena)?,
-                        None => original,
-                    };
+                    let name = adjusted(names.as_deref_mut(), original, arena)?;
                     let shape = self.shape(node, arena, names.as_deref_mut())?;
                     if let Some(shape) = shape.filter(|_| shapes.position(name).is_none()) {
                         shapes.push(name, shape);
@@ -336,28 +514,42 @@ impl Expansion {
 }
 
 fn adjusted<'a>(
-    names: &mut Adjuster,
-    original: &'a str,
+    names: Option<&mut Adjuster>,
+    original: Text<'a>,
     arena: Arena<'a>,
 ) -> Result<&'a str, Invalid> {
-    let Some(namer) = names.namer().filter(|namer| !namer.is_valid(original)) else {
-        return Ok(original);
+    let namer = names.as_ref().and_then(|names| names.namer());
+    let valid = |namer: rivule_core::Namer| match original {
+        Text::Plain(name) => namer.is_valid(name),
+        Text::Wide(_) => false,
+    };
+    let (Some(names), Some(namer)) = (names, namer.filter(|&namer| !valid(namer))) else {
+        return match original {
+            Text::Plain(name) => Ok(name),
+            Text::Wide(_) => Err(Invalid::Surrogate),
+        };
     };
     let mut name = String::new_in(arena.bump);
-    namer.write(original, &mut name).map_err(|_| Invalid::Unknown)?;
+    namer.write_units(original.units(), &mut name).map_err(|_| Invalid::Unknown)?;
     let name = name.into_bump_str();
-    names.remember(original, name)?;
+    names.remember(original.escaped(arena.bump), name)?;
     Ok(name)
 }
 
 impl<'a> Shape<'a> {
     fn merge(self, other: Self, arena: Arena<'a>) -> Result<Self, Invalid> {
+        deep(|| self.merge_here(other, arena))
+    }
+
+    fn merge_here(self, other: Self, arena: Arena<'a>) -> Result<Self, Invalid> {
         Ok(match (self, other) {
             (Self::Bytes, known)
             | (known, Self::Bytes)
             | (Self::EmptyArray, known @ Self::Array(_))
             | (known @ Self::Array(_), Self::EmptyArray) => known,
-            (left, right) if left == right => left,
+            (left, right) if !matches!(left, Self::Array(_) | Self::Object(_)) && left == right => {
+                left
+            }
             (Self::Array(left), Self::Array(right)) => {
                 Self::Array(arena.bump.alloc(left.merge(*right, arena)?))
             }
@@ -380,6 +572,10 @@ impl<'a> Shape<'a> {
     }
 
     pub fn schema(self, name: Option<&str>) -> Schema<'static> {
+        deep(|| self.schema_here(name))
+    }
+
+    fn schema_here(self, name: Option<&str>) -> Schema<'static> {
         match self {
             Self::Bytes => Type::Bytes.into(),
             Self::Bool => Type::Boolean.into(),
@@ -414,6 +610,12 @@ impl Document<'_> {
 
 impl Serialize for Document<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        deep(|| self.serialize_here(serializer))
+    }
+}
+
+impl Document<'_> {
+    fn serialize_here<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let form = self.form;
         match (self.node, self.shape) {
             (Node::Bool(value), _) => serializer.serialize_bool(value),
@@ -424,14 +626,19 @@ impl Serialize for Document<'_> {
             (Node::Double(value), _) => {
                 serializer.serialize_str(if value > 0.0 { "Infinity" } else { "-Infinity" })
             }
-            (Node::Text(text), _) => serializer.serialize_str(text),
+            (Node::Text(Text::Plain(text)), _) => serializer.serialize_str(text),
+            (Node::Text(Text::Wide(bytes)), _) => match form {
+                Form::Text(_) => json_text(bytes).map_err(S::Error::custom)?.serialize(serializer),
+                _ => serializer.serialize_str(&lossy(bytes)),
+            },
             (Node::Array(items), Shape::Array(&shape)) => {
                 serializer.collect_seq(items.iter().map(|&node| Self { node, shape, form }))
             }
             (Node::Array(_), _) => serializer.collect_seq([(); 0]),
             (Node::Object(fields, index), Shape::Object(shapes)) => {
                 serializer.collect_map(shapes.iter().enumerate().map(|(at, &(name, shape))| {
-                    let found = near(index, fields, at, name).and_then(|at| fields.get(at));
+                    let found =
+                        near(index, fields, at, Text::Plain(name)).and_then(|at| fields.get(at));
                     let node = found.map_or(Node::Null, |&(_, node)| node);
                     (name, Self { node, shape, form })
                 }))
@@ -466,15 +673,60 @@ mod tests {
         rules.parse(text, &arena, None).ok().and_then(|of| serde_json::to_string(&of).ok())
     }
 
+    fn nested(depth: usize) -> String {
+        format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth))
+    }
+
     #[test]
-    fn nesting_stops_after_128_containers() {
-        let nested = |depth: usize| format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+    fn nesting_stops_after_1000_containers_as_in_jackson() {
         let arena = Bump::new();
-        let text = nested(128);
-        let document = KEEP.parse(&text, &arena, None).expect("128 levels");
+        let text = nested(1000);
+        let document = KEEP.parse(&text, &arena, None).expect("1000 levels");
         assert!(serde_json::to_string(&document).is_ok_and(|out| out == text));
-        assert!(document.shape.schema(None).fields.is_some());
-        assert!(KEEP.parse(&nested(129), &arena, None).is_err());
+        let mut plain = Vec::new();
+        rivule_format::write_java(&document.with(Form::String), &mut plain).expect("text");
+        let java = format!("{}1{}", "Struct{a=".repeat(1000), "}".repeat(1000));
+        assert_eq!(str::from_utf8(&plain).ok(), Some(java.as_str()));
+        assert!(serde_json::to_string(&document.shape).is_ok());
+        let schema = document.shape.schema(Some("payload"));
+        assert!(serde_json::to_string(&schema).is_ok());
+        drop(schema);
+        assert!(KEEP.parse(&nested(1001), &arena, None).is_err());
+        let arrays = format!(r#"{{"a":{}1{}}}"#, "[".repeat(999), "]".repeat(999));
+        assert_eq!(expand(DROP, &arrays).as_deref(), Some(arrays.as_str()));
+        let arrays = format!(r#"{{"a":{}1{}}}"#, "[".repeat(1000), "]".repeat(1000));
+        assert!(expand(DROP, &arrays).is_none());
+        let merged = format!(r#"{{"a":[{},{}]}}"#, nested(990), nested(990));
+        assert!(expand(DROP, &merged).is_some());
+    }
+
+    #[test]
+    fn half_surrogate_pairs_are_written_like_java() {
+        let arena = Bump::new();
+        let text = r#"{"a":"x\ud83dy","b":"\ude00","c":"\ud83d\ude00","d":"\ud83d\ud83d\ude00\n","e":"\ud83d\u0041","f":"\ud83dz"}"#;
+        let document = DROP.parse(text, &arena, None).expect("expands");
+        let json = serde_json::to_string(&document.with(Form::TEXT)).unwrap_or_default();
+        assert_eq!(
+            json,
+            r#"{"a":"x\uD83Dy","b":"\uDE00","c":"😀","d":"\uD83D😀\n","e":"\uD83DA","f":"\uD83Dz"}"#
+        );
+        let mut plain = Vec::new();
+        rivule_format::write_java(&document.with(Form::String), &mut plain).expect("text");
+        assert_eq!(str::from_utf8(&plain).ok(), Some("Struct{a=x?y,b=?,c=😀,d=?😀\n,e=?A,f=?z}"));
+        let binary = serde_json::to_string(&document.with(Form::Binary)).unwrap_or_default();
+        assert_eq!(binary, r#"{"a":"x?y","b":"?","c":"😀","d":"?😀\n","e":"?A","f":"?z"}"#);
+        assert!(DROP.parse(r#"{"k\ud83d":1}"#, &arena, None).is_err());
+        let mut names = Adjuster::new(Adjustment::Avro, Kind::Field);
+        assert_eq!(adjust(&mut names, r#"{"k\ud83d":1}"#).as_deref(), Some(r#"{"k_":null}"#));
+        let mut names = Adjuster::new(Adjustment::AvroUnicode, Kind::Field);
+        let unicode = adjust(&mut names, r#"{"k\ud83d":1}"#);
+        assert_eq!(unicode.as_deref(), Some(r#"{"k_ud83d":null}"#));
+        let mut names = Adjuster::new(Adjustment::Avro, Kind::Field);
+        assert!(adjust(&mut names, r#"{"k\ud83d":1,"k-":2}"#).is_none());
+        let name = |units: usize| format!(r#"{{"{}":1}}"#, r"\ud83d".repeat(units));
+        let mut names = Adjuster::new(Adjustment::Avro, Kind::Field);
+        assert!(adjust(&mut names, &name(NAME_UNITS)).is_some());
+        assert!(adjust(&mut names, &name(NAME_UNITS + 1)).is_none());
     }
 
     #[test]
