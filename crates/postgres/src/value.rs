@@ -893,7 +893,7 @@ mod tests {
                     "specialValue": null}),
             ),
         ] {
-            assert_eq!(converted(mode, zoned, -1, text, Form::Text), Some(expected), "{text}");
+            assert_eq!(converted(mode, zoned, -1, text, Form::TEXT), Some(expected), "{text}");
         }
         let config = sample("");
         let kind = Kind::resolve(zoned, "", 0, -1, config.time).expect("a kind");
@@ -901,7 +901,7 @@ mod tests {
             kind,
             true,
             r#"{"2024-01-01 05:30:00+05:30",NULL}"#,
-            Setup { config: &config, form: Form::Text },
+            Setup { config: &config, form: Form::TEXT },
         );
         assert_eq!(
             array.and_then(|value| to_value(value).ok()),
