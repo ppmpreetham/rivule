@@ -153,15 +153,26 @@ impl Planned {
     pub fn trace<R: Row, S: Source>(
         &self,
         tracer: &Tracer,
-        row: &R,
+        row: Option<&R>,
         stamp: &Stamp<S>,
     ) -> Result<Carried, Error> {
         let Trace { at, encoding, operation, required } = &self.trace;
-        let scalar = at.map(|at| row.scalar(at));
+        let scalar = at.zip(row).map(|(at, row)| row.scalar(at));
         match context(scalar.as_ref()) {
             None if *required => Ok(Carried::new()),
             text => tracer.record(stamp, operation, text, *encoding),
         }
+    }
+
+    pub fn truncate<R: Row, S: Source>(
+        &self,
+        tracer: Option<&Tracer>,
+        stamp: &Stamp<S>,
+    ) -> Result<(), Error> {
+        if let Some(tracer) = tracer {
+            self.trace::<R, S>(tracer, None, stamp)?;
+        }
+        Err(Error::OutboxTruncate)
     }
 
     pub fn ready<R: Row>(&self, row: &R) -> Result<&Outbox, Error> {

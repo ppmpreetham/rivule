@@ -195,9 +195,11 @@ async fn retry(
             tracing::error!(error = cause, "Producer failure");
         }
         failures = failures.saturating_add(u32::from(running));
-        if failures > limit || !restarts.fail(running, now, &error) {
+        let exhausted = failures > limit;
+        if exhausted || !restarts.fail(running, now, &error) {
             save(engine, kept.saved.as_ref()).await;
-            return Err(deliver(engine, error).await);
+            let error = deliver(engine, error).await;
+            return Err(if exhausted { error } else { Error::Restarts(Box::new(error)) });
         }
         let delay = match running.then(|| delays.next()).flatten() {
             Some(delay) => {

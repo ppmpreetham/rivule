@@ -50,6 +50,8 @@ pub enum Error {
     Prerequisite(Box<str>, #[source] Box<Self>),
     #[error("Failed to start replication stream due to a non-retriable error")]
     Permanent(#[source] Box<Self>),
+    #[error("The maximum number of restart retries has been reached")]
+    Restarts(#[source] Box<Self>),
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]
@@ -330,6 +332,15 @@ mod tests {
             failed("replication slot \"s\" does not exist"),
             "Failed to start replication stream at 0/10"
         );
+    }
+
+    #[test]
+    fn used_up_restarts_wrap_the_last_error_like_java() {
+        let error = Error::Restarts(Box::new(Error::Disconnected));
+        assert_eq!(error.to_string(), "The maximum number of restart retries has been reached");
+        let cause = std::error::Error::source(&error).map(ToString::to_string);
+        assert_eq!(cause.as_deref(), Some("the catalog connection is closed"));
+        assert!(!error.is_retriable());
     }
 
     #[test]

@@ -560,12 +560,12 @@ impl Engine {
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
-                (Operation::Truncate, _) => return Err(Error::OutboxTruncate),
+                (Operation::Truncate, _) => return outbox.truncate::<R, S>(tracer.as_ref(), stamp),
                 _ => return Ok(()),
             },
             _ => return Ok(()),
         };
-        let carried = tracer.as_ref().map(|tracer| outbox.trace(tracer, row, stamp)).transpose()?;
+        let carried = tracer.as_ref().map(|it| outbox.trace(it, Some(row), stamp)).transpose()?;
         let outbox = outbox.ready(row)?;
         arena.reset();
         let routed = &outbox.read(row, arena, namers)?;
@@ -1013,6 +1013,7 @@ fn write<'c, R: Row, S: Source>(
 mod tests {
     use std::error::Error as StdError;
     use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
 
     use allocation_counter::measure;
@@ -2234,6 +2235,54 @@ mod tests {
             assert_eq!(message.topic, if traced { "seen" } else { "outbox.event.r" });
         }
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_truncates_are_traced_before_they_fail() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.tracing.with.context.field.only=false\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let ended: &'static AtomicUsize = Box::leak(Box::default());
+        let provider = SdkTracerProvider::builder().with_span_processor(Ended(ended)).build();
+        engine.tracer = Some(Tracer::new(&provider));
+        let table = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(table).await?;
+        let truncated = engine.emit(&channel, Change::<Line>::Truncate, Origin { name: "n" }, None);
+        assert!(matches!(truncated.await, Err(Error::OutboxTruncate)));
+        assert_eq!(ended.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct Ended(&'static AtomicUsize);
+
+    impl opentelemetry_sdk::trace::SpanProcessor for Ended {
+        fn on_start(&self, _: &mut opentelemetry_sdk::trace::Span, _: &opentelemetry::Context) {}
+
+        fn on_end(&self, _: opentelemetry_sdk::trace::SpanData) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(
+            &self,
+            _: std::time::Duration,
+        ) -> opentelemetry_sdk::error::OTelSdkResult {
+            Ok(())
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
