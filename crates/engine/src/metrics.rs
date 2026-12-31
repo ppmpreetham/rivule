@@ -370,10 +370,11 @@ pub struct Streaming {
     transactions: AtomicU64,
     transaction: AtomicU64,
     messages: AtomicU64,
+    unchanged: AtomicI64,
 }
 
 impl Streaming {
-    fn new(statistics: bool, advanced: bool) -> Self {
+    fn new(statistics: bool, advanced: bool, unchanged: bool) -> Self {
         Self {
             common: Common::new(),
             activity: advanced.then(|| Activity(Mutex::new(IndexMap::new()))),
@@ -382,6 +383,7 @@ impl Streaming {
             transactions: AtomicU64::new(0),
             transaction: AtomicU64::new(NO_TRANSACTION),
             messages: AtomicU64::new(0),
+            unchanged: AtomicI64::new(if unchanged { 0 } else { -1 }),
         }
     }
 
@@ -395,6 +397,9 @@ impl Streaming {
         self.transactions.store(0, Relaxed);
         self.transaction.store(NO_TRANSACTION, Relaxed);
         self.messages.store(0, Relaxed);
+        if self.skips_unchanged() {
+            self.unchanged.store(0, Relaxed);
+        }
     }
 
     fn seen(&self, operation: Operation, metadata: Metadata, now: i64) {
@@ -436,6 +441,18 @@ impl Streaming {
     pub fn messages(&self) -> u64 {
         self.messages.load(Relaxed)
     }
+
+    pub fn skips_unchanged(&self) -> bool {
+        self.unchanged.load(Relaxed) >= 0
+    }
+
+    pub fn unchanged_skipped(&self) {
+        self.unchanged.fetch_add(1, Relaxed);
+    }
+
+    pub fn unchanged(&self) -> i64 {
+        self.unchanged.load(Relaxed)
+    }
 }
 
 pub struct Meters {
@@ -469,7 +486,7 @@ impl Meters {
             tags => problems.check(TAGS, tags),
         };
         let tags = tags.map_or_else(|| Tags::new(plugin, &settings.prefix, None), Ok)?;
-        let streaming = Streaming::new(settings.statistics, settings.advanced);
+        let streaming = Streaming::new(settings.statistics, settings.advanced, settings.unchanged);
         Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, streaming))))
     }
 
@@ -538,13 +555,13 @@ pub fn leaked() -> &'static Meters {
 #[cfg(test)]
 pub fn tagged(tags: Option<&str>) -> &'static Meters {
     let tags = Tags::new("test", "srv", tags).expect("valid tags");
-    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, false))))
+    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, false, false))))
 }
 
 #[cfg(test)]
 pub fn advanced() -> &'static Meters {
     let tags = Tags::new("test", "srv", None).expect("valid tags");
-    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, true))))
+    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, true, false))))
 }
 
 #[cfg(test)]
@@ -611,6 +628,22 @@ mod tests {
             (captured, remaining, tables.len())
         });
         assert_eq!(counts, (2, 1, 3));
+    }
+
+    #[test]
+    fn unchanged_events_are_counted_only_when_skipped_like_java() {
+        let unchanged = |skip| {
+            let streaming = super::Streaming::new(true, false, skip);
+            let before = streaming.unchanged();
+            if streaming.skips_unchanged() {
+                streaming.unchanged_skipped();
+            }
+            let counted = streaming.unchanged();
+            streaming.reset();
+            (before, counted, streaming.unchanged())
+        };
+        assert_eq!(unchanged(false), (-1, -1, -1));
+        assert_eq!(unchanged(true), (0, 1, 0));
     }
 
     #[test]

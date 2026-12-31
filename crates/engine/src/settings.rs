@@ -36,6 +36,8 @@ pub struct Settings {
     pub statistics: bool,
     #[serde(rename = "advanced.metrics.enable", default, deserialize_with = "flag")]
     pub advanced: bool,
+    #[serde(rename = "skip.messages.without.change", default, deserialize_with = "flag")]
+    pub unchanged: bool,
 }
 
 fn default_name() -> String {

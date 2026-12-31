@@ -156,7 +156,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 30] = [
+    pub const SHARED: [&'static str; 31] = [
         "key.converter",
         "value.converter",
         "offset.storage",
@@ -187,6 +187,7 @@ impl Engine {
         "custom.metric.tags",
         "statistics.metrics.enabled",
         "advanced.metrics.enable",
+        "skip.messages.without.change",
     ];
 
     pub async fn open(
