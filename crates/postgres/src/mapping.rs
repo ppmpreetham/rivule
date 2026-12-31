@@ -303,7 +303,7 @@ mod tests {
     use super::{Algorithm, Hash, Hashing, Mapping, cut, truncates};
 
     fn mapped(config: &Config, action: Action<'_>, kind: Kind, text: Option<&str>) -> Json {
-        let setup = Setup { config, form: Form::Text };
+        let setup = Setup { config, form: Form::TEXT };
         let mapping = Mapping::new(action, true, -1).expect("mapping").expect("a mapping");
         let value =
             text.map_or(Value::Null, |text| Value::new(kind, false, text, setup).expect(text));

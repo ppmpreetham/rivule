@@ -190,9 +190,11 @@ impl<R: Row, S: Source> Serialize for Flat<'_, R, S> {
         let dropping = skip.iter().any(|&word| word != 0);
         let lifting = !lifts.fields.is_empty();
         let inserted = self.deleted.is_some() && self.replaces_null;
-        let raw = self.form == Form::String && !inserted && !dropping && !lifting;
+        let copied = inserted || dropping || lifting;
+        let raw = self.form == Form::String && !copied;
         let edited = Edited { row: self.row, edits, raw, side: self.side, cuts };
-        edited.write(self.form, &mut Skip::new(&mut map, skip))?;
+        let form = if copied { self.form.replacing_null() } else { self.form };
+        edited.write(form, &mut Skip::new(&mut map, skip))?;
         if let Some(deleted) = self.deleted {
             map.serialize_entry("__deleted", deleted)?;
         }

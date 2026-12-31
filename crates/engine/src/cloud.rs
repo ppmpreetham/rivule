@@ -913,7 +913,7 @@ impl<R: Row, S: Source> Serialize for Data<'_, R, S> {
                 let schema = self.schema.unwrap_or(text);
                 Described { schema, payload: &self.payload }.serialize(serializer)
             }
-            CloudData::Avro(_) | CloudData::Named { .. } if self.form == Form::Text => {
+            CloudData::Avro(_) | CloudData::Named { .. } if matches!(self.form, Form::Text(_)) => {
                 serializer.collect_str(&Base64Display::new(self.encoded, &STANDARD))
             }
             CloudData::Avro(_) | CloudData::Named { .. } => {
@@ -1033,7 +1033,7 @@ mod tests {
     fn codec(metadata: CloudMetadata) -> Result<CloudCodec, Box<dyn StdError>> {
         let at = SCHEMA.rfind(r#","name""#).ok_or("no name")?;
         Ok(CloudCodec {
-            event: Codec::Json,
+            event: Codec::Json(rivule_core::JsonOptions::KAFKA),
             data: CloudData::JsonSchema {
                 text: RawValue::from_string(SCHEMA.into())?,
                 name: Some(at..SCHEMA.len() - 1),

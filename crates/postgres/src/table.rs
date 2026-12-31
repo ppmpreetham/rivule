@@ -125,7 +125,7 @@ impl Field {
         type_name: &str,
         config: &Config,
     ) -> Self {
-        let setup = Setup { config, form: Form::Text };
+        let setup = Setup { config, form: Form::TEXT };
         let default = default
             .filter(|_| array || !kind.is_struct(config.decimal))
             .and_then(|expression| default_text(kind, array, type_name, expression))
@@ -144,7 +144,7 @@ impl Field {
         let default = self
             .default
             .as_ref()
-            .map(|_| to_raw_value(&self.absent(Setup { config, form: Form::Text })));
+            .map(|_| to_raw_value(&self.absent(Setup { config, form: Form::TEXT })));
         let optional = schema.optional || self.optional;
         Ok(Schema { optional, default: default.transpose()?, ..schema })
     }
@@ -167,12 +167,16 @@ impl Field {
         self.optional || !self.array && self.kind.schema(None, config).optional
     }
 
-    fn stored<'a>(&'a self, datum: Datum<'a>, site: Site<'a>) -> Value<'a> {
+    fn unset(&self, datum: Datum<'_>) -> bool {
         match datum {
-            Datum::Null if self.optional => Value::Null,
-            Datum::Text(_) if self.optional && self.kind == Kind::Unstreamed => Value::Null,
-            datum => self.value(datum, site),
+            Datum::Null => self.optional,
+            Datum::Text(_) => self.optional && self.kind == Kind::Unstreamed,
+            Datum::Unchanged => false,
         }
+    }
+
+    fn stored<'a>(&'a self, datum: Datum<'a>, site: Site<'a>) -> Value<'a> {
+        if self.unset(datum) { Value::Null } else { self.value(datum, site) }
     }
 
     fn convert<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Result<Value<'a>, Fault> {
@@ -198,6 +202,9 @@ impl Field {
     }
 
     fn value<'a>(&'a self, datum: Datum<'a>, site: Site<'a>) -> Value<'a> {
+        if site.setup.form.keeps_null() && self.unset(datum) {
+            return Value::Null;
+        }
         self.convert(datum, site.setup).unwrap_or_else(|fault| {
             match self.settle(fault, site.setup.config, false) {
                 Settled::Null => Value::Null,
@@ -302,7 +309,7 @@ impl<'a> Row<'a> {
     }
 
     fn check(self, keyed: bool) -> Result<(), Failed<'a>> {
-        let setup = self.setup(Form::Text);
+        let setup = self.setup(Form::TEXT);
         let mut columns = self.table.columns.iter().zip(self.data()).enumerate();
         columns.try_for_each(|(at, (column, datum))| {
             let Some(field) = &column.field else { return Ok(()) };
@@ -344,7 +351,7 @@ impl<'a> Record for Row<'a> {
     }
 
     fn changes(self, old: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
-        let setup = self.setup(Form::Text);
+        let setup = self.setup(Form::TEXT);
         let table = &self.table.id;
         self.columns().zip(old.columns()).filter(|((column, ..), _)| column.visible).map(
             move |((column, field, new), (_, _, old))| {
@@ -372,7 +379,7 @@ impl<'a> Record for Row<'a> {
     }
 
     fn scalar(&self, at: usize) -> Scalar<'_> {
-        match self.at(at, Form::Text) {
+        match self.at(at, Form::TEXT) {
             Mapped::Plain(Value::Null) => Scalar::Null,
             Mapped::Plain(Value::Int(value)) => Scalar::Int(value),
             Mapped::Plain(Value::Text(text)) => Scalar::Text(text),
@@ -434,7 +441,7 @@ impl PartialEq for Key<'_> {
 #[cfg(test)]
 mod tests {
     use rivule_core::{
-        Change, Form, Reshape, Row as Record, Scalar, Spatial as Step, Structure, Type,
+        Change, Form, JsonOptions, Reshape, Row as Record, Scalar, Spatial as Step, Structure, Type,
     };
     use rivule_engine::Channel;
     use serde_json::{Value as Json, json, to_value};
@@ -492,7 +499,7 @@ mod tests {
         };
         let row = Row { table: &table, config: &config, tuple: new, old: None };
         let shaped = |at, reshape| {
-            row.reshaped(at, Form::Text, reshape).and_then(|value| to_value(value).ok())
+            row.reshaped(at, Form::TEXT, reshape).and_then(|value| to_value(value).ok())
         };
         let swap = [Step::Swap(&[4326]), Step::Wkb];
         let stripped =
@@ -509,7 +516,7 @@ mod tests {
 
     fn emitted(options: &str, field: &Field, datum: Datum<'_>, key: bool) -> Result<Json, String> {
         let config = sample(options);
-        let setup = Setup { config: &config, form: Form::Text };
+        let setup = Setup { config: &config, form: Form::TEXT };
         let site = Site { table: "s.t", column: "c", setup };
         field.check(datum, site, key).map_err(|failed| failed.to_string())?;
         to_value(field.value(datum, site)).map_err(|error| error.to_string())
@@ -547,6 +554,23 @@ mod tests {
         let wide = Datum::Text("{1:0.5}/40000");
         assert_eq!(converted("", &sparse, wide), Ok(Json::Null));
         assert_eq!(converted(FAIL, &sparse, wide), failed("sparsevec"));
+    }
+
+    #[test]
+    fn json_without_null_replacement_keeps_the_null_of_an_optional_column() {
+        let config = sample("");
+        let kept = JsonOptions { replaces_null: false, ..JsonOptions::KAFKA };
+        let written = |field: &Field, datum, form| {
+            let site = Site { table: "s.t", column: "c", setup: Setup { config: &config, form } };
+            to_value(field.value(datum, site)).ok()
+        };
+        let int = (Kind::Int(Width::Int), false);
+        let optional = field(int, false, Some("5"), "int4");
+        let required = field(int, true, Some("5"), "int4");
+        assert_eq!(written(&optional, Datum::Null, Form::TEXT), Some(json!(5)));
+        assert_eq!(written(&optional, Datum::Null, Form::Text(kept)), Some(Json::Null));
+        assert_eq!(written(&required, Datum::Null, Form::Text(kept)), Some(json!(5)));
+        assert_eq!(written(&optional, Datum::Text("7"), Form::Text(kept)), Some(json!(7)));
     }
 
     #[test]
@@ -612,7 +636,7 @@ mod tests {
         assert_eq!(converted(base64, &bytes(true), Datum::Unchanged), required("STRING"));
         let config = sample(base64);
         let site =
-            Site { table: "s.t", column: "c", setup: Setup { config: &config, form: Form::Text } };
+            Site { table: "s.t", column: "c", setup: Setup { config: &config, form: Form::TEXT } };
         let fault = Value::unchanged(Kind::Unknown, false, site.setup).expect_err("a fault");
         let warning = Failed { field: &bytes(false), site, fault }.to_string();
         assert!(
@@ -713,7 +737,7 @@ mod tests {
         let text = Field::new((Kind::Text(Text::Plain), false), (true, None), "", &config);
         let mapping = Mapping::new(Action::Hash(&hashing), true, 1).expect("a known algorithm");
         let column = Column { mapping, ..column("a", text) };
-        let setup = Setup { config: &config, form: Form::Text };
+        let setup = Setup { config: &config, form: Form::TEXT };
         let Some(field) = &column.field else { unreachable!() };
         let changed = |new, old| {
             column.changed(field, [Datum::Text(new), Datum::Text(old)], column.site("t", setup))

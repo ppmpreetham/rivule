@@ -846,7 +846,7 @@ struct Datum<'a, R> {
 impl<R: Row> Serialize for Datum<'_, R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let form =
-            if matches!(self.kind, Kind::Bytes | Kind::Map) { Form::Text } else { Form::Java };
+            if matches!(self.kind, Kind::Bytes | Kind::Map) { Form::TEXT } else { Form::Java };
         match self.row.value(self.at, form) {
             Some(value) if matches!(self.kind, Kind::Map) => serializer.collect_str(&Text(&value)),
             Some(value) if matches!(self.kind, Kind::Nested) => {

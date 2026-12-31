@@ -9,13 +9,16 @@ use std::sync::LazyLock;
 use arrayvec::ArrayString;
 use chrono::{DateTime, NaiveDate, NaiveTime, Offset, TimeDelta, TimeZone};
 use chrono_tz::{OffsetComponents, OffsetName, Tz, TzOffset};
+use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
 use smallvec::SmallVec;
 
 use super::bins::Table;
 use super::{Form, serialize_text};
 
 const PLAIN_REALS: Range<f64> = 1e-3..1e7;
+const NUMBER: usize = 1024;
 const DAY_MILLIS: i64 = 86_400_000;
 const GREGORIAN_DAY: i64 = -141_427;
 const UNIX_JULIAN_DAY: i64 = 2_440_588;
@@ -130,6 +133,29 @@ impl Display for JavaDecimal<'_> {
 impl Serialize for JavaDecimal<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+impl<'a> JavaDecimal<'a> {
+    #[must_use]
+    pub fn exact(text: &'a str, scale: usize) -> Option<Self> {
+        let number = text.strip_prefix('-').unwrap_or(text);
+        let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+        let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
+        let exact = !whole.is_empty() && digits(whole) && digits(fraction);
+        (exact && fraction.len() <= scale).then_some(Self { text, scale })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JsonNumber<T>(pub T);
+
+impl<T: Display> Serialize for JsonNumber<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut text = ArrayString::<NUMBER>::new();
+        write!(text, "{}", self.0).map_err(S::Error::custom)?;
+        let raw = serde_json::from_str::<&RawValue>(&text).map_err(S::Error::custom)?;
+        raw.serialize(serializer)
     }
 }
 
@@ -573,7 +599,7 @@ mod tests {
         }
         assert_eq!(utc(JavaDate::days(1, Form::String)), "Fri Jan 02 00:00:00 UTC 1970");
         assert_eq!(
-            serde_json::to_string(&JavaDate::days(1, Form::Text)).ok().as_deref(),
+            serde_json::to_string(&JavaDate::days(1, Form::TEXT)).ok().as_deref(),
             Some("1")
         );
     }

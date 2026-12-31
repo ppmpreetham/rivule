@@ -7,25 +7,68 @@ use num_bigint::BigInt;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
-use super::{JavaBuffer, JavaBytes};
+use super::{JavaBuffer, JavaBytes, JavaDecimal};
 
 const I128_DIGITS: usize = 38;
 const CHUNK: usize = 48;
 
 pub type Bytes = SmallVec<[u8; 96]>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Decimals {
+    #[default]
+    Base64,
+    Numeric,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JsonOptions {
+    pub decimals: Decimals,
+    pub replaces_null: bool,
+}
+
+impl JsonOptions {
+    pub const KAFKA: Self = Self { decimals: Decimals::Base64, replaces_null: true };
+}
+
+impl Default for JsonOptions {
+    fn default() -> Self {
+        Self::KAFKA
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    Text,
+    Text(JsonOptions),
     Binary,
     Java,
     String,
 }
 
 impl Form {
+    pub const TEXT: Self = Self::Text(JsonOptions::KAFKA);
+
     #[must_use]
     pub const fn is_java(self) -> bool {
         matches!(self, Self::Java | Self::String)
+    }
+
+    #[must_use]
+    pub const fn is_numeric(self) -> bool {
+        matches!(self, Self::Text(JsonOptions { decimals: Decimals::Numeric, .. }))
+    }
+
+    #[must_use]
+    pub const fn keeps_null(self) -> bool {
+        matches!(self, Self::Text(JsonOptions { replaces_null: false, .. }))
+    }
+
+    #[must_use]
+    pub const fn replacing_null(self) -> Self {
+        match self {
+            Self::Text(options) => Self::Text(JsonOptions { replaces_null: true, ..options }),
+            other => other,
+        }
     }
 }
 
@@ -41,7 +84,7 @@ pub struct RawBytes<'a>(pub &'a [u8], pub Form);
 impl Serialize for RawBytes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.1 {
-            Form::Text => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
+            Form::Text(_) => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
             Form::Binary | Form::Java | Form::String => serializer.serialize_bytes(self.0),
         }
     }
@@ -83,7 +126,7 @@ impl HexText<'_> {
 impl Serialize for HexText<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.form {
-            Form::Text => serializer.collect_str(self),
+            Form::Text(_) => serializer.collect_str(self),
             Form::String => serializer.collect_str(&JavaBuffer(self.text.len() / 2)),
             Form::Binary | Form::Java => serializer.collect_seq(self.octets()),
         }
@@ -123,6 +166,17 @@ pub fn unscaled(text: &str, scale: usize) -> Option<Bytes> {
 }
 
 #[must_use]
+pub fn decimal_text(bytes: &[u8], scale: usize) -> String {
+    let digits = BigInt::from_signed_bytes_be(bytes).to_string();
+    let (sign, digits) = digits.strip_prefix('-').map_or(("", &*digits), |rest| ("-", rest));
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    let point = if scale == 0 { "" } else { "." };
+    let text = format!("{sign}{whole}{point}{fraction}");
+    JavaDecimal { text: &text, scale }.to_string()
+}
+
+#[must_use]
 pub fn bits(text: &str) -> Bytes {
     let mut bytes = text
         .as_bytes()
@@ -138,7 +192,28 @@ mod tests {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
 
-    use super::{Form, HexText, bits, unscaled};
+    use super::{Form, HexText, bits, decimal_text, unscaled};
+    use crate::{JavaDecimal, JsonNumber};
+
+    #[test]
+    fn decimal_bytes_print_like_big_decimal() {
+        for (text, scale, java) in [
+            ("1.5000000", 7, "1.5000000"),
+            ("0.0000001", 7, "1E-7"),
+            ("-12.30", 2, "-12.30"),
+            ("12345678901234567890123", 0, "12345678901234567890123"),
+            ("0", 3, "0.000"),
+            ("-0.5", 1, "-0.5"),
+        ] {
+            let bytes = unscaled(text, scale).unwrap_or_default();
+            assert_eq!(decimal_text(&bytes, scale), java, "{text}");
+            let exact = JavaDecimal::exact(text, scale).map(JsonNumber);
+            assert_eq!(serde_json::to_string(&exact).ok().as_deref(), Some(java), "{text}");
+        }
+        for (text, scale) in [("NaN", 2), ("1.234", 2), ("-Infinity", 0), ("", 0), ("1e5", 0)] {
+            assert!(JavaDecimal::exact(text, scale).is_none(), "{text}");
+        }
+    }
 
     #[test]
     fn unscaled_is_shortest_twos_complement() {
@@ -175,6 +250,6 @@ mod tests {
     fn hex_chunks_join_into_one_base64_text() {
         let bytes = (0..=255).collect::<Vec<u8>>();
         let expected = STANDARD.encode(&bytes);
-        assert_eq!(HexText { text: &hex::encode(&bytes), form: Form::Text }.to_string(), expected);
+        assert_eq!(HexText { text: &hex::encode(&bytes), form: Form::TEXT }.to_string(), expected);
     }
 }

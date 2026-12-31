@@ -153,7 +153,7 @@ impl Display for Entries<'_> {
 impl Serialize for Entries<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0.form {
-            Form::Text => serializer.collect_seq(self.0.ordered()),
+            Form::Text(_) => serializer.collect_seq(self.0.ordered()),
             Form::String => serializer.collect_str(self),
             Form::Java => serializer.collect_map(self.0.ordered()),
             Form::Binary => {
@@ -190,19 +190,19 @@ mod tests {
     #[test]
     fn sparse_vectors_follow_java_hash_map_order() {
         let expected = json!({"dimensions": 5, "vector": [[1, 1.0], [5, 3.0], [3, 2.0]]});
-        assert_eq!(sparse("{1:1,3:2,5:3}/5", Form::Text), Some(expected));
+        assert_eq!(sparse("{1:1,3:2,5:3}/5", Form::TEXT), Some(expected));
         let empty = json!({"dimensions": 9, "vector": []});
-        assert_eq!(sparse("{}/9", Form::Text), Some(empty));
+        assert_eq!(sparse("{}/9", Form::TEXT), Some(empty));
         let entries = json!({"dimensions": 3, "vector": [{"key": 2, "value": 0.5}]});
         assert_eq!(sparse("{2:0.5}/3", Form::Binary), Some(entries));
         let text = json!({"dimensions": 5, "vector": "{1=1.0, 5=3.0E-5, 3=2.0}"});
         assert_eq!(sparse("{1:1,3:2,5:0.00003}/5", Form::String), Some(text));
         let trailing = json!({"dimensions": 5, "vector": [[1, 1.0], [3, 2.0]]});
-        assert_eq!(sparse("{1:1::,3:2,,}/5//", Form::Text), Some(trailing));
+        assert_eq!(sparse("{1:1::,3:2,,}/5//", Form::TEXT), Some(trailing));
         let broken =
             ["{1:1}", "{1:1}/5/6", "{1:1}/40000", "{1-1}/5", "{1:1:2}/5", "[1:1]/5", "{1:}/5"];
         for broken in broken {
-            assert_eq!(sparse(broken, Form::Text), None, "{broken}");
+            assert_eq!(sparse(broken, Form::TEXT), None, "{broken}");
         }
     }
 
@@ -215,7 +215,7 @@ mod tests {
         let floats = dense("[0.1,2,0.00001]", true);
         assert_eq!(floats.as_deref(), Some(r#"{ "values": [0.1, 2.0, 1.0E-5] }"#));
         assert_eq!(dense("[]", true).as_deref(), Some(r#"{ "values": [] }"#));
-        let sparse = |text| Sparse::parse(text, Form::Text).map(|sparse| Json(sparse).to_string());
+        let sparse = |text| Sparse::parse(text, Form::TEXT).map(|sparse| Json(sparse).to_string());
         let expected = r#"{ "dimensions": 30, "vector": { "3": 0.5, "17": 1.0E-9, "20": 1.0 } }"#;
         assert_eq!(sparse("{20:1,3:0.5,17:1e-9}/30").as_deref(), Some(expected));
         let sorted = r#"{ "dimensions": 5, "vector": { "1": 2.0, "3": 0.5 } }"#;

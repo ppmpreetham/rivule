@@ -1609,7 +1609,7 @@ mod tests {
             name: CloudOrigin::Generate,
         };
         let codec = CloudCodec {
-            event: Codec::Json,
+            event: Codec::Json(rivule_core::JsonOptions::KAFKA),
             data: CloudData::Json,
             content_type: "application/json",
             data_schema: None,
@@ -1636,7 +1636,7 @@ mod tests {
             let found = Found::read(&cloud.codec, header, scratch)?.ok_or("no event")?;
             let meta = &found.meta(scratch, &cloud, None)?;
             let body = Body { event: &record, unwrap: None, stamp: &stamp, extra };
-            let event = Clouding { cloud: &cloud, body, form: Form::Text, encoded: &[], meta };
+            let event = Clouding { cloud: &cloud, body, form: Form::TEXT, encoded: &[], meta };
             serde_json::to_writer(written, &event)?;
             Ok::<_, Box<dyn StdError>>(())
         };

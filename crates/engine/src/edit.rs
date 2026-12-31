@@ -202,7 +202,7 @@ impl Edit {
         match self {
             Self::Decimal => Form::Java,
             Self::Json | Self::Zone(_) | Self::Swap(_) | Self::Format(_) | Self::Vector => {
-                Form::Text
+                Form::TEXT
             }
         }
     }
@@ -384,11 +384,11 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
         match self.chain.split_last() {
             None => self.value.serialize(serializer),
             Some((&Edit::Zone(shift), rest)) => {
-                let inner = Applied { value: self.value, chain: rest, form: Form::Text };
+                let inner = Applied { value: self.value, chain: rest, form: Form::TEXT };
                 shift.write(&inner, self.form, serializer)
             }
             Some((&edit, rest)) => {
-                let inner = Applied { value: self.value, chain: rest, form: Form::Text };
+                let inner = Applied { value: self.value, chain: rest, form: Form::TEXT };
                 serializer.collect_str(&Text(&inner, edit == Edit::Json))
             }
         }
@@ -463,7 +463,7 @@ impl<M: SerializeMap> SerializeMap for ShiftMap<'_, M> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         match self.chain {
-            Some(chain) => self.map.serialize_value(&Applied { value, chain, form: Form::Text }),
+            Some(chain) => self.map.serialize_value(&Applied { value, chain, form: Form::TEXT }),
             None => self.map.serialize_value(value),
         }
     }

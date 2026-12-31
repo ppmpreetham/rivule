@@ -8,8 +8,8 @@ use chrono::NaiveTime;
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Civil, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate,
-    JavaDecimal, Line, Point, Reshape, Shape, Span, Structure, Structured, bits, java_hash,
-    parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
+    JavaDecimal, JsonNumber, Line, Point, Reshape, Shape, Span, Structure, Structured, bits,
+    java_hash, parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
 };
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -158,6 +158,8 @@ pub enum Value<'a> {
     Money(Money<'a>),
     Padded(Padded<'a>),
     JavaDecimal(JavaDecimal<'a>),
+    Number(JsonNumber<JavaDecimal<'a>>),
+    MoneyNumber(JsonNumber<Money<'a>>),
     JavaMap(JavaMap<'a>),
     Marker([Marker<'a>; 1]),
     Single(Marker<'a>),
@@ -379,7 +381,7 @@ impl<'a> Value<'a> {
                     Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: setup.form })
                 }
                 BinaryMode::Base64 => {
-                    Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: Form::Text })
+                    Self::Hex(HexText { text: text.strip_prefix("\\x")?, form: Form::TEXT })
                 }
             },
             Kind::Bit => Self::Bool(text == "1"),
@@ -540,6 +542,9 @@ impl<'a> Value<'a> {
             (DecimalMode::Precise, Some(scale)) if form.is_java() => {
                 Some(Self::JavaDecimal(JavaDecimal { text, scale }))
             }
+            (DecimalMode::Precise, Some(scale)) if form.is_numeric() => {
+                JavaDecimal::exact(text, scale).map(|decimal| Self::Number(JsonNumber(decimal)))
+            }
             (DecimalMode::Precise, Some(scale)) => {
                 Some(Self::Blob(Blob { bytes: unscaled(text, scale)?, form }))
             }
@@ -558,6 +563,11 @@ impl<'a> Value<'a> {
         let scale = setup.config.money_fraction_digits;
         let money = Money { text, scale: None };
         match setup.config.decimal {
+            DecimalMode::Precise if setup.form.is_numeric() => {
+                let money = Money { scale: Some(scale), ..money };
+                money.amount()?;
+                Some(Self::MoneyNumber(JsonNumber(money)))
+            }
             DecimalMode::Precise if !setup.form.is_java() => {
                 let amount = Money { scale: Some(scale), ..money }.amount()?;
                 Some(Self::Blob(Blob { bytes: unscaled(&amount, scale)?, form: setup.form }))
@@ -637,7 +647,7 @@ fn epoch(text: &str, unit: Unit) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Form, JavaDate};
+    use rivule_core::{Decimals, Form, JavaDate, JsonOptions};
     use serde_json::{Value as Json, json, to_value};
     use tokio_postgres::types::Type;
 
@@ -647,7 +657,7 @@ mod tests {
     #[test]
     fn string_decimals_take_the_column_scale_like_set_scale() {
         let config = sample("debezium.source.decimal.handling.mode=string");
-        let setup = Setup { config: &config, form: Form::Text };
+        let setup = Setup { config: &config, form: Form::TEXT };
         let text =
             |kind, text| Value::scalar(kind, text, setup).and_then(|value| to_value(value).ok());
         let fixed = Kind::Numeric { precision: 7, scale: Some(2) };
@@ -667,6 +677,31 @@ mod tests {
         assert_eq!(text(variable, "1.50"), Some(json!("1.50")));
     }
 
+    #[test]
+    fn numeric_json_writes_precise_decimals_as_big_decimal_numbers() {
+        let config = sample("debezium.source.money.fraction.digits=2");
+        let numeric = JsonOptions { decimals: Decimals::Numeric, replaces_null: true };
+        let setup = Setup { config: &config, form: Form::Text(numeric) };
+        let written = |kind, text| {
+            let value = Value::scalar(kind, text, setup)?;
+            serde_json::to_string(&value).ok()
+        };
+        let fixed = Kind::Numeric { precision: 9, scale: Some(7) };
+        for (number, expected) in
+            [("12.3", "12.3000000"), ("0.0000001", "1E-7"), ("-7", "-7.0000000"), ("0", "0E-7")]
+        {
+            assert_eq!(written(fixed, number).as_deref(), Some(expected), "{number}");
+        }
+        assert_eq!(written(fixed, "NaN"), None);
+        assert_eq!(written(fixed, "1.000000001"), None);
+        let variable = Kind::Numeric { precision: 0, scale: None };
+        assert_eq!(written(variable, "1.5").as_deref(), Some(r#"{"scale":1,"value":"Dw=="}"#));
+        assert_eq!(written(Kind::Money, "-$1,234.5").as_deref(), Some("-1234.50"));
+        let base64 = Setup { form: Form::TEXT, ..setup };
+        let blob = Value::scalar(fixed, "12.3", base64).and_then(|value| to_value(value).ok());
+        assert_eq!(blob, Some(json!("B1TUwA==")));
+    }
+
     fn converted(mode: &str, oid: u32, modifier: i32, text: &str, form: Form) -> Option<Json> {
         let config = sample(&format!("debezium.source.time.precision.mode={mode}"));
         let kind = Kind::resolve(oid, "", 0, modifier, config.time)?;
@@ -683,7 +718,7 @@ mod tests {
     #[test]
     fn only_int_and_bigint_arrays_get_the_toast_code_list() {
         let config = sample("");
-        let setup = Setup { config: &config, form: Form::Text };
+        let setup = Setup { config: &config, form: Form::TEXT };
         let unchanged = |oid: u32| {
             let kind = Kind::resolve(oid, "", 0, -1, config.time).expect("a kind");
             Value::unchanged(kind, true, setup).ok().map(|value| to_value(value).expect("json"))
@@ -738,14 +773,14 @@ mod tests {
             ("nanoseconds", stamp, "infinity", json!(i64::MAX)),
             ("microseconds", stamp, "1970-01-01 00:00:00.001", json!(1000)),
         ] {
-            assert_eq!(converted(mode, oid, -1, text, Form::Text), Some(expected), "{mode} {text}");
+            assert_eq!(converted(mode, oid, -1, text, Form::TEXT), Some(expected), "{mode} {text}");
         }
     }
 
     #[test]
     fn defaults_follow_the_jdbc_driver() {
         let config = sample("debezium.source.time.precision.mode=isostring");
-        let setup = Setup { config: &config, form: Form::Text };
+        let setup = Setup { config: &config, form: Form::TEXT };
         let declared = |oid: u32, mode: TimeMode, text| {
             let kind = Kind::resolve(oid, "", 0, -1, mode)?;
             to_value(Value::declared(kind, false, text, setup)?).ok()
@@ -784,13 +819,13 @@ mod tests {
         }
         let mode = "structured\ndebezium.source.interval.handling.mode=string";
         let precision = |modifier| {
-            converted(mode, interval, modifier, "1 day", Form::Text)
+            converted(mode, interval, modifier, "1 day", Form::TEXT)
                 .and_then(|value| value["precision"].as_i64())
         };
         assert_eq!(precision(-1), Some(6));
         assert_eq!(precision(0x7fff_0003), Some(3));
         assert_eq!(precision(0x0400_ffff), Some(65535));
-        let hours = |text| converted("structured", interval, -1, text, Form::Text);
+        let hours = |text| converted("structured", interval, -1, text, Form::TEXT);
         assert_eq!(
             hours("-2147483648:00:00").map(|value| value["hours"].as_i64()),
             Some(Some(i64::from(i32::MIN)))
@@ -800,7 +835,7 @@ mod tests {
         let expected = json!({"hour": 1, "minute": 2, "second": 3, "nanos": 450_000_000,
             "offsetSeconds": 19800, "precision": 2});
         assert_eq!(text, Some(expected));
-        assert_eq!(converted("structured", Type::TIME.oid(), -1, "24:00:00", Form::Text), None);
+        assert_eq!(converted("structured", Type::TIME.oid(), -1, "24:00:00", Form::TEXT), None);
     }
 
     #[test]
@@ -828,11 +863,11 @@ mod tests {
                 json!({"year": 300_000, "month": 2, "day": 29, "specialValue": null}),
             ),
         ] {
-            assert_eq!(converted(mode, oid, 6, text, Form::Text), Some(expected), "{mode} {text}");
+            assert_eq!(converted(mode, oid, 6, text, Form::TEXT), Some(expected), "{mode} {text}");
         }
-        assert_eq!(converted("nanoseconds", stamp, -1, last, Form::Text), None);
+        assert_eq!(converted("nanoseconds", stamp, -1, last, Form::TEXT), None);
         assert_eq!(
-            converted("isostring", date, -1, "300001-02-29", Form::Text),
+            converted("isostring", date, -1, "300001-02-29", Form::TEXT),
             Some(json!("+300001-02-28Z"))
         );
     }
@@ -877,8 +912,8 @@ mod tests {
     #[test]
     fn nanoseconds_outside_the_long_range_fail() {
         let stamp = Type::TIMESTAMP.oid();
-        assert_eq!(converted("nanoseconds", stamp, -1, "1677-09-21 00:12:44", Form::Text), None);
-        assert_eq!(converted("nanoseconds", stamp, -1, "2262-04-12 00:00:00", Form::Text), None);
+        assert_eq!(converted("nanoseconds", stamp, -1, "1677-09-21 00:12:44", Form::TEXT), None);
+        assert_eq!(converted("nanoseconds", stamp, -1, "2262-04-12 00:00:00", Form::TEXT), None);
     }
 
     #[test]

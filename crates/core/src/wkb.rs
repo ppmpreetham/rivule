@@ -329,7 +329,7 @@ impl Serialize for Shaped<'_> {
             Halt::Sink(error) => error,
         };
         match self.form {
-            Form::Text => {
+            Form::Text(_) => {
                 self.layout.size().map_err(S::Error::custom)?;
                 serializer.collect_str(&Encoded(self.layout))
             }
@@ -643,7 +643,7 @@ mod tests {
         let layout = Layout::new(text, Some(4326), &steps).expect("layout");
         let bytes = hex::decode(shaped(text, Some(4326), &steps).expect("swapped")).expect("hex");
         let form = |form| to_value(Shaped { layout, form }).expect("json");
-        assert_eq!(form(Form::Text), Value::from(STANDARD.encode(&bytes)));
+        assert_eq!(form(Form::TEXT), Value::from(STANDARD.encode(&bytes)));
         assert_eq!(form(Form::String), Value::from(JavaBytes::new(bytes).to_string()));
     }
 
@@ -669,7 +669,7 @@ mod tests {
         assert_eq!(short.err().as_deref(), Some(message));
         let layout = Layout::new("0109000020E6100000", Some(4326), &steps).expect("layout");
         let error =
-            to_value(Shaped { layout, form: Form::Text }).map_err(|error| error.to_string());
+            to_value(Shaped { layout, form: Form::TEXT }).map_err(|error| error.to_string());
         let message = "Failed to swap EWKB/WKB coordinates: Invalid geometry type: 9";
         assert_eq!(error.err().as_deref(), Some(message));
     }

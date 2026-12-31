@@ -168,8 +168,8 @@ where
         }
         let (partition, offset) = position(&self.stamp.source, self.blocking)?;
         let key =
-            self.event.key.map(|key| Keyed { key, identity: None, form: Form::Text, skip: &[] });
-        let value = View::new(self.event, None, self.stamp, Form::Text, self.extra);
+            self.event.key.map(|key| Keyed { key, identity: None, form: Form::TEXT, skip: &[] });
+        let value = View::new(self.event, None, self.stamp, Form::TEXT, self.extra);
         let document = Document {
             topic: self.topic,
             partition: &partition,
