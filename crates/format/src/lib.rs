@@ -24,6 +24,8 @@ pub enum Error {
     Avro(#[from] serde_avro_fast::ser::SerError),
     #[error("the Avro schema is not valid: {0}")]
     AvroSchema(#[from] serde_avro_fast::schema::SchemaError),
+    #[error("the Avro schema is nested more than {0} levels deep")]
+    AvroDepth(usize),
     #[error("cannot write Protobuf: {0}")]
     Protobuf(#[from] protobuf::Error),
     #[error("Protobuf has no type for {0}")]

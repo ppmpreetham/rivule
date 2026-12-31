@@ -36,12 +36,44 @@ enum Pending {
     Held,
 }
 
+const LEVELS: usize = 2048;
+
+pub(crate) const NESTING: usize = 1000;
+
+#[derive(Default)]
+struct Begun {
+    bits: [u64; LEVELS / 64],
+    level: usize,
+}
+
+impl Begun {
+    fn enter(&mut self) {
+        self.level += 1;
+        self.set(false);
+    }
+
+    const fn leave(&mut self) {
+        self.level = self.level.saturating_sub(1);
+    }
+
+    fn get(&self) -> bool {
+        self.bits.get(self.level / 64).is_some_and(|word| word >> (self.level % 64) & 1 == 1)
+    }
+
+    fn set(&mut self, on: bool) {
+        let bit = 1 << (self.level % 64);
+        if let Some(word) = self.bits.get_mut(self.level / 64) {
+            if on { *word |= bit } else { *word &= !bit }
+        }
+    }
+}
+
 struct JavaText<'o, O: ?Sized> {
     out: &'o mut O,
     held: SmallVec<[u8; 64]>,
     named: Option<Pending>,
     naming: bool,
-    begun: u128,
+    begun: Begun,
     bare: bool,
     depth: usize,
 }
@@ -67,7 +99,7 @@ pub fn encode_header<O: JavaSink + ?Sized>(
 impl<'o, O: JavaSink + ?Sized> JavaText<'o, O> {
     fn new(out: &'o mut O, bare: bool) -> Self {
         let held = SmallVec::new();
-        Self { out, held, named: None, naming: false, begun: 0, bare, depth: 0 }
+        Self { out, held, named: None, naming: false, begun: Begun::default(), bare, depth: 0 }
     }
 
     fn put(&mut self, bytes: &[u8]) -> Result<()> {
@@ -90,16 +122,47 @@ impl<'o, O: JavaSink + ?Sized> JavaText<'o, O> {
         if self.naming || self.named.take().is_none() {
             return Ok(());
         }
-        self.begun |= 1;
+        self.begun.set(true);
         let written = self.out.write_all(&self.held);
         self.held.clear();
         written
     }
 }
 
-struct JavaNumbers;
+struct JavaNumbers {
+    room: usize,
+}
+
+impl JavaNumbers {
+    fn nest(&mut self) -> Result<()> {
+        self.room = self.room.checked_sub(1).ok_or_else(|| {
+            io::Error::other("Document nesting depth (1001) exceeds the maximum allowed (1000)")
+        })?;
+        Ok(())
+    }
+}
 
 impl Formatter for JavaNumbers {
+    fn begin_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.nest()?;
+        writer.write_all(b"[")
+    }
+
+    fn end_array<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.room += 1;
+        writer.write_all(b"]")
+    }
+
+    fn begin_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.nest()?;
+        writer.write_all(b"{")
+    }
+
+    fn end_object<W: Write + ?Sized>(&mut self, writer: &mut W) -> Result<()> {
+        self.room += 1;
+        writer.write_all(b"}")
+    }
+
     fn write_char_escape<W: Write + ?Sized>(
         &mut self,
         writer: &mut W,
@@ -121,12 +184,20 @@ impl Formatter for JavaNumbers {
 }
 
 pub fn write_json(value: &impl Serialize, out: &mut impl Write) -> std::result::Result<(), Error> {
-    Ok(value.serialize(&mut Serializer::with_formatter(out, JavaNumbers))?)
+    json_within(value, out, NESTING)
 }
 
-pub fn json_text(value: &impl Serialize) -> std::result::Result<String, Error> {
+pub(crate) fn json_within(
+    value: &impl Serialize,
+    out: &mut impl Write,
+    room: usize,
+) -> std::result::Result<(), Error> {
+    Ok(value.serialize(&mut Serializer::with_formatter(out, JavaNumbers { room }))?)
+}
+
+pub fn json_text(value: &impl Serialize, room: usize) -> std::result::Result<String, Error> {
     let mut out = Vec::new();
-    write_json(value, &mut out)?;
+    json_within(value, &mut out, room)?;
     String::from_utf8(out).map_err(|error| Error::Json(serde::ser::Error::custom(error)))
 }
 
@@ -242,13 +313,13 @@ impl<O: JavaSink + ?Sized> Formatter for JavaText<'_, O> {
 
     fn begin_object<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
         self.start()?;
-        self.begun <<= 1;
+        self.begun.enter();
         self.depth += 1;
         self.put(b"Struct{")
     }
 
     fn end_object<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
-        self.begun >>= 1;
+        self.begun.leave();
         self.depth -= 1;
         self.put(b"}")
     }
@@ -256,7 +327,7 @@ impl<O: JavaSink + ?Sized> Formatter for JavaText<'_, O> {
     fn begin_object_key<W: Write + ?Sized>(&mut self, _: &mut W, _: bool) -> Result<()> {
         self.named = Some(self.out.mark().map_or(Pending::Held, Pending::Written));
         self.naming = true;
-        if self.begun & 1 == 1 { self.put(b",") } else { Ok(()) }
+        if self.begun.get() { self.put(b",") } else { Ok(()) }
     }
 
     fn end_object_key<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {

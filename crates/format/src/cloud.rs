@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::Error;
-use super::avro::{ANONYMOUS, Names};
+use super::avro::{ANONYMOUS, schema_text};
 use super::codec::{Codec, avro, json_options, registered};
 use super::registry::{Registry, Role};
 
@@ -348,11 +348,17 @@ impl Cloud {
         };
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
-                let text = super::text::json_text(&data_schema.shown(self.json.decimals))?;
+                let text = super::text::json_text(
+                    &data_schema.shown(self.json.decimals),
+                    super::text::NESTING,
+                )?;
                 let name = match self.metadata.name {
                     Origin::Header => {
                         let named = data_schema.name.as_deref().unwrap_or_default();
-                        let needle = format!(r#","name":{}"#, super::text::json_text(&named)?);
+                        let needle = format!(
+                            r#","name":{}"#,
+                            super::text::json_text(&named, super::text::NESTING)?
+                        );
                         let at = text
                             .rfind(&needle)
                             .ok_or(Error::CloudEvents("no data schema name".into()))?;
@@ -364,7 +370,7 @@ impl Cloud {
             }
             (Serializer::Json, _) => (Data::Json, None),
             (Serializer::Avro, Some(_)) if self.metadata.name == Origin::Header => {
-                let template = Names::default().convert(&data_schema).to_string().into();
+                let template = schema_text(&data_schema)?.into();
                 (Data::Named { template, subject: subject.into() }, None)
             }
             (Serializer::Avro, Some((registry, _))) => {

@@ -8,7 +8,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::{Decimals, JsonNumber, decimal_text};
+use super::{Decimals, JsonNumber, decimal_text, deep};
 
 pub const JSON: &str = "io.debezium.data.Json";
 pub const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
@@ -114,6 +114,10 @@ impl Serialize for Field<'_> {
 
 impl Shown<'_, '_> {
     fn entries<M: SerializeMap>(self, map: &mut M) -> Result<(), M::Error> {
+        deep(|| self.entries_here(map))
+    }
+
+    fn entries_here<M: SerializeMap>(self, map: &mut M) -> Result<(), M::Error> {
         let Self { schema, decimals } = self;
         map.serialize_entry("type", &schema.r#type)?;
         if let Some(fields) = &schema.fields {
