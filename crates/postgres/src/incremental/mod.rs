@@ -693,7 +693,7 @@ impl Connector<'_, Positioned<'_>> {
                     engine.meters().snapshot.paused();
                     notify_listed(engine, queue, Status::Paused).await?;
                 }
-                Ok(Action::Resume) if *paused => {
+                Ok(Action::Resume) if *paused && !queue.tables.is_empty() => {
                     *paused = false;
                     engine.meters().snapshot.resumed();
                     notify_listed(engine, queue, Status::Resumed).await?;
@@ -734,7 +734,7 @@ impl Connector<'_, Positioned<'_>> {
         tracing::info!("Removing '{}' collections from incremental snapshot", listed(&expanded));
         let current = queue.first().map(Request::name);
         let (mut stopped, removed) = queue.stop(&expanded);
-        let Incremental { paused, scanned, .. } = &mut progress.incremental;
+        let scanned = &mut progress.incremental.scanned;
         if let Some(current) = current.as_deref().filter(|_| removed) {
             tracing::info!(
                 "Removed current collection '{current}' from incremental snapshot collection list."
@@ -761,7 +761,6 @@ impl Connector<'_, Positioned<'_>> {
             }
         }
         tracing::info!("Removed collections from incremental snapshot: '{}'", listed(&stopped));
-        *paused &= !queue.tables.is_empty();
         Ok(true)
     }
 
@@ -828,12 +827,28 @@ impl Connector<'_, Positioned<'_>> {
 mod tests {
     use rivule_signal::{Action, Signal};
 
-    use super::{expand, table_names};
+    use super::{Incremental, Queue, Request, expand, table_names};
 
     fn stop(data: &str) -> Option<rivule_signal::Patterns> {
         let action = Signal::new("1", "stop-snapshot", data).and_then(|signal| signal.action());
         let Ok(Action::Stop(tables)) = action else { unreachable!() };
         tables
+    }
+
+    #[test]
+    fn a_pause_left_from_a_stopped_snapshot_holds_the_next_one() {
+        let mut queue = Queue::default();
+        let paused = Incremental { paused: true, ..Incremental::default() };
+        assert!(!paused.is_ready(&queue));
+        queue.tables.push_back(Request {
+            schema: Some("s".into()),
+            table: "a".into(),
+            condition: None,
+            surrogate: None,
+            signal: "1".into(),
+        });
+        assert!(!paused.is_ready(&queue));
+        assert!(Incremental::default().is_ready(&queue));
     }
 
     #[test]
