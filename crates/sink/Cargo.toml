@@ -21,7 +21,10 @@ futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 http.workspace = true
-hyper.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"] }
 indexmap.workspace = true
 iso8601-duration.workspace = true
 lapin.workspace = true
@@ -49,6 +52,7 @@ sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
+tower-service.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

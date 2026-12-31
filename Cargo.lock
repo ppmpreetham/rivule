@@ -2835,6 +2835,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes 1.12.2",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http 1.6.0",
+ "indexmap 2.15.0",
+ "slab",
+ "tokio 1.54.2",
+ "tokio-util 0.7.20",
+ "tracing",
+]
+
+[[package]]
 name = "half"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3146,7 +3165,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
- "h2",
+ "h2 0.3.27",
  "http 0.2.12",
  "http-body 0.4.6",
  "httparse",
@@ -3168,7 +3187,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes 1.12.2",
+ "futures-channel",
  "futures-core",
+ "h2 0.4.21",
  "http 1.6.0",
  "http-body 1.1.0",
  "httparse",
@@ -6557,7 +6578,7 @@ dependencies = [
  "encoding_rs",
  "futures-core",
  "futures-util",
- "h2",
+ "h2 0.3.27",
  "http 0.2.12",
  "http-body 0.4.6",
  "hyper 0.14.32",
@@ -6938,7 +6959,10 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "http 1.6.0",
+ "http-body-util",
  "hyper 1.13.1",
+ "hyper-rustls 0.27.11",
+ "hyper-util",
  "indexmap 2.15.0",
  "iso8601-duration",
  "lapin",
@@ -6967,6 +6991,7 @@ dependencies = [
  "standardwebhooks",
  "thiserror 2.0.21",
  "tokio 1.54.2",
+ "tower-service",
  "tracing",
  "url",
  "uuid 1.29.3",
@@ -8932,7 +8957,7 @@ dependencies = [
  "bytes 1.12.2",
  "futures-core",
  "futures-util",
- "h2",
+ "h2 0.3.27",
  "http 0.2.12",
  "http-body 0.4.6",
  "hyper 0.14.32",

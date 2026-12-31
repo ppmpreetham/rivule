@@ -1,16 +1,27 @@
 use std::fmt::{self, Display, Formatter};
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
+use std::pin::{Pin, pin};
+use std::task::{Context, Poll};
 use std::time::Duration;
+use std::vec::IntoIter;
 
 use bytes::Bytes;
-use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue};
-use reqwest::redirect::Policy;
-use reqwest::{Client, Response, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderValue, USER_AGENT};
+use http::{Request, Response, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::Name;
+use hyper_util::client::legacy::{Client, Error as ClientError};
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use rivule_client::Keystore;
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout};
-use url::{Host, ParseError, Url};
+use tower_service::Service;
+use url::{Host, ParseError, Position, Url};
 
 use super::error::Error;
 use super::retry::{Chain, Retry};
@@ -18,13 +29,22 @@ use super::retry::{Chain, Retry};
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 const LONGEST_DELAY: Duration = Duration::from_secs(30);
 const CONNECT_GRACE: Duration = Duration::from_millis(50);
+const KEEP_ALIVE: Duration = Duration::from_secs(30);
+const JAVA_AGENT: &str = "Java-http-client/21";
 
 pub struct Target(Url);
 
+#[derive(Clone, Copy)]
+struct Resolver {
+    private: bool,
+}
+
 pub struct Hook {
-    client: Client,
+    client: Client<HttpsConnector<HttpConnector<Resolver>>, Full<Bytes>>,
     timeout: Duration,
     target: Target,
+    uri: Bytes,
+    host: Option<HeaderValue>,
     authorization: Option<Result<HeaderValue, Box<str>>>,
     private: bool,
 }
@@ -76,7 +96,11 @@ pub enum Failure<'h> {
     #[error("invalid header value: \"{0}\"")]
     Header(&'h str),
     #[error(transparent)]
-    Http(reqwest::Error),
+    Request(http::Error),
+    #[error(transparent)]
+    Exchange(ClientError),
+    #[error(transparent)]
+    Body(hyper::Error),
 }
 
 #[derive(Debug)]
@@ -119,16 +143,26 @@ fn closed(error: &Cause) -> bool {
         })
 }
 
-impl From<reqwest::Error> for Failure<'_> {
-    fn from(error: reqwest::Error) -> Self {
-        match (error.is_timeout(), error.is_connect()) {
-            (true, true) => Self::ConnectTimeout,
-            (true, false) => Self::Timeout,
-            (false, true) if kind_of(&error, &[io::ErrorKind::ConnectionRefused]) => {
-                Self::ConnectRefused
-            }
-            (false, false) if closed(&error) => Self::NoHeaders,
-            (false, _) => Self::Http(error.without_url()),
+fn connect_timeout(error: &ClientError) -> bool {
+    error.is_connect() && kind_of(error, &[io::ErrorKind::TimedOut])
+}
+
+impl Failure<'_> {
+    fn rebound(&self) -> bool {
+        matches!(self, Self::Exchange(error) if causes(error).any(Cause::is::<Refusal>))
+    }
+}
+
+impl From<ClientError> for Failure<'_> {
+    fn from(error: ClientError) -> Self {
+        if connect_timeout(&error) {
+            Self::ConnectTimeout
+        } else if error.is_connect() && kind_of(&error, &[io::ErrorKind::ConnectionRefused]) {
+            Self::ConnectRefused
+        } else if !error.is_connect() && closed(&error) {
+            Self::NoHeaders
+        } else {
+            Self::Exchange(error)
         }
     }
 }
@@ -173,6 +207,40 @@ impl Target {
             None => Err(Refusal::NoHost(self.0.as_str().into())),
         }
     }
+
+    fn uri(&self) -> Bytes {
+        Bytes::copy_from_slice(self.0[..Position::AfterQuery].as_bytes())
+    }
+
+    fn host(&self) -> Result<Option<HeaderValue>, http::Error> {
+        let host = &self.0[Position::BeforeHost..Position::AfterPort];
+        let host = (self.0.scheme() == "http").then(|| HeaderValue::from_str(host));
+        Ok(host.transpose()?)
+    }
+}
+
+impl Service<Name> for Resolver {
+    type Response = IntoIter<SocketAddr>;
+    type Error = Refusal;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Refusal>> + Send>>;
+
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Refusal>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        let private = self.private;
+        Box::pin(async move {
+            let host = name.as_str();
+            let addresses = lookup_host((host, 0)).await;
+            let addresses = addresses.map_err(|error| Refusal::Unresolved(host.into(), error))?;
+            let addresses = addresses.collect::<Vec<_>>();
+            if !private {
+                addresses.iter().try_for_each(|address| public(address.ip()))?;
+            }
+            Ok(addresses.into_iter())
+        })
+    }
 }
 
 fn header_value(text: &str) -> Result<HeaderValue, Box<str>> {
@@ -209,9 +277,24 @@ impl Hook {
         private: bool,
     ) -> Result<Self, Error> {
         let authorization = authorization.filter(|value| !value.is_empty()).map(header_value);
-        let client = Client::builder().redirect(Policy::none()).connect_timeout(timeout);
-        let client = client.no_proxy().build().map_err(Error::Http)?;
-        Ok(Self { client, timeout, target, authorization, private })
+        let mut http = HttpConnector::new_with_resolver(Resolver { private });
+        http.enforce_http(false);
+        http.set_connect_timeout(Some(timeout));
+        http.set_nodelay(true);
+        let tls = Keystore::default().tls_or_system_roots()?;
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_all_versions()
+            .wrap_connector(http);
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(KEEP_ALIVE)
+            .http1_title_case_headers(true)
+            .build(connector);
+        let (uri, host) = (target.uri(), target.host()?);
+        Uri::from_maybe_shared(uri.slice(..)).map_err(http::Error::from)?;
+        Ok(Self { client, timeout, target, uri, host, authorization, private })
     }
 
     pub const fn target(&self) -> &Target {
@@ -234,7 +317,9 @@ impl Hook {
         let mut pauses = retry.pauses().zip(1_u32..);
         loop {
             let Err(error) = self.attempt(body.slice(..)).await else { return Ok(()) };
-            let Some((pause, attempt)) = pauses.next() else { return Err(error) };
+            let Some((pause, attempt)) = pauses.next().filter(|_| !error.rebound()) else {
+                return Err(error);
+            };
             tracing::info!(
                 error = %Chain(&error),
                 "Runnable failed with retriable exception, will retry later; attempt #{attempt} out of {retries}"
@@ -243,21 +328,27 @@ impl Hook {
         }
     }
 
+    fn request(&self, body: Bytes) -> Result<Request<Full<Bytes>>, http::Error> {
+        let mut request = Request::post(Uri::from_maybe_shared(self.uri.slice(..))?)
+            .header(CONTENT_LENGTH, body.len());
+        if let Some(host) = &self.host {
+            request = request.header(HOST, host);
+        }
+        request = request.header(USER_AGENT, HeaderValue::from_static(JAVA_AGENT));
+        if let Some(Ok(value)) = &self.authorization {
+            request = request.header(AUTHORIZATION, value);
+        }
+        request
+            .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
+            .body(Full::new(body))
+    }
+
     async fn attempt(&self, body: Bytes) -> Result<(), Failure<'static>> {
-        let request = self
-            .client
-            .post(self.target.0.as_str())
-            .header(CONTENT_TYPE, "application/json")
-            .body(body);
-        let request = match &self.authorization {
-            Some(Ok(value)) => request.header(AUTHORIZATION, value),
-            _ => request,
-        };
-        let mut sent = request.send();
+        let request = self.request(body).map_err(Failure::Request)?;
+        let mut sent = pin!(self.client.request(request));
         let Ok(response) = timeout(self.timeout, &mut sent).await else {
             let late = timeout(CONNECT_GRACE, sent).await;
-            let connecting =
-                matches!(late, Ok(Err(error)) if error.is_connect() && error.is_timeout());
+            let connecting = matches!(late, Ok(Err(error)) if connect_timeout(&error));
             return Err(if connecting { Failure::ConnectTimeout } else { Failure::Timeout });
         };
         let response = response?;
@@ -267,20 +358,23 @@ impl Hook {
     }
 }
 
-async fn drained(mut response: Response) -> Result<(), Failure<'static>> {
+async fn drained(response: Response<Incoming>) -> Result<(), Failure<'static>> {
     let expected = response.headers().get(CONTENT_LENGTH);
     let expected = expected.and_then(|value| value.to_str().ok()?.trim().parse::<u64>().ok());
+    let mut body = response.into_body();
     let mut received = 0_u64;
     loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => received += chunk.len() as u64,
-            Ok(None) => return Ok(()),
-            Err(error) => {
+        match body.frame().await {
+            Some(Ok(frame)) => {
+                received += frame.data_ref().map_or(0, |data| data.len() as u64);
+            }
+            None => return Ok(()),
+            Some(Err(error)) => {
                 return Err(match expected {
                     Some(expected) if received < expected => {
                         Failure::ShortBody { expected, received }
                     }
-                    _ => Failure::Http(error.without_url()),
+                    _ => Failure::Body(error),
                 });
             }
         }
@@ -291,7 +385,7 @@ async fn drained(mut response: Response) -> Result<(), Failure<'static>> {
 mod tests {
     use std::error::Error;
     use std::io;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::num::NonZeroU32;
     use std::time::Duration;
 
@@ -301,7 +395,10 @@ mod tests {
     use tokio::time::sleep;
 
     use super::super::http::tests::{header, serve};
-    use super::{BadTarget, Failure, Hook, JavaAddress, Refusal, Target, public};
+    use hyper_util::client::legacy::connect::dns::Name;
+    use tower_service::Service;
+
+    use super::{BadTarget, Failure, Hook, JavaAddress, Refusal, Resolver, Target, public};
 
     fn refused(address: IpAddr) -> bool {
         matches!(public(address), Err(Refusal::Private(_)))
@@ -324,6 +421,16 @@ mod tests {
         assert_eq!(address.to_string(), "0:0:0:0:0:0:0:1");
         let address = JavaAddress(IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(address.to_string(), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn connections_use_only_checked_addresses() -> Result<(), Box<dyn Error>> {
+        let name = || "localhost".parse::<Name>();
+        let refused = Resolver { private: false }.call(name()?).await;
+        assert!(matches!(refused, Err(Refusal::Private(_))));
+        let allowed = Resolver { private: true }.call(name()?).await?;
+        assert!(allowed.into_iter().all(|address| address.ip().is_loopback()));
+        Ok(())
     }
 
     async fn message(text: Option<&str>, private: bool) -> String {
@@ -351,42 +458,45 @@ mod tests {
         assert_eq!(message(Some("https://localhost:1/x"), true).await, "");
     }
 
+    type Server = JoinHandle<io::Result<Vec<String>>>;
+
     async fn listening(
         statuses: &'static [&'static str],
         private: bool,
         userinfo: &str,
-    ) -> Result<(Hook, JoinHandle<io::Result<Vec<String>>>), Box<dyn Error>> {
+    ) -> Result<(Hook, Server, SocketAddr), Box<dyn Error>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{userinfo}{}/hook", listener.local_addr()?);
+        let address = listener.local_addr()?;
+        let url = format!("http://{userinfo}{address}/hook?x=1#part");
         let server = tokio::spawn(serve(listener, statuses));
         let target = Target::new(Some(&url), true).await?;
-        Ok((Hook::new(target, Duration::from_secs(5), Some("Bearer t"), private)?, server))
+        let hook = Hook::new(target, Duration::from_secs(5), Some("Bearer t"), private)?;
+        Ok((hook, server, address))
     }
 
     #[tokio::test]
     async fn failures_are_tried_again_with_the_java_headers() -> Result<(), Box<dyn Error>> {
-        let (hook, server) =
+        let (hook, server, address) =
             listening(&["500 Internal Server Error", "204 No Content"], true, "u:p@").await?;
         hook.post(b"{}".to_vec(), NonZeroU32::MIN.saturating_add(1))
             .await
             .map_err(|failure| failure.to_string())?;
-        let requests = server.await??;
-        assert_eq!(requests.len(), 2);
-        assert!(requests.iter().all(|request| request.starts_with("POST /hook HTTP/1.1\r\n")
-            && header(request, "content-type") == Some("application/json")
-            && header(request, "authorization") == Some("Bearer t")
-            && request.matches("authorization").count() == 1
-            && request.ends_with("\r\n\r\n{}")));
+        let java = format!(
+            "POST /hook?x=1 HTTP/1.1\r\nContent-Length: 2\r\nHost: {address}\r\n\
+             User-Agent: Java-http-client/21\r\nAuthorization: Bearer t\r\n\
+             Content-Type: application/json\r\n\r\n{{}}"
+        );
+        assert_eq!(server.await??, [java.as_str(), java.as_str()]);
         Ok(())
     }
 
     #[tokio::test]
     async fn the_last_failure_is_returned() -> Result<(), Box<dyn Error>> {
-        let (hook, server) = listening(&["500 Internal Server Error"], true, "").await?;
+        let (hook, server, _) = listening(&["500 Internal Server Error"], true, "").await?;
         let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await.err();
         assert_eq!(failure.map(|failure| failure.to_string()).as_deref(), Some("HTTP 500"));
         assert_eq!(server.await??.len(), 1);
-        let (hook, server) = listening(&[], false, "").await?;
+        let (hook, server, _) = listening(&[], false, "").await?;
         let failure = hook.post(b"{}".to_vec(), NonZeroU32::MIN).await;
         assert!(matches!(failure, Err(Failure::Refused(Refusal::Private(_)))));
         assert_eq!(server.await??, Vec::<String>::new());

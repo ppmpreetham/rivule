@@ -45,6 +45,7 @@ hmac = "0.13"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "tls12"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 iana-time-zone = "0.1"
 idna = "1"
@@ -113,6 +114,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
 tokio-postgres = "0.7"
 tokio-rustls = { version = "0.26", default-features = false }
+tower-service = "0.3"
 tracing = "0.1"
 zeroize = "1"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }

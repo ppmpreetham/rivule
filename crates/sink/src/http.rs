@@ -275,7 +275,8 @@ pub(super) mod tests {
     }
 
     pub(crate) fn header<'r>(request: &'r str, name: &str) -> Option<&'r str> {
-        request.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+        let named = |(key, _): &(&str, &str)| key.eq_ignore_ascii_case(name);
+        request.lines().find_map(|line| line.split_once(": ").filter(named).map(|(_, value)| value))
     }
 
     #[tokio::test]
