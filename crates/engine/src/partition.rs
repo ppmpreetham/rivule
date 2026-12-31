@@ -75,6 +75,7 @@ enum Kind {
 
 #[derive(Debug)]
 pub struct Router {
+    pub step: usize,
     fields: Box<[Resolved]>,
     count: i32,
     murmur: bool,
@@ -132,7 +133,7 @@ impl Partitioning {
         &self,
         key: Option<&Schema<'_>>,
         row: &Schema<'_>,
-        keys: bool,
+        (step, keys): (usize, bool),
         json: impl Fn(usize) -> bool,
     ) -> Router {
         let columns = row.fields.as_deref().unwrap_or_default();
@@ -156,7 +157,7 @@ impl Partitioning {
                 Some(Resolved::Stamp(of, kind))
             }
         });
-        Router { fields: fields.collect(), count: self.count, murmur: self.murmur, keys }
+        Router { step, fields: fields.collect(), count: self.count, murmur: self.murmur, keys }
     }
 }
 

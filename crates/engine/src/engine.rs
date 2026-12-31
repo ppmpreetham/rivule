@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use bumpalo::Bump;
 use rivule_config::Properties;
 use rivule_core::{
-    Adjuster, Adjustment, Change, Description, FieldNamers, Fields, Form, NameKind, Operation,
-    Parent, Row, Source,
+    Adjuster, Adjustment, Change, Chunk, Description, FieldNamers, Fields, Form, NameKind,
+    Operation, Row, Source,
 };
 use rivule_format::{Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
@@ -20,11 +20,11 @@ use uuid::Uuid;
 use super::Error;
 use super::channel::{
     Announcement, Channel, Dropping, Known, Layout, List, Path, Paths, Table, Tombstone, Trace,
-    late,
+    chunk_names, late,
 };
 use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
-use super::context::Stamp;
+use super::context::{Retabled, Stamp};
 use super::edit::Edited;
 use super::enforce::Cuts;
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
@@ -37,7 +37,7 @@ use super::outbox::{Envelopes, Value};
 use super::settings::Settings;
 use super::span::{Carried, Tracer, context};
 use super::transaction::{self, Block, Collection, Part, Position, Status};
-use super::transform::Input;
+use super::transform::{Input, Names};
 use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
@@ -89,7 +89,7 @@ pub struct Engine {
     transactions: Option<Channel>,
     notifier: Option<Notifier>,
     tracer: Option<Tracer>,
-    rechunked: bool,
+    rechunked: Option<usize>,
     traced: Vec<(usize, Carried)>,
     blocking: bool,
     schema_names: Adjuster,
@@ -252,7 +252,7 @@ impl Engine {
             heartbeat,
             transactions,
             tracer,
-            rechunked: false,
+            rechunked: None,
             traced: Vec::new(),
             blocking: false,
             notifier,
@@ -531,7 +531,7 @@ impl Engine {
         } = self;
         let splits = event.moved.is_some_and(|(name, _)| name == NEW_KEY);
         if splits {
-            *rechunked = false;
+            *rechunked = None;
         }
         let known = Known::new(channel, tracer.as_ref(), *rechunked);
         let paths = Slot::paths(slots, channel);
@@ -539,7 +539,7 @@ impl Engine {
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
             Some(Path::Routed(routed)) => {
                 if splits {
-                    *rechunked = routed.chunked();
+                    *rechunked = routed.names();
                 }
                 let ask =
                     |question, probed: &_| layout.answer((question, probed), event, stamp, known);
@@ -550,12 +550,12 @@ impl Engine {
         let (outbox, routes, row) = match path {
             Some(Path::Table(table)) => {
                 if splits {
-                    *rechunked = table.chunk.is_some();
+                    *rechunked = table.names.via();
                 }
                 let blocking = *blocking;
                 let tracer = tracer.as_ref();
                 let writing = Writing { layout, batch, scratch, tracer, traced, blocking };
-                return emit_table(writing, table, channel, event, stamp).await;
+                return emit_table(writing, table, channel, event, (stamp, known.rechunked)).await;
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
@@ -665,7 +665,7 @@ fn write_additions<R: Row, S: Source>(
         for (_, carried) in traced.iter().filter(|(at, _)| *at == step) {
             write_traced(layout, draft, carried)?;
         }
-        if let Some(chunk) = table.chunk.as_ref().filter(|chunk| chunk.step == step) {
+        for chunk in table.chunks.iter().filter(|chunk| chunk.step == step) {
             for (name, value) in chunk.headers.iter().filter(|(name, _)| kept(name, step)) {
                 draft.header(name, |out| {
                     out.extend_from_slice(value);
@@ -737,6 +737,22 @@ async fn claim(layout: &Layout, table: &Table, mut request: Request) -> Result<C
     Claimed::new(&request, size, claimable, &uri)
 }
 
+#[derive(Clone, Copy)]
+struct Stamps<'s, 'c, S> {
+    stamp: &'s Stamp<Retabled<'c, S>>,
+    table: &'s Table,
+    chunk: Option<&'c Chunk>,
+}
+
+impl<'c, S: Source> Stamps<'_, 'c, S> {
+    fn at(self, step: usize) -> Stamp<Retabled<'c, S>> {
+        match self.table.names {
+            Names::Inherited => *self.stamp,
+            _ => self.stamp.renamed(chunk_names(self.chunk, self.table.names(step), None)),
+        }
+    }
+}
+
 struct Writing<'a> {
     layout: &'a Layout,
     batch: &'a mut Batch,
@@ -758,11 +774,12 @@ enum Enforced<'c> {
 
 fn enforced<'c, R: Row, S: Source>(
     layout: &Layout,
-    table: &Table,
-    (event, stamp, blocking): (&Event<R>, &Stamp<S>, bool),
+    (event, stamps, blocking): (&Event<R>, Stamps<'_, '_, S>, bool),
     claimed: Option<&'c Claimed>,
 ) -> Result<Enforced<'c>, Error> {
+    let table = stamps.table;
     let Some(enforce) = &table.enforce else { return Ok(Enforced::Write(Cuts::new())) };
+    let stamp = &stamps.at(enforce.step);
     let (edits, lifts) = (&table.edits, &table.lifts);
     let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
     let (offsets, unset) = stamp.source.sizing();
@@ -819,17 +836,15 @@ async fn emit_table<R: Row, S: Source>(
     table: &mut Table,
     channel: &Channel,
     event: &Event<R>,
-    stamp: &Stamp<S>,
+    (stamp, inherited): (&Stamp<S>, Option<usize>),
 ) -> Result<(), Error> {
     let chunk = channel.chunk.as_ref();
-    if table.lost
-        && let Some(chunk) = chunk
-    {
-        tracing::warn!("Unable to find hypertable for chunk '{}'", chunk.name);
+    for link in chunk.iter().flat_map(|chunk| {
+        table.lost.iter().filter_map(|&at| chunk.links.get(at).map(|link| chunk.names(link.from)))
+    }) {
+        tracing::warn!("Unable to find hypertable for chunk '{link}'");
     }
-    let parent = chunk.and_then(|chunk| chunk.parent.as_ref());
-    let target = parent.filter(|_| table.retabled).map(Parent::target);
-    let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
+    let stamp = &stamp.retabled(chunk_names(chunk, table.names, inherited));
     if let Some(dropping) = table.dropping.as_deref_mut()
         && dropping.mark(event)
         && !dropping.known()
@@ -839,15 +854,16 @@ async fn emit_table<R: Row, S: Source>(
     emit(writing, table, channel, event, stamp).await
 }
 
-async fn emit<R: Row, S: Source>(
+async fn emit<'c, R: Row, S: Source>(
     writing: Writing<'_>,
     table: &mut Table,
-    channel: &Channel,
+    channel: &'c Channel,
     event: &Event<R>,
-    stamp: &Stamp<S>,
+    stamp: &Stamp<Retabled<'c, S>>,
 ) -> Result<(), Error> {
     let Writing { layout, batch, scratch, tracer, traced, blocking } = writing;
-    trace(layout, table, tracer, (event, stamp), traced)?;
+    let stamps = Stamps { stamp, table, chunk: channel.chunk.as_ref() };
+    trace(layout, tracer, (event, stamps), traced)?;
     let mut claimed = None;
     loop {
         let (batch, scratch, traced) = (&mut *batch, &mut *scratch, &mut *traced);
@@ -875,12 +891,12 @@ async fn emit<R: Row, S: Source>(
 
 fn trace<R: Row, S: Source>(
     layout: &Layout,
-    table: &Table,
     tracer: Option<&Tracer>,
-    (event, stamp): (&Event<R>, &Stamp<S>),
+    (event, stamps): (&Event<R>, Stamps<'_, '_, S>),
     traced: &mut Vec<(usize, Carried)>,
 ) -> Result<(), Error> {
     traced.clear();
+    let table = stamps.table;
     for trace in
         tracer.into_iter().flat_map(|tracer| table.traces.iter().map(move |of| (tracer, of)))
     {
@@ -891,19 +907,21 @@ fn trace<R: Row, S: Source>(
         if text.is_none() && settings.required() {
             continue;
         }
+        let stamp = &stamps.at(*step);
         traced.push((*step, tracer.record(stamp, &settings.operation, text, settings.encoding)?));
     }
     Ok(())
 }
 
-fn write<R: Row, S: Source>(
+fn write<'c, R: Row, S: Source>(
     writing: Writing<'_>,
     table: &Table,
-    channel: &Channel,
+    channel: &'c Channel,
     event: &Event<R>,
-    stamp: &Stamp<S>,
+    stamp: &Stamp<Retabled<'c, S>>,
     claimed: Option<&Claimed>,
 ) -> Result<Option<Pending>, Error> {
+    let stamps = Stamps { stamp, table, chunk: channel.chunk.as_ref() };
     let Writing { layout, batch, scratch, traced, blocking, .. } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
@@ -921,7 +939,7 @@ fn write<R: Row, S: Source>(
             return Ok(None);
         }
     };
-    let cuts = match enforced(layout, table, (event, stamp, blocking), claimed)? {
+    let cuts = match enforced(layout, (event, stamps, blocking), claimed)? {
         Enforced::Write(cuts) => cuts,
         Enforced::Skip => return Ok(None),
         Enforced::Claim(request) => return Ok(Some(Pending::Claim(request))),
@@ -929,7 +947,11 @@ fn write<R: Row, S: Source>(
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
     draft.partition(
-        table.partition.iter().rev().find_map(|router| router.partition(event, stamp, false)),
+        table
+            .partition
+            .iter()
+            .rev()
+            .find_map(|router| router.partition(event, &stamps.at(router.step), false)),
     );
     if let Some(key) = event.key {
         let key_codec = dropped.as_ref().and_then(|dropped| {
@@ -995,7 +1017,7 @@ mod tests {
 
     use allocation_counter::measure;
     use rivule_core::{
-        Blob, Chunk, Ewkb, Fields, Form, Geometry, Iso, Parent, Reshape, Row, Scalar, Schema,
+        Blob, Chunk, Ewkb, Fields, Form, Geometry, Iso, Link, Parent, Reshape, Row, Scalar, Schema,
         TableName, Type, java_hash, parse_timestamp, source, unscaled,
     };
     use serde::ser::SerializeMap;
@@ -1423,15 +1445,30 @@ mod tests {
         engine: &mut Engine,
         parent: Option<Parent>,
     ) -> Result<Vec<(String, Value, Vec<(String, Value)>)>, Box<dyn StdError>> {
+        linked(engine, [Link { transform: 0, from: None, parent }].into()).await
+    }
+
+    fn chunk_table(links: Box<[Link]>) -> Description<'static> {
         let name = TableName::new("_timescaledb_internal", "_hyper_1_2_chunk");
-        let description = Description {
+        Description {
             topic: "t._timescaledb_internal._hyper_1_2_chunk",
             database: None,
             table: Some("_hyper_1_2_chunk"),
             key: Some(schema()),
             row: schema().optional(),
-            chunk: Some(Chunk { name, parent }),
-        };
+            chunk: Some(Chunk { name, links }),
+        }
+    }
+
+    fn metrics() -> Parent {
+        Parent { hypertable: TableName::new("public", "metrics"), aggregate: None }
+    }
+
+    async fn linked(
+        engine: &mut Engine,
+        links: Box<[Link]>,
+    ) -> Result<Vec<(String, Value, Vec<(String, Value)>)>, Box<dyn StdError>> {
+        let description = chunk_table(links);
         let channel = engine.define(description).await?;
         let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
         let line = Line("b");
@@ -1574,21 +1611,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_timescale_transform_moves_what_it_finds() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=a,b\n\
+            debezium.transforms.a.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.a.target.topic.prefix=first\n\
+            debezium.transforms.b.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.b.target.topic.prefix=second\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let lost = Link { transform: 0, from: None, parent: None };
+        let found = Link { transform: 1, from: None, parent: Some(metrics()) };
+        let lines = linked(&mut engine, [lost, found].into()).await?;
+        let (topic, value, headers) = &lines[0];
+        assert_eq!(topic, "second.public.metrics");
+        assert_eq!(value["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        assert_eq!(headers[0].1, json!("_hyper_1_2_chunk"));
+        let hourly = TableName::new("public", "hourly");
+        let again = Some(Parent { hypertable: hourly, aggregate: None });
+        let first = Link { transform: 0, from: None, parent: Some(metrics()) };
+        let chained = Link { transform: 1, from: Some(0), parent: again };
+        let lines = linked(&mut engine, [first, chained].into()).await?;
+        let (topic, value, headers) = &lines[0];
+        assert_eq!(topic, "second.public.hourly");
+        assert_eq!(value["payload"]["source"], json!({"schema": "public", "table": "hourly"}));
+        let values = headers.iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>();
+        let chunks = ["_hyper_1_2_chunk", "_timescaledb_internal", "metrics", "public"];
+        assert_eq!(values, chunks.map(Some));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn steps_before_the_chunk_step_see_the_chunk() -> Result<(), Box<dyn StdError>> {
+        let partition = |order: &str| {
+            format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms={order}\n\
+                debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+                debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+                debezium.transforms.p.partition.payload.fields=source.table\n\
+                debezium.transforms.p.partition.topic.num=1000\n"
+            )
+        };
+        let mut found = Vec::new();
+        for order in ["p,h", "h,p"] {
+            let mut engine =
+                Engine::open(&Properties::parse(&partition(order))?, "test", leaked()).await?;
+            let links = [Link { transform: 0, from: None, parent: Some(metrics()) }];
+            let channel = engine.define(chunk_table(links.into())).await?;
+            let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
+            engine.emit(&channel, Change::Create(Line("a")), source, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            found.push((message.topic.to_owned(), message.partition));
+        }
+        let hashed = |table| Ok::<_, std::fmt::Error>(Some((java_hash(table)? & i32::MAX) % 1000));
+        let topic = "timescaledb.public.metrics".to_owned();
+        assert_eq!(found[0], (topic.as_str().into(), hashed("_hyper_1_2_chunk")?));
+        assert_eq!(found[1], (topic, hashed("metrics")?));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn chunk_events_use_no_heap_once_known() -> Result<(), Box<dyn StdError>> {
         let mut engine = Engine::open(&Properties::parse(CHUNKED)?, "test", leaked()).await?;
-        let hypertable = TableName::new("public", "metrics");
-        let chunk = Some(Chunk {
-            name: TableName::new("_timescaledb_internal", "_hyper_1_2_chunk"),
-            parent: Some(Parent { hypertable, aggregate: None }),
-        });
-        let description = Description {
-            topic: "t._timescaledb_internal._hyper_1_2_chunk",
-            database: None,
-            table: Some("_hyper_1_2_chunk"),
-            key: Some(schema()),
-            row: schema().optional(),
-            chunk,
-        };
+        let description =
+            chunk_table([Link { transform: 0, from: None, parent: Some(metrics()) }].into());
         let channel = engine.define(description).await?;
         let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
         let line = Line("b");

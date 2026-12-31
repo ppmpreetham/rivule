@@ -222,6 +222,10 @@ impl HeaderToValue {
         (step, flat): (usize, bool),
     ) -> Result<(), Error> {
         for (header, field) in &self.pairs {
+            let mut named = available.context.iter().filter(|(name, _)| *name == &**header);
+            if named.nth(1).is_some() {
+                return Err(Error::LiftField(field.as_ref().into()));
+            }
             let origin = if let Some((_, text)) =
                 available.context.iter().find(|(name, _)| *name == &**header)
             {

@@ -16,7 +16,7 @@ pub struct Connector<'c, S> {
     pub(super) filters: Filters<'c>,
     pub(super) client: Client,
     pub(super) engine: &'c mut Engine,
-    pub(super) hypertables: Option<Box<Hypertables>>,
+    pub(super) hypertables: Box<[Hypertables<'c>]>,
     pub(super) state: S,
 }
 
@@ -69,10 +69,11 @@ impl<'c> Connector<'c, Connected> {
     pub async fn connect(config: &'c Config, engine: &'c mut Engine) -> Result<Self, Error> {
         let filters = config.filters()?;
         let (client, shutdown) = catalog::connect(config, Usage::General).await?;
-        let hypertables = match &config.timescale {
-            Some(settings) => Some(Box::new(Hypertables::open(settings).await?)),
-            None => None,
-        };
+        let mut hypertables = Vec::with_capacity(config.timescale.len());
+        for settings in &config.timescale {
+            hypertables.push(Hypertables::open(settings).await?);
+        }
+        let hypertables = hypertables.into();
         Ok(Self { config, filters, client, engine, hypertables, state: Connected(shutdown) })
     }
 
@@ -95,8 +96,8 @@ impl<'c> Connector<'c, Connected> {
     }
 }
 
-impl<S> Connector<'_, S> {
-    pub(super) fn catalog(&mut self) -> Catalog<'_> {
+impl<'c, S> Connector<'c, S> {
+    pub(super) fn catalog(&mut self) -> Catalog<'_, 'c> {
         Catalog::new(&self.client, self.config, &self.filters, self.engine, &mut self.hypertables)
     }
 }

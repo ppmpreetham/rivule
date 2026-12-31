@@ -70,7 +70,7 @@ pub struct Config {
     #[serde(skip)]
     pub tls: tls::Settings,
     #[serde(skip)]
-    pub timescale: Option<timescale::Settings>,
+    pub timescale: Box<[timescale::Settings]>,
     #[serde(rename = "slot.name", default = "default::slot")]
     pub slot: String,
     #[serde(rename = "publication.name", default = "default::publication")]
@@ -673,7 +673,7 @@ impl Config {
         };
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
-        let timescale = timescale::Settings::new(properties)?;
+        let timescale = timescale::Settings::all(properties)?;
         let overrides = overrides.unwrap_or_default();
         let signal_parts = config.signal_collection().and_then(identifier_parts);
         let config = Self {

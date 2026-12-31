@@ -1,9 +1,10 @@
+use std::iter::once;
 use std::mem::replace;
 
 use hashbrown::{Equivalent, HashMap};
 use rivule_config::{Properties, java_trim};
-use rivule_core::{Chunk, Description, Parent, TableName, Type};
-use rivule_engine::{Channel, Engine, TIMESCALE_SECTIONS, timescale_option, timescale_section};
+use rivule_core::{Chunk, Description, Link, Parent, TableName, Type};
+use rivule_engine::{Channel, Engine, TIMESCALE_SECTIONS, timescale_option, timescale_sections};
 use serde::Deserialize;
 use tokio_postgres::{Client, Row};
 
@@ -52,7 +53,8 @@ pub struct Settings {
     tls: tls::Settings,
 }
 
-pub struct Hypertables {
+pub struct Hypertables<'s> {
+    settings: &'s Settings,
     client: Client,
     chunks: &'static str,
     links: Links,
@@ -153,19 +155,22 @@ fn rows<'r, T>(
 }
 
 impl Settings {
-    pub fn new(properties: &Properties) -> Result<Option<Self>, Error> {
-        let Some(section) = timescale_section(properties)? else { return Ok(None) };
-        for (key, _) in properties.pairs(&section).filter(|(key, _)| !known(key)) {
+    pub fn all(properties: &Properties) -> Result<Box<[Self]>, Error> {
+        timescale_sections(properties).map(|section| Self::new(properties, &section)).collect()
+    }
+
+    fn new(properties: &Properties, section: &str) -> Result<Self, Error> {
+        for (key, _) in properties.pairs(section).filter(|(key, _)| !known(key)) {
             tracing::warn!("TimescaleDb ignores the unknown option {key}");
         }
         let [database, driver] = TIMESCALE_SECTIONS.map(|prefix| format!("{section}{prefix}"));
         let server = properties.layered::<Server>(&driver, &database, &[])?;
         let tls = properties.layered::<Raw>(&driver, &database, &[])?.try_into()?;
         let schemas = schemas(properties.get(&format!("{section}schema.list")));
-        Ok(Some(Self { schemas, server, tls }))
+        Ok(Self { schemas, server, tls })
     }
 
-    pub fn holds(&self, schema: &str) -> bool {
+    fn holds(&self, schema: &str) -> bool {
         self.schemas.iter().any(|known| **known == *schema)
     }
 
@@ -183,8 +188,8 @@ impl Settings {
     }
 }
 
-impl Hypertables {
-    pub async fn open(settings: &Settings) -> Result<Self, Error> {
+impl<'s> Hypertables<'s> {
+    pub async fn open(settings: &'s Settings) -> Result<Self, Error> {
         let (client, _) =
             catalog::open(&settings.endpoint()).await.map_err(failed(VERSION_FAILED))?;
         let rows = client
@@ -196,12 +201,7 @@ impl Hypertables {
         let version = version.flatten().ok_or(Error::NoTimescale)?;
         tracing::debug!("Detected TimescaleDB version '{version}'");
         let chunks = if modern(version)? { CHUNKS } else { LEGACY_CHUNKS };
-        Ok(Self { client, chunks, links: Links::default() })
-    }
-
-    pub fn cached(&self, schema: &str, table: &str) -> Chunk {
-        let parent = self.links.known(&Named { schema, table });
-        Chunk { name: TableName::new(schema, table), parent }
+        Ok(Self { settings, client, chunks, links: Links::default() })
     }
 
     async fn parent(&mut self, schema: &str, table: &str) -> Result<Option<Parent>, Error> {
@@ -273,19 +273,67 @@ impl Links {
     }
 }
 
+fn links(hypertables: &[Hypertables<'_>], name: &TableName) -> Box<[Link]> {
+    let mut links = Vec::<Link>::new();
+    for (transform, hypertables) in hypertables.iter().enumerate() {
+        let known = links.len();
+        let candidates = || once(None).chain((0..known).map(Some));
+        for from in candidates() {
+            let Some(names) = Chunk::followed(name, &links, from) else { continue };
+            let mut earlier = candidates().take_while(|&at| at != from);
+            let repeated = earlier.any(|at| Chunk::followed(name, &links, at) == Some(names));
+            if repeated || !hypertables.settings.holds(&names.schema) {
+                continue;
+            }
+            let parent =
+                hypertables.links.known(&Named { schema: &names.schema, table: &names.table });
+            links.push(Link { transform, from, parent });
+        }
+    }
+    links.into()
+}
+
+fn reached(chunk: &Chunk, transforms: usize, after: usize) -> Option<(usize, Option<usize>)> {
+    let mut via = None;
+    for transform in 0..transforms {
+        let Some((at, link)) = chunk.link(transform, via) else { continue };
+        match link.parent {
+            Some(_) => via = Some(at),
+            None if transform >= after => return Some((transform, link.from)),
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn chunk(hypertables: &[Hypertables<'_>], schema: &str, table: &str) -> Option<Chunk> {
+    let name = TableName::new(schema, table);
+    let links = links(hypertables, &name);
+    (!links.is_empty()).then_some(Chunk { name, links })
+}
+
 pub async fn refresh(
-    hypertables: Option<&mut Hypertables>,
+    hypertables: &mut [Hypertables<'_>],
     engine: &mut Engine,
     channel: &mut Channel,
 ) -> Result<(), Error> {
-    let (Some(hypertables), Some(Chunk { name, parent: None })) = (hypertables, &channel.chunk)
-    else {
-        return Ok(());
-    };
-    let Some(parent) = hypertables.parent(&name.schema, &name.table).await? else {
-        return Ok(());
-    };
-    let chunk = channel.chunk.take().map(|Chunk { name, .. }| Chunk { name, parent: Some(parent) });
+    let Some(known) = &channel.chunk else { return Ok(()) };
+    let mut fresh = None::<Chunk>;
+    let mut after = 0;
+    while let Some((transform, from)) =
+        reached(fresh.as_ref().unwrap_or(known), hypertables.len(), after)
+    {
+        let current = fresh.as_ref().unwrap_or(known);
+        let names = current.names(from);
+        let names = TableName::new(&names.schema, &names.table);
+        hypertables[transform].parent(&names.schema, &names.table).await?;
+        let name = TableName::new(&known.name.schema, &known.name.table);
+        let links = links(hypertables, &name);
+        fresh = Some(Chunk { name, links });
+        after = transform + 1;
+    }
+    let Some(chunk) = fresh.filter(|fresh| fresh.links != known.links) else { return Ok(()) };
+    let chunk = Some(chunk);
     let (key, row) = (channel.key.take(), replace(&mut channel.row, Type::Struct.into()));
     let topic = &channel.topic;
     let (database, table) = (channel.database.as_deref(), channel.table.as_deref());
@@ -298,10 +346,10 @@ pub async fn refresh(
 mod tests {
     use rivule_config::Properties;
 
-    use rivule_core::TableName;
+    use rivule_core::{Chunk, Link, Parent, TableName};
 
     use super::{
-        DEFAULT_SCHEMA, Links, NO_ID, NO_SCHEMA, Named, Settings, dropped, modern, schemas,
+        DEFAULT_SCHEMA, Links, NO_ID, NO_SCHEMA, Named, Settings, dropped, modern, reached, schemas,
     };
     use crate::error::Error;
 
@@ -331,6 +379,22 @@ mod tests {
         assert_eq!(failed(&links), Err(NO_ID.to_owned()));
         links.aggregates.clear();
         assert_eq!(failed(&links), Err(NO_ID.to_owned()));
+    }
+
+    #[test]
+    fn only_lost_links_in_step_order_are_read_again() {
+        let parent = || Some(Parent { hypertable: TableName::new("public", "h"), aggregate: None });
+        let link = |transform, from, parent| Link { transform, from, parent };
+        let chunk =
+            |links: Vec<Link>| Chunk { name: TableName::new("i", "c"), links: links.into() };
+        let skipped = chunk(vec![link(0, None, parent()), link(1, None, None)]);
+        assert_eq!(reached(&skipped, 2, 0), None);
+        let lost = chunk(vec![link(0, None, None), link(1, None, None)]);
+        assert_eq!(reached(&lost, 2, 0), Some((0, None)));
+        assert_eq!(reached(&lost, 2, 1), Some((1, None)));
+        assert_eq!(reached(&lost, 2, 2), None);
+        let chained = chunk(vec![link(0, None, parent()), link(1, Some(0), None)]);
+        assert_eq!(reached(&chained, 2, 0), Some((1, Some(0))));
     }
 
     #[test]
@@ -380,16 +444,17 @@ mod tests {
             debezium.transforms.t.database.dbname=d\n\
             debezium.transforms.t.driver.port=6543\n\
             debezium.transforms.t.schema.list=x,y\n";
-        let settings = Settings::new(&Properties::parse(text)?)?.ok_or(Error::NoTimescale)?;
+        let all = Settings::all(&Properties::parse(text)?)?;
+        let [settings] = &*all else { return Err(Error::NoTimescale) };
         assert!(settings.holds("x") && settings.holds("y") && !settings.holds(DEFAULT_SCHEMA));
         assert_eq!((&*settings.server.hostname, settings.server.port), ("db", 6543));
         let twice = format!(
-            "{text}debezium.transforms=t,u\ndebezium.transforms.u.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n"
+            "{text}debezium.transforms=u,t\ndebezium.transforms.u.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n"
         );
-        assert!(matches!(
-            Settings::new(&Properties::parse(&twice)?),
-            Err(Error::Engine(rivule_engine::Error::Timescales))
-        ));
+        let all = Settings::all(&Properties::parse(&twice)?)?;
+        let [first, second] = &*all else { return Err(Error::NoTimescale) };
+        assert!(first.holds(DEFAULT_SCHEMA) && first.server.hostname == "${hostname}");
+        assert!(second.holds("x") && second.server.hostname == "db");
         Ok(())
     }
 }

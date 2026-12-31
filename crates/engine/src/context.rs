@@ -99,6 +99,14 @@ impl<M: SerializeMap> SerializeMap for Renamed<'_, '_, M> {
     }
 }
 
+impl<'r, S: Source> Stamp<Retabled<'r, S>> {
+    #[must_use]
+    pub const fn renamed(self, names: Option<[&'r str; 2]>) -> Self {
+        let Retabled { source, .. } = self.source;
+        Self { source: Retabled { source, names }, ..self }
+    }
+}
+
 impl<S: Source> Stamp<S> {
     pub const fn retabled(self, names: Option<[&str; 2]>) -> Stamp<Retabled<'_, S>> {
         let Self { source, op, ts_ms, ts_us, ts_ns, transaction } = self;

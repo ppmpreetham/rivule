@@ -21,7 +21,7 @@ pub use changes::{
     same_name, table_id,
 };
 pub use event::{
-    Change, Chunk, Description, Fields, Metadata, Operation, Parent, Reshape, Row, Scalar,
+    Change, Chunk, Description, Fields, Link, Metadata, Operation, Parent, Reshape, Row, Scalar,
     SnapshotRecord, Source, TableName,
 };
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};

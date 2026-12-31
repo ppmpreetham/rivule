@@ -153,13 +153,20 @@ pub struct TableName {
     pub table: Box<str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Chunk {
     pub name: TableName,
+    pub links: Box<[Link]>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Link {
+    pub transform: usize,
+    pub from: Option<usize>,
     pub parent: Option<Parent>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Parent {
     pub hypertable: TableName,
     pub aggregate: Option<TableName>,
@@ -182,5 +189,31 @@ impl Parent {
     #[must_use]
     pub fn target(&self) -> &TableName {
         self.aggregate.as_ref().unwrap_or(&self.hypertable)
+    }
+}
+
+impl Chunk {
+    #[must_use]
+    pub fn names(&self, via: Option<usize>) -> &TableName {
+        Self::followed(&self.name, &self.links, via).unwrap_or(&self.name)
+    }
+
+    #[must_use]
+    pub fn followed<'a>(
+        name: &'a TableName,
+        links: &'a [Link],
+        via: Option<usize>,
+    ) -> Option<&'a TableName> {
+        match via {
+            None => Some(name),
+            Some(at) => links.get(at)?.parent.as_ref().map(Parent::target),
+        }
+    }
+
+    #[must_use]
+    pub fn link(&self, transform: usize, via: Option<usize>) -> Option<(usize, &Link)> {
+        let names = self.names(via);
+        let mut links = self.links.iter().enumerate();
+        links.find(|(_, link)| link.transform == transform && *self.names(link.from) == *names)
     }
 }
