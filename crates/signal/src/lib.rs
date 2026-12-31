@@ -22,7 +22,7 @@ pub enum Error {
     UnknownType(Box<str>),
     #[error("a data collection is not a valid pattern")]
     Pattern(#[from] regex::Error),
-    #[error("{0} is not a valid table name")]
+    #[error("{0}")]
     TableId(Box<str>),
     #[error("a blocking snapshot cannot be stopped")]
     Unstoppable,

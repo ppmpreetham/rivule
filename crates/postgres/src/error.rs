@@ -138,7 +138,7 @@ pub enum Error {
         "Cannot seek to the last known offset '{0}' on replication slot '{1}'. Error from server: {2}"
     )]
     Seek(Lsn, Box<str>, Box<str>),
-    #[error("{0} in snapshot.select.statement.overrides is not a valid table name")]
+    #[error("{0}")]
     TableName(Box<str>),
     #[error(
         "LSN flush operation timed out for LSN '{0}'. Task is configured to fail on timeout as configured by lsn.flush.timeout.action configuration."

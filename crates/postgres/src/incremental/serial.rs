@@ -109,21 +109,25 @@ const fn class(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Shared {
+pub enum Shared<'k> {
     Integer(i32),
     Long(i64),
     Boolean(bool),
+    Special(&'static str),
+    BigInteger(i8),
+    Infinity(u8, usize),
+    TypeName(&'k str),
 }
 
-pub struct Writer {
+pub struct Writer<'k> {
     bytes: Vec<u8>,
     next: u32,
     classes: Vec<(&'static str, u32)>,
     types: Vec<(&'static str, u32)>,
-    shared: Vec<(Shared, u32)>,
+    shared: Vec<(Shared<'k>, u32)>,
 }
 
-impl Writer {
+impl<'k> Writer<'k> {
     pub fn new() -> Self {
         let (classes, types, shared) = (Vec::new(), Vec::new(), Vec::new());
         Self { bytes: MAGIC.to_vec(), next: 0, classes, types, shared }
@@ -195,25 +199,36 @@ impl Writer {
         self.utf(kind);
     }
 
-    pub fn object(&mut self, class: &'static Class) {
+    pub fn object(&mut self, class: &'static Class) -> u32 {
         self.bytes.push(OBJECT);
         self.class(class);
-        self.assign();
+        self.assign()
     }
 
-    pub fn shared(&mut self, class: &'static Class, value: Shared) -> bool {
-        if let Some(&(_, handle)) = self.shared.iter().find(|(known, _)| *known == value) {
-            self.reference(handle);
+    pub fn recall(&mut self, value: Shared<'k>) -> bool {
+        let Some(&(_, handle)) = self.shared.iter().find(|(known, _)| *known == value) else {
+            return false;
+        };
+        self.reference(handle);
+        true
+    }
+
+    pub fn remember(&mut self, value: Shared<'k>, handle: u32) {
+        self.shared.push((value, handle));
+    }
+
+    pub fn shared(&mut self, class: &'static Class, value: Shared<'k>) -> bool {
+        if self.recall(value) {
             return true;
         }
-        self.object(class);
+        let handle = self.object(class);
         let cached = match value {
             Shared::Integer(value) => (-128..=127).contains(&value),
             Shared::Long(value) => (-128..=127).contains(&value),
-            Shared::Boolean(_) => true,
+            _ => true,
         };
         if cached {
-            self.shared.push((value, self.next - 1));
+            self.remember(value, handle);
         }
         false
     }
@@ -225,18 +240,21 @@ impl Writer {
         self.string(name);
     }
 
-    pub fn string(&mut self, text: &str) {
+    pub fn string(&mut self, text: &str) -> u32 {
         let length = modified_length(text);
-        if let Ok(length) = u16::try_from(length) {
+        let handle = if let Ok(length) = u16::try_from(length) {
             self.bytes.push(STRING);
-            self.assign();
+            let handle = self.assign();
             self.bytes.extend(length.to_be_bytes());
+            handle
         } else {
             self.bytes.push(LONG_STRING);
-            self.assign();
+            let handle = self.assign();
             self.bytes.extend((length as u64).to_be_bytes());
-        }
+            handle
+        };
         self.modified(text);
+        handle
     }
 
     pub fn bytes(&mut self, bytes: &[u8]) {

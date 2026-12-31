@@ -19,8 +19,8 @@ pub use blob::{
     unscaled,
 };
 pub use changes::{
-    ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, identifier_parts,
-    same_name, table_id,
+    ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, Unparsed,
+    identifier_parts, same_name, table_id,
 };
 pub use deep::deep;
 pub use event::{
