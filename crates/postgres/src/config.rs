@@ -5,7 +5,9 @@ use std::time::Duration;
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexBuilder, RegexSet};
 use rivule_config::{Entries, Properties, any_case, flag, java_int, java_split, java_trim};
-use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, java_zone, table_id};
+use rivule_core::{
+    JavaOrder, Operation, identifier_parts, java_compare, java_hash, java_zone, table_id,
+};
 use rivule_engine::{Engine, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
@@ -1081,7 +1083,8 @@ fn digits<'k>(key: &'k str, prefix: &str) -> Option<&'k str> {
 fn mappers(properties: &Properties) -> Vec<Mapper> {
     let pairs = properties.pairs(SOURCE).collect::<Vec<_>>();
     let mut order = JavaOrder::default();
-    order.sort(16, pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
+    let hashes = pairs.iter().map(|(key, _)| java_hash(key).unwrap_or_default());
+    order.sort_by(16, hashes, |left, right| java_compare(pairs[left].0, pairs[right].0));
     let mapped = order
         .order()
         .map(|at| pairs[at])

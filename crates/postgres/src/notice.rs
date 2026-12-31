@@ -1,6 +1,6 @@
 use std::fmt::{Display, Write};
 
-use rivule_core::{JavaOrder, java_hash};
+use rivule_core::{JavaOrder, java_compare, java_hash};
 
 use super::error::Error;
 
@@ -47,7 +47,7 @@ pub fn listed<T: Display>(names: impl IntoIterator<Item = T>) -> String {
 pub fn java_order(names: &[String], buckets: u32) -> impl Iterator<Item = &String> {
     let mut order = JavaOrder::default();
     let hashes = names.iter().map(|name| java_hash(name).unwrap_or_default());
-    order.sort(buckets, hashes);
+    order.sort_by(buckets, hashes, |left, right| java_compare(&names[left], &names[right]));
     order.into_order().map(|at| &names[at])
 }
 
@@ -91,7 +91,24 @@ fn grown(bins: Vec<Vec<usize>>, spread: impl Fn(usize) -> usize) -> Vec<Vec<usiz
 mod tests {
     use rivule_core::java_hash;
 
-    use super::{java_set, listed, table_ids};
+    use super::{java_order, java_set, listed, table_ids};
+
+    #[test]
+    fn crowded_buckets_order_names_like_java_tree_bins() {
+        let halves = ["Aa", "BB"];
+        let mut names = Vec::new();
+        for at in 0..60 {
+            names.push(format!("k{at}"));
+            if at % 3 == 0 && at < 48 {
+                let pairs = (0..4).map(|bit| halves[((at / 3) >> bit) & 1]).collect::<String>();
+                names.push(format!("p{pairs}"));
+                names.push(format!("q{pairs}"));
+            }
+        }
+        let java = "53,50,55,54,59,58,63,47,12,2,60,7,72,17,22,62,42,27,67,32,52,37,77,57,65,64,0,3,68,4,5,70,8,69,9,74,10,73,13,78,14,75,15,80,79,81,83,82,85,84,6,11,1,16,19,87,76,21,61,41,26,66,46,31,71,51,36,56,18,86,23,89,20,88,25,91,24,90,29,28,33,30,34,38,35,40,39,44,43,48,45,49";
+        let java = java.split(',').filter_map(|at| names.get(at.parse::<usize>().ok()?));
+        assert!(java_order(&names, 16).eq(java));
+    }
 
     #[test]
     fn a_hash_set_lists_tables_by_bucket() {
