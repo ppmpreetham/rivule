@@ -25,7 +25,7 @@ use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
 use super::slot::{Resumed, Schedule, advance, catalog_xmin};
 use super::source::Source;
-use super::table::{Row, check};
+use super::table::{Row, check, unchanged};
 use super::timescale;
 
 type Received = Reply<Bytes>;
@@ -686,7 +686,16 @@ impl Connector<'_, Positioned<'_>> {
             return Ok(());
         }
         self.state.offset = offset;
-        if progress.tables.place(relation).is_none() || config.skips(change.operation()) {
+        let Some(place) = progress.tables.place(relation) else { return Ok(()) };
+        let streaming = &self.engine.meters().streaming;
+        if let RowChange::Update(Some(old), tuple) = change
+            && streaming.skips_unchanged()
+            && unchanged(progress.tables.at(place), config, old, tuple)
+        {
+            streaming.unchanged_skipped();
+            return Ok(());
+        }
+        if config.skips(change.operation()) {
             return Ok(());
         }
         if !self.witness(progress, &offset).await? {

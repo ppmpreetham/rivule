@@ -207,7 +207,7 @@ fn read(reading: Reading, meters: &Meters, bean: Bean, now: i64) -> Option<Value
         Reading::Connected => Value::Flag(streaming.is_connected()),
         Reading::Behind => Value::Whole(streaming.lag.last().unwrap_or(-1)),
         Reading::Transactions => Value::whole(streaming.transactions()),
-        Reading::Unchanged => Value::Whole(-1),
+        Reading::Unchanged => Value::Whole(streaming.unchanged()),
         Reading::LagMin => Value::Whole(streaming.lag.min()?),
         Reading::LagMax => Value::Whole(streaming.lag.max()?),
         Reading::LagAverage => Value::Real(streaming.lag.average()?),

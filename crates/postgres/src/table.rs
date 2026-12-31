@@ -281,6 +281,12 @@ pub fn check(change: &Change<Row<'_>>) -> Result<(), Error> {
     checked.map_err(|failed| Error::Converting(failed.to_string().into()))
 }
 
+pub fn unchanged(table: &Table, config: &Config, old: Tuple<'_>, new: Tuple<'_>) -> bool {
+    let after = Row { table, config, tuple: new, old: Some(old) };
+    let before = Row { table, config, tuple: old, old: None };
+    !after.changes(before).any(|(_, changed)| changed)
+}
+
 #[derive(Clone, Copy)]
 pub struct Row<'a> {
     pub table: &'a Table,
@@ -451,7 +457,7 @@ mod tests {
     use super::super::mapping::Mapping;
     use super::super::pgoutput::{Datum, Frame, Message};
     use super::super::value::{Failed, Setup, Site, Value};
-    use super::{Column, Field, Row, Table, check};
+    use super::{Column, Field, Row, Table, check, unchanged};
 
     fn column(name: &str, field: Field) -> Column {
         Column { name: name.into(), label: None, visible: true, field: Some(field), mapping: None }
@@ -512,6 +518,32 @@ mod tests {
         assert_eq!(shaped(2, Reshape::Json), Some(dense));
         let sparse = Json::from(r#"{ "dimensions": 5, "vector": { "1": 2.0, "3": 0.5 } }"#);
         assert_eq!(shaped(3, Reshape::Json), Some(sparse));
+    }
+
+    #[test]
+    fn updates_without_a_change_in_shown_columns_are_unchanged_as_java_equals() {
+        let config = sample("");
+        let date = || Field::new(DATE, (true, None), "date", &config);
+        let hidden = Column { visible: false, ..column("h", date()) };
+        let table = table([column("a", date()), column("b", date()), hidden].into());
+        let same = |message: &[u8]| {
+            let bytes = [&b"w"[..], &7_u64.to_be_bytes(), &[0; 16], b"U\0\0\0\x09", message];
+            let bytes = bytes.concat();
+            let Ok(Frame::Wal { message: Message::Update { old, new, .. }, .. }) =
+                Frame::try_from(bytes.as_slice())
+            else {
+                unreachable!()
+            };
+            old.map(|old| unchanged(&table, &config, old, new))
+        };
+        let old = b"O\0\x03t\0\0\0\x011t\0\0\0\x012t\0\0\0\x013";
+        let tuple = |new: &[u8]| [&old[..], b"N\0\x03", new].concat();
+        assert_eq!(same(&tuple(b"t\0\0\0\x011t\0\0\0\x012t\0\0\0\x013")), Some(true));
+        assert_eq!(same(&tuple(b"t\0\0\0\x011t\0\0\0\x019t\0\0\0\x013")), Some(false));
+        assert_eq!(same(&tuple(b"t\0\0\0\x011nt\0\0\0\x013")), Some(false));
+        assert_eq!(same(&tuple(b"t\0\0\0\x011t\0\0\0\x012t\0\0\0\x019")), Some(true));
+        assert_eq!(same(&tuple(b"t\0\0\0\x011ut\0\0\0\x013")), Some(true));
+        assert_eq!(same(b"N\0\x03t\0\0\0\x011t\0\0\0\x012t\0\0\0\x013"), None);
     }
 
     fn emitted(options: &str, field: &Field, datum: Datum<'_>, key: bool) -> Result<Json, String> {
