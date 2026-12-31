@@ -3,7 +3,7 @@ use std::io::Write;
 
 use arrayvec::ArrayVec;
 use rivule_core::{Form, Operation, Reshape, Row, Schema, Source, Type, java_hash};
-use serde::ser::{Error as SerError, SerializeSeq};
+use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
 use smallvec::SmallVec;
@@ -41,8 +41,8 @@ pub struct Partitioning {
 
 #[derive(Debug)]
 enum Target {
-    Key(Box<str>),
-    Row(Side, Box<str>),
+    Key(Box<str>, Box<[Box<str>]>),
+    Row(Side, Box<str>, Box<[Box<str>]>),
     Stamp(Box<str>),
 }
 
@@ -71,6 +71,7 @@ enum Leaf {
 enum Kind {
     One(Leaf),
     List(Leaf),
+    Map(Leaf, Leaf),
 }
 
 #[derive(Debug)]
@@ -84,8 +85,8 @@ pub struct Router {
 
 #[derive(Debug)]
 enum Resolved {
-    Key(usize, Kind),
-    Row(Side, usize, Kind),
+    Key(usize, Box<[usize]>, Kind),
+    Row(Side, usize, Box<[usize]>, Kind),
     Json(Side, usize),
     Stamp(Reference, Kind),
 }
@@ -138,18 +139,19 @@ impl Partitioning {
     ) -> Router {
         let columns = row.fields.as_deref().unwrap_or_default();
         let column = |name: &str| columns.iter().position(|field| field.name == name);
-        let kind = |at: usize| Kind::of(columns[at].schema.as_ref());
         let fields = self.targets.iter().filter_map(|target| match target {
-            Target::Key(name) => {
+            Target::Key(name, path) => {
                 let fields = key.and_then(|key| key.fields.as_deref()).unwrap_or_default();
                 let field = fields.iter().find(|field| field.name == **name)?;
-                Some(Resolved::Key(column(name)?, Kind::of(field.schema.as_ref())?))
+                let (picks, kind) = nested(field.schema.as_ref(), path)?;
+                Some(Resolved::Key(column(name)?, picks, kind))
             }
-            Target::Row(side, name) => column(name).and_then(|at| {
+            Target::Row(side, name, path) => column(name).and_then(|at| {
                 if json(at) {
-                    return Some(Resolved::Json(*side, at));
+                    return path.is_empty().then_some(Resolved::Json(*side, at));
                 }
-                Some(Resolved::Row(*side, at, kind(at)?))
+                let (picks, kind) = nested(columns[at].schema.as_ref(), path)?;
+                Some(Resolved::Row(*side, at, picks, kind))
             }),
             Target::Stamp(text) => {
                 let of = Reference::new("", text);
@@ -161,21 +163,38 @@ impl Partitioning {
     }
 }
 
+fn nested(schema: &Schema<'_>, path: &[Box<str>]) -> Option<(Box<[usize]>, Kind)> {
+    let mut schema = schema;
+    let mut picks = SmallVec::<[usize; 4]>::new();
+    for name in path {
+        let fields = schema.fields.as_deref().filter(|_| schema.r#type == Type::Struct)?;
+        let at = fields.iter().position(|field| field.name == **name)?;
+        picks.push(at);
+        schema = fields[at].schema.as_ref();
+    }
+    Some((picks.into_iter().collect(), Kind::of(schema)?))
+}
+
 impl Target {
     fn new(text: &str) -> Option<Self> {
-        Some(match split(text, '.').as_slice() {
-            ["key", field] => Self::Key((*field).into()),
+        let parts = split(text, '.');
+        let path = |rest: &[&str]| {
+            let names = rest.iter().map(|part| Box::<str>::from(*part));
+            (!rest.contains(&"")).then(|| names.collect::<Box<[_]>>())
+        };
+        Some(match parts.as_slice() {
+            ["key", field, rest @ ..] => Self::Key((*field).into(), path(rest)?),
             [field @ ("op" | "ts_ms" | "ts_us" | "ts_ns")] => Self::Stamp((*field).into()),
             [place @ ("source" | "transaction"), field] => {
                 Self::Stamp(format!("{place}.{field}").into())
             }
-            [side @ ("before" | "after" | "change"), field] => {
+            [side @ ("before" | "after" | "change"), field, rest @ ..] => {
                 let side = match *side {
                     "before" => Side::Before,
                     "after" => Side::After,
                     _ => Side::Change,
                 };
-                Self::Row(side, (*field).into())
+                Self::Row(side, (*field).into(), path(rest)?)
             }
             _ => return None,
         })
@@ -208,8 +227,11 @@ impl Leaf {
 
 impl Kind {
     fn of(schema: &Schema<'_>) -> Option<Self> {
-        match (schema.r#type, schema.items.as_deref()) {
-            (Type::Array, Some(items)) => Leaf::of(items).map(Self::List),
+        match (schema.r#type, schema.items.as_deref(), schema.keys.as_deref()) {
+            (Type::Array, Some(items), _) => Leaf::of(items).map(Self::List),
+            (Type::Map, _, Some(keys)) => {
+                Some(Self::Map(Leaf::of(keys)?, Leaf::of(schema.values.as_deref()?)?))
+            }
             _ => Leaf::of(schema).map(Self::One),
         }
     }
@@ -237,13 +259,13 @@ impl Router {
         let mut total = 0_i32;
         for field in &self.fields {
             let hashed = match *field {
-                Resolved::Key(at, kind) => {
-                    current.as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
-                }
+                Resolved::Key(at, ref picks, kind) => current
+                    .as_ref()
+                    .and_then(|row| self.pick(kind, picks, row.value(at, Form::Java)?)),
                 Resolved::Row(..) | Resolved::Json(..) | Resolved::Stamp(..) if keys => None,
-                Resolved::Row(side, at, kind) => {
-                    on(side).as_ref().and_then(|row| self.hash(kind, row.value(at, Form::Java)?))
-                }
+                Resolved::Row(side, at, ref picks, kind) => on(side)
+                    .as_ref()
+                    .and_then(|row| self.pick(kind, picks, row.value(at, Form::Java)?)),
                 Resolved::Json(side, at) => on(side).as_ref().and_then(|row| {
                     self.hash(Kind::One(Leaf::Text), row.reshaped(at, Form::Java, Reshape::Json)?)
                 }),
@@ -262,6 +284,10 @@ impl Router {
 
     fn hash(&self, kind: Kind, value: impl Serialize) -> Option<i32> {
         value.serialize(Hasher { kind, murmur: self.murmur }).ok().flatten()
+    }
+
+    fn pick(&self, kind: Kind, picks: &[usize], value: impl Serialize) -> Option<i32> {
+        descend(picks, Hasher { kind, murmur: self.murmur }, &value).ok().flatten()
     }
 }
 
@@ -350,8 +376,12 @@ impl Hasher {
     const fn leaf(self) -> Option<Leaf> {
         match self.kind {
             Kind::One(leaf) => Some(leaf),
-            Kind::List(_) => None,
+            Kind::List(_) | Kind::Map(..) => None,
         }
+    }
+
+    fn java(leaf: Leaf, value: &(impl Serialize + ?Sized)) -> Result<i32, Failed> {
+        Ok(value.serialize(Self { kind: Kind::One(leaf), murmur: false })?.unwrap_or_default())
     }
 }
 
@@ -367,6 +397,7 @@ impl Serializer for Hasher {
     type Ok = Option<i32>;
     type Error = Failed;
     type SerializeSeq = Sequence;
+    type SerializeMap = Entries;
 
     integers!(
         serialize_i8: i8, serialize_i16: i16, serialize_i32: i32, serialize_u8: u8,
@@ -375,8 +406,17 @@ impl Serializer for Hasher {
 
     serializer_unsupported! {
         err = (Failed);
-        char unit_struct newtype_variant tuple tuple_struct tuple_variant map struct
+        char unit_struct newtype_variant tuple tuple_struct tuple_variant struct
         struct_variant i128 u128
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<Entries, Failed> {
+        match self.kind {
+            Kind::Map(key, value) => {
+                Ok(Entries { hasher: self, leaves: (key, value), key: 0, sum: 0 })
+            }
+            Kind::One(_) | Kind::List(_) => Err(Failed),
+        }
     }
 
     fn serialize_u64(self, value: u64) -> Found {
@@ -468,7 +508,7 @@ impl Serializer for Hasher {
         match self.kind {
             Kind::One(Leaf::Bytes) => Ok(Sequence::Buffer { hasher: self, sum: 0, power: 1 }),
             Kind::List(leaf) => Ok(Sequence::List { hasher: self, leaf, hash: 1 }),
-            Kind::One(_) => Err(Failed),
+            Kind::One(_) | Kind::Map(..) => Err(Failed),
         }
     }
 }
@@ -476,6 +516,127 @@ impl Serializer for Hasher {
 enum Sequence {
     Buffer { hasher: Hasher, sum: i32, power: i32 },
     List { hasher: Hasher, leaf: Leaf, hash: i32 },
+}
+
+struct Entries {
+    hasher: Hasher,
+    leaves: (Leaf, Leaf),
+    key: i32,
+    sum: i32,
+}
+
+impl SerializeMap for Entries {
+    type Ok = Option<i32>;
+    type Error = Failed;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Failed> {
+        self.key = Hasher::java(self.leaves.0, key)?;
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Failed> {
+        let entry = self.key ^ Hasher::java(self.leaves.1, value)?;
+        self.sum = self.sum.wrapping_add(entry);
+        Ok(())
+    }
+
+    fn end(self) -> Found {
+        Ok(Some(self.hasher.code(self.sum)))
+    }
+}
+
+struct Pick<'p> {
+    picks: &'p [usize],
+    hasher: Hasher,
+}
+
+fn descend(picks: &[usize], hasher: Hasher, value: &(impl Serialize + ?Sized)) -> Found {
+    if picks.is_empty() { value.serialize(hasher) } else { value.serialize(Pick { picks, hasher }) }
+}
+
+impl<'p> Serializer for Pick<'p> {
+    type Ok = Option<i32>;
+    type Error = Failed;
+    type SerializeMap = Picked<'p>;
+    type SerializeStruct = Picked<'p>;
+
+    serializer_unsupported! {
+        err = (Failed);
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str bytes unit unit_struct unit_variant
+        newtype_variant seq tuple tuple_struct tuple_variant struct_variant i128 u128
+    }
+
+    fn serialize_none(self) -> Found {
+        Ok(None)
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Found {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(self, _: &'static str, value: &T) -> Found {
+        value.serialize(self)
+    }
+
+    fn serialize_map(self, _: Option<usize>) -> Result<Picked<'p>, Failed> {
+        Ok(Picked { pick: self, at: 0, found: None })
+    }
+
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<Picked<'p>, Failed> {
+        Ok(Picked { pick: self, at: 0, found: None })
+    }
+}
+
+struct Picked<'p> {
+    pick: Pick<'p>,
+    at: usize,
+    found: Option<i32>,
+}
+
+impl Picked<'_> {
+    fn field(&mut self, value: &(impl Serialize + ?Sized)) -> Result<(), Failed> {
+        if let Some((&at, rest)) = self.pick.picks.split_first()
+            && at == self.at
+        {
+            self.found = descend(rest, self.pick.hasher, value)?;
+        }
+        self.at += 1;
+        Ok(())
+    }
+}
+
+impl SerializeMap for Picked<'_> {
+    type Ok = Option<i32>;
+    type Error = Failed;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, _: &T) -> Result<(), Failed> {
+        Ok(())
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Failed> {
+        self.field(value)
+    }
+
+    fn end(self) -> Found {
+        Ok(self.found)
+    }
+}
+
+impl SerializeStruct for Picked<'_> {
+    type Ok = Option<i32>;
+    type Error = Failed;
+
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<(), Failed> {
+        self.field(value)
+    }
+
+    fn end(self) -> Found {
+        Ok(self.found)
+    }
 }
 
 struct Byte;
@@ -621,7 +782,59 @@ const fn finish(mut value: u64) -> u64 {
 mod tests {
     use serde::Serialize;
 
-    use super::{Hasher, Kind, Leaf, Murmur, decimal, double, float, java_hash, long};
+    use rivule_core::{Schema, Type};
+    use serde::Serializer;
+    use serde::ser::SerializeMap;
+
+    use super::{Hasher, Kind, Leaf, Murmur, decimal, descend, double, float, java_hash, long};
+
+    struct Pairs;
+
+    impl Serialize for Pairs {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(Some(3))?;
+            map.serialize_entry("a", &Some("1"))?;
+            map.serialize_entry("key", &None::<&str>)?;
+            map.serialize_entry("\u{e9}\u{1F600}", &Some("value"))?;
+            map.end()
+        }
+    }
+
+    #[derive(Serialize)]
+    struct Point {
+        x: f64,
+        inner: Inner,
+    }
+
+    #[derive(Serialize)]
+    struct Inner {
+        scale: i32,
+    }
+
+    #[test]
+    fn maps_and_nested_fields_hash_like_java() {
+        let map = |murmur| Hasher { kind: Kind::Map(Leaf::Text, Leaf::Text), murmur };
+        assert_eq!(Pairs.serialize(map(false)).ok().flatten(), Some(112_494_636));
+        let murmur = Murmur::of(&112_494_636_i32.to_le_bytes());
+        assert_eq!(Pairs.serialize(map(true)).ok().flatten(), Some(murmur));
+        let int = Hasher { kind: Kind::One(Leaf::Int), murmur: false };
+        let point = Some(Point { x: 1.5, inner: Inner { scale: 7 } });
+        assert_eq!(descend(&[1, 0], int, &point).ok().flatten(), Some(7));
+        assert_eq!(descend(&[1, 0], int, &None::<Point>).ok().flatten(), None);
+        let column = Schema::from(Type::Struct)
+            .field("x", Schema::from(Type::Double))
+            .field("inner", Schema::from(Type::Struct).field("scale", Schema::from(Type::Int32)));
+        let path = |names: &[&str]| names.iter().map(|name| (*name).into()).collect::<Vec<_>>();
+        let found = super::nested(&column, &path(&["inner", "scale"]));
+        assert!(matches!(found, Some((picks, Kind::One(Leaf::Int))) if *picks == [1, 0]));
+        assert!(super::nested(&column, &path(&["x", "y"])).is_none());
+        assert!(super::nested(&column, &path(&["missing"])).is_none());
+        let target = super::Target::new("after.inner.scale");
+        assert!(
+            matches!(target, Some(super::Target::Row(super::Side::After, name, rest)) if &*name == "inner" && rest.len() == 1)
+        );
+        assert!(super::Target::new("key.inner. .").is_none());
+    }
 
     #[test]
     fn hashes_match_java() {
@@ -653,10 +866,10 @@ mod tests {
         assert!(super::Partitioning::new(&settings(",a")).is_err());
         let path = |text| super::Target::new(text);
         assert!(
-            matches!(path("after.id."), Some(super::Target::Row(super::Side::After, id)) if &*id == "id")
+            matches!(path("after.id."), Some(super::Target::Row(super::Side::After, id, _)) if &*id == "id")
         );
         assert!(
-            matches!(path("after. id"), Some(super::Target::Row(super::Side::After, id)) if &*id == "id")
+            matches!(path("after. id"), Some(super::Target::Row(super::Side::After, id, _)) if &*id == "id")
         );
         assert!(path("after.id. .").is_none());
     }

@@ -24,7 +24,7 @@ use super::zone::Converter;
 
 const ENVELOPE: [&str; 4] = ["op", "ts_ms", "ts_us", "ts_ns"];
 const SRIDS: [i32; 3] = [4326, 3857, 4269];
-const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
+pub const PHYSICAL_TABLE: &str = "__dbz__physicalTableIdentifier";
 const SOURCE_IDENTIFIER: &str = "__dbz__sourceIdentifier";
 const TIMESCALE_OPTIONS: [&str; 3] = ["type", "schema.list", "target.topic.prefix"];
 const TIMESCALE_PREFIX: &str = "timescaledb";
@@ -76,7 +76,7 @@ pub struct Plan {
     pub edits: Vec<(usize, bool, Box<str>)>,
     pub lifts: Vec<(usize, bool)>,
     pub traces: Vec<usize>,
-    pub enforce: Option<(usize, Box<str>)>,
+    pub enforce: Vec<(usize, Box<str>)>,
     pub cud: Option<usize>,
     pub chunks: Vec<(usize, usize)>,
     pub names: Names,
@@ -119,7 +119,7 @@ impl Plan {
             edits: Vec::new(),
             lifts: Vec::new(),
             traces: Vec::new(),
-            enforce: None,
+            enforce: Vec::new(),
             cud: None,
             chunks: Vec::new(),
             names: Names::Own,
@@ -187,7 +187,7 @@ impl Plan {
             partitions: self.partitions[..].into(),
             lifts: self.lifts[..].into(),
             traces: self.traces[..].into(),
-            enforce: self.enforce.as_ref().map(|(at, topic)| (*at, topic.as_ref().into())),
+            enforce: self.enforce.iter().map(|(at, topic)| (*at, topic.as_ref().into())).collect(),
             cud: self.cud,
             chunks: self.chunks[..].into(),
             names: self.names,
@@ -825,8 +825,8 @@ impl Transforms {
                     plan.cud = Some(at);
                     break;
                 }
-                (Action::Enforce(..), Value::Envelope) if plan.enforce.is_none() => {
-                    plan.enforce = Some((at, plan.place.topic.as_str().into()));
+                (Action::Enforce(..), Value::Envelope) => {
+                    plan.enforce.push((at, plan.place.topic.as_str().into()));
                 }
                 (Action::Lift(_), Value::Envelope | Value::Flat) => {
                     plan.lifts.push((at, value == Value::Flat));
@@ -1055,6 +1055,21 @@ mod tests {
             debezium.transforms.r.topic.replacement=x\n\
             debezium.transforms.r.key.field.regex=(.*)\n";
         assert!(Transforms::new(&Properties::parse(text).expect("properties")).is_err());
+        let cached = |kind: &str, option: &str| {
+            let text = format!(
+                "debezium.transforms=r\n\
+                debezium.transforms.r.type=io.debezium.transforms.{kind}\n\
+                debezium.transforms.r.topic.regex=(.*)\n\
+                debezium.transforms.r.topic.replacement=x\n\
+                debezium.transforms.r.{option}\n"
+            );
+            Transforms::new(&Properties::parse(&text).expect("properties")).is_ok()
+        };
+        assert!(cached("ByLogicalTableRouter", "logical.destination.cache.size=-3"));
+        assert!(!cached("ByLogicalTableRouter", "logical.destination.cache.size=1.5"));
+        assert!(!cached("ByLogicalTableRouter", "logical.table.cache.size=abc"));
+        assert!(cached("ToLogicalTopicRouter", "logical.table.cache.size=abc"));
+        assert!(!cached("ToLogicalTopicRouter", "logical.destination.cache.size=abc"));
     }
 
     #[test]

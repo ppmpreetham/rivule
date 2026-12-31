@@ -20,6 +20,7 @@ pub struct Request {
 }
 
 pub struct Claimed {
+    pub step: usize,
     markers: SmallVec<[(usize, usize, bool, String); 4]>,
 }
 
@@ -46,7 +47,7 @@ impl Claimed {
                 String::from_utf8(text).map_err(|error| Error::Claim(error.to_string().into()))?;
             Ok::<_, Error>((column.side, column.at, column.bytes, text))
         });
-        Ok(Self { markers: markers.collect::<Result<_, _>>()? })
+        Ok(Self { step: request.step, markers: markers.collect::<Result<_, _>>()? })
     }
 
     pub fn cuts(&self) -> Cuts<'_> {

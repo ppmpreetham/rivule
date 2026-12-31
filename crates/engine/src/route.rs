@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use super::Error;
 use super::expression::{Expression, Replacement};
+use super::transform::PHYSICAL_TABLE;
 
 #[derive(Debug)]
 pub struct Route {
@@ -137,12 +138,17 @@ impl Route {
         default_field: &str,
         raw: impl Fn(&str) -> Option<&'p str>,
     ) -> Result<Self, Error> {
-        if settings.cache.is_some() || settings.table_cache.is_some() {
-            tracing::warn!(
-                "the logical destination cache size has no effect, routes are cached per table"
-            );
-        }
         let text = |key: &str, trimmed: &'p str| raw(key).unwrap_or(trimmed);
+        let cache = match (&settings.cache, &settings.table_cache) {
+            (Some(cache), _) => Some(text("logical.destination.cache.size", cache)),
+            (None, Some(cache)) if default_field == PHYSICAL_TABLE => {
+                Some(text("logical.table.cache.size", cache))
+            }
+            (None, _) => None,
+        };
+        if cache.is_some_and(|cache| cache.parse::<i32>().is_err()) {
+            return Err(Error::Option("logical.destination.cache.size"));
+        }
         let identity = |pattern| Identity {
             name: settings.field.as_deref().unwrap_or(default_field).into(),
             pattern,

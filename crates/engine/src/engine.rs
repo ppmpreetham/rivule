@@ -26,7 +26,7 @@ use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
 use super::context::{Retabled, Stamp};
 use super::edit::Edited;
-use super::enforce::Cuts;
+use super::enforce::{Cut, Cuts, Enforcing};
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
 use super::metrics::Meters;
@@ -726,7 +726,8 @@ enum Pending {
 
 async fn claim(layout: &Layout, table: &Table, mut request: Request) -> Result<Claimed, Error> {
     let claim = layout.transforms.claim(request.step).ok_or(Error::Enforce("strategy"))?;
-    let claimable = table.enforce.as_ref().map_or(&[][..], |enforce| &enforce.claimable[..]);
+    let enforce = table.enforce.iter().find(|enforce| enforce.step == request.step);
+    let claimable = enforce.map_or(&[][..], |enforce| &enforce.claimable[..]);
     let payload = std::mem::take(&mut request.payload);
     let size = payload.len();
     let uri = claim.store.put(&request.key, payload).await.map_err(|error| {
@@ -776,20 +777,37 @@ enum Enforced<'c> {
 fn enforced<'c, R: Row, S: Source>(
     layout: &Layout,
     (event, stamps, blocking): (&Event<R>, Stamps<'_, '_, S>, bool),
-    claimed: Option<&'c Claimed>,
+    claimed: &'c [Claimed],
 ) -> Result<Enforced<'c>, Error> {
+    let mut cuts = Cuts::new();
+    for enforce in &stamps.table.enforce {
+        let claimed = claimed.iter().find(|claimed| claimed.step == enforce.step);
+        if let Some(stop) =
+            enforce_step(layout, (event, stamps, blocking), enforce, claimed, &mut cuts)?
+        {
+            return Ok(stop);
+        }
+    }
+    Ok(Enforced::Write(cuts))
+}
+
+fn enforce_step<'c, R: Row, S: Source>(
+    layout: &Layout,
+    (event, stamps, blocking): (&Event<R>, Stamps<'_, '_, S>, bool),
+    enforce: &Enforcing,
+    claimed: Option<&'c Claimed>,
+    cuts: &mut Cuts<'c>,
+) -> Result<Option<Enforced<'c>>, Error> {
     let table = stamps.table;
-    let Some(enforce) = &table.enforce else { return Ok(Enforced::Write(Cuts::new())) };
     let stamp = &stamps.at(enforce.step);
     let (edits, lifts) = (&table.edits, &table.lifts);
-    let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
     let (offsets, unset) = stamp.source.sizing();
     let headers = usize::from(event.moved.is_some()) + offsets;
     let key = event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
-    let value = View::new(event, None, stamp, Form::Java, extra);
     if let Some(claimed) = claimed {
-        let cuts = claimed.cuts();
-        let value = View::new(event, None, stamp, Form::Java, Extra { cuts: &cuts, ..extra });
+        Cut::merge(cuts, claimed.cuts());
+        let extra = Extra { skip: &[], edits, lifts, cuts: &cuts[..], stored: true };
+        let value = View::new(event, None, stamp, Form::Java, extra);
         let excess = enforce.excess(headers, unset, key.as_ref(), &value);
         if excess > 0 {
             let (topic, max) = (&enforce.topic, enforce.max());
@@ -799,11 +817,14 @@ fn enforced<'c, R: Row, S: Source>(
             );
             return Err(Error::Claim(message.into()));
         }
-        return Ok(Enforced::Write(cuts));
+        return Ok(None);
     }
+    let now = &cuts[..];
+    let extra = Extra { skip: &[], edits, lifts, cuts: now, stored: true };
+    let value = View::new(event, None, stamp, Form::Java, extra);
     if enforce.claims() {
         if enforce.excess(headers, unset, key.as_ref(), &value) <= 0 {
-            return Ok(Enforced::Write(Cuts::new()));
+            return Ok(None);
         }
         let context = layout.context_text().collect::<smallvec::SmallVec<[_; 4]>>();
         let oversized = Oversized {
@@ -816,9 +837,9 @@ fn enforced<'c, R: Row, S: Source>(
             extra,
             headers: &context,
         };
-        return Ok(oversized.request()?.map_or(Enforced::Write(Cuts::new()), Enforced::Claim));
+        return Ok(oversized.request()?.map(Enforced::Claim));
     }
-    let edited = |side| move |row| Edited { row, edits, raw: true, side, cuts: &[] };
+    let edited = |side| move |row| Edited { row, edits, raw: true, side, cuts: now };
     let rows = [event.before.map(edited(0)), event.after.map(edited(1))];
     match enforce.cuts(headers, unset, key.as_ref(), &value, &rows) {
         Err(Error::EnforceDecimal) => {
@@ -826,9 +847,13 @@ fn enforced<'c, R: Row, S: Source>(
                 topic = &*table.address.topic,
                 "EnforceRecordSize cannot truncate a decimal or bits column, the event is skipped"
             );
-            Ok(Enforced::Skip)
+            Ok(Some(Enforced::Skip))
         }
-        cuts => Ok(Enforced::Write(cuts?)),
+        more => {
+            let more = more?;
+            Cut::merge(cuts, more);
+            Ok(None)
+        }
     }
 }
 
@@ -863,13 +888,14 @@ async fn emit<'c, R: Row, S: Source>(
     stamp: &Stamp<Retabled<'c, S>>,
 ) -> Result<(), Error> {
     let Writing { layout, batch, scratch, tracer, traced, blocking } = writing;
+    table.edits.warn_skipped(event.before.is_some(), event.after.is_some());
     let stamps = Stamps { stamp, table, chunk: channel.chunk.as_ref() };
     trace(layout, tracer, (event, stamps), traced)?;
-    let mut claimed = None;
+    let mut claimed = Vec::new();
     loop {
         let (batch, scratch, traced) = (&mut *batch, &mut *scratch, &mut *traced);
         let writing = Writing { layout, batch, scratch, tracer, traced, blocking };
-        match write(writing, table, channel, event, stamp, claimed.as_ref())? {
+        match write(writing, table, channel, event, stamp, &claimed)? {
             None => return Ok(()),
             Some(Pending::Name(name)) => {
                 let (Format::CloudEvents(format), Some(cloud)) =
@@ -880,11 +906,13 @@ async fn emit<'c, R: Row, S: Source>(
                 let named = format.named(&cloud.codec.data, name.as_deref()).await?;
                 cloud.remember(name, named);
             }
-            Some(Pending::Claim(_)) if claimed.is_some() => {
+            Some(Pending::Claim(request))
+                if claimed.iter().any(|claimed: &Claimed| claimed.step == request.step) =>
+            {
                 return Err(Error::Claim("the claim-check replacement was not written".into()));
             }
             Some(Pending::Claim(request)) => {
-                claimed = Some(claim(layout, table, request).await?);
+                claimed.push(claim(layout, table, request).await?);
             }
         }
     }
@@ -920,7 +948,7 @@ fn write<'c, R: Row, S: Source>(
     channel: &'c Channel,
     event: &Event<R>,
     stamp: &Stamp<Retabled<'c, S>>,
-    claimed: Option<&Claimed>,
+    claimed: &[Claimed],
 ) -> Result<Option<Pending>, Error> {
     let stamps = Stamps { stamp, table, chunk: channel.chunk.as_ref() };
     let Writing { layout, batch, scratch, traced, blocking, .. } = writing;
@@ -1013,6 +1041,7 @@ fn write<'c, R: Row, S: Source>(
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
+    use std::fmt::Write;
     use std::pin::pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Waker};
@@ -1709,6 +1738,55 @@ mod tests {
             .field("text", Schema::from(Type::String))
             .field("amount", Schema::from(Type::Bytes).optional())
             .field("at", Schema::from(Type::String))
+    }
+
+    async fn enforced_text(steps: &[(&str, &str)]) -> Result<usize, Box<dyn StdError>> {
+        let names = steps.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(",");
+        let mut text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms={names}\n"
+        );
+        for (name, options) in steps {
+            let step = format!("debezium.transforms.{name}");
+            writeln!(text, "{step}.type=io.debezium.transforms.EnforceRecordSize")?;
+            writeln!(text, "{step}.min.field.size=100")?;
+            for option in options.split(';') {
+                writeln!(text, "{step}.{option}")?;
+            }
+        }
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let line = Line("x".repeat(2000).leak());
+        engine.emit(&channel, Change::Create(line), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        Ok(value["payload"]["after"]["text"].as_str().ok_or("no text")?.len())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_enforce_step_cuts_what_the_previous_one_left() -> Result<(), Box<dyn StdError>> {
+        let left = enforced_text(&[("a", "max.bytes=4000")]).await?;
+        assert!(left > 0 && left < 1500, "{left}");
+        let size = 2000 - left + 4000;
+        let first = format!("max.bytes={};compression.ratio=2", 2 * size - 1000);
+        let first = ("a", first.as_str());
+        let second = format!("max.bytes={}", size - 1300);
+        let second = ("b", second.as_str());
+        assert_eq!(enforced_text(&[first]).await?, 1000);
+        assert_eq!(enforced_text(&[first, second]).await?, 700);
+        assert_eq!(enforced_text(&[first, ("b", "max.bytes=99999")]).await?, 1000);
+        assert_eq!(enforced_text(&[second, first]).await?, 700);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
