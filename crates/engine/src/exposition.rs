@@ -500,7 +500,11 @@ fn write_point(point: &Point, out: &mut String) {
         }
         out.push('}');
     }
-    let written = writeln!(out, " {}", JavaReal(point.value));
+    let written = match point.value {
+        f64::INFINITY => writeln!(out, " +Inf"),
+        f64::NEG_INFINITY => writeln!(out, " -Inf"),
+        value => writeln!(out, " {}", JavaReal(value)),
+    };
     debug_assert!(written.is_ok(), "writing into a string does not fail");
 }
 
@@ -511,12 +515,22 @@ mod tests {
     use rivule_core::{Metadata, Operation};
 
     use super::super::metrics::{advanced, leaked, now, tagged};
-    use super::{Exposition, safe_name};
+    use super::{Exposition, Point, safe_name, write_point};
 
     #[test]
     fn names_are_made_safe_like_the_exporter() {
         assert_eq!(safe_name("debezium_metrics_<>RowsScanned"), "debezium_metrics_RowsScanned");
         assert_eq!(safe_name("1a.b__c"), "_1a_b_c");
+    }
+
+    #[test]
+    fn not_finite_points_print_like_the_text_format() {
+        let mut out = String::new();
+        for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 2.5] {
+            let point = Point { name: "m".into(), help: String::new(), labels: Vec::new(), value };
+            write_point(&point, &mut out);
+        }
+        assert_eq!(out, "m +Inf\nm -Inf\nm NaN\nm 2.5\n");
     }
 
     #[test]

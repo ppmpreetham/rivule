@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt::{Display, Write};
 
 use rivule_core::{JavaOrder, java_compare, java_hash};
@@ -56,9 +57,12 @@ pub fn java_set(names: &[String]) -> String {
     listed(java_order(names, u32::try_from(buckets).unwrap_or(u32::MAX)))
 }
 
-pub fn table_ids(hashes: &[i32]) -> impl Iterator<Item = usize> + use<> {
+pub fn table_ids<F: Fn(usize, usize) -> Ordering>(
+    hashes: &[i32],
+    compare: F,
+) -> impl Iterator<Item = usize> + use<F> {
     let mut order = JavaOrder::default();
-    order.sort(16, hashes.iter().copied());
+    order.sort_by(16, hashes.iter().copied(), compare);
     let spread =
         |at: usize| (hashes[at].cast_unsigned() ^ hashes[at].cast_unsigned() >> 16) as usize;
     let mut bins = (0..BUCKETS).map(|_| Vec::new()).collect::<Vec<_>>();
@@ -89,7 +93,7 @@ fn grown(bins: Vec<Vec<usize>>, spread: impl Fn(usize) -> usize) -> Vec<Vec<usiz
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::java_hash;
+    use rivule_core::{java_compare, java_hash};
 
     use super::{java_order, java_set, listed, table_ids};
 
@@ -140,8 +144,31 @@ mod tests {
             let mut names = (0..count).map(|at| format!("s{}.t{at}", at % 3)).collect::<Vec<_>>();
             names.sort_unstable();
             let hashes = names.iter().map(|name| java_hash(name).unwrap_or_default());
-            let ordered = table_ids(&hashes.collect::<Vec<_>>()).map(|at| &names[at]);
+            let compare = |left: usize, right: usize| java_compare(&names[left], &names[right]);
+            let ordered = table_ids(&hashes.collect::<Vec<_>>(), compare).map(|at| &names[at]);
             assert_eq!(listed(ordered.collect::<Vec<_>>()), expected);
         }
+    }
+
+    #[test]
+    fn table_ids_order_tree_bins_by_table_id_compare_to() {
+        let spread = |name: &str| {
+            let hash = java_hash(name).unwrap_or_default().cast_unsigned();
+            hash ^ hash >> 16
+        };
+        let mut names = (0..).map(|at| format!("s.t{at}"));
+        let mut names =
+            names.by_ref().filter(|name| spread(name) & 63 == 5).take(11).collect::<Vec<_>>();
+        names.reverse();
+        let fillers = (0..).map(|at| format!("s.f{at}")).filter(|name| spread(name) & 31 != 5);
+        names.extend(fillers.take(89));
+        let hashes =
+            names.iter().map(|name| java_hash(name).unwrap_or_default()).collect::<Vec<_>>();
+        let compare = |left: usize, right: usize| java_compare(&names[left], &names[right]);
+        let ordered = listed(table_ids(&hashes, compare).map(|at| &names[at]));
+        assert_eq!(
+            ordered,
+            "s.f43,s.f44,s.f41,s.f42,s.f47,s.t414,s.t139,s.f45,s.f46,s.f40,s.f49,s.f32,s.f33,s.f30,s.f31,s.f36,s.f34,s.f35,s.f38,s.f39,s.f21,s.f22,s.f20,s.f25,s.t117,s.t238,s.t359,s.t513,s.f23,s.f24,s.f29,s.f27,s.f28,s.f10,s.f11,s.f14,s.f12,s.f13,s.f90,s.f91,s.f92,s.f93,s.f18,s.f19,s.f16,s.f17,s.f87,s.f88,s.f85,s.f86,s.t458,s.t337,s.t216,s.f89,s.f80,s.f83,s.f84,s.f81,s.f82,s.f76,s.f77,s.f74,s.f75,s.f78,s.f79,s.f72,s.f73,s.f70,s.f71,s.f65,s.f66,s.f63,s.f64,s.f69,s.t436,s.t315,s.f67,s.f68,s.f61,s.f62,s.f60,s.f0,s.f1,s.f2,s.f7,s.f8,s.f9,s.f3,s.f4,s.f5,s.f6,s.f54,s.f55,s.f52,s.f53,s.f58,s.f56,s.f57,s.f50,s.f51"
+        );
     }
 }

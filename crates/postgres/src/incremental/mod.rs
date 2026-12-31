@@ -399,7 +399,13 @@ fn known(tables: &[Row]) -> Vec<(&str, &str)> {
     known.sort_unstable();
     let hashes = known.iter().map(|(schema, table)| java_hash(format_args!("{schema}.{table}")));
     let hashes = hashes.map(Result::unwrap_or_default).collect::<Vec<_>>();
-    table_ids(&hashes).map(|at| known[at]).collect()
+    table_ids(&hashes, |left, right| table_id(known[left]).cmp(table_id(known[right])))
+        .map(|at| known[at])
+        .collect()
+}
+
+fn table_id<'a>((schema, table): (&'a str, &'a str)) -> impl Iterator<Item = u16> + 'a {
+    schema.encode_utf16().chain(".".encode_utf16()).chain(table.encode_utf16())
 }
 
 fn names(known: &[(&str, &str)]) -> Vec<String> {

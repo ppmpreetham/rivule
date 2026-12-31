@@ -8,8 +8,9 @@ use chrono::NaiveTime;
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Civil, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate,
-    JavaDecimal, JsonNumber, Line, Point, Reshape, Shape, Span, Structure, Structured, bits,
-    java_hash, parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb, unscaled,
+    JavaDecimal, JavaFloat, JsonNumber, Line, Point, Reshape, Shape, Span, Structure, Structured,
+    bits, java_hash, parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb,
+    unscaled,
 };
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -132,9 +133,8 @@ pub enum Value<'a> {
     Null,
     Bool(bool),
     Int(i64),
-    Real(f32),
-    Double(f64),
-    NotFinite(NotFinite<'a>),
+    Real(JavaFloat<f32>),
+    Double(JavaFloat<f64>),
     Text(&'a str),
     Unescaped(Unescaped<'a>),
     Blob(Blob),
@@ -302,25 +302,6 @@ impl Display for JsonPair<'_> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct NotFinite<'a> {
-    text: &'a str,
-    single: bool,
-    form: Form,
-}
-
-impl Serialize for NotFinite<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.text.parse::<f64>() {
-            Ok(value) if self.form == Form::Binary && self.single => {
-                serializer.serialize_f32(value as f32)
-            }
-            Ok(value) if self.form == Form::Binary => serializer.serialize_f64(value),
-            _ => serializer.serialize_str(self.text),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
 pub enum Marker<'a> {
     Text(&'a str),
     Bytes(&'a str, Form),
@@ -364,10 +345,7 @@ impl<'a> Value<'a> {
         Some(match kind {
             Kind::Bool => Self::Bool(text.starts_with('t')),
             Kind::Int(_) => Self::Int(text.parse().ok()?),
-            Kind::Real => match text.parse::<f32>().ok()? {
-                value if value.is_finite() => Self::Real(value),
-                _ => Self::NotFinite(NotFinite { text, single: true, form: setup.form }),
-            },
+            Kind::Real => Self::Real(JavaFloat(text.parse().ok()?, setup.form)),
             Kind::Double => Self::double(text, setup.form)?,
             Kind::Numeric { scale, .. } => {
                 Self::numeric(text, scale, setup.config.decimal, setup.form)?
@@ -522,11 +500,8 @@ impl<'a> Value<'a> {
         })
     }
 
-    fn double(text: &'a str, form: Form) -> Option<Self> {
-        Some(match text.parse::<f64>().ok()? {
-            value if value.is_finite() => Self::Double(value),
-            _ => Self::NotFinite(NotFinite { text, single: false, form }),
-        })
+    fn double(text: &str, form: Form) -> Option<Self> {
+        Some(Self::Double(JavaFloat(text.parse().ok()?, form)))
     }
 
     fn numeric(text: &'a str, scale: Option<usize>, mode: DecimalMode, form: Form) -> Option<Self> {
@@ -572,7 +547,7 @@ impl<'a> Value<'a> {
                 let amount = Money { scale: Some(scale), ..money }.amount()?;
                 Some(Self::Blob(Blob { bytes: unscaled(&amount, scale)?, form: setup.form }))
             }
-            DecimalMode::Double => money.amount()?.parse().ok().map(Self::Double),
+            DecimalMode::Double => Self::double(&money.amount()?, setup.form),
             DecimalMode::Precise => Some(Self::Money(Money { scale: Some(scale), ..money })),
             DecimalMode::String => Some(Self::Money(money)),
         }
@@ -592,10 +567,14 @@ impl<'a> Value<'a> {
             .collect::<SmallVec<[(f64, f64); 17]>>();
         Some(match (kind, numbers.as_slice()) {
             (Kind::Point, &[x, y]) => Self::Point(Point::new(x, y, form)),
-            (Kind::Circle, &[x, y, radius]) => {
-                Self::Circle(Circle { center: Point::new(x, y, form), radius })
+            (Kind::Circle, &[x, y, radius]) => Self::Circle(Circle {
+                center: Point::new(x, y, form),
+                radius: JavaFloat(radius, form),
+            }),
+            (Kind::Line, &[a, b, c]) => {
+                let [a, b, c] = [a, b, c].map(|part| JavaFloat(part, form));
+                Self::Line(Line { a, b, c })
             }
-            (Kind::Line, &[a, b, c]) => Self::Line(Line { a, b, c }),
             (Kind::Box, &[x1, y1, x2, y2]) => {
                 let ring = [(x1, y1), (x1, y2), (x2, y2), (x2, y1), (x1, y1)];
                 Self::Geometry(Geometry::new("box", None, Shape::Polygon, &ring, form))
@@ -700,6 +679,29 @@ mod tests {
         let base64 = Setup { form: Form::TEXT, ..setup };
         let blob = Value::scalar(fixed, "12.3", base64).and_then(|value| to_value(value).ok());
         assert_eq!(blob, Some(json!("B1TUwA==")));
+    }
+
+    #[test]
+    fn not_finite_floats_print_java_text_like_json_converter() {
+        let config = sample("debezium.source.decimal.handling.mode=double");
+        let written = |kind, text, form| {
+            let value = Value::scalar(kind, text, Setup { config: &config, form })?;
+            serde_json::to_string(&value).ok()
+        };
+        let text = |kind, text| written(kind, text, Form::TEXT);
+        assert_eq!(text(Kind::Real, "NaN").as_deref(), Some(r#""NaN""#));
+        assert_eq!(text(Kind::Real, "-Infinity").as_deref(), Some(r#""-Infinity""#));
+        assert_eq!(text(Kind::Double, "Infinity").as_deref(), Some(r#""Infinity""#));
+        assert_eq!(text(Kind::Double, "1.5").as_deref(), Some("1.5"));
+        let numeric = Kind::Numeric { precision: 0, scale: None };
+        assert_eq!(text(numeric, "NaN").as_deref(), Some(r#""NaN""#));
+        assert_eq!(written(Kind::Double, "NaN", Form::Binary).as_deref(), Some("null"));
+        let point = text(Kind::Point, "(NaN,-Infinity)").unwrap_or_default();
+        assert!(point.starts_with(r#"{"x":"NaN","y":"-Infinity","wkb":"#), "{point}");
+        let circle = text(Kind::Circle, "<(1,2),Infinity>").unwrap_or_default();
+        assert!(circle.ends_with(r#""radius":"Infinity"}"#), "{circle}");
+        let line = text(Kind::Line, "{NaN,1,-Infinity}");
+        assert_eq!(line.as_deref(), Some(r#"{"a":"NaN","b":1.0,"c":"-Infinity"}"#));
     }
 
     fn converted(mode: &str, oid: u32, modifier: i32, text: &str, form: Form) -> Option<Json> {

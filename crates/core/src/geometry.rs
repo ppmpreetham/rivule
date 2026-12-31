@@ -2,7 +2,7 @@ use serde::ser::{Error as _, SerializeMap, SerializeStruct};
 use serde::{Serialize, Serializer};
 
 use super::wkb::{Layout, Shaped, Spatial, postgis_srid};
-use super::{Blob, Form, HexBytes, HexText, Schema, Type};
+use super::{Blob, Form, HexBytes, HexText, JavaFloat, Schema, Type};
 
 pub const GEOMETRY: &str = "io.debezium.data.geometry.Geometry";
 const EWKB_HEADER: usize = 9;
@@ -36,8 +36,8 @@ impl Shape {
 
 #[derive(Debug, Serialize)]
 pub struct Point {
-    x: f64,
-    y: f64,
+    x: JavaFloat<f64>,
+    y: JavaFloat<f64>,
     wkb: Blob,
     srid: Option<i32>,
 }
@@ -45,7 +45,12 @@ pub struct Point {
 impl Point {
     #[must_use]
     pub fn new(x: f64, y: f64, form: Form) -> Self {
-        Self { x, y, wkb: Shape::Point.wkb(&[(x, y)], form), srid: None }
+        Self {
+            x: JavaFloat(x, form),
+            y: JavaFloat(y, form),
+            wkb: Shape::Point.wkb(&[(x, y)], form),
+            srid: None,
+        }
     }
 
     #[must_use]
@@ -62,7 +67,7 @@ impl Point {
 #[derive(Debug, Serialize)]
 pub struct Circle {
     pub center: Point,
-    pub radius: f64,
+    pub radius: JavaFloat<f64>,
 }
 
 impl Circle {
@@ -78,9 +83,9 @@ impl Circle {
 
 #[derive(Debug, Serialize)]
 pub struct Line {
-    pub a: f64,
-    pub b: f64,
-    pub c: f64,
+    pub a: JavaFloat<f64>,
+    pub b: JavaFloat<f64>,
+    pub c: JavaFloat<f64>,
 }
 
 impl Line {

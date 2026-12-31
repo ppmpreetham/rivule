@@ -107,8 +107,8 @@ impl Display for Shown<'_> {
             Class::Boolean => {
                 return f.write_str(if matches!(text, "t" | "true") { "true" } else { "false" });
             }
-            Class::Float => text.parse::<f32>().ok().map(|value| real(f, value)),
-            Class::Double => text.parse::<f64>().ok().map(|value| real(f, value)),
+            Class::Float => text.parse::<f32>().ok().map(|value| JavaReal(value).fmt(f)),
+            Class::Double => text.parse::<f64>().ok().map(|value| JavaReal(value).fmt(f)),
             Class::Decimal => SPECIALS
                 .iter()
                 .find(|(name, _)| *name == text)
@@ -125,18 +125,6 @@ impl Display for Shown<'_> {
             _ => None,
         };
         shown.unwrap_or_else(|| f.write_str(text))
-    }
-}
-
-fn real<T: Copy + fmt::Debug + fmt::UpperExp + Into<f64>>(
-    f: &mut Formatter<'_>,
-    value: T,
-) -> fmt::Result {
-    match value.into() {
-        wide if wide.is_nan() => f.write_str("NaN"),
-        f64::INFINITY => f.write_str("Infinity"),
-        f64::NEG_INFINITY => f.write_str("-Infinity"),
-        _ => JavaReal(value).fmt(f),
     }
 }
 
