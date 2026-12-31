@@ -296,7 +296,6 @@ async fn read_first(
     relations: &mut Relations,
 ) -> Result<Option<(usize, Filled)>, Error> {
     let size = catalog.config.chunk_size;
-    let notifies = catalog.engine.notifies();
     let Queue { tables, position, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let (schema, name) = request.names().ok_or(Error::NoTable)?;
@@ -311,7 +310,7 @@ async fn read_first(
     } else {
         let end = chunk.last_edge().await?;
         let rows = match &end {
-            Some(end) if notifies => chunk.total(end).await,
+            Some(end) => chunk.total(end).await,
             _ => None,
         };
         let classes = chunk.classes(end.is_some());
