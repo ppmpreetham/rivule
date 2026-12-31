@@ -23,7 +23,6 @@ pub(crate) const KEY: &AsciiSet =
 const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "access.key.id")]
     access_key: Option<Box<str>>,

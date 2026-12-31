@@ -28,7 +28,6 @@ enum Storage {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "stream.name", default = "default_stream")]
     stream: Box<str>,
@@ -53,20 +52,6 @@ struct Settings {
     #[serde(rename = "recovery.timeout.ms", default = "default_timeout")]
     timeout: u64,
 }
-
-const KEYS: [&str; 11] = [
-    "stream.name",
-    "subject",
-    "storage.type",
-    "replicas",
-    "max.age.ms",
-    "max.bytes",
-    "duplicate.window.ms",
-    "retry.delay.ms",
-    "max.retries",
-    "recovery.poll.interval.ms",
-    "recovery.timeout.ms",
-];
 
 fn default_stream() -> Box<str> {
     "debezium-schema-history".into()
@@ -108,8 +93,8 @@ pub struct Plan(Connection, Settings);
 
 impl Plan {
     pub fn new(properties: &Properties, prefix: &str) -> Result<Self, Error> {
-        let connection = properties.section_without(prefix, &KEYS)?;
-        Ok(Self(connection, properties.section_without(prefix, &Connection::KEYS)?))
+        let connection = properties.section_within(prefix, &Connection::KEYS)?;
+        Ok(Self(connection, properties.lenient(prefix, &Connection::KEYS)?))
     }
 }
 

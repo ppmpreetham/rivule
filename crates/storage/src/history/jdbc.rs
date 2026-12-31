@@ -16,7 +16,6 @@ const CHUNK: usize = 65_000;
 const TYPES: [Type; 5] = [Type::TEXT, Type::TEXT, Type::INT4, Type::TIMESTAMP, Type::INT4];
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "connection.url", alias = "url")]
     url: Box<str>,
