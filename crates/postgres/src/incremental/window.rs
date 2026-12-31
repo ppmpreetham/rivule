@@ -116,15 +116,15 @@ impl Window {
         }
     }
 
-    pub fn sees(&mut self, xid: u32) -> bool {
+    pub fn sees(&mut self, xid: u64) -> bool {
         let Close::Transactions(bounds) = &self.close else { return false };
         let released;
-        (self.opened, released) = bounds.sees(self.opened, u64::from(xid));
+        (self.opened, released) = bounds.sees(self.opened, xid);
         released
     }
 
-    pub fn settles(&self, xid: u32) -> Option<bool> {
-        self.bounds()?.settles(u64::from(xid)).filter(|_| xid != 0)
+    pub fn settles(&self, xid: u64) -> Option<bool> {
+        self.bounds()?.settles(xid).filter(|_| xid != 0)
     }
 
     pub const fn open(&mut self) {
@@ -200,5 +200,17 @@ mod tests {
         assert_eq!(bounds.settles(13), None);
         assert_eq!(bounds.settles(19), None);
         assert_eq!(bounds.settles(20), Some(true));
+    }
+
+    #[test]
+    fn xids_past_the_first_epoch_are_compared_in_full() {
+        let epoch = 1 << 32;
+        let bounds = Bounds {
+            low: snapshot("4294967306:4294967316:"),
+            high: snapshot("4294967308:4294967311:"),
+        };
+        assert_eq!(bounds.settles(epoch + 5), Some(false));
+        assert_eq!(bounds.settles(epoch + 12), None);
+        assert_eq!(bounds.settles(epoch + 20), Some(true));
     }
 }

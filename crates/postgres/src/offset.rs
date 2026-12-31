@@ -17,7 +17,7 @@ pub struct Offset {
     #[serde(rename = "lsn_events_processed", default)]
     pub events: u64,
     #[serde(rename = "txId")]
-    pub xid: u32,
+    pub xid: u64,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub xmin: Option<u32>,
     #[serde(rename = "ts_usec")]
@@ -48,7 +48,7 @@ impl Saved {
 }
 
 pub struct Mark {
-    id: ArrayString<10>,
+    id: ArrayString<20>,
     lsn: Lsn,
     micros: i64,
 }
@@ -93,7 +93,7 @@ pub enum Resume {
 }
 
 impl Offset {
-    pub const fn starting(lsn: Lsn, xid: u32, micros: i64) -> Self {
+    pub const fn starting(lsn: Lsn, xid: u64, micros: i64) -> Self {
         Self { lsn, processed: lsn, commit: None, events: 0, xid, xmin: None, micros }
     }
 
@@ -105,13 +105,13 @@ impl Offset {
         if commit < self.processed {
             return Resume::Transaction;
         }
-        let resume = if self.events > 0 && self.xid == xid {
+        let resume = if self.events > 0 && self.xid == u64::from(xid) {
             Resume::Event { last: self.lsn, processed: self.events }
         } else {
             self.events = 0;
             Resume::Live
         };
-        (self.xid, self.micros) = (xid, micros);
+        (self.xid, self.micros) = (u64::from(xid), micros);
         resume
     }
 
@@ -188,6 +188,18 @@ mod tests {
         let text = serde_json::to_string(&offset)?;
         assert!(text.contains(r#""txId":7,"xmin":812,"#));
         assert_eq!(serde_json::from_str::<Offset>(&text)?.xmin, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_snapshot_keeps_the_full_xid8_until_a_streamed_transaction() -> Result<(), serde_json::Error>
+    {
+        let full = (1 << 32) + 7;
+        let mut offset = Offset::starting(Lsn(9), full, 0);
+        assert!(serde_json::to_string(&offset)?.contains(r#""txId":4294967303,"#));
+        assert_eq!(serde_json::from_str::<Offset>(&serde_json::to_string(&offset)?)?.xid, full);
+        offset.begin(Lsn(10), 7, 0);
+        assert_eq!(offset.xid, 7);
         Ok(())
     }
 
