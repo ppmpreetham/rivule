@@ -16,7 +16,7 @@ use super::neo4j::{Cud, CudSettings};
 use super::outbox::Settings as OutboxSettings;
 use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
-use super::route::{Destination, Pattern, RegexSettings, Route};
+use super::route::{Destination, KeyField, Pattern, RegexSettings, Route, identity};
 use super::span::{ActivateSettings, HEADERS as TRACE_HEADERS};
 use super::transaction::FIELDS;
 use super::tree::{Question, Walk};
@@ -76,7 +76,7 @@ pub struct Plan {
     pub edits: Vec<(usize, bool, Box<str>)>,
     pub lifts: Vec<(usize, bool)>,
     pub traces: Vec<usize>,
-    pub enforce: Vec<(usize, Box<str>)>,
+    pub enforce: Vec<(usize, Box<str>, Option<KeyField>)>,
     pub cud: Option<usize>,
     pub chunks: Vec<(usize, usize)>,
     pub names: Names,
@@ -187,7 +187,11 @@ impl Plan {
             partitions: self.partitions[..].into(),
             lifts: self.lifts[..].into(),
             traces: self.traces[..].into(),
-            enforce: self.enforce.iter().map(|(at, topic)| (*at, topic.as_ref().into())).collect(),
+            enforce: self
+                .enforce
+                .iter()
+                .map(|(at, topic, keyed)| (*at, topic.as_ref().into(), identity(keyed.as_ref())))
+                .collect(),
             cud: self.cud,
             chunks: self.chunks[..].into(),
             names: self.names,
@@ -826,7 +830,8 @@ impl Transforms {
                     break;
                 }
                 (Action::Enforce(..), Value::Envelope) => {
-                    plan.enforce.push((at, plan.place.topic.as_str().into()));
+                    let keyed = identity(plan.place.identity.as_ref());
+                    plan.enforce.push((at, plan.place.topic.as_str().into(), keyed));
                 }
                 (Action::Lift(_), Value::Envelope | Value::Flat) => {
                     plan.lifts.push((at, value == Value::Flat));

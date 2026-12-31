@@ -75,6 +75,12 @@ const fn enabled() -> bool {
     true
 }
 
+pub type KeyField = (Box<str>, Box<str>);
+
+pub fn identity(pair: Option<&KeyField>) -> Option<KeyField> {
+    pair.map(|(name, value)| (name.as_ref().into(), value.as_ref().into()))
+}
+
 pub fn adjusted(names: Option<Namer>, name: String) -> String {
     match names.map(|names| names.adjust(&name)) {
         Some(Cow::Owned(adjusted)) => adjusted,
@@ -89,10 +95,7 @@ impl Destination {
             key_name: self.key_name.as_deref().map(Into::into),
             value_name: self.value_name.as_str().into(),
             envelope_name: self.envelope_name.as_str().into(),
-            identity: self
-                .identity
-                .as_ref()
-                .map(|(name, value)| (name.as_ref().into(), value.as_ref().into())),
+            identity: identity(self.identity.as_ref()),
         }
     }
 

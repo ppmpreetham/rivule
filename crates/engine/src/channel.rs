@@ -22,7 +22,7 @@ use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
 use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
-use super::route::{Destination, adjusted};
+use super::route::{Destination, KeyField, adjusted, identity};
 use super::span::{Tracer, context};
 use super::transform::{Deletes, Input, Names, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
@@ -261,31 +261,42 @@ impl Layout {
         &self,
         plan: &Plan,
         (key, chunk): (Option<&Schema<'_>>, Option<&Chunk>),
-        row: &Schema<'_>,
+        (row, lifts): (&Schema<'_>, &Lifts),
     ) -> Box<[Enforcing]> {
-        let steps = plan.enforce.iter();
-        let steps =
-            steps.filter_map(|(at, topic)| Some((*at, &**topic, self.transforms.enforce(*at)?)));
-        steps.map(|step| self.enforcing_at::<S>(plan, (key, chunk), row, step)).collect()
+        let steps = plan.enforce.iter().filter_map(|(at, topic, keyed)| {
+            Some((*at, &**topic, keyed.as_ref(), self.transforms.enforce(*at)?))
+        });
+        steps.map(|step| self.enforcing_at::<S>(plan, (key, chunk), (row, lifts), step)).collect()
     }
 
     fn enforcing_at<S: Source>(
         &self,
         plan: &Plan,
         (key, chunk): (Option<&Schema<'_>>, Option<&Chunk>),
-        row: &Schema<'_>,
-        (step, topic, settings): (usize, &str, Enforce),
+        (row, lifts): (&Schema<'_>, &Lifts),
+        (step, topic, keyed, settings): (usize, &str, Option<&KeyField>, Enforce),
     ) -> Enforcing {
         let envelope = envelope_schema::<S>(&plan.place.envelope_name, row);
+        let envelope = lifted::<S>(envelope, lifts, (false, step));
+        let key = key.map(|key| {
+            let named = renamed(key, key.name.as_deref().unwrap_or_default());
+            keyed
+                .iter()
+                .fold(named, |named, (name, _)| named.field(&**name, Schema::from(Type::String)))
+        });
+        let kept = |name: &str, source| !lifts.gone(name, source, step);
+        let context = self.context_text.iter().filter(|(name, _)| kept(name, None)).count();
         let changed = plan.changed.iter().filter(|&&at| at < step);
-        let changed = changed.filter_map(|&at| self.transforms.changed(at));
+        let changed = changed.filter_map(|&at| Some((at, self.transforms.changed(at)?)));
+        let lists = changed.flat_map(|(at, of)| [(&of.different, at), (&of.same, at)]);
         let lists =
-            changed.map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
-        let chunked = applied(chunk, &plan.chunks).filter(|(at, _)| *at < step).count();
-        let headers = self.context.len() + lists.sum::<usize>() + chunked;
+            lists.filter(|(name, at)| name.as_deref().is_some_and(|name| kept(name, Some(*at))));
+        let chunked = applied(chunk, &plan.chunks);
+        let chunked = chunked.filter(|(at, (name, _))| *at < step && kept(name, Some(*at)));
+        let headers = context + lists.count() + chunked.count();
         let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
-        let claimable = (step, topic.into(), self.claimable(step, topic, row));
-        Enforcing::new(settings, &envelope, key, fixed, claimable)
+        let claimable = (step, topic.into(), self.claimable(step, topic, row), identity(keyed));
+        Enforcing::new(settings, &envelope, key.as_ref(), fixed, claimable)
     }
 
     fn claimable(&self, step: usize, topic: &str, row: &Schema<'_>) -> Box<[Claimable]> {
@@ -733,11 +744,10 @@ impl Layout {
         let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
-        let enforce = self.enforcing::<S>(plan, (key, chunk), &row);
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
-        let enforced = plan.enforce.first().map(|(at, _)| *at);
+        let enforced = plan.enforce.first().map(|(at, ..)| *at);
         if plan.cud.zip(enforced).is_some_and(|(step, enforced)| enforced < step) {
             return Err(Error::Neo4j(
                 "Neo4jCudConverter after EnforceRecordSize is not supported".into(),
@@ -758,10 +768,10 @@ impl Layout {
                 lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
                 if lifts.fields.iter().any(Lift::describes) {
                     let schema = envelope_schema::<S>(&place.envelope_name, &row);
-                    let schema = lifted::<S>(schema, &lifts, true);
+                    let schema = lifted::<S>(schema, &lifts, (true, usize::MAX));
                     bare = Some(self.value.codec(&place.topic, Role::Value, &schema).await?);
                 }
-                lifted::<S>(schema, &lifts, false)
+                lifted::<S>(schema, &lifts, (false, usize::MAX))
             }
             Some(unwrap) => {
                 for header in &unwrap.headers {
@@ -773,11 +783,13 @@ impl Layout {
                 if unwrap.deletes == Deletes::Tombstone && self.value.writes_null() {
                     null = Some(self.value.codec(&place.topic, Role::Value, &row).await?);
                 }
-                let schema = flat_schema::<S>(unwrap, Schema { optional: false, ..row });
+                let flat = Schema { optional: false, ..renamed(&row, &place.value_name) };
+                let schema = flat_schema::<S>(unwrap, flat);
                 lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
-                lifted::<S>(schema, &lifts, false)
+                lifted::<S>(schema, &lifts, (false, usize::MAX))
             }
         };
+        let enforce = self.enforcing::<S>(plan, (key, chunk), (&row, &lifts));
         let shapes = (&schema, bare.is_some());
         let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), shapes, database).await?;
         let value = self.value.codec(&place.topic, Role::Value, &schema).await?;
@@ -892,7 +904,7 @@ impl Layout {
                         return Err(Error::LiftField("sourceSchema".into()));
                     }
                     let id = table.unwrap_or_default();
-                    fields.push(Lift::source_schema(id, value, original)?);
+                    fields.push(Lift::source_schema((id, at), value, original)?);
                 }
                 continue;
             }
@@ -1055,7 +1067,9 @@ impl Layout {
             at += 1;
             !bit(&dropping.mask, at - 1)
         });
-        let value = self.payload_codec(topic, &lifted::<S>(value, &table.lifts, false)).await?;
+        let value = self
+            .payload_codec(topic, &lifted::<S>(value, &table.lifts, (false, usize::MAX)))
+            .await?;
         let key = match (&channel.key, &dropping.key_name) {
             (Some(key), Some(name)) if dropping.key_mask.iter().any(|&word| word != 0) => {
                 let mut key = renamed(key, name);
@@ -1076,8 +1090,13 @@ impl Layout {
     }
 }
 
-fn lifted<'a, S: Source>(schema: Schema<'a>, lifts: &Lifts, bare: bool) -> Schema<'a> {
-    let lifts = lifts.fields.iter().filter(|lift| !bare || !lift.describes());
+fn lifted<'a, S: Source>(
+    schema: Schema<'a>,
+    lifts: &Lifts,
+    (bare, until): (bool, usize),
+) -> Schema<'a> {
+    let lifts =
+        lifts.fields.iter().filter(|lift| lift.step < until && (!bare || !lift.describes()));
     lifts.fold(schema, |schema, lift| match lift.schema::<S>() {
         Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
         None => schema,

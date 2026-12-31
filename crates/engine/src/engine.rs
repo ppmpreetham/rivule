@@ -29,6 +29,7 @@ use super::edit::Edited;
 use super::enforce::{Cut, Cuts, Enforcing};
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
+use super::lift::Lifts;
 use super::metrics::Meters;
 use super::naming::Naming;
 use super::neo4j::{CudValue, Verdict};
@@ -749,7 +750,10 @@ enum Pending {
 }
 
 async fn claim(layout: &Layout, table: &Table, mut request: Request) -> Result<Claimed, Error> {
-    let claim = layout.transforms.claim(request.step).ok_or(Error::Enforce("strategy"))?;
+    let claim = layout
+        .transforms
+        .claim(request.step)
+        .ok_or(Error::Claim("no claim-check storage".into()))?;
     let enforce = table.enforce.iter().find(|enforce| enforce.step == request.step);
     let claimable = enforce.map_or(&[][..], |enforce| &enforce.claimable[..]);
     let payload = std::mem::take(&mut request.payload);
@@ -801,23 +805,34 @@ enum Enforced<'c> {
 fn enforced<'c, R: Row, S: Source>(
     layout: &Layout,
     (event, stamps, blocking): (&Event<R>, Stamps<'_, '_, S>, bool),
-    claimed: &'c [Claimed],
+    (claimed, traced): (&'c [Claimed], &[(usize, Carried)]),
 ) -> Result<Enforced<'c>, Error> {
     let mut cuts = Cuts::new();
     for enforce in &stamps.table.enforce {
         let claimed = claimed.iter().find(|claimed| claimed.step == enforce.step);
-        if let Some(stop) =
-            enforce_step(layout, (event, stamps, blocking), enforce, claimed, &mut cuts)?
-        {
+        let traced = traced_headers(traced, enforce.step, &stamps.table.lifts);
+        let at = (event, stamps, blocking, traced);
+        if let Some(stop) = enforce_step(layout, at, enforce, claimed, &mut cuts)? {
             return Ok(stop);
         }
     }
     Ok(Enforced::Write(cuts))
 }
 
+fn traced_headers(traced: &[(usize, Carried)], step: usize, lifts: &Lifts) -> usize {
+    let earlier = || traced.iter().filter(move |(at, _)| *at < step);
+    let names = earlier()
+        .enumerate()
+        .flat_map(|(order, (at, carried))| carried.keys().map(move |name| (order, *at, name)));
+    let last = |(order, _, name): &(usize, usize, &String)| {
+        !earlier().skip(order + 1).any(|(_, later)| later.contains_key(*name))
+    };
+    names.filter(last).filter(|(_, at, name)| !lifts.gone(name, Some(*at), step)).count()
+}
+
 fn enforce_step<'c, R: Row, S: Source>(
     layout: &Layout,
-    (event, stamps, blocking): (&Event<R>, Stamps<'_, '_, S>, bool),
+    (event, stamps, blocking, traced): (&Event<R>, Stamps<'_, '_, S>, bool, usize),
     enforce: &Enforcing,
     claimed: Option<&'c Claimed>,
     cuts: &mut Cuts<'c>,
@@ -826,8 +841,9 @@ fn enforce_step<'c, R: Row, S: Source>(
     let stamp = &stamps.at(enforce.step);
     let (edits, lifts) = (&table.edits, &table.lifts);
     let (offsets, unset) = stamp.source.sizing();
-    let headers = usize::from(event.moved.is_some()) + offsets;
-    let key = event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
+    let headers = usize::from(event.moved.is_some()) + offsets + traced;
+    let identity = enforce.identity.as_ref();
+    let key = event.key.map(|key| Keyed { key, identity, form: Form::Java, skip: &[] });
     if let Some(claimed) = claimed {
         Cut::merge(cuts, claimed.cuts());
         let extra = Extra { skip: &[], edits, lifts, cuts: &cuts[..], stored: true };
@@ -855,6 +871,7 @@ fn enforce_step<'c, R: Row, S: Source>(
             topic: &enforce.topic,
             step: enforce.step,
             claimable: &enforce.claimable,
+            identity,
             event,
             stamp,
             blocking,
@@ -992,7 +1009,7 @@ fn write<'c, R: Row, S: Source>(
             return Ok(None);
         }
     };
-    let cuts = match enforced(layout, (event, stamps, blocking), claimed)? {
+    let cuts = match enforced(layout, (event, stamps, blocking), (claimed, &traced[..]))? {
         Enforced::Write(cuts) => cuts,
         Enforced::Skip => return Ok(None),
         Enforced::Claim(request) => return Ok(Some(Pending::Claim(request))),
@@ -1081,8 +1098,9 @@ mod tests {
     use opentelemetry_sdk::trace::SdkTracerProvider;
 
     use super::{Change, Channel, Description, Engine, Properties};
+    use crate::lift::{Lifts, Moved};
     use crate::metrics::leaked;
-    use crate::span::Tracer;
+    use crate::span::{Carried, Tracer};
     use crate::{Collection, Error, Part, Position, Transaction};
 
     source! {
@@ -1779,7 +1797,11 @@ mod tests {
                 writeln!(text, "{step}.{option}")?;
             }
         }
-        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        left_text(&text).await
+    }
+
+    async fn left_text(text: &str) -> Result<usize, Box<dyn StdError>> {
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
         let description = Description {
             topic: "t.a",
             database: None,
@@ -1795,6 +1817,66 @@ mod tests {
         let message = engine.batch.messages().next().ok_or("no message")?;
         let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
         Ok(value["payload"]["after"]["text"].as_str().ok_or("no text")?.len())
+    }
+
+    async fn enforced_size(steps: &[(&str, &str)]) -> Result<usize, Box<dyn StdError>> {
+        let names = steps.iter().map(|(name, _)| *name).chain(["e"]).collect::<Vec<_>>();
+        let mut text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms={}\n\
+            debezium.transforms.e.type=io.debezium.transforms.EnforceRecordSize\n\
+            debezium.transforms.e.min.field.size=100\n\
+            debezium.transforms.e.max.bytes=4000\n",
+            names.join(",")
+        );
+        for (name, options) in steps {
+            for option in options.split(';') {
+                writeln!(text, "debezium.transforms.{name}.{option}")?;
+            }
+        }
+        Ok(6000 - left_text(&text).await?)
+    }
+
+    #[test]
+    fn earlier_tracing_headers_count_once_each() {
+        let carried = |names: &[&str]| {
+            names.iter().map(|name| ((*name).to_owned(), String::new())).collect::<Carried>()
+        };
+        let traced = [
+            (0, carried(&["traceparent"])),
+            (1, carried(&["traceparent", "tracestate"])),
+            (3, carried(&["other"])),
+        ];
+        let lifts = Lifts::default();
+        assert_eq!(super::traced_headers(&traced, 0, &lifts), 0);
+        assert_eq!(super::traced_headers(&traced, 1, &lifts), 1);
+        assert_eq!(super::traced_headers(&traced, 2, &lifts), 2);
+        assert_eq!(super::traced_headers(&traced, 9, &lifts), 3);
+        let moved = Moved { name: "tracestate".into(), step: 2, flat: false };
+        let lifts = Lifts { fields: Box::default(), moved: Box::new([moved]) };
+        assert_eq!(super::traced_headers(&traced, 2, &lifts), 2);
+        assert_eq!(super::traced_headers(&traced, 9, &lifts), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn earlier_steps_count_like_java() -> Result<(), Box<dyn StdError>> {
+        let alone = enforced_size(&[]).await?;
+        let router = "type=io.debezium.transforms.ByLogicalTableRouter;topic.regex=t.a;topic.replacement=t.b";
+        assert_eq!(enforced_size(&[("r", router)]).await? - alone, 8 + 56 + 3);
+        let changed = "type=io.debezium.transforms.ExtractChangedRecordState;header.changed.name=c";
+        assert_eq!(enforced_size(&[("c", changed)]).await? - alone, 100);
+        let lift = |operation| {
+            format!(
+                "type=io.debezium.transforms.HeaderToValue;headers=c;fields=f;operation={operation}"
+            )
+        };
+        let (moved, copied) = (lift("move"), lift("copy"));
+        let steps = [("c", changed), ("h", moved.as_str())];
+        assert_eq!(enforced_size(&steps).await? - alone, 8 + 64);
+        let steps = [("c", changed), ("h", copied.as_str())];
+        assert_eq!(enforced_size(&steps).await? - alone, 100 + 8 + 64);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]

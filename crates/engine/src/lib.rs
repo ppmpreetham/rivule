@@ -101,10 +101,6 @@ pub enum Error {
     RouteField(Box<str>),
     #[error("PartitionRouting needs a valid {0}")]
     Partition(&'static str),
-    #[error(
-        "Class {0} must implement io.debezium.spi.storage.OversizedRecordStorage; only io.debezium.storage.s3.S3OversizedRecordStorage is available"
-    )]
-    ClaimStorage(Box<str>),
     #[error("{0}")]
     Claim(Box<str>),
     #[error("StringifyFields cannot use the path {0}")]
@@ -131,8 +127,8 @@ pub enum Error {
         "ExtractSchemaToNewRecord needs column.propagate.source.type or datatype.propagate.source.type set to .*"
     )]
     SourceTypes,
-    #[error("EnforceRecordSize needs a valid {0}")]
-    Enforce(&'static str),
+    #[error("{0}")]
+    Enforce(Box<str>),
     #[error("EnforceRecordSize cannot truncate a decimal or bits column")]
     EnforceDecimal,
     #[error("{0}")]
