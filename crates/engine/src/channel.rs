@@ -3,7 +3,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use arrayvec::ArrayVec;
 use rivule_config::Properties;
 use rivule_core::{
-    Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
+    Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Parent, Row, Schema, Source,
+    Type,
 };
 use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
@@ -57,9 +58,15 @@ pub struct Channel {
     pub chunk: Option<Chunk>,
 }
 
-pub type Paths = Tree<Option<Plan>, Option<Path>, 3>;
+pub type Paths = Tree<Option<Plan>, Option<Path>, 3, Probed>;
 
-pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1>>;
+pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1, Probed>>;
+
+#[derive(Default)]
+pub struct Probed {
+    edits: Edits,
+    retabled: bool,
+}
 
 #[derive(Clone, Copy)]
 enum RouteBy {
@@ -116,6 +123,13 @@ pub struct Known<'a> {
     pub row: &'a Schema<'a>,
     pub tracer: Option<&'a Tracer>,
     pub rechunked: bool,
+    pub chunk: Option<&'a Chunk>,
+}
+
+impl<'a> Known<'a> {
+    pub const fn new(channel: &'a Channel, tracer: Option<&'a Tracer>, rechunked: bool) -> Self {
+        Self { row: &channel.row, tracer, rechunked, chunk: channel.chunk.as_ref() }
+    }
 }
 
 pub struct Chunked {
@@ -326,7 +340,7 @@ impl Layout {
 
     pub fn answer<R: Row, S: Source>(
         &self,
-        question: Question,
+        (question, probed): (Question, &Probed),
         event: &Event<R>,
         stamp: &Stamp<S>,
         known: Known<'_>,
@@ -365,8 +379,11 @@ impl Layout {
                     };
                     dropped(event, changed, droppable, &mut skip);
                 }
-                let (edits, lifts) = (&Edits::default(), &Lifts::default());
+                let (edits, lifts) = (&probed.edits, &Lifts::default());
                 let extra = Extra { skip: &skip, edits, lifts, cuts: &[], stored: false };
+                let parent = known.chunk.and_then(|chunk| chunk.parent.as_ref());
+                let target = parent.filter(|_| probed.retabled).map(Parent::target);
+                let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
                 let view = View::new(event, unwrap, stamp, Form::Java, extra);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
@@ -438,7 +455,7 @@ impl Layout {
         paths: &'t mut Paths,
         channel: &Channel,
         input: Input,
-        ask: impl FnMut(Question) -> Result<bool, Error>,
+        ask: impl FnMut(Question, &Probed) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Path>, Error> {
         let walk = |answers: &[bool]| {
             let headers = self.headers().collect::<Vec<_>>();
@@ -452,7 +469,18 @@ impl Layout {
             Some(plan) => self.build::<S>(plan, channel).await.map(Some),
             None => Ok(None),
         };
-        Ok(paths.find(input as usize, ask, walk, build).await?.as_mut())
+        let prepare = |plan: Option<&Option<Plan>>| self.probed::<S>(plan, channel);
+        Ok(paths.find(input as usize, ask, walk, (prepare, build)).await?.as_mut())
+    }
+
+    fn probed<S: Source>(
+        &self,
+        plan: Option<&Option<Plan>>,
+        channel: &Channel,
+    ) -> Result<Probed, Error> {
+        let Some(Some(plan)) = plan else { return Ok(Probed::default()) };
+        let edits = self.edits::<S>(plan, &channel.row, channel.table.as_deref())?;
+        Ok(Probed { edits, retabled: plan.retabled })
     }
 
     async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
@@ -495,7 +523,7 @@ impl Layout {
         channel: &Channel,
         input: Input,
         event: &Event<R>,
-        ask: impl FnMut(Question) -> Result<bool, Error>,
+        ask: impl FnMut(Question, &Probed) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Path>, Error> {
         let Rerouted { base, column, name, legs } = routed;
         if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
@@ -541,7 +569,8 @@ impl Layout {
             Some(plan) => self.build::<S>(plan, channel).await.map(Some),
             None => Ok(None),
         };
-        Ok(leg.find(0, ask, walk, build).await?.as_mut())
+        let prepare = |plan: Option<&Option<Plan>>| self.probed::<S>(plan, channel);
+        Ok(leg.find(0, ask, walk, (prepare, build)).await?.as_mut())
     }
 
     pub async fn announcement<'t>(
@@ -550,7 +579,7 @@ impl Layout {
         channel: &Channel,
         value: &impl Fields,
     ) -> Result<Option<&'t mut Path>, Error> {
-        let ask = |question| match question {
+        let ask = |question, _: &Probed| match question {
             Question::Moved
             | Question::Traced(_)
             | Question::Span { .. }
@@ -569,7 +598,8 @@ impl Layout {
                 value: self.value.codec(&place.topic, Role::Value, &channel.row).await?,
             })))
         };
-        Ok(paths.find(0, ask, walk, build).await?.as_mut())
+        let prepare = |_: Option<&Option<Plan>>| Ok(Probed::default());
+        Ok(paths.find(0, ask, walk, (prepare, build)).await?.as_mut())
     }
 
     pub async fn outlet<'t, S: Source>(
@@ -579,7 +609,7 @@ impl Layout {
         row: &Schema<'static>,
         event: &Routed<'_, impl Row>,
         (named, traced): (&str, bool),
-        ask: impl FnMut(Question) -> Result<bool, Error>,
+        ask: impl FnMut(Question, &()) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Outlet>, Error> {
         let walk = |answers: &[bool]| {
             let topic = self.transforms.route(outbox.step, event.route);
@@ -594,7 +624,8 @@ impl Layout {
             let event = (event, !plan.unkeyed);
             outbox.outlet(topic, named, echoes, row, event, self).await.map(Some)
         };
-        Ok(routes.find(0, ask, walk, build).await?.as_mut())
+        let prepare = |_: Option<&Option<Plan>>| Ok(());
+        Ok(routes.find(0, ask, walk, (prepare, build)).await?.as_mut())
     }
 
     async fn empty_lists(&self, changed: &[usize]) -> Result<Box<[Constant]>, Error> {
@@ -670,7 +701,7 @@ impl Layout {
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
-        let (edits, edited) = self.edits::<S>(plan, row, table)?;
+        let edits = self.edits::<S>(plan, row, table)?;
         let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
@@ -678,10 +709,10 @@ impl Layout {
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
-        let edited = edited.into_iter().chain(plan.enforce.as_ref().map(|(at, _)| *at)).min();
-        if plan.cud.zip(edited).is_some_and(|(step, edited)| edited < step) {
+        let enforced = plan.enforce.as_ref().map(|(at, _)| *at);
+        if plan.cud.zip(enforced).is_some_and(|(step, enforced)| enforced < step) {
             return Err(Error::Neo4j(
-                "Neo4jCudConverter after StringifyFields, TimezoneConverter, SwapGeometryCoordinates, GeometryFormatTransformer, VectorToJsonConverter or EnforceRecordSize is not supported".into(),
+                "Neo4jCudConverter after EnforceRecordSize is not supported".into(),
             ));
         }
         let cud = plan
@@ -878,12 +909,11 @@ impl Layout {
         plan: &Plan,
         row: &Schema<'_>,
         table: Option<&str>,
-    ) -> Result<(Edits, Option<usize>), Error> {
+    ) -> Result<Edits, Error> {
         if plan.edits.is_empty() {
-            return Ok((Edits::default(), None));
+            return Ok(Edits::default());
         }
         let mut edits = Edits::new(row.fields.as_ref().map_or(0, Vec::len));
-        let mut first = None;
         for (at, flat, topic) in &plan.edits {
             let edited = edits.schema(renamed(row, ""));
             if let Some(converter) = self.transforms.timezone(*at) {
@@ -901,12 +931,9 @@ impl Layout {
                 let fields = edited.fields.as_deref().unwrap_or_default();
                 let targets = fields.iter().enumerate();
                 let targets = targets.filter(|(_, field)| shaping.targets(field.schema.as_ref()));
-                if edits.shape(shaping, targets.map(|(column, _)| column))? {
-                    first = first.or(Some(*at));
-                }
+                edits.shape(shaping, targets.map(|(column, _)| column))?;
                 continue;
             }
-            first = first.or(Some(*at));
             let Some(stringify) = self.transforms.stringify(*at) else { continue };
             for column in stringify.targets(&edited, *flat)? {
                 let fields = edited.fields.as_deref().unwrap_or_default();
@@ -915,7 +942,7 @@ impl Layout {
                 edits.push(1, column, edit)?;
             }
         }
-        Ok((edits, first))
+        Ok(edits)
     }
 
     fn router<S: Source>(&self, plan: &Plan, channel: &Channel) -> Box<[Router]> {
