@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Error;
 use super::context::reference_schema;
-use super::edit::{Format, Shaping, Stringify};
+use super::edit::{Format, Shaping};
 use super::enforce::{Claim, Enforce, EnforceSettings};
 use super::header::{CHUNK, NEW_KEY, OLD_KEY};
 use super::lift::{HeaderToValue, SchemaSettings};
@@ -18,6 +18,7 @@ use super::partition::Partitioning;
 use super::predicate::{Condition, Predicate};
 use super::route::{Destination, KeyField, Pattern, RegexSettings, Route, identity};
 use super::span::{ActivateSettings, HEADERS as TRACE_HEADERS};
+use super::stringify::Stringify;
 use super::transaction::FIELDS;
 use super::tree::{Question, Walk};
 use super::zone::Converter;

@@ -3,10 +3,11 @@ use serde::ser::{Error, SerializeMap};
 use serde::{Serialize, Serializer};
 
 use super::context::Stamp;
-use super::edit::{Edited, Edits, Sourced};
+use super::edit::{Edited, Edits, STRINGIFIED, Sourced};
 use super::enforce::Cut;
 use super::header::Plain;
 use super::lift::Lifts;
+use super::stringify::Retype;
 use super::transform::{Reference, Unwrap};
 
 pub fn bit(mask: &[u64], at: usize) -> bool {
@@ -120,11 +121,48 @@ impl<'a, R: Row, S: Source> View<'a, R, S> {
     }
 }
 
+impl<R: Row, S: Source> View<'_, R, S> {
+    const fn extra(&self) -> Extra<'_> {
+        match self {
+            Self::Enveloped(view) => view.extra,
+            Self::Flat(view) => view.extra,
+        }
+    }
+
+    const fn form(&self) -> Form {
+        match self {
+            Self::Enveloped(view) => view.form,
+            Self::Flat(view) => view.form,
+        }
+    }
+
+    const fn reformed(&self, form: Form) -> Self {
+        match self {
+            Self::Enveloped(view) => Self::Enveloped(Enveloped { form, ..*view }),
+            Self::Flat(view) => Self::Flat(Flat { form, ..*view }),
+        }
+    }
+}
+
 impl<R: Row, S: Source> Serialize for View<'_, R, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        match self {
-            Self::Enveloped(view) => view.serialize(serializer),
-            Self::Flat(view) => view.serialize(serializer),
+        let paths = self.extra().edits.paths();
+        if paths.is_empty() {
+            return Bare(self).serialize(serializer);
+        }
+        let reference = self.reformed(STRINGIFIED);
+        let (value, reference, form) = (&Bare(self), &Bare(&reference), self.form());
+        Retype { value, reference, paths, form }.serialize(serializer)
+    }
+}
+
+struct Bare<'v, V>(&'v V);
+
+impl<R: Row, S: Source> Serialize for Bare<'_, View<'_, R, S>> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        match self.0 {
+            View::Enveloped(view) => view.serialize(serializer),
+            View::Flat(view) => view.serialize(serializer),
         }
     }
 }

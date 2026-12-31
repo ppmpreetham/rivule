@@ -26,6 +26,7 @@ mod route;
 mod settings;
 mod sketch;
 mod span;
+mod stringify;
 mod tags;
 mod transaction;
 mod transform;
@@ -103,12 +104,8 @@ pub enum Error {
     Partition(&'static str),
     #[error("{0}")]
     Claim(Box<str>),
-    #[error("StringifyFields cannot use the path {0}")]
+    #[error("{0}")]
     Stringify(Box<str>),
-    #[error(
-        "StringifyFields must retype the same fields of before and after, which share one schema"
-    )]
-    StringifyShared,
     #[error("the transform option {0} is not valid")]
     Option(&'static str),
     #[error("TimezoneConverter takes include.list or exclude.list, not both")]

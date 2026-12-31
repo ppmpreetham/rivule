@@ -993,9 +993,15 @@ fn write<'c, R: Row, S: Source>(
 ) -> Result<Option<Pending>, Error> {
     let stamps = Stamps { stamp, table, chunk: channel.chunk.as_ref() };
     let Writing { layout, batch, scratch, traced, blocking, .. } = writing;
+    if let Some(failure) = table.edits.failure(false) {
+        return Err(Error::Stringify(failure.into()));
+    }
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(None);
+    }
+    if let Some(failure) = table.edits.failure(true) {
+        return Err(Error::Stringify(failure.into()));
     }
     let edits = &table.edits;
     let edited = |side| move |row| Edited { row, edits, raw: false, side, cuts: &[] };

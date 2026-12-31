@@ -131,7 +131,7 @@ impl<S: Source> Stamp<S> {
         form: Form,
         map: &mut M,
     ) -> Result<(), M::Error> {
-        if form == Form::String
+        if (form == Form::String || form.keeps_null())
             && of.place == Place::Source
             && self.source.unset().contains(&&*of.field)
         {
