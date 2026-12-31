@@ -23,7 +23,6 @@ const PREFIX: &str = "debezium.sink.http.";
 const AUTH: &str = "authentication.";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
     url: String,
@@ -83,7 +82,7 @@ pub struct Http {
 
 impl Http {
     pub fn new(properties: &Properties, body: Body) -> Result<Self, Error> {
-        let mut settings = properties.section_without::<Settings>(PREFIX, &[AUTH])?;
+        let mut settings = properties.lenient::<Settings>(PREFIX, &[AUTH])?;
         if let Ok(url) = var("K_SINK") {
             settings.url = url;
         }

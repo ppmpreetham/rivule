@@ -14,7 +14,6 @@ const MOST: usize = 500;
 const PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "batch.size", default = "default::batch")]
     batch: NonZeroUsize,
@@ -75,7 +74,7 @@ pub struct Kinesis {
 
 impl Kinesis {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without::<Settings>(PREFIX, &AwsSettings::KEYS)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &AwsSettings::KEYS)?;
         if settings.batch.get() > MOST {
             return Err(Error::BatchSize(MOST));
         }

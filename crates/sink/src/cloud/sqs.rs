@@ -12,7 +12,6 @@ const PREFIX: &str = "debezium.sink.sqs.";
 const RETRY: Retry = Retry::constant(5, Duration::from_secs(1));
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "queue.url")]
     queue: String,
@@ -42,7 +41,7 @@ pub struct Sqs {
 
 impl Sqs {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without(PREFIX, &AwsSettings::KEYS)?;
+        let settings = properties.lenient(PREFIX, &AwsSettings::KEYS)?;
         let (aws, url) = Aws::new(properties, PREFIX, "sqs")?;
         Ok(Self { aws, url, settings, body: Vec::new() })
     }

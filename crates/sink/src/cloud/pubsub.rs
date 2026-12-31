@@ -22,7 +22,6 @@ const PROJECT_PATH: &str = "/computeMetadata/v1/project/project-id";
 const FLAVOR: &str = "Metadata-Flavor";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "project.id")]
     project: Option<String>,
@@ -264,7 +263,7 @@ pub struct PubSub {
 
 impl PubSub {
     pub async fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section::<Settings>(PREFIX)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[])?;
         let project = match &settings.project {
             Some(project) => project.as_str().into(),
             None => default_project(METADATA).await.ok_or(Error::NoProject)?,

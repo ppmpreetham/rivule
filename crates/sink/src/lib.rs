@@ -129,11 +129,11 @@ impl Sink {
             "sqs" => Self::Sqs(Sqs::new(properties)?),
             "kafka" => Self::Kafka(Kafka::new(properties)?),
             "nats-jetstream" => {
-                let settings = properties.section("debezium.sink.nats-jetstream.")?;
+                let settings = properties.lenient("debezium.sink.nats-jetstream.", &[])?;
                 Self::Nats(Nats::connect(settings).await?)
             }
             "nats-streaming" => {
-                let settings = properties.section("debezium.sink.nats-streaming.")?;
+                let settings = properties.lenient("debezium.sink.nats-streaming.", &[])?;
                 Self::Stan(Stan::connect(settings).await?)
             }
             #[cfg(feature = "pravega")]

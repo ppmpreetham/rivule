@@ -32,7 +32,6 @@ const ENVELOPE: &str = ".Envelope";
 const PRECISION: &str = "connect.decimal.precision";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "bootstrap.servers")]
     servers: String,
@@ -371,7 +370,7 @@ fn row_shape(schema: &RawValue) -> Result<(bool, Shape), Error> {
 
 impl Fluss {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section::<Settings>(PREFIX)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[])?;
         let config = Config {
             bootstrap_servers: settings.servers.as_str().into(),
             writer_buffer_wait_timeout_ms: TIMEOUT.as_millis() as u64,

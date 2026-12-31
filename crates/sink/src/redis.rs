@@ -18,7 +18,6 @@ const UNCHANGED: u32 = 3;
 const READINGS: &str = "debezium.sink.internal.redis.max.unchanged.memory.readings";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "null.key", default = "default::null")]
     null_key: String,
@@ -120,7 +119,7 @@ impl Memory {
 
 impl Redis {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without::<Settings>(PREFIX, &RedisSettings::KEYS)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &RedisSettings::KEYS)?;
         Ok(Self {
             client: properties
                 .section::<RedisSettings>(PREFIX)?

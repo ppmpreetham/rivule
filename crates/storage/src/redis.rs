@@ -8,7 +8,6 @@ use super::Error;
 const PREFIX: &str = "debezium.source.offset.storage.redis.";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default = "default_key")]
     key: String,
@@ -25,7 +24,7 @@ pub struct Redis {
 
 impl Redis {
     pub async fn open(properties: &Properties) -> Result<Self, Error> {
-        let Settings { key } = properties.section_without(PREFIX, &RedisSettings::KEYS)?;
+        let Settings { key } = properties.lenient(PREFIX, &RedisSettings::KEYS)?;
         let client =
             properties.section::<RedisSettings>(PREFIX)?.connect("debezium:offsets").await?;
         Ok(Self { client, hash: key })

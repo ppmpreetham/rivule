@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use super::Error;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     name: String,
 }

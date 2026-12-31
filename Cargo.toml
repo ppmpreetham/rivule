@@ -56,6 +56,7 @@ jks = { version = "0.3", default-features = false, features = ["rand"] }
 lz4_flex = "0.14"
 lapin = { version = "4", default-features = false, features = ["rustls", "rustls-native-certs", "tokio"] }
 md-5 = "0.11"
+murmur3 = "0.5"
 md2 = "0.11"
 num-bigint = "0.4"
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }

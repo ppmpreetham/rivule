@@ -11,7 +11,6 @@ use super::Error;
 type Offsets = BTreeMap<String, Box<RawValue>>;
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "file.filename")]
     path: PathBuf,

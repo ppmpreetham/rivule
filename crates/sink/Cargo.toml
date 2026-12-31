@@ -26,6 +26,7 @@ indexmap.workspace = true
 iso8601-duration.workspace = true
 lapin.workspace = true
 md-5.workspace = true
+murmur3.workspace = true
 percent-encoding.workspace = true
 pravega-client = { workspace = true, optional = true }
 pravega-client-config = { workspace = true, optional = true }

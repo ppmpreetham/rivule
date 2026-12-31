@@ -54,7 +54,6 @@ const RETRY: Retry = Retry {
 };
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     connectionstring: String,
     hubname: String,
@@ -550,7 +549,7 @@ impl Link {
 
 impl EventHubs {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section::<Settings>(PREFIX)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[])?;
         let open = Link::open(&settings.connectionstring, &settings.hubname);
         let link = Some(within(TIMEOUT, Box::pin(open)).await?);
         Ok(Self { settings, link })

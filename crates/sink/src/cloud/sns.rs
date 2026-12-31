@@ -18,7 +18,6 @@ const LARGEST: usize = 256 * 1024;
 const PAUSE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "topic.arn")]
     topic: Option<String>,
@@ -162,7 +161,7 @@ impl Settings {
 
 impl Sns {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without(PREFIX, &AwsSettings::KEYS)?;
+        let settings = properties.lenient(PREFIX, &AwsSettings::KEYS)?;
         let (aws, url) = Aws::new(properties, PREFIX, "sns")?;
         Ok(Self { aws, url, settings, form: Form::default() })
     }

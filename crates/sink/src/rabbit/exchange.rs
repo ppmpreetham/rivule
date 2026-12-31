@@ -23,7 +23,6 @@ const PREFIX: &str = "debezium.sink.rabbitmq.";
 const CONNECTION: &str = "connection.";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default)]
     exchange: String,
@@ -349,7 +348,7 @@ impl Login {
 
 impl RabbitMq {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without::<Settings>(PREFIX, &[CONNECTION])?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[CONNECTION])?;
         let prefix = format!("{PREFIX}{CONNECTION}");
         let login = properties.section::<Login>(&prefix)?;
         let connection = login.connect(properties, &prefix).await?;

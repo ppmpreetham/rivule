@@ -71,23 +71,24 @@ pub enum OffsetStore {
 impl OffsetStore {
     pub async fn open(properties: &Properties) -> Result<Self, Error> {
         Ok(match properties.get("debezium.source.offset.storage").unwrap_or(FILE) {
-            FILE | "file" => Self::File(File::new(properties.section(PREFIX)?)),
+            FILE | "file" => Self::File(File::new(properties.lenient(PREFIX, &[])?)),
             "org.apache.kafka.connect.storage.MemoryOffsetBackingStore" | "memory" => Self::Memory,
             "io.debezium.storage.configmap.ConfigMapOffsetStore" | "configmap" => {
-                let settings = properties.section("debezium.source.offset.storage.configmap.")?;
+                let settings =
+                    properties.lenient("debezium.source.offset.storage.configmap.", &[])?;
                 Self::ConfigMap(Box::new(ConfigMap::open(settings).await?))
             }
             "org.apache.kafka.connect.storage.KafkaOffsetBackingStore" | "kafka" => {
-                Self::Kafka(Kafka::open(properties, properties.section(PREFIX)?).await?)
+                Self::Kafka(Kafka::open(properties, properties.lenient(PREFIX, &[])?).await?)
             }
             "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore" | "jdbc" => {
-                let settings = properties.section("debezium.source.offset.storage.jdbc.")?;
+                let settings = properties.lenient("debezium.source.offset.storage.jdbc.", &[])?;
                 Self::Jdbc(Box::new(Jdbc::open(settings).await?))
             }
             "io.debezium.storage.nats.offset.NatsOffsetBackingStore" | "nats" => {
                 let prefix = "debezium.source.offset.storage.nats.";
-                let connection = properties.section_without(prefix, &nats::Settings::KEYS)?;
-                let settings = properties.section_without(prefix, &nats::Connection::KEYS)?;
+                let connection = properties.section_within(prefix, &nats::Connection::KEYS)?;
+                let settings = properties.lenient(prefix, &nats::Connection::KEYS)?;
                 Self::Nats(Box::new(Nats::open(connection, settings).await?))
             }
             "io.debezium.storage.redis.offset.RedisOffsetBackingStore" | "redis" => {
