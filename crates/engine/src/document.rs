@@ -13,7 +13,7 @@ use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex;
 use hifijson::{Error, Expect, Read as _, SliceLexer};
-use rivule_core::{Adjuster, Conflict, Form, Schema, Type, deep};
+use rivule_core::{Adjuster, Conflict, Form, JavaFloat, Schema, Type, deep};
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -620,12 +620,7 @@ impl Document<'_> {
         match (self.node, self.shape) {
             (Node::Bool(value), _) => serializer.serialize_bool(value),
             (Node::Int(value), _) => serializer.serialize_i64(value),
-            (Node::Double(value), _) if value.is_finite() || form == Form::Binary => {
-                serializer.serialize_f64(value)
-            }
-            (Node::Double(value), _) => {
-                serializer.serialize_str(if value > 0.0 { "Infinity" } else { "-Infinity" })
-            }
+            (Node::Double(value), _) => JavaFloat(value, form).serialize(serializer),
             (Node::Text(Text::Plain(text)), _) => serializer.serialize_str(text),
             (Node::Text(Text::Wide(bytes)), _) => match form {
                 Form::Text(_) => json_text(bytes).map_err(S::Error::custom)?.serialize(serializer),
@@ -655,7 +650,9 @@ mod tests {
     use allocation_counter::measure;
     use rivule_core::{Adjuster, Adjustment, Form, NameKind as Kind};
 
-    use super::{Bump, EmptyArrays, Expansion, NAME_UNITS, NUMBER_DIGITS, Nulls};
+    use super::{
+        Bump, Document, EmptyArrays, Expansion, NAME_UNITS, NUMBER_DIGITS, Node, Nulls, Shape,
+    };
 
     const DROP: Expansion = Expansion { nulls: Nulls::Ignore, empty_arrays: EmptyArrays::Ignore };
     const KEEP: Expansion =
@@ -797,6 +794,17 @@ mod tests {
         let name = |units: usize| format!(r#"{{"{}":1}}"#, r"\u00e9".repeat(units));
         assert!(expand(DROP, &name(NAME_UNITS)).is_some());
         assert!(expand(DROP, &name(NAME_UNITS + 1)).is_none());
+    }
+
+    #[test]
+    fn a_nan_double_is_written_as_jackson_and_struct_text() {
+        let nan = Document { node: Node::Double(f64::NAN), shape: Shape::Double, form: Form::TEXT };
+        assert_eq!(serde_json::to_string(&nan).ok().as_deref(), Some(r#""NaN""#));
+        let binary = serde_json::to_string(&nan.with(Form::Binary)).ok();
+        assert_eq!(binary.as_deref(), Some("null"));
+        let mut plain = Vec::new();
+        rivule_format::write_java(&nan.with(Form::String), &mut plain).expect("text");
+        assert_eq!(str::from_utf8(&plain).ok(), Some("NaN"));
     }
 
     #[test]

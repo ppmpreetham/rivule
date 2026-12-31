@@ -59,6 +59,14 @@ pub struct JavaReal<T>(pub T);
 impl<T: Copy + Debug + UpperExp + Into<f64>> Display for JavaReal<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let (value, wide) = (self.0, self.0.into());
+        if !wide.is_finite() {
+            let text = match wide {
+                f64::INFINITY => "Infinity",
+                f64::NEG_INFINITY => "-Infinity",
+                _ => "NaN",
+            };
+            return f.write_str(text);
+        }
         if wide == 0.0 || PLAIN_REALS.contains(&wide.abs()) {
             return write!(f, "{value:?}");
         }
@@ -70,6 +78,20 @@ impl<T: Copy + Debug + UpperExp + Into<f64>> Display for JavaReal<T> {
             f.write_str(".0")?;
         }
         f.write_str(power)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct JavaFloat<T>(pub T, pub Form);
+
+impl<T: Copy + Debug + UpperExp + Into<f64> + Serialize> Serialize for JavaFloat<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let Self(value, form) = *self;
+        if value.into().is_finite() || form == Form::Binary {
+            value.serialize(serializer)
+        } else {
+            serializer.collect_str(&JavaReal(value))
+        }
     }
 }
 
@@ -349,9 +371,21 @@ mod tests {
     use std::cmp::Ordering;
 
     use super::{
-        Form, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaZone, ZonedDate, java_compare,
-        java_hash,
+        Form, JavaBytes, JavaDate, JavaDecimal, JavaFloat, JavaOrder, JavaReal, JavaZone,
+        ZonedDate, java_compare, java_hash,
     };
+
+    #[test]
+    fn not_finite_reals_print_like_double_to_string() {
+        assert_eq!(JavaReal(f64::NAN).to_string(), "NaN");
+        assert_eq!(JavaReal(f32::INFINITY).to_string(), "Infinity");
+        assert_eq!(JavaReal(f64::NEG_INFINITY).to_string(), "-Infinity");
+        let json = |value, form| serde_json::to_string(&JavaFloat(value, form)).ok();
+        assert_eq!(json(f64::NAN, Form::TEXT).as_deref(), Some(r#""NaN""#));
+        assert_eq!(json(f64::NEG_INFINITY, Form::String).as_deref(), Some(r#""-Infinity""#));
+        assert_eq!(json(f64::INFINITY, Form::Binary).as_deref(), Some("null"));
+        assert_eq!(json(2.5, Form::TEXT).as_deref(), Some("2.5"));
+    }
 
     #[test]
     fn strings_compare_by_utf_16_units_like_java() {
