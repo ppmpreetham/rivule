@@ -1,6 +1,7 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
 
 use encoding_rs::UTF_8;
+use fancy_regex::Regex;
 use java_properties::PropertiesIter;
 use serde::de::value::StringDeserializer;
 use serde::de::{DeserializeOwned, IntoDeserializer};
@@ -12,6 +13,8 @@ pub enum Error {
     Syntax(#[from] java_properties::PropertiesError),
     #[error("the options under {0} are not valid: {1}")]
     Section(Box<str>, envy::Error),
+    #[error("the pattern {0} is not valid")]
+    Pattern(Box<str>, #[source] Box<fancy_regex::Error>),
 }
 
 #[derive(Debug)]
@@ -116,7 +119,30 @@ pub fn is_secret(key: &str) -> bool {
     })
 }
 
-pub struct Masked<F>(pub F);
+const SANITIZE_PATTERN: &str = "custom.sanitize.pattern";
+
+pub struct Masked<F> {
+    pairs: F,
+    pattern: Option<Regex>,
+}
+
+impl<'a, F, I> Masked<F>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = (&'a str, &'a str)>,
+{
+    pub fn new(pairs: F) -> Result<Self, Error> {
+        let custom = pairs().filter(|(key, _)| *key == SANITIZE_PATTERN).last();
+        let pattern = custom.map(|(_, pattern)| full_match(pattern)).transpose()?;
+        Ok(Self { pairs, pattern })
+    }
+}
+
+fn full_match(pattern: &str) -> Result<Regex, Error> {
+    let invalid = |error| Error::Pattern(pattern.into(), Box::new(error));
+    Regex::new(pattern).map_err(invalid)?;
+    Regex::new(&format!("^(?:{pattern})$")).map_err(invalid)
+}
 
 impl<'a, F, I> Display for Masked<F>
 where
@@ -124,9 +150,16 @@ where
     I: Iterator<Item = (&'a str, &'a str)>,
 {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> Formatted {
+        let secret = |key| match &self.pattern {
+            Some(pattern) => pattern.is_match(key).unwrap_or(true),
+            None => is_secret(key),
+        };
+        if self.pattern.is_some() && secret(SANITIZE_PATTERN) {
+            return formatter.write_str("[FAILED toString()]");
+        }
         formatter.write_str("{")?;
-        for (at, (key, value)) in (self.0)().enumerate() {
-            let value = if is_secret(key) { "********" } else { value };
+        for (at, (key, value)) in (self.pairs)().enumerate() {
+            let value = if secret(key) { "********" } else { value };
             let comma = if at == 0 { "" } else { ", " };
             write!(formatter, "{comma}{key}={value}")?;
         }
@@ -300,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn secrets_are_masked_like_configuration_with_masked_passwords() {
+    fn secrets_are_masked_like_configuration_with_masked_passwords() -> Result<(), super::Error> {
         for key in [
             "ssl.key.password",
             "SASL.JAAS.CONFIG",
@@ -314,8 +347,33 @@ mod tests {
             assert!(!is_secret(key), "{key}");
         }
         let pairs = [("client.id", "h"), ("sasl.password", "p")];
-        let shown = Masked(|| pairs.iter().copied()).to_string();
+        let shown = Masked::new(|| pairs.iter().copied())?.to_string();
         assert_eq!(shown, "{client.id=h, sasl.password=********}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_custom_sanitize_pattern_replaces_the_default_one() -> Result<(), super::Error> {
+        let pairs = [
+            ("sasl.password", "p"),
+            ("api.Token", "t"),
+            ("api.token", "u"),
+            ("custom.sanitize.pattern", ".*\\.token$|.*\\.credential$"),
+        ];
+        let shown = Masked::new(|| pairs.iter().copied())?.to_string();
+        assert_eq!(
+            shown,
+            "{sasl.password=p, api.Token=t, api.token=********, \
+             custom.sanitize.pattern=.*\\.token$|.*\\.credential$}"
+        );
+        for broken in ["(", "a)|(b"] {
+            let pairs = [("custom.sanitize.pattern", broken)];
+            assert!(Masked::new(|| pairs.iter().copied()).is_err(), "{broken}");
+        }
+        let itself = [("custom.sanitize.pattern", ".*"), ("a", "b")];
+        let shown = Masked::new(|| itself.iter().copied())?.to_string();
+        assert_eq!(shown, "[FAILED toString()]");
+        Ok(())
     }
 
     #[derive(Debug, PartialEq, Eq, Deserialize)]

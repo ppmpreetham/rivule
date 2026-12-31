@@ -141,14 +141,12 @@ impl Kafka {
             ("key.deserializer", DESERIALIZER),
             ("value.deserializer", DESERIALIZER),
         ];
-        tracing::info!(
-            "KafkaSchemaHistory Consumer config: {}",
-            Masked(|| config(&consume, &consumer))
-        );
-        tracing::info!(
-            "KafkaSchemaHistory Producer config: {}",
-            Masked(|| config(&produce, &producer))
-        );
+        if tracing::enabled!(tracing::Level::INFO) {
+            let consumed = Masked::new(|| config(&consume, &consumer))?;
+            let produced = Masked::new(|| config(&produce, &producer))?;
+            tracing::info!("KafkaSchemaHistory Consumer config: {consumed}");
+            tracing::info!("KafkaSchemaHistory Producer config: {produced}");
+        }
         let producing = KafkaOptions::from_java(config(&produce, &producer))?;
         let client_id = config(&produce, &producer).filter(|(key, _)| *key == "client.id").last();
         let check = format!("{}-topic-check", client_id.map_or(&*name, |(_, id)| id));
