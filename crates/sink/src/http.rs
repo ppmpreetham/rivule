@@ -89,7 +89,7 @@ impl Http {
         if settings.url.is_empty() {
             return Err(Error::NoUrl);
         }
-        if settings.batch && body != Body::Json {
+        if settings.batch && body == Body::Bytes {
             return Err(Error::BinaryArray);
         }
         let client = Client::builder()

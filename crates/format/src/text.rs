@@ -2,7 +2,7 @@ use std::fmt::Display;
 use std::io::{self, Result, Write};
 
 use arrayvec::ArrayVec;
-use rivule_core::{JavaBytes, JavaReal};
+use rivule_core::{JavaBytes, JavaReal, java_utf8};
 use serde::Serialize;
 use serde_json::Serializer;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
@@ -256,13 +256,13 @@ impl<O: JavaSink + ?Sized> Formatter for JavaText<'_, O> {
         if !self.bare || self.depth > 0 {
             return self.show(JavaBytes::new(value.iter().copied()));
         }
-        value.utf8_chunks().try_for_each(|chunk| {
-            self.put(chunk.valid().as_bytes())?;
-            if chunk.invalid().is_empty() {
-                return Ok(());
+        let mut written = Ok(());
+        java_utf8(value, |part| {
+            if written.is_ok() {
+                written = self.put(part);
             }
-            self.put(char::REPLACEMENT_CHARACTER.encode_utf8(&mut [0; 4]).as_bytes())
-        })
+        });
+        written
     }
 
     fn begin_string<W: Write + ?Sized>(&mut self, _: &mut W) -> Result<()> {
@@ -457,8 +457,11 @@ mod tests {
 
     #[test]
     fn raw_headers_read_a_top_level_byte_array_as_utf8() -> Result<(), Box<dyn StdError>> {
-        let bytes = RawBytes(b"a\xF0\x90\x80b\xFF\xC3\xA9", Form::String);
         let mut out = Vec::new();
+        encode_header(&RawBytes(b"\xED\xA0\x80!", Form::String), &mut out)?;
+        assert_eq!(str::from_utf8(&out)?, "\u{FFFD}!");
+        out.clear();
+        let bytes = RawBytes(b"a\xF0\x90\x80b\xFF\xC3\xA9", Form::String);
         encode_header(&bytes, &mut out)?;
         assert_eq!(str::from_utf8(&out)?, "a\u{FFFD}b\u{FFFD}\u{e9}");
         out.clear();

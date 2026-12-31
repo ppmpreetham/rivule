@@ -7,9 +7,9 @@ use bumpalo::Bump;
 use rivule_config::Properties;
 use rivule_core::{
     Adjuster, Adjustment, Change, Chunk, Description, FieldNamers, Fields, Form, NameKind,
-    Operation, Row, Source,
+    Operation, Row, Source, java_utf8_in_place,
 };
-use rivule_format::{Format, NULL_HEADER, Plain as PlainFormat};
+use rivule_format::{Codec, Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
 use rivule_storage::OffsetStore;
 use serde::de::DeserializeOwned;
@@ -149,11 +149,11 @@ async fn close_sink(sink: &Sink) {
 const fn body(format: &Format) -> Body {
     match format {
         Format::Plain(PlainFormat::Json { .. }) | Format::Registered(_) => Body::Json,
-        Format::Plain(PlainFormat::Text | PlainFormat::Header) => Body::Text,
         Format::CloudEvents(cloud) if cloud.is_json() => Body::Json,
-        Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) | Format::CloudEvents(_) => {
-            Body::Bytes
+        Format::Plain(PlainFormat::Text | PlainFormat::Header) | Format::CloudEvents(_) => {
+            Body::Text
         }
+        Format::Binary(_) | Format::Avro(_) | Format::Protobuf(_) => Body::Bytes,
     }
 }
 
@@ -710,6 +710,15 @@ fn write_additions<R: Row, S: Source>(
     Ok(())
 }
 
+fn unclouded(format: &Format, draft: &Draft<'_>) -> Option<&'static str> {
+    let Format::CloudEvents(cloud) = format else { return None };
+    if !cloud.headed() {
+        return Some(r#"Cannot invoke "String.endsWith(String)" because "schemaName" is null"#);
+    }
+    let headed = ["source", "op"].into_iter().all(|name| draft.last_header(name).is_some());
+    headed.then_some("Mismatching schema")
+}
+
 fn write_cloud<R: Row, S: Source>(
     draft: &mut Draft<'_>,
     cloud: &Clouded,
@@ -737,7 +746,14 @@ fn write_cloud<R: Row, S: Source>(
     let meta = &found.meta(scratch, cloud, named)?;
     let encoded = &scratch[data];
     let event = |form| Cloud { cloud, body, form, encoded, meta };
-    draft.value(|out| cloud.codec.event.encode(event, out))?;
+    draft.value(|out| {
+        let start = out.len();
+        cloud.codec.event.encode(event, out)?;
+        if !matches!(cloud.codec.event, Codec::Json(_)) {
+            java_utf8_in_place(out, start);
+        }
+        Ok::<_, Error>(())
+    })?;
     Ok(None)
 }
 
@@ -1062,6 +1078,10 @@ fn write<'c, R: Row, S: Source>(
                 draft.abandon();
                 return Ok(Some(Pending::Name(name)));
             }
+        }
+        (None, Some(_)) if let Some(failure) = unclouded(&layout.value, &draft) => {
+            draft.abandon();
+            return Err(rivule_format::Error::CloudEvents(failure.into()).into());
         }
         (None, _) if codec.is_null() => {}
         (None, Some(cud)) => {
@@ -1999,11 +2019,124 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cloudevents_follow_the_changed_record() -> Result<(), Box<dyn StdError>> {
+        let base = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.format.value=cloudevents\n";
+        let description = || Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: None,
+        };
+        let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+        let zoned = format!(
+            "{base}debezium.transforms=z\n\
+            debezium.transforms.z.type=io.debezium.transforms.TimezoneConverter\n\
+            debezium.transforms.z.converted.timezone=+05:30\n\
+            debezium.transforms.z.include.list=topic:t.a:source.ts_ms\n"
+        );
+        let mut engine = Engine::open(&Properties::parse(&zoned)?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        engine.emit(&channel, Change::Create(Line("x")), source, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        assert_eq!(
+            (&value["time"], &value["iodebeziumtsms"]),
+            (&json!("1970-01-01T05:30:00.001Z"), &json!("19800001"))
+        );
+        let cud = "debezium.transforms=n\n\
+            debezium.transforms.n.type=io.debezium.transforms.Neo4jCudConverter\n\
+            debezium.transforms.n.table.a.node.labels=A\n\
+            debezium.transforms.n.table.a.node.id.properties=text\n";
+        let headed = "debezium.format.value.metadata.source=header,id:generate,type:generate\n";
+        let mut engine =
+            Engine::open(&Properties::parse(&format!("{base}{cud}"))?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        let failed = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
+        let error = failed.err().map(|error| error.to_string()).unwrap_or_default();
+        assert!(error.contains(r#"because "schemaName" is null"#), "{error}");
+        let text = format!("{base}{headed}{cud}");
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let channel = engine.define(description()).await?;
+        engine.emit(&channel, Change::Create(Line("x")), source, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        assert!(message.value.is_none());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn avro_cloudevents_are_decoded_as_utf8_text() -> Result<(), Box<dyn StdError>> {
+        use std::io::{BufRead, BufReader, Read, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = std::thread::spawn(move || {
+            for id in [1, 2] {
+                let (stream, _) = listener.accept()?;
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line)?;
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(value) = lower.strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap_or_default();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                reader.read_exact(&mut vec![0; length])?;
+                let reply = format!("{{\"id\":{id}}}");
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                );
+                reader.get_mut().write_all(response.as_bytes())?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.format.value=cloudevents\n\
+            debezium.format.value.serializer.type=avro\n\
+            debezium.format.value.data.serializer.type=avro\n\
+            debezium.format.value.avro.schema.registry.url={url}\n"
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema().optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+        engine.emit(&channel, Change::Create(Line("x")), source, None).await?;
+        server.join().map_err(|_| "server panicked")??;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let value = str::from_utf8(message.value.ok_or("no value")?)?;
+        assert!(value.starts_with("\0\0\0\0\u{2}"), "{value:?}");
+        assert!(value.contains('\u{fffd}'), "{value:?}");
+        assert!(value.contains("/debezium/test/n"), "{value:?}");
+        Ok(())
+    }
+
     #[test]
     fn header_global_cloudevents_read_source_and_op_from_headers() -> Result<(), Box<dyn StdError>>
     {
         use rivule_core::Operation;
-        use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin, Codec};
+        use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin};
 
         use crate::cloud::{Body, Clouded as Cloud, Event as Clouding, Found};
         use crate::context::Stamp;
@@ -2022,7 +2155,7 @@ mod tests {
             name: CloudOrigin::Generate,
         };
         let codec = CloudCodec {
-            event: Codec::Json(rivule_core::JsonOptions::KAFKA),
+            event: rivule_format::Codec::Json(rivule_core::JsonOptions::KAFKA),
             data: CloudData::Json,
             content_type: "application/json",
             data_schema: None,

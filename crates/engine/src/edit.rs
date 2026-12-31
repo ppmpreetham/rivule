@@ -86,6 +86,11 @@ struct ShiftMap<'m, M> {
     chain: Option<&'m Chain>,
 }
 
+struct Chained<'m, M> {
+    map: &'m mut M,
+    chain: &'m Chain,
+}
+
 struct Named<'a>(&'a [(Box<str>, Chain)]);
 
 pub struct Position<'a>(pub &'a [&'a str]);
@@ -245,6 +250,19 @@ impl Edits {
 
     pub const fn shifts_source(&self) -> bool {
         !self.source.is_empty()
+    }
+
+    pub fn write_source<S: Source, M: SerializeMap>(
+        &self,
+        source: &S,
+        field: &str,
+        name: &str,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        match self.source.iter().find(|(shifted, _)| **shifted == *field) {
+            Some((_, chain)) => source.write_field(field, name, &mut Chained { map, chain }),
+            None => source.write_field(field, name, map),
+        }
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -545,6 +563,23 @@ impl<M: SerializeMap> SerializeMap for ShiftMap<'_, M> {
             Some(chain) => self.map.serialize_value(&Applied { value, chain, form: Form::TEXT }),
             None => self.map.serialize_value(value),
         }
+    }
+
+    fn end(self) -> Result<(), M::Error> {
+        Ok(())
+    }
+}
+
+impl<M: SerializeMap> SerializeMap for Chained<'_, M> {
+    type Ok = ();
+    type Error = M::Error;
+
+    fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), M::Error> {
+        self.map.serialize_key(key)
+    }
+
+    fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
+        self.map.serialize_value(&Applied { value, chain: self.chain, form: Form::TEXT })
     }
 
     fn end(self) -> Result<(), M::Error> {
