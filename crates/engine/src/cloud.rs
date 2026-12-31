@@ -22,8 +22,9 @@ use serde_json::error::Category;
 use serde_json::value::RawValue;
 
 use super::context::Stamp;
-use super::edit::Edited;
+use super::edit::{Edited, STRINGIFIED};
 use super::header::Plain;
+use super::stringify::Retype;
 use super::transaction::FIELDS;
 use super::transform::Unwrap;
 use super::view::{Event as Record, Extra, View};
@@ -387,12 +388,27 @@ struct Rows<'a, R> {
 
 impl<R: Row> Serialize for Rows<'_, R> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        let paths = self.extra.edits.paths();
+        if paths.is_empty() {
+            return BareRows(self).serialize(serializer);
+        }
+        let reference = Rows { form: STRINGIFIED, ..*self };
+        let (value, reference) = (&BareRows(self), &BareRows(&reference));
+        Retype { value, reference, paths, form: self.form }.serialize(serializer)
+    }
+}
+
+struct BareRows<'r, 'a, R>(&'r Rows<'a, R>);
+
+impl<R: Row> Serialize for BareRows<'_, '_, R> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        let rows = self.0;
         let mut map = serializer.serialize_map(Some(2))?;
-        let Extra { edits, cuts, .. } = self.extra;
-        let raw = self.form == Form::String;
-        let edited = |side| move |row| Plain(Edited { row, edits, raw, side, cuts }, self.form);
-        map.serialize_entry("before", &self.before.map(edited(0)))?;
-        map.serialize_entry("after", &self.after.map(edited(1)))?;
+        let Extra { edits, cuts, .. } = rows.extra;
+        let raw = rows.form == Form::String;
+        let edited = |side| move |row| Plain(Edited { row, edits, raw, side, cuts }, rows.form);
+        map.serialize_entry("before", &rows.before.map(edited(0)))?;
+        map.serialize_entry("after", &rows.after.map(edited(1)))?;
         map.end()
     }
 }

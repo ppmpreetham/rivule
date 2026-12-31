@@ -8,33 +8,20 @@ use rivule_core::{
     SPARSE_VECTOR, Scalar, Schema, Source, Spatial, Type, serialize_buffered,
 };
 use rivule_format::{JavaSink, write_java, write_json};
-use serde::Deserialize;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
 
 use super::Error;
 use super::enforce::{Cut, CutMap};
+use super::stringify::Targets;
 use super::zone::Shift;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const CHAIN: usize = 3;
 const EDITED: usize = 1024;
-const STRINGIFIED: Form =
+pub const STRINGIFIED: Form =
     Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: false });
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StringifySettings {
-    #[serde(rename = "type")]
-    _type: String,
-    fields: String,
-}
-
-#[derive(Debug)]
-pub struct Stringify {
-    paths: Box<[Box<[Box<str>]>]>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edit {
@@ -67,6 +54,8 @@ pub struct Edits {
     source: Vec<(Box<str>, Chain)>,
     srids: Vec<Box<[i32]>>,
     skipped: Vec<(usize, Box<str>, &'static str)>,
+    paths: Targets,
+    failure: Option<(Box<str>, bool)>,
     any: bool,
 }
 
@@ -112,66 +101,11 @@ struct EditMap<'m, M, R> {
     chain: Option<&'m Chain>,
 }
 
-struct Text<'a, T>(&'a T, bool);
+struct Text<'a, T: ?Sized>(&'a T, bool);
 
 struct Sink<'f, 'g>(&'f mut Formatter<'g>);
 
 impl JavaSink for Sink<'_, '_> {}
-
-impl Stringify {
-    pub fn new(settings: &StringifySettings) -> Result<Self, Error> {
-        let items = || settings.fields.split(',').map(java_trim).filter(|item| !item.is_empty());
-        let blank = |item: &&str| item.split('.').any(|part| java_trim(part).is_empty());
-        let bad = items().filter(blank).collect::<Vec<_>>();
-        if !bad.is_empty() {
-            return Err(Error::Stringify(bad.join(", ").into()));
-        }
-        let paths =
-            items().map(|item| item.split('.').map(|part| java_trim(part).into()).collect());
-        Ok(Self { paths: paths.collect() })
-    }
-
-    pub fn targets(&self, row: &Schema<'_>, flat: bool) -> Result<Box<[usize]>, Error> {
-        let columns = row.fields.as_deref().unwrap_or_default();
-        let column = |name: &str| columns.iter().position(|field| field.name == name);
-        let mut sides: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-        for path in &self.paths {
-            let (side, name) = match (flat, &path[..]) {
-                (true, [name]) => (0, name),
-                (false, [side, name]) if &**side == "before" => (0, name),
-                (false, [side, name]) if &**side == "after" => (1, name),
-                (false, [side]) if matches!(&**side, "before" | "after" | "source") => {
-                    return Err(Error::Stringify(path.join(".").into()));
-                }
-                (false, [side, ..]) if &**side == "source" => {
-                    return Err(Error::Stringify(path.join(".").into()));
-                }
-                (true, [name, _, ..]) if column(name).is_some() => {
-                    return Err(Error::Stringify(path.join(".").into()));
-                }
-                (false, [side, name, _, ..])
-                    if matches!(&**side, "before" | "after") && column(name).is_some() =>
-                {
-                    return Err(Error::Stringify(path.join(".").into()));
-                }
-                _ => continue,
-            };
-            let Some(at) = column(name) else { continue };
-            if columns[at].schema.as_ref().r#type != Type::String {
-                sides[side].push(at);
-            }
-        }
-        for side in &mut sides {
-            side.sort_unstable();
-            side.dedup();
-        }
-        let [before, after] = sides;
-        if !flat && before != after {
-            return Err(Error::StringifyShared);
-        }
-        Ok(before.into())
-    }
-}
 
 impl Format {
     pub fn parse(text: &str) -> Option<Self> {
@@ -247,7 +181,8 @@ impl Edits {
     pub fn new(columns: usize) -> Self {
         let side = || (0..columns).map(|_| Chain::new()).collect();
         let (source, srids, skipped) = (Vec::new(), Vec::new(), Vec::new());
-        Self { sides: [side(), side()], source, srids, skipped, any: false }
+        let (paths, failure) = (Targets::default(), None);
+        Self { sides: [side(), side()], source, srids, skipped, paths, failure, any: false }
     }
 
     pub fn shape(
@@ -316,12 +251,42 @@ impl Edits {
         !self.any
     }
 
+    pub const fn paths(&self) -> &Targets {
+        &self.paths
+    }
+
+    pub fn retype(&mut self, paths: Targets) {
+        self.paths = paths;
+    }
+
+    pub fn fail(&mut self, failure: Box<str>, flat: bool) {
+        self.failure.get_or_insert((failure, flat));
+    }
+
+    pub fn failure(&self, flat: bool) -> Option<&str> {
+        self.failure.as_ref().filter(|(_, at)| *at == flat).map(|(failure, _)| &**failure)
+    }
+
+    pub const fn fails(&self) -> bool {
+        self.failure.is_some()
+    }
+
+    pub fn value_schema<'a>(&self, value: Schema<'a>) -> Schema<'a> {
+        self.paths.schema(value)
+    }
+
     pub fn schema<'a>(&self, row: Schema<'a>) -> Schema<'a> {
         if self.is_empty() {
             return row;
         }
         let mut row = row;
-        for (field, chain) in row.fields.iter_mut().flatten().zip(&self.sides[1]) {
+        let [before, after] = &self.sides;
+        let chains = before.iter().zip(after).map(
+            |(before, after)| {
+                if after.is_empty() { before } else { after }
+            },
+        );
+        for (field, chain) in row.fields.iter_mut().flatten().zip(chains) {
             for edit in chain {
                 if let Some(schema) = edit.schema(field.schema.as_ref()) {
                     field.schema = schema.into();
@@ -487,23 +452,32 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
             }
             Some((&edit, rest)) => {
                 let inner = Applied { value: self.value, chain: rest, form: Form::TEXT };
-                let text = Text(&inner, edit == Edit::Json);
-                match self.form {
-                    Form::Text(_) => serializer.collect_str(&text),
-                    Form::Binary | Form::Java | Form::String => {
-                        serialize_buffered::<EDITED, S>(&text, serializer)
-                    }
-                }
+                write_text(&inner, edit == Edit::Json, self.form, serializer)
             }
         }
     }
 }
 
-impl<T: Serialize> Display for Text<'_, T> {
+pub fn write_text<T: Serialize + ?Sized, S: Serializer>(
+    value: &T,
+    json: bool,
+    form: Form,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let text = Text(value, json);
+    match form {
+        Form::Text(_) => serializer.collect_str(&text),
+        Form::Binary | Form::Java | Form::String => {
+            serialize_buffered::<EDITED, S>(&text, serializer)
+        }
+    }
+}
+
+impl<T: Serialize + ?Sized> Display for Text<'_, T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
         let mut sink = Sink(f);
         let written =
-            if self.1 { write_json(self.0, &mut sink) } else { write_java(self.0, &mut sink) };
+            if self.1 { write_json(&self.0, &mut sink) } else { write_java(&self.0, &mut sink) };
         written.map_err(|_| std::fmt::Error)
     }
 }
@@ -522,7 +496,8 @@ impl Write for Sink<'_, '_> {
 
 impl<S: Source> Serialize for Sourced<'_, S> {
     fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
-        let unset = if self.form == Form::String { self.source.unset() } else { &[] };
+        let nulls = self.form == Form::String || self.form.keeps_null();
+        let unset = if nulls { self.source.unset() } else { &[] };
         if self.edits.source.is_empty() && unset.is_empty() {
             return self.source.serialize(serializer);
         }
@@ -637,8 +612,7 @@ mod tests {
     use serde::Serializer;
     use serde_serializer_quick_unsupported::serializer_unsupported;
 
-    use super::{Edit, Edited, Edits, Stringify, StringifySettings, Unnamed};
-    use crate::Error;
+    use super::{Edit, Edited, Edits, Unnamed};
     use crate::zone::{Shift, Unit, Zone};
 
     #[derive(Clone, Copy, PartialEq)]
@@ -789,16 +763,5 @@ mod tests {
     #[test]
     fn stringified_values_are_read_with_numeric_decimals_and_nulls_kept() {
         assert_eq!(edited(Numbers, Edit::Json, Form::TEXT), Some(json!("[true,true]")));
-    }
-
-    fn paths(fields: &str) -> Result<Stringify, Error> {
-        Stringify::new(&StringifySettings { _type: String::new(), fields: fields.into() })
-    }
-
-    #[test]
-    fn every_bad_path_is_reported_and_empty_lists_do_nothing() {
-        assert!(paths(",").is_ok_and(|stringify| stringify.paths.is_empty()));
-        let bad = paths("after..a, ok, before. ").err().map(|error| error.to_string());
-        assert_eq!(bad.as_deref(), Some("StringifyFields cannot use the path after..a, before."));
     }
 }

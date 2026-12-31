@@ -24,7 +24,8 @@ use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
 use super::route::{Destination, adjusted};
 use super::span::{Tracer, context};
-use super::transform::{Deletes, Input, Names, Plan, Reference, Start, Transforms, Unwrap};
+use super::stringify::Targets;
+use super::transform::{Deletes, Input, Names, Place, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
 
@@ -759,6 +760,7 @@ impl Layout {
                 if lifts.fields.iter().any(Lift::describes) {
                     let schema = envelope_schema::<S>(&place.envelope_name, &row);
                     let schema = lifted::<S>(schema, &lifts, true);
+                    let schema = edits.value_schema(schema);
                     bare = Some(self.value.codec(&place.topic, Role::Value, &schema).await?);
                 }
                 lifted::<S>(schema, &lifts, false)
@@ -778,6 +780,7 @@ impl Layout {
                 lifted::<S>(schema, &lifts, false)
             }
         };
+        let schema = edits.value_schema(schema);
         let shapes = (&schema, bare.is_some());
         let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), shapes, database).await?;
         let value = self.value.codec(&place.topic, Role::Value, &schema).await?;
@@ -942,6 +945,8 @@ impl Layout {
             return Ok(Edits::default());
         }
         let mut edits = Edits::new(row.fields.as_ref().map_or(0, Vec::len));
+        let unwrap = self.transforms.unwrap(plan.unwrap);
+        let (mut targets, mut flattened) = (Vec::new(), false);
         for (at, flat, topic) in &plan.edits {
             let edited = edits.schema(renamed(row, ""));
             if let Some(converter) = self.transforms.timezone(*at) {
@@ -964,13 +969,49 @@ impl Layout {
                 continue;
             }
             let Some(stringify) = self.transforms.stringify(*at) else { continue };
-            for column in stringify.targets(&edited, *flat)? {
-                let fields = edited.fields.as_deref().unwrap_or_default();
+            if edits.fails() {
+                continue;
+            }
+            if *flat && !flattened {
+                flattened = true;
+                targets = flatten(targets, unwrap, &mut edits);
+            }
+            let named = edits.schema(renamed(row, &plan.place.value_name));
+            let stage = match unwrap.filter(|_| *flat) {
+                Some(unwrap) => flat_schema::<S>(unwrap, Schema { optional: false, ..named }),
+                None => envelope_schema::<S>(&plan.place.envelope_name, &named),
+            };
+            let stage = paths(&targets).schema(stage);
+            let leaves = match stringify.retype(&stage) {
+                Ok(retyped) => retyped.leaves,
+                Err(failure) => {
+                    edits.fail(failure, *flat);
+                    continue;
+                }
+            };
+            let fields = edited.fields.as_deref().unwrap_or_default();
+            let column = |name: &str| fields.iter().position(|field| field.name == name);
+            for leaf in leaves {
+                let found = match (*flat, &leaf[..]) {
+                    (true, [name]) => column(name).map(|at| (at, [0, 1].as_slice())),
+                    (false, ["before", name]) => column(name).map(|at| (at, [0].as_slice())),
+                    (false, ["after", name]) => column(name).map(|at| (at, [1].as_slice())),
+                    _ => None,
+                };
+                let Some((column, sides)) = found else {
+                    targets.push(leaf.iter().map(|part| (*part).into()).collect());
+                    continue;
+                };
                 let edit = Edit::of(fields[column].schema.as_ref());
-                edits.push(0, column, edit)?;
-                edits.push(1, column, edit)?;
+                for &side in sides {
+                    edits.push(side, column, edit)?;
+                }
             }
         }
+        if !flattened && plan.unwrap.is_some() {
+            targets = flatten(targets, unwrap, &mut edits);
+        }
+        edits.retype(paths(&targets));
         Ok(edits)
     }
 
@@ -1055,7 +1096,8 @@ impl Layout {
             at += 1;
             !bit(&dropping.mask, at - 1)
         });
-        let value = self.payload_codec(topic, &lifted::<S>(value, &table.lifts, false)).await?;
+        let value = table.edits.value_schema(lifted::<S>(value, &table.lifts, false));
+        let value = self.payload_codec(topic, &value).await?;
         let key = match (&channel.key, &dropping.key_name) {
             (Some(key), Some(name)) if dropping.key_mask.iter().any(|&word| word != 0) => {
                 let mut key = renamed(key, name);
@@ -1093,6 +1135,53 @@ fn renamed<'a>(schema: &'a Schema<'_>, name: &'a str) -> Schema<'a> {
     };
     let fields = schema.fields.iter().flatten();
     fields.fold(named, |named, field| named.field(&*field.name, field.schema.as_ref()))
+}
+
+fn paths(targets: &[Box<[Box<str>]>]) -> Targets {
+    let mut paths = Targets::default();
+    for target in targets {
+        paths.insert(&target.iter().map(|part| &**part).collect::<SmallVec<[_; 4]>>());
+    }
+    paths
+}
+
+fn flatten(
+    targets: Vec<Box<[Box<str>]>>,
+    unwrap: Option<&Unwrap>,
+    edits: &mut Edits,
+) -> Vec<Box<[Box<str>]>> {
+    let extras = unwrap.map_or(&[][..], |unwrap| &unwrap.fields);
+    let mut flat = Vec::new();
+    for target in targets {
+        let parts = target.iter().map(|part| &**part).collect::<SmallVec<[_; 4]>>();
+        let (place, field) = match parts[..] {
+            ["before" | "after", _, ..] => {
+                flat.push(target[1..].iter().map(|part| part.as_ref().into()).collect());
+                continue;
+            }
+            ["source", ref rest @ ..] => (Place::Source, rest),
+            ["transaction", ref rest @ ..] => (Place::Transaction, rest),
+            [whole @ ("before" | "after")] => {
+                edits.fail(format!("Field '{whole}' is not of type STRUCT").into(), false);
+                continue;
+            }
+            ref field => (Place::Envelope, field),
+        };
+        let read = extras.iter().filter(|extra| extra.place == place);
+        match field {
+            [] => {
+                if read.into_iter().next().is_some() {
+                    edits.fail("Cannot look up fields on non-struct type".into(), false);
+                }
+            }
+            [field] => {
+                let named = read.filter(|extra| *extra.field == **field);
+                flat.extend(named.map(|extra| [extra.name.as_ref().into()].into()));
+            }
+            _ => {}
+        }
+    }
+    flat
 }
 
 fn flat_schema<'a, S: Source>(unwrap: &'a Unwrap, row: Schema<'a>) -> Schema<'a> {
