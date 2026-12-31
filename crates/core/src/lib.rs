@@ -11,6 +11,7 @@ mod schema;
 mod structured;
 mod text;
 mod wkb;
+mod zone;
 
 pub use blob::{
     Blob, Bytes, Decimals, Form, HexBytes, HexText, JsonOptions, RawBytes, bits, decimal_text,
@@ -27,7 +28,7 @@ pub use event::{
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
 pub use java::{
     JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, JsonNumber,
-    java_compare, java_hash, java_zone,
+    java_compare, java_hash,
 };
 pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, FieldNamers, Kind as NameKind, Namer};
@@ -37,3 +38,4 @@ pub use schema::{
 pub use structured::{Moment, Structure, Structured, TimeOfDay};
 pub use text::serialize_text;
 pub use wkb::{Spatial, skipped_ewkb};
+pub use zone::{java_zone, java_zone_offset};

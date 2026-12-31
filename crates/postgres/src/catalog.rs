@@ -6,7 +6,7 @@ use pg_walstream::{Lsn, PgReplicationConnection};
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{
     ColumnDefinition, Description, Form, JavaText, Schema, TableDefinition, Type as Connect,
-    same_name,
+    java_zone, java_zone_offset, same_name,
 };
 use rivule_engine::Engine;
 use tokio::sync::oneshot;
@@ -16,7 +16,7 @@ use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Kind as TypeKind, Type};
 use tokio_postgres::{Client, Config as ClientConfig, Error as PgError, NoTls, Row, Socket};
 
-use super::config::{Action, Autocreate, Config, Filters, SESSION_OPTIONS};
+use super::config::{Action, Autocreate, Config, Filters, offset_session, session_options};
 use super::error::Error;
 use super::kind::Kind;
 use super::literal::struct_default;
@@ -142,6 +142,28 @@ pub async fn connect(config: &Config, usage: Usage) -> Result<(Client, Shutdown)
 }
 
 pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
+    match attempt(to).await {
+        Err(Error::Query(error))
+            if to.usage != Usage::Timescale
+                && error.code() == Some(&SqlState::INVALID_PARAMETER_VALUE)
+                && offset_session(true) =>
+        {
+            tracing::warn!(
+                zone = java_zone(),
+                session = java_zone_offset(),
+                "the server does not know the time zone, so database sessions use its offset rules"
+            );
+            let retried = attempt(to).await;
+            if retried.is_err() {
+                offset_session(false);
+            }
+            retried
+        }
+        result => result,
+    }
+}
+
+async fn attempt(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
     let session = to.tls.load();
     let mut client = ClientConfig::new();
     client
@@ -156,7 +178,7 @@ pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
         client.password(password);
     }
     if to.usage != Usage::Timescale {
-        client.options(SESSION_OPTIONS.as_str());
+        client.options(session_options());
     }
     let usage = to.usage;
     let fallback = session.fallback();

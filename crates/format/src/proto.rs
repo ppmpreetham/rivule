@@ -4,7 +4,6 @@ use rivule_core::{Field, Schema, Type};
 
 use super::{DECIMAL, Error};
 
-const ENTRY: &str = "ConnectDefault1Entry";
 const WRAPPERS: &str = include_str!("wrappers.proto");
 const CONNECT_TEMPORAL: [&str; 3] = [
     "org.apache.kafka.connect.data.Date",
@@ -39,8 +38,14 @@ pub enum Kind {
     String,
     Bytes,
     Decimal { precision: u32, scale: u32 },
-    Entry,
+    Entry(Box<str>),
     Message(Message),
+}
+
+#[derive(Default)]
+struct Names {
+    entries: u32,
+    messages: Vec<Box<str>>,
 }
 
 #[derive(Debug)]
@@ -53,14 +58,15 @@ impl TryFrom<&Schema<'_>> for Root {
     type Error = Error;
 
     fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
+        let names = &mut Names::default();
         Ok(match schema.r#type {
-            Type::Struct => Self::Record(schema.try_into()?),
+            Type::Struct => Self::Record(Message::new(schema, names)?),
             Type::Map => return Err(Error::ProtobufSchema("a bare map")),
             _ => Self::Wrapper(Slot {
                 name: "value".into(),
                 tag: 1,
                 repeated: false,
-                kind: schema.try_into()?,
+                kind: Kind::new(schema, names)?,
             }),
         })
     }
@@ -77,36 +83,36 @@ impl Root {
                 Kind::Int8 | Kind::Int16 | Kind::Int32 => &[2, 8],
                 Kind::Bool => &[2, 12],
                 Kind::String => &[2, 14],
-                Kind::Bytes | Kind::Entry | Kind::Message(_) => &[2, 16],
+                Kind::Bytes | Kind::Entry(_) | Kind::Message(_) => &[2, 16],
             },
         }
     }
 }
 
-impl TryFrom<&Schema<'_>> for Message {
-    type Error = Error;
-
-    fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
+impl Message {
+    fn new(schema: &Schema<'_>, names: &mut Names) -> Result<Self, Error> {
         let full = schema.name.as_deref().unwrap_or_default();
         let (package, name) = full.rsplit_once('.').unwrap_or(("", full));
-        Ok(Self {
-            name: name.into(),
-            package: package.into(),
-            fields: (1..)
-                .zip(schema.fields.iter().flatten())
-                .map(|(tag, field)| Slot::new(tag, field))
-                .collect::<Result<_, _>>()?,
-        })
+        let seen = names.messages.iter().any(|seen| **seen == *full);
+        let entries = names.entries;
+        if !seen {
+            names.messages.push(full.into());
+        }
+        let fields = (1..)
+            .zip(schema.fields.iter().flatten())
+            .map(|(tag, field)| Slot::new(tag, field, names))
+            .collect::<Result<_, _>>()?;
+        if seen {
+            names.entries = entries;
+        }
+        Ok(Self { name: name.into(), package: package.into(), fields })
     }
 }
 
 impl Slot {
-    fn new(tag: u32, field: &Field<'_>) -> Result<Self, Error> {
+    fn new(tag: u32, field: &Field<'_>, names: &mut Names) -> Result<Self, Error> {
         let schema = field.schema.as_ref();
-        if schema.items.as_deref().is_some_and(|items| items.r#type == Type::Map) {
-            return Err(Error::ProtobufSchema("an array of maps"));
-        }
-        let mut kind = Kind::try_from(schema.items.as_deref().unwrap_or(schema))?;
+        let mut kind = Kind::new(schema.items.as_deref().unwrap_or(schema), names)?;
         if let Kind::Message(message) = &mut kind
             && *message.name == *field.name
         {
@@ -117,10 +123,8 @@ impl Slot {
     }
 }
 
-impl TryFrom<&Schema<'_>> for Kind {
-    type Error = Error;
-
-    fn try_from(schema: &Schema<'_>) -> Result<Self, Error> {
+impl Kind {
+    fn new(schema: &Schema<'_>, names: &mut Names) -> Result<Self, Error> {
         let number =
             |key| schema.parameters.get(key).and_then(|text| text.parse().ok()).unwrap_or(0);
         if schema.name.as_deref().is_some_and(|name| CONNECT_TEMPORAL.contains(&name)) {
@@ -141,16 +145,31 @@ impl TryFrom<&Schema<'_>> for Kind {
             },
             Type::Bytes => Self::Bytes,
             Type::Array => return Err(Error::ProtobufSchema("an array in an array")),
-            Type::Map if schema.keys.as_deref().is_some_and(|keys| keys.r#type != Type::String) => {
-                return Err(Error::ProtobufSchema("a map with keys other than strings"));
+            Type::Map => {
+                names.entries += 1;
+                let name = format!("ConnectDefault{}Entry", names.entries).into_boxed_str();
+                let (Some(keys), Some(values)) = (schema.keys.as_deref(), schema.values.as_deref())
+                else {
+                    return Ok(Self::Entry(name));
+                };
+                if keys.r#type == Type::String {
+                    return Ok(Self::Entry(name));
+                }
+                let mut slot = |name: &str, tag, schema| {
+                    Ok::<_, Error>(Slot {
+                        name: name.into(),
+                        tag,
+                        repeated: false,
+                        kind: Self::new(schema, names)?,
+                    })
+                };
+                let fields = Box::new([slot("key", 1, keys)?, slot("value", 2, values)?]);
+                Self::Message(Message { name, package: "".into(), fields })
             }
-            Type::Map => Self::Entry,
-            Type::Struct => Self::Message(schema.try_into()?),
+            Type::Struct => Self::Message(Message::new(schema, names)?),
         })
     }
-}
 
-impl Kind {
     fn name(&self) -> &str {
         match self {
             Self::Bool => "bool",
@@ -161,7 +180,7 @@ impl Kind {
             Self::String => "string",
             Self::Bytes => "bytes",
             Self::Decimal { .. } => "confluent.type.Decimal",
-            Self::Entry => ENTRY,
+            Self::Entry(name) => name,
             Self::Message(message) => &message.name,
         }
     }
@@ -192,9 +211,9 @@ impl Message {
                 !self.fields[..index].iter().any(|seen| seen.kind.name() == field.kind.name());
             match &field.kind {
                 Kind::Message(message) if first => message.write(f, depth + 1)?,
-                Kind::Entry if first => {
+                Kind::Entry(name) if first => {
                     let pad = pad + 2;
-                    writeln!(f, "{:pad$}message {ENTRY} {{", "")?;
+                    writeln!(f, "{:pad$}message {name} {{", "")?;
                     writeln!(f, "{:pad$}  string key = 1;\n{:pad$}  string value = 2;", "", "")?;
                     writeln!(f, "{:pad$}}}", "")?;
                 }

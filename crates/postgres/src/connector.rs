@@ -4,7 +4,7 @@ use tokio::time::Instant;
 use tokio_postgres::Client;
 
 use super::catalog::{self, Catalog, STREAMING, Shutdown, Usage};
-use super::config::{Config, Filters, SESSION_OPTIONS};
+use super::config::{Config, Filters, session_options};
 use super::error::Error;
 use super::offset::{Offset, Saved};
 use super::slot::{Feedback, Flush, Start};
@@ -112,7 +112,7 @@ fn conninfo(config: &Config, files: &Files) -> String {
         quote(&config.password),
         quote(&config.database),
         files.mode,
-        SESSION_OPTIONS.as_str(),
+        session_options(),
     );
     let start = if files.direct { start + " sslnegotiation=direct" } else { start };
     files.paths().fold(start, |text, (name, path)| {
