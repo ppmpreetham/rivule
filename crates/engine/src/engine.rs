@@ -78,6 +78,8 @@ pub struct Engine {
     limit: usize,
     interval: Duration,
     saved: Instant,
+    committed: bool,
+    pending: Option<&'static str>,
     offset_key: Box<str>,
     arena: Bump,
     lookup: Vec<u8>,
@@ -249,6 +251,8 @@ impl Engine {
             tombstones: settings.tombstones && demands.tombstones,
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
+            committed: false,
+            pending: None,
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
             heartbeat,
             transactions,
@@ -279,9 +283,15 @@ impl Engine {
     }
 
     pub async fn commit(&mut self, offset: &impl Serialize) -> Result<(), Error> {
+        self.pending = None;
         self.flush().await?;
-        self.store.save(&self.offset_key, &serde_json::to_string(offset)?).await?;
+        self.save(&serde_json::to_string(offset)?).await
+    }
+
+    async fn save(&mut self, offset: &str) -> Result<(), Error> {
+        self.store.save(&self.offset_key, offset).await?;
         self.saved = Instant::now();
+        self.committed = true;
         Ok(())
     }
 
@@ -324,13 +334,21 @@ impl Engine {
         self.notifier.is_some()
     }
 
-    pub async fn notice(&mut self, notice: Notice<'_>) -> Result<(), Error> {
-        let Self { layout, slots, batch, notifier: Some(notifier), .. } = &mut *self else {
+    pub async fn notice(
+        &mut self,
+        notice: Notice<'_>,
+        offset: Option<&'static str>,
+    ) -> Result<(), Error> {
+        let Self { layout, slots, batch, pending, notifier: Some(notifier), .. } = &mut *self
+        else {
             return Ok(());
         };
         let note = notifier.note(&notice);
         if let Some(channel) = &notifier.sink {
             announce(layout, slots, batch, channel, None, &note.key(), &note).await?;
+            if let Some(offset) = offset {
+                *pending = Some(offset);
+            }
         }
         drop(note);
         self.flush_full().await.map(drop)
@@ -368,6 +386,7 @@ impl Engine {
 
     pub fn restart(&mut self) {
         self.batch.clear();
+        self.pending = None;
         self.meters.queued(0);
         self.rest();
     }
@@ -381,6 +400,11 @@ impl Engine {
             Box::pin(self.sink.write(&mut self.batch)).await?;
             self.batch.clear();
             self.meters.queued(0);
+        }
+        if (!self.committed || self.saved.elapsed() >= self.interval)
+            && let Some(offset) = self.pending.take()
+        {
+            return self.save(offset).await;
         }
         Ok(())
     }
@@ -2439,6 +2463,42 @@ mod tests {
         assert_eq!(names.collect::<Vec<_>>(), [true, true]);
         let other = engine.emit(&channel, Change::Create(Line("{}")), Origin { name: "n" }, None);
         assert!(matches!(other.await, Err(Error::OutboxVersion(None))));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sink_notifications_commit_their_offset_with_the_first_batch()
+    -> Result<(), Box<dyn StdError>> {
+        use crate::{Aggregate, Notice, Status};
+
+        let path =
+            std::env::temp_dir().join(format!("rivule-notice-{}.json", uuid::Uuid::new_v4()));
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage.file.filename={}\n\
+            debezium.source.notification.enabled.channels=sink\n\
+            debezium.source.notification.sink.topic.name=notif\n",
+            path.display().to_string().replace('\\', "/")
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let notice = |status| Notice { aggregate: Aggregate::Initial, status, data: &[] };
+        engine.notice(notice(Status::Started), Some("{}")).await?;
+        assert_eq!(engine.batch.len(), 1);
+        assert_eq!(engine.load::<Value>().await?, None);
+        engine.flush().await?;
+        assert_eq!(engine.load::<Value>().await?, Some(json!({})));
+        engine.notice(notice(Status::InProgress), Some("{\"snapshot\":\"INITIAL\"}")).await?;
+        engine.flush().await?;
+        assert_eq!(engine.load::<Value>().await?, Some(json!({})));
+        engine.notice(notice(Status::Aborted), Some("{\"snapshot\":\"INITIAL\"}")).await?;
+        engine.restart();
+        engine.commit(&json!({"lsn": 1})).await?;
+        engine.flush().await?;
+        assert_eq!(engine.load::<Value>().await?, Some(json!({"lsn": 1})));
+        engine.notice(notice(Status::Skipped), None).await?;
+        engine.flush().await?;
+        assert_eq!(engine.load::<Value>().await?, Some(json!({"lsn": 1})));
+        std::fs::remove_file(&path)?;
         Ok(())
     }
 

@@ -3,7 +3,9 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use arrayvec::ArrayString;
 use pg_walstream::Lsn;
 use rivule_engine::{Collection, Part, Position, Transaction};
+use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use super::incremental::Queue;
 
@@ -41,6 +43,37 @@ pub struct Saved {
     pub queue: Queue,
     #[serde(flatten)]
     pub transaction: Transaction,
+}
+
+pub enum Stored {
+    Saved(Box<Saved>),
+    Empty,
+    Running,
+}
+
+impl Stored {
+    pub fn saved(self) -> Option<Saved> {
+        match self {
+            Self::Saved(saved) => Some(*saved),
+            Self::Empty | Self::Running => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Stored {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match value.as_object() {
+            Some(map) if map.is_empty() => return Ok(Self::Empty),
+            Some(map) if map.contains_key("snapshot") && !map.contains_key("lsn") => {
+                return Ok(Self::Running);
+            }
+            _ => {}
+        }
+        Saved::deserialize(value)
+            .map(|saved| Self::Saved(Box::new(saved)))
+            .map_err(D::Error::custom)
+    }
 }
 
 #[derive(Default)]
@@ -157,7 +190,7 @@ impl Resume {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lsn, Mark, Offset, Resume, Saved};
+    use super::{Lsn, Mark, Offset, Resume, Saved, Stored};
 
     const OFFSET: Offset = Offset {
         lsn: Lsn(50),
@@ -230,6 +263,19 @@ mod tests {
         let older = r#"{"lsn_proc":9,"lsn":9,"txId":0,"ts_usec":0}"#;
         assert_eq!(serde_json::from_str::<Offset>(older)?.xid, None);
         assert_eq!(Mark::new(&offset, Lsn(9)).id(), "");
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_offset_of_a_notification_is_kept_apart() -> Result<(), serde_json::Error> {
+        assert!(matches!(serde_json::from_str::<Stored>("{}")?, Stored::Empty));
+        let running = serde_json::from_str::<Stored>(crate::snapshot::RUNNING)?;
+        assert!(matches!(running, Stored::Running));
+        let java = r#"{"lsn_proc":9,"lsn":9,"ts_usec":0}"#;
+        let stored = serde_json::from_str::<Stored>(java)?.saved();
+        assert_eq!(stored.map(|saved| saved.offset.lsn), Some(Lsn(9)));
+        let error = serde_json::from_str::<Stored>(r#"{"ts_usec":0}"#).err();
+        assert!(error.is_some_and(|error| error.to_string().contains("lsn")));
         Ok(())
     }
 
