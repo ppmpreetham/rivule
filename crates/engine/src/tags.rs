@@ -57,9 +57,6 @@ fn pairs(tags: Option<&str>) -> Result<Vec<(&str, &str)>, Error> {
     if let Some((key, _)) = pairs.iter().find(|(key, _)| !is_key(key)) {
         return Err(Error::MetricTag((*key).into()));
     }
-    if let Some((key, _)) = pairs.iter().find(|(key, _)| *key == RESERVED) {
-        return Err(Error::ReservedTag((*key).into()));
-    }
     Ok(pairs)
 }
 
@@ -72,15 +69,20 @@ impl Tags {
                 None => pairs.push((key, value)),
             }
         }
+        let context = pairs.iter().find(|(key, _)| *key == RESERVED).map(|(_, value)| *value);
         if pairs.iter().any(|(key, _)| *key == "type") {
-            let mut name = format!("debezium.{plugin}:type=connector-metrics,context=snapshot");
-            for (key, value) in &pairs {
+            let mut name = format!("debezium.{plugin}:type=connector-metrics,context=");
+            sanitized(context.unwrap_or("snapshot"), &mut name);
+            for (key, value) in pairs.iter().filter(|(key, _)| *key != RESERVED) {
                 name.push(',');
                 name.push_str(key);
                 name.push('=');
                 sanitized(value, &mut name);
             }
             return Err(Error::MetricName(name.into()));
+        }
+        if context.is_some() {
+            return Err(Error::ReservedTag(RESERVED.into()));
         }
         let mut row = String::from("key");
         while pairs.iter().any(|(key, _)| *key == row) {
@@ -135,6 +137,10 @@ mod tests {
             Err(r#"Invalid metric name 'debezium.postgres:type=connector-metrics,context=snapshot,server=s,a=1,type="v:w"'"#.into())
         );
         assert!(tags(Some("context=v")).is_err());
+        assert_eq!(
+            tags(Some("type=t,a=1,context=c:d")),
+            Err(r#"Invalid metric name 'debezium.postgres:type=connector-metrics,context="c:d",server=srv,type=t,a=1'"#.into())
+        );
         let first = tags(Some("k?=v,k1")).err().unwrap_or_default();
         assert!(first.contains("A equivalent-separated map"), "{first}");
         let key = tags(Some("k?=v")).err().unwrap_or_default();
