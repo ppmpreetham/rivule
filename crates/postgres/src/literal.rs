@@ -81,7 +81,10 @@ impl Display for Money<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let amount = self.amount().ok_or(std::fmt::Error)?;
         match self.scale {
-            Some(scale) => JavaDecimal { text: &amount, scale }.fmt(f),
+            Some(scale) => {
+                let scale = i32::try_from(scale).map_err(|_| std::fmt::Error)?;
+                JavaDecimal { text: &amount, scale }.fmt(f)
+            }
             None => f.write_str(&amount),
         }
     }

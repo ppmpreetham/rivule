@@ -71,9 +71,18 @@ impl Fault {
             _ if array => false,
             _ => overflows(text),
         };
+        let number = text.strip_prefix('-').unwrap_or(text);
+        let number =
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.');
+        let rounded = match kind {
+            Kind::Numeric { scale: Some(scale), .. } => {
+                number && JavaDecimal::exact(text, scale).is_none()
+            }
+            _ => false,
+        };
         match () {
             () if overflown => Self::Interval,
-            () if array || kind.throws() => Self::Convert,
+            () if array || rounded || kind.throws() => Self::Convert,
             () => Self::Unexpected,
         }
     }
@@ -139,7 +148,7 @@ pub enum Value<'a> {
     Unescaped(Unescaped<'a>),
     Blob(Blob),
     Hex(HexText<'a>),
-    Decimal { scale: usize, value: Blob },
+    Decimal { scale: i32, value: Blob },
     Iso(Iso),
     IsoDate(IsoDate),
     JavaDate(JavaDate),
@@ -260,8 +269,11 @@ pub struct Padded<'a> {
 }
 
 impl<'a> Padded<'a> {
-    fn value(text: &'a str, scale: usize) -> Option<Value<'a>> {
+    fn value(text: &'a str, scale: i32) -> Option<Value<'a>> {
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let Ok(scale) = usize::try_from(scale) else {
+            return JavaDecimal::exact(text, scale).map(|_| Value::Text(whole));
+        };
         match scale.checked_sub(fraction.len()) {
             Some(0) => Some(Value::Text(text)),
             Some(zeros) => Some(Value::Padded(Self { text, zeros })),
@@ -507,8 +519,13 @@ impl<'a> Value<'a> {
         Some(Self::Double(JavaFloat(text.parse().ok()?, form)))
     }
 
-    fn numeric(text: &'a str, scale: Option<usize>, mode: DecimalMode, form: Form) -> Option<Self> {
+    fn numeric(text: &'a str, scale: Option<i32>, mode: DecimalMode, form: Form) -> Option<Self> {
         match (mode, scale) {
+            (DecimalMode::Double, Some(scale)) => {
+                let special = matches!(text, "NaN" | "Infinity" | "-Infinity");
+                let fits = special || Padded::value(text, scale).is_some();
+                fits.then(|| Self::double(text, form))?
+            }
             (DecimalMode::Double, _) => Self::double(text, form),
             (DecimalMode::String, scale) => Some(Self::Text(match (text, scale) {
                 ("NaN", _) => "NAN",
@@ -518,6 +535,7 @@ impl<'a> Value<'a> {
                 (_, None) => text,
             })),
             (DecimalMode::Precise, Some(scale)) if form.is_java() => {
+                Padded::value(text, scale)?;
                 Some(Self::JavaDecimal(JavaDecimal { text, scale }))
             }
             (DecimalMode::Precise, Some(scale)) if form.is_numeric() => {
@@ -532,6 +550,7 @@ impl<'a> Value<'a> {
                     None => text,
                 };
                 let scale = text.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+                let scale = i32::try_from(scale).ok()?;
                 Some(Self::Decimal { scale, value: Blob { bytes: unscaled(text, scale)?, form } })
             }
         }
@@ -548,7 +567,8 @@ impl<'a> Value<'a> {
             }
             DecimalMode::Precise if !setup.form.is_java() => {
                 let amount = Money { scale: Some(scale), ..money }.amount()?;
-                Some(Self::Blob(Blob { bytes: unscaled(&amount, scale)?, form: setup.form }))
+                let bytes = unscaled(&amount, i32::try_from(scale).ok()?)?;
+                Some(Self::Blob(Blob { bytes, form: setup.form }))
             }
             DecimalMode::Double => Self::double(&money.amount()?, setup.form),
             DecimalMode::Precise => Some(Self::Money(Money { scale: Some(scale), ..money })),
@@ -693,6 +713,17 @@ mod tests {
         assert_eq!(text(whole, "7.00"), Some(json!("7")));
         let variable = Kind::Numeric { precision: 0, scale: None };
         assert_eq!(text(variable, "1.50"), Some(json!("1.50")));
+        let negative = Kind::Numeric { precision: 5, scale: Some(-2) };
+        for (number, expected) in
+            [("12300", "12300"), ("-12300", "-12300"), ("1200.00", "1200"), ("0", "0")]
+        {
+            assert_eq!(text(negative, number), Some(json!(expected)), "{number}");
+        }
+        assert_eq!(text(negative, "12345"), None);
+        assert_eq!(text(negative, "1200.5"), None);
+        assert!(matches!(Fault::of(negative, false, "12345"), Fault::Convert));
+        assert!(matches!(Fault::of(fixed, false, "1.555"), Fault::Convert));
+        assert!(matches!(Fault::of(negative, false, "NaN"), Fault::Unexpected));
     }
 
     #[test]
@@ -718,6 +749,17 @@ mod tests {
         let base64 = Setup { form: Form::TEXT, ..setup };
         let blob = Value::scalar(fixed, "12.3", base64).and_then(|value| to_value(value).ok());
         assert_eq!(blob, Some(json!("B1TUwA==")));
+        let negative = Kind::Numeric { precision: 5, scale: Some(-2) };
+        assert_eq!(written(negative, "12300").as_deref(), Some("1.23E+4"));
+        assert_eq!(written(negative, "0").as_deref(), Some("0E+2"));
+        assert_eq!(written(negative, "12345"), None);
+        let blob = Value::scalar(negative, "12300", base64).and_then(|value| to_value(value).ok());
+        assert_eq!(blob, Some(json!("ew==")));
+        let java = Setup { form: Form::Java, ..setup };
+        let java = Value::scalar(negative, "-12300", java).and_then(|value| to_value(value).ok());
+        assert_eq!(java, Some(json!("-1.23E+4")));
+        let java = Setup { form: Form::Java, ..setup };
+        assert!(Value::scalar(negative, "12345", java).is_none());
     }
 
     #[test]
@@ -734,6 +776,13 @@ mod tests {
         assert_eq!(text(Kind::Double, "1.5").as_deref(), Some("1.5"));
         let numeric = Kind::Numeric { precision: 0, scale: None };
         assert_eq!(text(numeric, "NaN").as_deref(), Some(r#""NaN""#));
+        let negative = Kind::Numeric { precision: 5, scale: Some(-2) };
+        assert_eq!(text(negative, "12300").as_deref(), Some("12300.0"));
+        assert_eq!(text(negative, "NaN").as_deref(), Some(r#""NaN""#));
+        assert_eq!(text(negative, "12345"), None);
+        let fixed = Kind::Numeric { precision: 5, scale: Some(1) };
+        assert_eq!(text(fixed, "1.50").as_deref(), Some("1.5"));
+        assert_eq!(text(fixed, "1.25"), None);
         assert_eq!(written(Kind::Double, "NaN", Form::Binary).as_deref(), Some("null"));
         let point = text(Kind::Point, "(NaN,-Infinity)").unwrap_or_default();
         assert!(point.starts_with(r#"{"x":"NaN","y":"-Infinity","wkb":"#), "{point}");

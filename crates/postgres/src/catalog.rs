@@ -618,7 +618,7 @@ struct Definition<'a> {
     allowed: Option<&'a str>,
     declared: Cow<'a, str>,
     comment: Option<&'a str>,
-    measure: Option<(i32, i32)>,
+    measure: Option<(i32, Option<i32>)>,
     untyped: bool,
 }
 
@@ -661,7 +661,7 @@ impl Definition<'_> {
 
     fn unscaled(&self) -> bool {
         let numeric = |code| matches!(code, NUMERIC | DECIMAL);
-        let scale = self.measure.is_some_and(|(_, scale)| scale == UNSET);
+        let scale = self.measure.is_some_and(|(_, scale)| scale.is_none());
         scale
             && self.element.is_none()
             && matches!(self.typing, Typing::Jdbc(code) | Typing::Fallback(code) if numeric(code))
@@ -750,17 +750,17 @@ impl Definition<'_> {
         }
     }
 
-    fn scale(&self) -> i32 {
+    fn scale(&self) -> Option<i32> {
         if let Some((_, scale)) = self.measure {
             return scale;
         }
         let (oid, modifier) = (self.oid(), self.modifier);
         let known = |kind: &Type| oid == kind.oid();
-        match () {
+        Some(match () {
             () if known(&Type::FLOAT4) => 8,
             () if known(&Type::FLOAT8) => 17,
             () if known(&Type::NUMERIC) && modifier == -1 && self.unbounded() => 0,
-            () if known(&Type::NUMERIC) && modifier == -1 => -1,
+            () if known(&Type::NUMERIC) && modifier == -1 => return None,
             () if known(&Type::NUMERIC) => (modifier - 4) & 0xffff,
             () if known(&Type::TIME)
                 || known(&Type::TIMETZ)
@@ -781,7 +781,7 @@ impl Definition<'_> {
                 }
             }
             () => 0,
-        }
+        })
     }
 
     fn propagated(&self, schema: Schema<'static>) -> Schema<'static> {
@@ -793,10 +793,9 @@ impl Definition<'_> {
         } else {
             schema.parameter("__debezium.source.column.length", length.to_string())
         };
-        let schema = if scale < 0 {
-            schema
-        } else {
-            schema.parameter("__debezium.source.column.scale", scale.to_string())
+        let schema = match scale {
+            Some(scale) => schema.parameter("__debezium.source.column.scale", scale.to_string()),
+            None => schema,
         };
         let schema = match self.comment.filter(|comment| !comment.is_empty()) {
             Some(comment) => {
@@ -823,7 +822,7 @@ impl Definition<'_> {
         let (of, array) = self.element.as_ref().map_or((&self.base, false), |of| (of, true));
         let resolve = if array { Kind::resolve_element } else { Kind::resolve };
         let opaque = || config.unknown_types && Kind::opaque(of.oid, array);
-        let (length, scale) = self.measure.unwrap_or((UNSET, UNSET));
+        let (length, scale) = self.measure.unwrap_or((UNSET, None));
         let jdbc = |jdbc| Kind::from_jdbc(jdbc, length, scale, config.time);
         let (kind, array) = match self.typing {
             Typing::Jdbc(code) => (jdbc(code), false),
@@ -867,7 +866,7 @@ impl<'a> Definition<'a> {
             (None, Some(row)) => described(row),
             (None, None) => (TypeName { oid, name: "", class: BASE }, None, None),
         };
-        let (length, scale) = (column.length.unwrap_or(UNSET), column.scale.unwrap_or(UNSET));
+        let (length, scale) = (column.length.unwrap_or(UNSET), column.scale);
         let measured = element.as_ref().map_or(oid, |element| element.oid);
         let domain = found.is_some_and(|row| row.get::<_, u32>(0) != row.get::<_, u32>(7));
         let typing = if domain || Kind::jdbc_typed(oid) || builtin.is_none() && found.is_none() {
@@ -985,7 +984,9 @@ fn modifier(oid: u32, length: i32, scale: Option<i32>) -> i32 {
     let variable = matches!(length, 0 | VARIABLE_LENGTH) && scale.unwrap_or_default() == 0;
     match () {
         () if known(&Type::NUMERIC) && variable => UNSET,
-        () if known(&Type::NUMERIC) => ((length.max(0) << 16) | scale.unwrap_or_default()) + 4,
+        () if known(&Type::NUMERIC) => {
+            ((length.max(0) << 16) | (scale.unwrap_or_default() & 0xffff)).saturating_add(4)
+        }
         () if known(&Type::BIT) => length.max(1),
         () if known(&Type::VARBIT) => length,
         () if known(&Type::INTERVAL) => scale.unwrap_or(UNSET),
@@ -1136,10 +1137,10 @@ mod tests {
         let described = listed
             .map(|of| (of.type_name().to_owned(), of.length(), of.scale(), of.required, of.key));
         let described = described.collect::<Vec<_>>();
-        assert_eq!(described[0], ("serial".into(), 10, 0, true, Some(0)));
-        assert_eq!(described[2], ("numeric".into(), 0, -1, false, None));
-        assert_eq!(described[5], ("timestamp".into(), 26, 3, false, None));
-        assert_eq!(described[18], ("posint".into(), 10, 0, false, None));
+        assert_eq!(described[0], ("serial".into(), 10, Some(0), true, Some(0)));
+        assert_eq!(described[2], ("numeric".into(), 0, None, false, None));
+        assert_eq!(described[5], ("timestamp".into(), 26, Some(3), false, None));
+        assert_eq!(described[18], ("posint".into(), 10, Some(0), false, None));
     }
 
     #[test]
@@ -1164,6 +1165,8 @@ mod tests {
             column("k", -8, r#","nativeType":25"#, ""),
             column("l", 2, r#","nativeType":25"#, ""),
             column("m", 3, "", r#","scale":1"#),
+            column("n", 2, r#","nativeType":1700"#, r#","length":5,"scale":-2"#),
+            column("o", 3, "", r#","length":5,"scale":-2"#),
         ];
         let text = format!(
             r#"{{"type":"ALTER","id":"s.t","table":{{"primaryKeyColumnNames":[],"columns":[{}]}}}}"#,
@@ -1185,6 +1188,8 @@ mod tests {
         assert_eq!(adaptive[9], Some((Kind::Int(Width::Tiny), false)));
         assert_eq!(adaptive[10], Some((Kind::RowId, false)));
         assert_eq!(adaptive[11], None);
+        let negative = Some((Kind::Numeric { precision: 5, scale: Some(-2) }, false));
+        assert_eq!((adaptive[13], adaptive[14]), (negative, negative));
         let unscaled = table.columns.iter().map(|column| Definition::listed(column, None, &[]));
         let unscaled = unscaled.map(|listed| listed.unscaled()).collect::<Vec<_>>();
         assert_eq!(unscaled.iter().filter(|&&unscaled| unscaled).count(), 1);
@@ -1219,8 +1224,8 @@ mod tests {
             measure: None,
             untyped: false,
         };
-        assert_eq!((vector(3).length(), vector(3).scale()), (3, 0));
-        assert_eq!((vector(-1).length(), vector(-1).scale()), (-1, 0));
+        assert_eq!((vector(3).length(), vector(3).scale()), (3, Some(0)));
+        assert_eq!((vector(-1).length(), vector(-1).scale()), (-1, Some(0)));
     }
 
     #[test]
@@ -1259,7 +1264,7 @@ mod tests {
         let table = TableChange::read(text).expect("a change").table.expect("a table");
         let listed = Definition::listed(&table.columns[0], None, &[]);
         assert_eq!(listed.kind(&sample("")), Some((Kind::Unstreamed, false)));
-        assert_eq!((listed.length(), listed.scale()), (64, -1));
+        assert_eq!((listed.length(), listed.scale()), (64, None));
     }
 
     #[test]

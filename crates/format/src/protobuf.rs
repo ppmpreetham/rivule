@@ -50,7 +50,7 @@ enum Target<'m> {
     Field(&'m Slot),
     Element(&'m Slot),
     Packed(&'m Slot),
-    Decimal(u32),
+    Decimal(i32),
     Text(u32),
     Byte,
     Raw,
@@ -136,15 +136,15 @@ pub(crate) fn precision(bytes: &[u8]) -> u64 {
     }
 }
 
-fn decimal(out: &mut Vec<u8>, bytes: &[u8], scale: u32) {
+fn decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) {
     if !bytes.is_empty() {
         delimited(out, 1, bytes);
     }
     key(out, 2, VARINT);
     varint(out, precision(bytes));
-    if scale > 0 {
+    if scale != 0 {
         key(out, 3, VARINT);
-        varint(out, scale.into());
+        varint(out, i64::from(scale).cast_unsigned());
     }
 }
 

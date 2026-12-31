@@ -221,7 +221,7 @@ fn annotated<const N: usize>(name: &str, schema: &Schema<'_>, head: [(&str, Valu
     put("connect.name", schema.name.as_deref().map(Into::into));
     if schema.name.as_deref() == Some(DECIMAL) {
         let number = |key, missing| {
-            schema.parameters.get(key).map_or(missing, AsRef::as_ref).parse::<u32>().ok()
+            schema.parameters.get(key).map_or(missing, AsRef::as_ref).parse::<i32>().ok()
         };
         put("logicalType", Some("decimal".into()));
         let precision = number("connect.decimal.precision", DEFAULT_PRECISION);
@@ -310,5 +310,15 @@ mod tests {
         let pairs = serde_json::json!([[1, 2]]);
         assert!(!converted(with_default(map(), &pairs)).contains(r#""default""#));
         assert!(converted(with_default(map(), &serde_json::json!([]))).contains(r#""default":[]"#));
+    }
+
+    #[test]
+    fn negative_decimal_scales_are_written_like_avro_data() {
+        let decimal = Schema::logical(Type::Bytes, rivule_core::DECIMAL)
+            .parameter("scale", "-2")
+            .parameter("connect.decimal.precision", "5")
+            .optional();
+        let text = converted(decimal);
+        assert!(text.contains(r#""precision":5"#) && text.contains(r#""scale":-2"#), "{text}");
     }
 }

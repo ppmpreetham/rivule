@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 use rivule_core::{
     Circle, DOUBLE_VECTOR, Ewkb, FLOAT_VECTOR, Geometry, JSON, Line, Point, SPARSE_VECTOR, Schema,
     Structure, Type as Connect,
@@ -47,7 +49,7 @@ pub enum Kind {
     Int(Width),
     Real,
     Double,
-    Numeric { precision: i32, scale: Option<usize> },
+    Numeric { precision: i32, scale: Option<i32> },
     Money,
     Text(Text),
     Unstreamed,
@@ -179,10 +181,9 @@ impl Kind {
             Type::FLOAT4 => Self::Real,
             Type::FLOAT8 => Self::Double,
             Type::NUMERIC => {
-                let modifier = usize::try_from(modifier).ok().map(|modifier| modifier - 4);
+                let modifier = modifier.checked_sub(4).filter(|modifier| *modifier >= 0);
                 Self::Numeric {
-                    precision: modifier
-                        .map_or(0, |modifier| i32::try_from(modifier >> 16).unwrap_or_default()),
+                    precision: modifier.map_or(0, |modifier| modifier >> 16),
                     scale: modifier.map(|modifier| modifier & 0xffff),
                 }
             }
@@ -226,8 +227,9 @@ impl Kind {
         })
     }
 
-    pub fn from_jdbc(jdbc: i32, length: i32, scale: i32, time: TimeMode) -> Option<Self> {
+    pub fn from_jdbc(jdbc: i32, length: i32, listed: Option<i32>, time: TimeMode) -> Option<Self> {
         let structured = time == TimeMode::Structured;
+        let scale = listed.unwrap_or(-1);
         Some(match jdbc {
             BIT if length > 1 => Self::Bits { length },
             BIT | BOOLEAN => Self::Bool,
@@ -238,9 +240,7 @@ impl Kind {
             BIGINT => Self::Int(Width::Long),
             REAL => Self::Real,
             FLOAT | DOUBLE => Self::Double,
-            NUMERIC | DECIMAL => {
-                Self::Numeric { precision: length, scale: Some(usize::try_from(scale).ok()?) }
-            }
+            NUMERIC | DECIMAL => Self::Numeric { precision: length, scale: Some(listed?) },
             CHAR | NCHAR | NVARCHAR | LONGNVARCHAR | NCLOB | VARCHAR | LONGVARCHAR | CLOB
             | DATALINK => Self::Text(Text::Plain),
             SQLXML => Self::Text(Text::Xml),
@@ -256,9 +256,7 @@ impl Kind {
             TIMESTAMP_WITH_TIMEZONE if structured => {
                 Self::Structured(Structure::ZonedTimestamp(scale))
             }
-            TIMESTAMP_WITH_TIMEZONE => {
-                Self::TimestampTz { width: width(if scale < 0 { length } else { scale }) }
-            }
+            TIMESTAMP_WITH_TIMEZONE => Self::TimestampTz { width: width(listed.unwrap_or(length)) },
             _ => return None,
         })
     }
@@ -304,15 +302,26 @@ impl Kind {
     }
 
     #[must_use]
-    pub const fn measured(self, length: i32, scale: i32) -> Self {
+    pub const fn measured(self, length: i32, listed: Option<i32>) -> Self {
+        let scale = match listed {
+            Some(scale) => scale,
+            None => -1,
+        };
         match self {
-            Self::Numeric { scale: Some(kept), .. } => {
-                Self::Numeric { precision: length, scale: Some(kept) }
-            }
+            Self::Numeric { scale: Some(kept), .. } => Self::Numeric {
+                precision: length,
+                scale: Some(match listed {
+                    Some(scale) => scale,
+                    None => kept,
+                }),
+            },
             Self::Bits { .. } => Self::Bits { length },
-            Self::TimestampTz { .. } => {
-                Self::TimestampTz { width: width(if scale < 0 { length } else { scale }) }
-            }
+            Self::TimestampTz { .. } => Self::TimestampTz {
+                width: width(match listed {
+                    Some(scale) => scale,
+                    None => length,
+                }),
+            },
             Self::Structured(structure) => Self::Structured(match structure {
                 Structure::Date => Structure::Date,
                 Structure::Time(_) => Structure::Time(scale),
@@ -664,7 +673,7 @@ fn refused_element(oid: u32) -> bool {
     )
 }
 
-fn decimal(scale: usize) -> Schema<'static> {
+fn decimal(scale: impl Display) -> Schema<'static> {
     Schema::logical(Connect::Bytes, "org.apache.kafka.connect.data.Decimal")
         .parameter("scale", scale.to_string())
 }
@@ -691,6 +700,7 @@ mod tests {
             (6, 17, 17, adaptive, Some(Kind::Double)),
             (2, -1, 2, adaptive, Some(Kind::Numeric { precision: -1, scale: Some(2) })),
             (2, 5, -1, adaptive, None),
+            (3, 5, -2, adaptive, Some(Kind::Numeric { precision: 5, scale: Some(-2) })),
             (93, 26, -1, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Millis)))),
             (93, 26, 6, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Micros)))),
             (93, 26, 6, structured, Some(Kind::Structured(Structure::Timestamp(6)))),
@@ -704,7 +714,8 @@ mod tests {
             (1111, 0, 0, adaptive, None),
             (2003, 0, 0, adaptive, None),
         ] {
-            assert_eq!(Kind::from_jdbc(jdbc, length, scale, time), expected, "{jdbc}");
+            let listed = (scale != -1).then_some(scale);
+            assert_eq!(Kind::from_jdbc(jdbc, length, listed, time), expected, "{jdbc}");
         }
     }
 
@@ -720,10 +731,13 @@ mod tests {
     #[test]
     fn listed_lengths_and_scales_replace_the_rebuilt_modifier() {
         let numeric = Kind::Numeric { precision: 0, scale: Some(2) };
-        assert_eq!(numeric.measured(-1, 2), Kind::Numeric { precision: -1, scale: Some(2) });
+        assert_eq!(numeric.measured(-1, Some(2)), Kind::Numeric { precision: -1, scale: Some(2) });
+        assert_eq!(numeric.measured(5, None), Kind::Numeric { precision: 5, scale: Some(2) });
+        let negative = Kind::Numeric { precision: 5, scale: Some(-2) };
+        assert_eq!(numeric.measured(5, Some(-2)), negative);
         let variable = Kind::Numeric { precision: 0, scale: None };
-        assert_eq!(variable.measured(-1, -1), variable);
-        assert_eq!(Kind::Bits { length: i32::MAX }.measured(-1, -1), Kind::Bits { length: -1 });
+        assert_eq!(variable.measured(-1, None), variable);
+        assert_eq!(Kind::Bits { length: i32::MAX }.measured(-1, None), Kind::Bits { length: -1 });
         for structure in [
             Structure::Time(0),
             Structure::Timestamp(0),
@@ -731,7 +745,7 @@ mod tests {
             Structure::ZonedTimestamp(0),
             Structure::Duration(6),
         ] {
-            let measured = Kind::Structured(structure).measured(-1, -1);
+            let measured = Kind::Structured(structure).measured(-1, None);
             assert!(matches!(
                 measured,
                 Kind::Structured(
@@ -744,7 +758,7 @@ mod tests {
             ));
         }
         let date = Kind::Structured(Structure::Date);
-        assert_eq!(date.measured(-1, -1), date);
-        assert_eq!(Kind::Real.measured(-1, -1), Kind::Real);
+        assert_eq!(date.measured(-1, None), date);
+        assert_eq!(Kind::Real.measured(-1, None), Kind::Real);
     }
 }

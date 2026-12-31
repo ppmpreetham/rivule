@@ -7,6 +7,7 @@ use num_bigint::BigInt;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
+use super::java::{Scientific, shifted};
 use super::{JavaBuffer, JavaBytes, JavaDecimal};
 
 const I128_DIGITS: usize = 38;
@@ -146,7 +147,10 @@ impl Serialize for HexBytes<'_> {
 }
 
 #[must_use]
-pub fn unscaled(text: &str, scale: usize) -> Option<Bytes> {
+pub fn unscaled(text: &str, scale: i32) -> Option<Bytes> {
+    let Ok(scale) = usize::try_from(scale) else {
+        return unscaled(shifted(text, scale.unsigned_abs())?, 0);
+    };
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let digits = whole
         .bytes()
@@ -166,12 +170,15 @@ pub fn unscaled(text: &str, scale: usize) -> Option<Bytes> {
 }
 
 #[must_use]
-pub fn decimal_text(bytes: &[u8], scale: usize) -> String {
+pub fn decimal_text(bytes: &[u8], scale: i32) -> String {
     let digits = BigInt::from_signed_bytes_be(bytes).to_string();
+    let Ok(places) = usize::try_from(scale) else {
+        return Scientific { coefficient: &digits, shift: scale.unsigned_abs() }.to_string();
+    };
     let (sign, digits) = digits.strip_prefix('-').map_or(("", &*digits), |rest| ("-", rest));
-    let padded = format!("{digits:0>width$}", width = scale + 1);
-    let (whole, fraction) = padded.split_at(padded.len() - scale);
-    let point = if scale == 0 { "" } else { "." };
+    let padded = format!("{digits:0>width$}", width = places + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - places);
+    let point = if places == 0 { "" } else { "." };
     let text = format!("{sign}{whole}{point}{fraction}");
     JavaDecimal { text: &text, scale }.to_string()
 }
@@ -204,13 +211,36 @@ mod tests {
             ("12345678901234567890123", 0, "12345678901234567890123"),
             ("0", 3, "0.000"),
             ("-0.5", 1, "-0.5"),
+            ("12300", -2, "1.23E+4"),
+            ("-12300", -2, "-1.23E+4"),
+            ("0", -2, "0E+2"),
+            ("0.00", -1, "0E+1"),
+            ("1200.00", -2, "1.2E+3"),
+            ("100", -2, "1E+2"),
+            ("-1234560000000", -7, "-1.23456E+12"),
         ] {
             let bytes = unscaled(text, scale).unwrap_or_default();
             assert_eq!(decimal_text(&bytes, scale), java, "{text}");
             let exact = JavaDecimal::exact(text, scale).map(JsonNumber);
             assert_eq!(serde_json::to_string(&exact).ok().as_deref(), Some(java), "{text}");
         }
-        for (text, scale) in [("NaN", 2), ("1.234", 2), ("-Infinity", 0), ("", 0), ("1e5", 0)] {
+        let wide = format!("12300.{}", "0".repeat(2046));
+        let bytes = unscaled(&wide, 2046).unwrap_or_default();
+        assert_eq!(decimal_text(&bytes, 2046), wide);
+        let exact = JavaDecimal::exact(&wide, 2046).map(JsonNumber);
+        assert_eq!(serde_json::to_string(&exact).ok(), Some(wide));
+        for (text, scale) in [
+            ("NaN", 2),
+            ("1.234", 2),
+            ("-Infinity", 0),
+            ("", 0),
+            ("1e5", 0),
+            ("12345", -2),
+            ("-5", -1),
+            ("100.5", -1),
+            ("100", -3),
+            ("NaN", -2),
+        ] {
             assert!(JavaDecimal::exact(text, scale).is_none(), "{text}");
         }
     }
@@ -223,6 +253,10 @@ mod tests {
             ("-1.28", 2, &[128]),
             ("-1", 0, &[255]),
             ("2.5", 3, &[9, 196]),
+            ("12300", -2, &[123]),
+            ("-12300", -2, &[133]),
+            ("0.00", -1, &[0]),
+            ("1200.00", -2, &[12]),
         ] {
             assert_eq!(unscaled(text, scale).expect(text).as_slice(), expected, "{text}");
         }
@@ -238,6 +272,8 @@ mod tests {
     fn bad_decimals_are_rejected() {
         assert_eq!(unscaled("1.25", 1), None);
         assert_eq!(unscaled("NaN", 0), None);
+        assert_eq!(unscaled("12345", -2), None);
+        assert_eq!(unscaled("1.5", -1), None);
     }
 
     #[test]
