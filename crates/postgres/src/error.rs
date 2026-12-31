@@ -170,6 +170,8 @@ pub enum Error {
         "The connector previously stopped while taking a snapshot, but now the connector is configured to never allow snapshots. Reconfigure the connector to use snapshots initially or when needed."
     )]
     StoppedSnapshot,
+    #[error("Unable to refresh toastable columns mapping")]
+    Toastable(#[source] Box<Self>),
 }
 
 pub(super) struct Pgjdbc<'e>(pub(super) &'e Error);
@@ -304,7 +306,9 @@ impl Error {
             Self::Query(_) | Self::Disconnected | Self::SlotStuck(_) => true,
             Self::Engine(error) => error.is_temporary(),
             Self::Timescale(_, error) => matches!(&**error, Self::Query(error) if lost(error)),
-            Self::NotStarted(_, _, error) | Self::PublicationTimeout(error) => {
+            Self::NotStarted(_, _, error)
+            | Self::PublicationTimeout(error)
+            | Self::Toastable(error) => {
                 return error.is_retriable();
             }
             _ => false,

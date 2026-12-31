@@ -170,7 +170,7 @@ pub struct Config {
     #[serde(rename = "publish.via.partition.root", default, deserialize_with = "flag")]
     pub via_partition_root: bool,
     #[serde(rename = "schema.refresh.mode", default, deserialize_with = "any_case")]
-    _schema_refresh: SchemaRefresh,
+    schema_refresh: SchemaRefresh,
     #[serde(rename = "xmin.fetch.interval.ms", default)]
     xmin_interval: i64,
     #[serde(rename = "replica.identity.autoset.values")]
@@ -424,7 +424,7 @@ pub enum Autocreate {
     Disabled,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SchemaRefresh {
     #[default]
@@ -618,6 +618,10 @@ fn server_flag(text: &str) -> bool {
 const HISTORY: &str = "schema.history.internal";
 
 impl Config {
+    pub fn reads_toastable(&self) -> bool {
+        self.schema_refresh == SchemaRefresh::ColumnsDiffExcludeUnchangedToast
+    }
+
     pub fn new(properties: &mut Properties) -> Result<Self, Error> {
         let mut problems = Problems::default();
         let config = Self::read(properties, &mut problems)?;

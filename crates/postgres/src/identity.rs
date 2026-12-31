@@ -1,14 +1,12 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
 use std::sync::LazyLock;
 
-use postgres_protocol::escape::escape_identifier;
 use regex::Regex;
 use rivule_config::{Entries, java_split};
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Row};
 
-use super::catalog::{captured_tables, qualified, table_name};
-use super::config::Filters;
+use super::catalog::table_name;
 use super::error::Error;
 
 const ENTRY: &str = r"(?i)^\s*(?<tablepredicate>[^\s:]+):(?<replicaidentity>DEFAULT|(INDEX) (?<indexname>.\w*)|FULL|NOTHING)\s*$";
@@ -44,15 +42,8 @@ impl Display for Identity {
     }
 }
 
-fn statement(schema: &str, table: &str, identity: &Identity) -> String {
-    let table = qualified(schema, table);
-    match identity {
-        Identity::Kind(kind) => format!("ALTER TABLE {table} REPLICA IDENTITY {kind};"),
-        Identity::Index(index) => {
-            let index = escape_identifier(index);
-            format!("ALTER TABLE {table} REPLICA IDENTITY USING INDEX {index};")
-        }
-    }
+fn statement(table: &str, identity: &Identity) -> String {
+    format!("ALTER TABLE {table} REPLICA IDENTITY {identity};")
 }
 
 type Rule = (Regex, Identity);
@@ -110,9 +101,8 @@ impl Identities {
         }
     }
 
-    pub async fn apply(&self, client: &Client, filters: &Filters<'_>) -> Result<(), Error> {
+    pub async fn apply(&self, client: &Client, rows: &[Row]) {
         tracing::info!("Updating Replica Identity");
-        let rows = captured_tables(client, filters).await?;
         let mut tables = rows.iter().map(|row| (table_name(row), row)).collect::<Vec<_>>();
         tables.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for (name, row) in tables {
@@ -131,7 +121,7 @@ impl Identities {
                         tracing::info!("Replica identity for table '{name}' is already {current}");
                     }
                     Ok(_) => {
-                        alter(client, &statement(schema, table, target)).await;
+                        alter(client, &statement(&name, target)).await;
                         tracing::info!("Replica identity set to {target} for table '{name}'");
                     }
                     Err(_) => {
@@ -143,24 +133,103 @@ impl Identities {
                 },
             }
         }
-        Ok(())
     }
 }
 
 async fn current(client: &Client, schema: &str, table: &str, name: &str) -> Result<String, Error> {
+    match Kind::of(read_kind(client, schema, table, name).await?.as_deref()) {
+        Kind::Index => index(client, schema, table, name).await,
+        kind => Ok(kind.name().into()),
+    }
+}
+
+async fn read_kind(
+    client: &Client,
+    schema: &str,
+    table: &str,
+    name: &str,
+) -> Result<Option<String>, Error> {
     let found = client.query(KIND, &[&schema, &table]).await?;
     let kind = found.first().map(|row| row.get::<_, String>(0));
     if kind.is_none() {
         tracing::warn!("Cannot determine REPLICA IDENTITY information for table '{name}'");
     }
-    let kind = match kind.as_deref() {
-        Some("n") => "NOTHING",
-        Some("d") => "DEFAULT",
-        Some("f") => "FULL",
-        Some("i") => return index(client, schema, table, name).await,
-        _ => "UNKNOWN",
-    };
-    Ok(kind.into())
+    Ok(kind)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Nothing,
+    Full,
+    Default,
+    Index,
+    Unknown,
+}
+
+impl Kind {
+    fn of(code: Option<&str>) -> Self {
+        match code {
+            Some("n") => Self::Nothing,
+            Some("d") => Self::Default,
+            Some("f") => Self::Full,
+            Some("i") => Self::Index,
+            _ => Self::Unknown,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Nothing => "NOTHING",
+            Self::Full => "FULL",
+            Self::Default => "DEFAULT",
+            Self::Index => "INDEX",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Nothing => "UPDATE and DELETE events will not contain any old values",
+            Self::Full => {
+                "UPDATE AND DELETE events will contain the previous values of all the columns"
+            }
+            Self::Default => {
+                "UPDATE and DELETE events will contain previous values only for PK columns"
+            }
+            Self::Index => {
+                "UPDATE and DELETE events will contain previous values only for columns present in the REPLICA IDENTITY index"
+            }
+            Self::Unknown => "Unknown REPLICA IDENTITY",
+        }
+    }
+}
+
+pub async fn describe(client: &Client, tables: &[(&str, &str)]) {
+    for &(schema, table) in tables {
+        let name = format!("{schema}.{table}");
+        let Ok(code) = read_kind(client, schema, table, &name).await else {
+            tracing::warn!("Cannot determine REPLICA IDENTITY info for '{name}'");
+            continue;
+        };
+        let kind = Kind::of(code.as_deref());
+        tracing::info!(
+            "REPLICA IDENTITY for '{name}' is '{}'; {}",
+            kind.name(),
+            kind.description()
+        );
+    }
+}
+
+const TOASTABLE: &str = "select att.attname from pg_attribute att  join pg_class tbl on tbl.oid = att.attrelid \
+    join pg_namespace ns on tbl.relnamespace = ns.oid where tbl.relname = $1 and ns.nspname = $2 \
+    and att.attnum > 0 and att.attstorage in ('x', 'e', 'm') and not att.attisdropped;";
+
+pub async fn toastable(client: &Client, tables: &[(&str, &str)]) -> Result<(), Error> {
+    for &(schema, table) in tables {
+        let read = client.query(TOASTABLE, &[&table, &schema]).await;
+        read.map_err(|error| Error::Toastable(Box::new(error.into())))?;
+    }
+    Ok(())
 }
 
 async fn index(client: &Client, schema: &str, table: &str, name: &str) -> Result<String, Error> {
@@ -191,21 +260,18 @@ async fn alter(client: &Client, statement: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENTRY, Identities, Identity, statement};
+    use super::{ENTRY, Identities, Identity, Kind, statement};
 
     fn found(identities: &Identities, table: &str) -> Result<Option<String>, Box<str>> {
         identities.find(table).map(|found| found.map(ToString::to_string))
     }
 
     #[test]
-    fn names_in_the_statement_are_quoted() {
-        let hostile = statement("public", "x OWNER TO evil --", &Identity::Kind("FULL"));
-        assert_eq!(hostile, r#"ALTER TABLE "public"."x OWNER TO evil --" REPLICA IDENTITY FULL;"#);
-        let mixed = statement("S1", "Mixed\"T", &Identity::Index("Idx\"; DROP".into()));
-        assert_eq!(
-            mixed,
-            r#"ALTER TABLE "S1"."Mixed""T" REPLICA IDENTITY USING INDEX "Idx""; DROP";"#
-        );
+    fn names_in_the_statement_are_written_as_java_does() {
+        let full = statement("public.Mixed", &Identity::Kind("FULL"));
+        assert_eq!(full, "ALTER TABLE public.Mixed REPLICA IDENTITY FULL;");
+        let index = statement("s1.t", &Identity::Index("Idx".into()));
+        assert_eq!(index, "ALTER TABLE s1.t REPLICA IDENTITY USING INDEX Idx;");
     }
 
     #[test]
@@ -239,6 +305,24 @@ mod tests {
             ))
         );
         assert_eq!(found(&Identities::new(",,").expect("valid"), "s1.a"), Ok(None));
+    }
+
+    #[test]
+    fn kinds_read_and_describe_like_java() {
+        let described = |code| {
+            let kind = Kind::of(code);
+            (kind.name(), kind.description())
+        };
+        assert_eq!(
+            described(Some("i")),
+            (
+                "INDEX",
+                "UPDATE and DELETE events will contain previous values only for columns present in the REPLICA IDENTITY index"
+            )
+        );
+        assert_eq!(described(None), ("UNKNOWN", "Unknown REPLICA IDENTITY"));
+        assert_eq!(described(Some("x")).0, "UNKNOWN");
+        assert_eq!(described(Some("f")).0, "FULL");
     }
 
     #[test]

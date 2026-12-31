@@ -396,7 +396,7 @@ async fn unknown_schema(catalog: &Catalog<'_, '_>, request: Option<&Request>) {
     tracing::warn!(error = cause, "Schema retrieval failed due to an exception for {request}");
 }
 
-fn known(tables: &[Row]) -> Vec<(&str, &str)> {
+pub(crate) fn known(tables: &[Row]) -> Vec<(&str, &str)> {
     let mut known = tables.iter().map(|row| (row.get(1), row.get(2))).collect::<Vec<_>>();
     known.sort_unstable();
     let hashes = known.iter().map(|(schema, table)| java_hash(format_args!("{schema}.{table}")));

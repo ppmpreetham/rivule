@@ -12,13 +12,14 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_postgres::Error as PgError;
 use tokio_postgres::error::SqlState;
 
-use super::catalog::{Catalog, has_messages, limit};
+use super::catalog::{Catalog, captured_tables, has_messages, limit};
 use super::changes::Relations;
 use super::commands::stream_options;
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
-use super::incremental::{Incremental, signal};
+use super::identity;
+use super::incremental::{Incremental, known, signal};
 use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
@@ -231,6 +232,12 @@ impl Connector<'_, Positioned<'_>> {
 
     async fn begin(&mut self) -> Result<(), Error> {
         self.engine.commit(&*self.state.saved).await?;
+        let captured = captured_tables(&self.client, &self.filters).await?;
+        let known = known(&captured);
+        identity::describe(&self.client, &known).await;
+        if self.config.reads_toastable() {
+            identity::toastable(&self.client, &known).await?;
+        }
         let fixed = [
             ("proto_version", "1"),
             ("publication_names", self.config.publication.as_str()),
@@ -240,7 +247,7 @@ impl Connector<'_, Positioned<'_>> {
         let options = stream_options(&self.config.stream_params, fixed);
         limit(&self.client, self.config).await?;
         if let Some(identities) = &self.config.identities {
-            identities.apply(&self.client, &self.filters).await?;
+            identities.apply(&self.client, &captured).await;
         }
         let Self { config, client, state: Positioned { link, start, .. }, .. } = self;
         let delay = Duration::from_millis(config.slot_delay);
