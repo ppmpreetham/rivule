@@ -1,12 +1,13 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
 use std::sync::LazyLock;
 
+use postgres_protocol::escape::escape_identifier;
 use regex::Regex;
 use rivule_config::{Entries, java_split};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
-use super::catalog::table_name;
+use super::catalog::{qualified, table_name};
 use super::error::Error;
 
 const ENTRY: &str = r"(?i)^\s*(?<tablepredicate>[^\s:]+):(?<replicaidentity>DEFAULT|(INDEX) (?<indexname>.\w*)|FULL|NOTHING)\s*$";
@@ -42,8 +43,15 @@ impl Display for Identity {
     }
 }
 
-fn statement(table: &str, identity: &Identity) -> String {
-    format!("ALTER TABLE {table} REPLICA IDENTITY {identity};")
+fn statement(schema: &str, table: &str, identity: &Identity) -> String {
+    let table = qualified(schema, table);
+    match identity {
+        Identity::Kind(kind) => format!("ALTER TABLE {table} REPLICA IDENTITY {kind};"),
+        Identity::Index(index) => {
+            let index = escape_identifier(index);
+            format!("ALTER TABLE {table} REPLICA IDENTITY USING INDEX {index};")
+        }
+    }
 }
 
 type Rule = (Regex, Identity);
@@ -121,7 +129,7 @@ impl Identities {
                         tracing::info!("Replica identity for table '{name}' is already {current}");
                     }
                     Ok(_) => {
-                        alter(client, &statement(&name, target)).await;
+                        alter(client, &statement(schema, table, target)).await;
                         tracing::info!("Replica identity set to {target} for table '{name}'");
                     }
                     Err(_) => {
@@ -267,11 +275,11 @@ mod tests {
     }
 
     #[test]
-    fn names_in_the_statement_are_written_as_java_does() {
-        let full = statement("public.Mixed", &Identity::Kind("FULL"));
-        assert_eq!(full, "ALTER TABLE public.Mixed REPLICA IDENTITY FULL;");
-        let index = statement("s1.t", &Identity::Index("Idx".into()));
-        assert_eq!(index, "ALTER TABLE s1.t REPLICA IDENTITY USING INDEX Idx;");
+    fn names_in_the_statement_are_quoted() {
+        let full = statement("public", "Mixed", &Identity::Kind("FULL"));
+        assert_eq!(full, r#"ALTER TABLE "public"."Mixed" REPLICA IDENTITY FULL;"#);
+        let index = statement("s1", "t", &Identity::Index("Idx".into()));
+        assert_eq!(index, r#"ALTER TABLE "s1"."t" REPLICA IDENTITY USING INDEX "Idx";"#);
     }
 
     #[test]
