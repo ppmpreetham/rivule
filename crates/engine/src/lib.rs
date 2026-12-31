@@ -161,8 +161,6 @@ pub enum Error {
         "The 'custom.metric.tags' value is invalid: The custom metric tag key '{0}' is not a valid JMX ObjectName property key"
     )]
     MetricTag(Box<str>),
-    #[error("the custom metric tag key '{0}' is part of Debezium's MBean name")]
-    ReservedTag(Box<str>),
     #[error("Invalid metric name '{0}'")]
     MetricName(Box<str>),
     #[error("JMX_EXPORTER_PORT must be a port number, not {0}")]

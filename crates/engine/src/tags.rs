@@ -5,11 +5,17 @@ use super::Error;
 pub const TAGS: &str = "custom.metric.tags";
 const PAIRS: &str =
     "A equivalent-separated map of valid key/value pairs is expected, for example: k1=v1,k2=v2";
-const RESERVED: &str = "context";
+const CONTEXT: &str = "context";
+
+pub struct Clash {
+    pub context: Box<str>,
+    pub name: Box<str>,
+}
 
 pub struct Tags {
     properties: Box<str>,
     row: Box<str>,
+    clash: Option<Clash>,
 }
 
 fn is_plain(value: &str) -> bool {
@@ -43,6 +49,18 @@ fn is_key(key: &str) -> bool {
     !key.is_empty() && !key.contains([',', '=', ':', '*', '?', '\n'])
 }
 
+fn object(plugin: &str, context: &str, pairs: &[(&str, &str)]) -> String {
+    let mut name = format!("debezium.{plugin}:type=connector-metrics,context=");
+    sanitized(context, &mut name);
+    for (key, value) in pairs.iter().filter(|(key, _)| *key != CONTEXT) {
+        name.push(',');
+        name.push_str(key);
+        name.push('=');
+        sanitized(value, &mut name);
+    }
+    name
+}
+
 fn pairs(tags: Option<&str>) -> Result<Vec<(&str, &str)>, Error> {
     let entries = tags.filter(|tags| !java_trim(tags).is_empty()).into_iter();
     let entries = entries.flat_map(|tags| java_split(tags, ','));
@@ -69,33 +87,29 @@ impl Tags {
                 None => pairs.push((key, value)),
             }
         }
-        let context = pairs.iter().find(|(key, _)| *key == RESERVED).map(|(_, value)| *value);
+        let context = pairs.iter().find(|(key, _)| *key == CONTEXT).map(|(_, value)| *value);
         if pairs.iter().any(|(key, _)| *key == "type") {
-            let mut name = format!("debezium.{plugin}:type=connector-metrics,context=");
-            sanitized(context.unwrap_or("snapshot"), &mut name);
-            for (key, value) in pairs.iter().filter(|(key, _)| *key != RESERVED) {
-                name.push(',');
-                name.push_str(key);
-                name.push('=');
-                sanitized(value, &mut name);
-            }
+            let name = object(plugin, context.unwrap_or("snapshot"), &pairs);
             return Err(Error::MetricName(name.into()));
         }
-        if context.is_some() {
-            return Err(Error::ReservedTag(RESERVED.into()));
-        }
+        let clash = context.map(|context| {
+            let mut value = String::new();
+            sanitized(context, &mut value);
+            Clash { context: value.into(), name: object(plugin, context, &pairs).into() }
+        });
         let mut row = String::from("key");
         while pairs.iter().any(|(key, _)| *key == row) {
             row.push('_');
         }
         let mut text = String::new();
-        for (at, (key, value)) in pairs.into_iter().enumerate() {
+        let kept = pairs.into_iter().filter(|(key, _)| *key != CONTEXT);
+        for (at, (key, value)) in kept.enumerate() {
             text.push_str(if at == 0 { "" } else { ", " });
             text.push_str(key);
             text.push('=');
             sanitized(value, &mut text);
         }
-        Ok(Self { properties: text.into(), row: row.into() })
+        Ok(Self { properties: text.into(), row: row.into(), clash })
     }
 
     pub fn properties(&self) -> &str {
@@ -104,6 +118,10 @@ impl Tags {
 
     pub fn row(&self) -> &str {
         &self.row
+    }
+
+    pub const fn clash(&self) -> Option<&Clash> {
+        self.clash.as_ref()
     }
 }
 
@@ -136,7 +154,7 @@ mod tests {
             tags(Some("a=1,type=v:w,server=s")),
             Err(r#"Invalid metric name 'debezium.postgres:type=connector-metrics,context=snapshot,server=s,a=1,type="v:w"'"#.into())
         );
-        assert!(tags(Some("context=v")).is_err());
+        assert_eq!(tags(Some("a=1,context=v")).as_deref(), Ok("server=srv, a=1"));
         assert_eq!(
             tags(Some("type=t,a=1,context=c:d")),
             Err(r#"Invalid metric name 'debezium.postgres:type=connector-metrics,context="c:d",server=srv,type=t,a=1'"#.into())
@@ -148,6 +166,20 @@ mod tests {
             key,
             "The 'custom.metric.tags' value is invalid: The custom metric tag key 'k?' is not a valid JMX ObjectName property key"
         );
+    }
+
+    #[test]
+    fn a_context_tag_gives_both_beans_one_name_like_java() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tags = Tags::new("postgres", "srv", Some("a=x:y, context = c*"))?;
+        let clash = tags.clash().ok_or("no clash")?;
+        assert_eq!(&*clash.context, r#""c\*""#);
+        assert_eq!(
+            &*clash.name,
+            r#"debezium.postgres:type=connector-metrics,context="c\*",server=srv,a="x:y""#
+        );
+        assert!(Tags::new("postgres", "srv", Some("a=1"))?.clash().is_none());
+        Ok(())
     }
 
     #[test]

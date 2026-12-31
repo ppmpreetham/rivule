@@ -1,12 +1,13 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use rivule_config::Properties;
 use rivule_core::{Metadata, Operation};
+use tokio::time::sleep;
 
 use super::Error;
 use super::problems::Problems;
@@ -15,6 +16,8 @@ use super::sketch::Sketch;
 use super::tags::{TAGS, Tags};
 
 const QUEUE: i32 = 8192;
+const RETRIES: u32 = 12;
+const RETRY: Duration = Duration::from_secs(5);
 const NO_TRANSACTION: u64 = u64::MAX;
 const QUEUE_SIZE: &str = "max.queue.size";
 const QUEUE_BYTES: &str = "max.queue.size.in.bytes";
@@ -460,6 +463,7 @@ pub struct Meters {
     pub tags: Tags,
     pub capacity: i32,
     registered: AtomicBool,
+    clashed: AtomicBool,
     queued: AtomicUsize,
     pub snapshot: Snapshot,
     pub streaming: Streaming,
@@ -479,8 +483,8 @@ impl Meters {
             problems.refuse(Error::Metrics(QUEUE_BYTES));
         }
         let tags = match Tags::new(plugin, &settings.prefix, settings.tags.as_deref()) {
-            Err(reserved @ (Error::ReservedTag(_) | Error::MetricName(_))) => {
-                problems.refuse(reserved);
+            Err(name @ Error::MetricName(_)) => {
+                problems.refuse(name);
                 None
             }
             tags => problems.check(TAGS, tags),
@@ -496,6 +500,7 @@ impl Meters {
             tags,
             capacity,
             registered: AtomicBool::new(false),
+            clashed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             snapshot: Snapshot::new(),
             streaming,
@@ -509,8 +514,27 @@ impl Meters {
         self.registered.store(true, Relaxed);
     }
 
+    pub async fn register_streaming(&self) {
+        let Some(clash) = self.tags.clash() else { return };
+        for attempt in 1..RETRIES {
+            tracing::warn!(
+                "Unable to register metrics as an old set with the same name: '{}' exists, retrying in PT5S (attempt {attempt} out of {RETRIES})",
+                clash.name
+            );
+            sleep(RETRY).await;
+        }
+        tracing::error!("Failed to register metrics MBean, metrics will not be available");
+        self.clashed.store(true, Relaxed);
+    }
+
     pub fn unregister(&self) {
         self.registered.store(false, Relaxed);
+        if let Some(clash) = self.tags.clash().filter(|_| self.clashed.swap(false, Relaxed)) {
+            tracing::info!(
+                "Unable to unregister metrics MBean '{}' as it was not found",
+                clash.name
+            );
+        }
     }
 
     pub fn is_registered(&self) -> bool {
@@ -671,6 +695,7 @@ mod tests {
         assert!(open("debezium.source.advanced.metrics.enable=true").is_ok());
         assert!(open("debezium.source.max.queue.size.in.bytes=10").is_err());
         assert!(open("debezium.source.custom.metric.tags=type=v").is_err());
+        assert!(open("debezium.source.custom.metric.tags=context=v").is_ok());
         assert_eq!(
             open("debezium.source.max.queue.size.in.bytes=10\ndebezium.source.custom.metric.tags=k"),
             Err("Connector configuration is not valid. \

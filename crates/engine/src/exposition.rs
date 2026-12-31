@@ -293,7 +293,9 @@ impl Exposition {
 
     fn points(&self, meters: &Meters, now: i64) -> Vec<Point> {
         let mut points = Vec::new();
-        for bean in [Bean::Streaming, Bean::Snapshot] {
+        let clash = meters.tags.clash().is_some();
+        let beans = [Bean::Streaming, Bean::Snapshot];
+        for bean in beans.into_iter().filter(|bean| !clash || matches!(bean, Bean::Snapshot)) {
             let name = bean_name(meters, bean.context(), None);
             for &(attribute, reading) in COMMON.iter().chain(bean.own()) {
                 let value = read(reading, meters, bean, now);
@@ -310,7 +312,7 @@ impl Exposition {
             let name = bean_name(meters, Bean::Snapshot.context(), Some(&table));
             points.extend(self.point(&name, ROWS, MAP, Value::whole(rows)));
         }
-        for (attribute, operation) in ACTIVITY {
+        for (attribute, operation) in ACTIVITY.into_iter().filter(|_| !clash) {
             for (table, count) in meters.streaming.activity(operation) {
                 let name = bean_name(meters, Bean::Streaming.context(), Some(&table));
                 points.extend(self.point(&name, attribute, MAP, Value::whole(count)));
@@ -473,6 +475,7 @@ fn quoted(name: &str, text: &str, indent: &str, out: &mut String) {
 
 fn bean_name(meters: &Meters, context: &str, key: Option<&str>) -> String {
     let (plugin, properties) = (meters.plugin, meters.tags.properties());
+    let context = meters.tags.clash().map_or(context, |clash| &clash.context);
     let mut name =
         format!("debezium.{plugin}<type=connector-metrics, context={context}, {properties}");
     if let Some(key) = key {
@@ -634,6 +637,21 @@ mod tests {
         assert!(text.contains(line), "{text}");
         let rows = "debezium_metrics_RowsScanned{context=\"snapshot\",name=\"srv\",plugin=\"test\",task=\"0, key=s1.a\"} 1.0\n";
         assert!(text.contains(rows), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_context_tag_serves_only_the_snapshot_bean_like_java() -> Result<(), Box<dyn StdError>> {
+        let meters = tagged(Some("context=c"));
+        meters.register();
+        meters.snapshot.finished("s1.a", 2);
+        let text = Exposition::new()?.scrape(meters, |_| true).text();
+        let help = "# HELP debezium_metrics_TotalNumberOfEventsSeen TotalNumberOfEventsSeen (debezium.test<type=connector-metrics, context=c, server=srv><>TotalNumberOfEventsSeen)\n";
+        let total = "debezium_metrics_TotalNumberOfEventsSeen{context=\"c\",name=\"srv\",plugin=\"test\"} 0.0\n";
+        let rows = "debezium_metrics_RowsScanned{context=\"c\",name=\"srv\",plugin=\"test\",table=\"s1.a\"} 2.0\n";
+        assert!(text.contains(help) && text.contains(total) && text.contains(rows), "{text}");
+        assert!(!text.contains("Connected") && !text.contains("streaming"), "{text}");
+        assert!(text.contains("debezium_metrics_SnapshotRunning"), "{text}");
         Ok(())
     }
 

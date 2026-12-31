@@ -14,7 +14,7 @@ use hyper::header::{
 };
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use rivule_config::java_trim;
@@ -138,6 +138,21 @@ async fn answer(
 }
 
 fn respond<B>(
+    request: &Request<B>,
+    meters: &Meters,
+    exposition: &Exposition,
+) -> Response<Full<Bytes>> {
+    let mut response = route(request, meters, exposition);
+    if request.method() == Method::HEAD {
+        let chunked = response.headers_mut().remove(TRANSFER_ENCODING).is_some();
+        if chunked || response.status() == StatusCode::INTERNAL_SERVER_ERROR {
+            *response.body_mut() = Full::default();
+        }
+    }
+    response
+}
+
+fn route<B>(
     request: &Request<B>,
     meters: &Meters,
     exposition: &Exposition,
@@ -457,12 +472,10 @@ mod tests {
         assert_eq!(decode("%ff").ok().as_deref(), Some("\u{fffd}"));
     }
 
-    #[tokio::test]
-    async fn empty_and_streamed_answers_are_chunked() -> Result<(), Box<dyn StdError>> {
+    async fn exchange(meters: &'static Meters, request: &str) -> Result<String, Box<dyn StdError>> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let exposition: &'static Exposition = Box::leak(Box::new(Exposition::new()?));
-        let meters = leaked();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accepted");
             let service = service_fn(move |request: Request<hyper::body::Incoming>| async move {
@@ -471,10 +484,39 @@ mod tests {
             http1::Builder::new().serve_connection(TokioIo::new(stream), service).await
         });
         let mut client = TcpStream::connect(address).await?;
-        client.write_all(b"GET /metrics HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n").await?;
+        client.write_all(request.as_bytes()).await?;
         let mut answer = String::new();
         client.read_to_string(&mut answer).await?;
         server.await??;
+        Ok(answer)
+    }
+
+    #[tokio::test]
+    async fn head_on_chunked_answers_sends_no_length_like_the_jdk() -> Result<(), Box<dyn StdError>>
+    {
+        for target in ["/metrics", "/metrics?debug=text"] {
+            let request = format!("HEAD {target} HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n");
+            let answer = exchange(leaked(), &request).await?;
+            let lower = answer.to_ascii_lowercase();
+            assert!(lower.starts_with("http/1.1 200 ok\r\n"), "{answer}");
+            assert!(!lower.contains(TRANSFER_ENCODING.as_str()), "{answer}");
+            assert!(!lower.contains(CONTENT_LENGTH.as_str()), "{answer}");
+            assert!(answer.ends_with("\r\n\r\n"), "{answer}");
+        }
+        let request = "HEAD /metrics?x%zz=1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+        let answer = exchange(leaked(), request).await?.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 500 "), "{answer}");
+        assert!(!answer.contains(CONTENT_LENGTH.as_str()), "{answer}");
+        let request = "HEAD /metrics HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+        let answer = exchange(meters(), request).await?.to_ascii_lowercase();
+        assert!(answer.contains("content-length: "), "{answer}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_and_streamed_answers_are_chunked() -> Result<(), Box<dyn StdError>> {
+        let request = "GET /metrics HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n";
+        let answer = exchange(leaked(), request).await?;
         let lower = answer.to_ascii_lowercase();
         assert!(lower.contains("transfer-encoding: chunked\r\n"), "{answer}");
         assert!(!lower.contains(CONTENT_LENGTH.as_str()), "{answer}");

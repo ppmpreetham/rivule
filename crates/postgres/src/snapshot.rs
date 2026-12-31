@@ -283,7 +283,7 @@ impl<'c> Connector<'c, Connected> {
             } else {
                 None
             };
-            self.started()?;
+            self.started().await?;
             if let Some(fresh) = fresh {
                 self.first_offset(&Slot { start: None, exported: None, fresh }).await?;
             } else {
@@ -324,7 +324,7 @@ impl<'c> Connector<'c, Connected> {
                 Some(self.create_slot(&mut replication).await.map_err(|error| error.setup(false))?)
             }
         };
-        self.started()?;
+        self.started().await?;
         let offset = match (saved, &created) {
             (Some(offset), _) => {
                 self.skipped().await?;
@@ -354,9 +354,11 @@ impl<'c> Connector<'c, Connected> {
         Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
     }
 
-    fn started(&self) -> Result<(), Error> {
+    async fn started(&self) -> Result<(), Error> {
         self.config.backoff.checked()?;
-        self.engine.meters().register();
+        let meters = self.engine.meters();
+        meters.register();
+        meters.register_streaming().await;
         self.config.overrides().map(drop)
     }
 
