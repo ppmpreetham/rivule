@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use super::Error;
 use super::channel::{Channel, Layout};
-use super::heartbeat::checked_topic;
 use super::problems::Problems;
 use super::webhook::Webhook;
 
@@ -408,7 +407,6 @@ impl Notifier {
 }
 
 async fn sink(layout: &Layout, slot: usize, topic: String) -> Result<Channel, Error> {
-    let topic = checked_topic(topic)?;
     let text = || Schema::from(Type::String);
     let key = Schema::logical(Type::Struct, "io.debezium.connector.common.NotificationKey")
         .field("id", text());
