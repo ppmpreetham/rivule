@@ -4,15 +4,14 @@ use std::time::Duration;
 use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, ResourceSpecifier, TopicReplication};
 use rdkafka::client::DefaultClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{BaseConsumer, Consumer, StreamConsumer};
+use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::producer::BaseRecord;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use rivule_client::{KafkaOptions, KafkaProducer};
-use rivule_config::{Masked, Properties};
+use rivule_config::{Masked, Properties, java_int};
 use serde::Deserialize;
-use tokio::task::{block_in_place, yield_now};
-use tokio::time::timeout;
+use tokio::task::{JoinHandle, block_in_place, spawn, yield_now};
 use uuid::Uuid;
 
 use super::{Error, PREFIX, Record, Store};
@@ -23,6 +22,7 @@ const PARTITION: i32 = 0;
 const ANSWER: Duration = Duration::from_secs(60);
 const FIVE_YEARS: i64 = 5 * 365 * 24 * 60 * 60 * 1000;
 const MAX_RETENTION: &str = "9223372036854775807";
+const POLL_RECORDS: usize = 500;
 
 #[derive(Debug, Deserialize)]
 struct Settings {
@@ -92,9 +92,8 @@ pub struct Kafka {
     producer: KafkaProducer,
     consumer: ClientConfig,
     admin: ClientConfig,
-    checking: ClientConfig,
+    checking: Checking,
     buffered: Option<usize>,
-    checked: bool,
     line: Vec<u8>,
     scratch: Vec<u8>,
 }
@@ -150,16 +149,19 @@ impl Kafka {
         let client_id = config(&produce, &producer).filter(|(key, _)| *key == "client.id").last();
         let check = format!("{}-topic-check", client_id.map_or(&*name, |(_, id)| id));
         let checking = config(&produce, &producer).chain([("client.id", &*check)]);
-        let checking = client(&KafkaOptions::from_java(checking)?);
+        let checking = Check {
+            topic: settings.topic.as_ref().into(),
+            query: Duration::from_millis(settings.query),
+            admin: client(&KafkaOptions::from_java(checking)?),
+        };
         let consumer = client(&KafkaOptions::from_java(config(&consume, &consumer))?);
         Ok(Self {
             settings,
             producer: KafkaProducer::new(producing.pairs(), None)?,
             consumer,
             admin: client(&producing),
-            checking,
+            checking: Checking::Ready(checking),
             buffered: None,
-            checked: false,
             line: Vec::new(),
             scratch: Vec::new(),
         })
@@ -203,43 +205,102 @@ impl Kafka {
         }
         Ok(())
     }
+}
 
-    async fn settings_problem(&self) -> Result<Option<String>, Error> {
-        let topic = &*self.settings.topic;
-        let admin = self.checking.create::<AdminClient<DefaultClientContext>>()?;
-        let wait =
-            AdminOptions::new().request_timeout(Some(Duration::from_millis(self.settings.query)));
+struct Check {
+    topic: Box<str>,
+    query: Duration,
+    admin: ClientConfig,
+}
+
+enum Checking {
+    Ready(Check),
+    Running(JoinHandle<Option<(Check, bool)>>),
+    Done,
+}
+
+enum Verdict {
+    Correct,
+    Wrong(String),
+    Unknown(String),
+}
+
+impl Check {
+    async fn run(self) -> Option<(Self, bool)> {
+        let topic = &*self.topic;
+        match self.verdict().await {
+            Ok(Verdict::Correct) => {
+                tracing::info!("Database schema history topic '{topic}' has correct settings");
+                Some((self, false))
+            }
+            Ok(Verdict::Wrong(problem)) => {
+                tracing::warn!("Database schema history topic '{topic}' {problem}");
+                Some((self, true))
+            }
+            Ok(Verdict::Unknown(problem)) => {
+                tracing::info!("{problem}");
+                Some((self, true))
+            }
+            Err(error) => {
+                tracing::info!(%error, "Attempted to validate database schema history topic but failed");
+                Some((self, false))
+            }
+        }
+    }
+
+    async fn verdict(&self) -> Result<Verdict, Error> {
+        let topic = &*self.topic;
+        let admin = self.admin.create::<AdminClient<DefaultClientContext>>()?;
+        let wait = AdminOptions::new().request_timeout(Some(self.query));
         let described = admin.describe_configs([&ResourceSpecifier::Topic(topic)], &wait).await?;
-        let Some(Ok(resource)) = described.into_iter().next() else {
-            return Ok(Some("could not get the config of the topic".into()));
+        let failed =
+            || Error::Store(format!("the settings of topic '{topic}' cannot be read").into());
+        let resource = match described.as_slice() {
+            [Ok(resource)] => resource,
+            [Err(code)] => return Err(Error::from(KafkaError::AdminOp(*code))),
+            other => {
+                return Ok(Verdict::Unknown(format!(
+                    "Expected one topic '{topic}' to match the query but got {}",
+                    other.len()
+                )));
+            }
         };
-        let value = |name: &str| resource.get(name).and_then(|entry| entry.value.as_deref());
-        let failed = || {
-            Error::Store("Attempted to validate database schema history topic but failed".into())
-        };
+        let value = |name: &str| resource.get(name).map(|entry| entry.value.as_deref());
         let policy = value("cleanup.policy").ok_or_else(failed)?;
-        if policy != "delete" {
-            return Ok(Some(format!(
+        if policy != Some("delete") {
+            let policy = policy.unwrap_or("null");
+            return Ok(Verdict::Wrong(format!(
                 "option 'cleanup.policy' should be 'delete' but is '{policy}'"
             )));
         }
-        let number =
-            |name| value(name).map(|text| text.parse::<i64>().map_err(|_| failed())).transpose();
+        let number = |name| {
+            let text = value(name).ok_or_else(failed)?;
+            text.map(|text| text.parse::<i64>().map_err(|_| failed())).transpose()
+        };
         if let Some(bytes) = number("retention.bytes")?.filter(|&bytes| bytes != -1) {
-            return Ok(Some(format!("option 'retention.bytes' should be '-1' but is '{bytes}'")));
+            return Ok(Verdict::Wrong(format!(
+                "option 'retention.bytes' should be '-1' but is '{bytes}'"
+            )));
         }
         if let Some(ms) = number("retention.ms")?.filter(|&ms| ms != -1 && ms < FIVE_YEARS) {
-            return Ok(Some(format!(
+            return Ok(Verdict::Wrong(format!(
                 "option 'retention.ms' should be '-1' or greater than '{FIVE_YEARS}' (5 years) but is '{ms}'"
             )));
         }
-        let consumer = self.consumer::<BaseConsumer>()?;
-        let metadata = block_in_place(|| consumer.fetch_metadata(Some(topic), ANSWER))?;
-        let partitions = metadata.topics().first().map_or(0, |topic| topic.partitions().len());
-        if partitions != 1 {
-            return Ok(Some(format!("the topic should have one partition but has '{partitions}'")));
+        let metadata = block_in_place(|| admin.inner().fetch_metadata(Some(topic), ANSWER))?;
+        let Some(described) = metadata.topics().first() else {
+            return Ok(Verdict::Unknown(format!(
+                "Expected one topic '{topic}' to match the query but got 0"
+            )));
+        };
+        if let Some(code) = described.error() {
+            return Err(Error::from(KafkaError::MetadataFetch(code.into())));
         }
-        Ok(None)
+        let partitions = described.partitions().len();
+        if partitions != 1 {
+            return Ok(Verdict::Wrong(format!("should have one partiton but has '{partitions}'")));
+        }
+        Ok(Verdict::Correct)
     }
 }
 
@@ -267,13 +328,14 @@ impl Store for Kafka {
         each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         let topic = &*self.settings.topic;
-        let consumer = self.consumer::<StreamConsumer>()?;
+        let consumer = self.consumer::<BaseConsumer>()?;
         let mut assignment = TopicPartitionList::new();
         assignment
             .add_partition_offset(topic, PARTITION, Offset::Beginning)
             .map_err(Error::from)?;
         consumer.assign(&assignment).map_err(Error::from)?;
         let poll = Duration::from_millis(self.settings.poll);
+        let most = self.consumer.get("max.poll.records").and_then(java_int).unwrap_or(POLL_RECORDS);
         let (mut last, mut attempts) = (-1, 0);
         let mut end = self.end(&consumer, None)?;
         loop {
@@ -283,46 +345,45 @@ impl Store for Kafka {
                 )
                 .into());
             }
-            let received = match timeout(poll, consumer.recv()).await {
-                Ok(Err(fatal @ KafkaError::MessageConsumptionFatal(_))) => {
-                    return Err(Error::from(fatal).into());
+            let mut processed = 0;
+            let mut wait = poll;
+            for _ in 0..most {
+                let message = match block_in_place(|| consumer.poll(wait)) {
+                    None => break,
+                    Some(Err(fatal @ KafkaError::MessageConsumptionFatal(_))) => {
+                        return Err(Error::from(fatal).into());
+                    }
+                    Some(Err(error)) => {
+                        tracing::warn!(%error, "the schema history topic could not be read, trying again");
+                        break;
+                    }
+                    Some(Ok(message)) => message,
+                };
+                wait = Duration::ZERO;
+                let offset = message.offset();
+                if offset <= last {
+                    continue;
                 }
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "the schema history topic could not be read, trying again");
-                    None
-                }
-                Ok(Ok(message)) => Some(message).filter(|message| message.offset() > last),
-                Err(_) => None,
-            };
-            let read = received.as_ref().map(|of| (of.offset(), of.payload().map(Record::parse)));
-            let processed = match read {
-                None => Some(false),
-                Some((offset, Some(Err(error)))) => {
-                    tracing::error!(%error, topic, offset, "Error while deserializing history record");
-                    None
-                }
-                Some((offset, None)) => {
-                    tracing::warn!(topic, offset, "skipping a null schema history record");
-                    last = offset;
-                    Some(true)
-                }
-                Some((offset, Some(Ok(record)))) => {
-                    if record.is_valid() {
-                        each(record)?;
-                    } else {
+                match message.payload().map(Record::parse) {
+                    Some(Err(error)) => {
+                        tracing::error!(%error, topic, offset, "Error while deserializing history record");
+                        continue;
+                    }
+                    None => tracing::warn!(topic, offset, "skipping a null schema history record"),
+                    Some(Ok(record)) if record.is_valid() => each(record)?,
+                    Some(Ok(_)) => {
                         tracing::warn!(topic, offset, "skipping an invalid schema history record");
                     }
-                    last = offset;
-                    Some(true)
                 }
-            };
-            match processed {
-                Some(true) => attempts = 0,
-                Some(false) => {
-                    attempts += 1;
-                    end = self.end(&consumer, Some(end))?;
-                }
-                None => {}
+                last = offset;
+                processed += 1;
+            }
+            yield_now().await;
+            if processed == 0 {
+                attempts += 1;
+                end = self.end(&consumer, Some(end))?;
+            } else {
+                attempts = 0;
             }
             if last >= end - 1 {
                 break;
@@ -375,19 +436,26 @@ impl Store for Kafka {
     }
 
     async fn check_settings(&mut self) {
-        if std::mem::replace(&mut self.checked, true) {
-            return;
-        }
-        match self.settings_problem().await {
-            Ok(None) => {
-                tracing::info!(topic = %self.settings.topic, "the schema history topic has correct settings");
-            }
-            Ok(Some(problem)) => tracing::warn!(topic = %self.settings.topic, "{problem}"),
-            Err(error) => {
-                tracing::info!(%error, "could not check the settings of the schema history topic");
-            }
-        }
+        self.checking = match std::mem::replace(&mut self.checking, Checking::Done) {
+            Checking::Ready(check) => Checking::Running(spawn(check.run())),
+            Checking::Running(earlier) if earlier.is_finished() => match finished(earlier).await {
+                Some((check, true)) => Checking::Running(spawn(check.run())),
+                _ => Checking::Done,
+            },
+            Checking::Running(earlier) => Checking::Running(spawn(async move {
+                let (check, _) = finished(earlier).await?;
+                check.run().await
+            })),
+            Checking::Done => Checking::Done,
+        };
     }
+}
+
+async fn finished(earlier: JoinHandle<Option<(Check, bool)>>) -> Option<(Check, bool)> {
+    earlier.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "the schema history topic check failed");
+        None
+    })
 }
 
 #[cfg(test)]
@@ -397,7 +465,7 @@ mod tests {
     use rdkafka::mocking::MockCluster;
     use rdkafka::producer::{BaseProducer, Producer};
 
-    use super::{BaseRecord, ClientConfig, Duration, Kafka, Plan, Properties, Store};
+    use super::{BaseRecord, Checking, ClientConfig, Duration, Kafka, Plan, Properties, Store};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_record_is_not_passed_over_like_java() -> Result<(), Box<dyn StdError>> {
@@ -434,6 +502,47 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attempts_are_counted_per_poll_like_java() -> Result<(), Box<dyn StdError>> {
+        let cluster = MockCluster::new(1)?;
+        let servers = cluster.bootstrap_servers();
+        let good = r#"{"source":{},"position":{"p":1},"ddl":"x"}"#;
+        cluster.create_topic("polled", 1, 1)?;
+        let producer =
+            ClientConfig::new().set("bootstrap.servers", &servers).create::<BaseProducer>()?;
+        for value in ["{", "{", good] {
+            producer
+                .send(BaseRecord::<(), str>::to("polled").payload(value))
+                .map_err(|(error, _)| error)?;
+        }
+        producer.flush(Duration::from_secs(10))?;
+        for (records, recovered) in [
+            ("", true),
+            ("debezium.source.schema.history.internal.consumer.max.poll.records=1\n", false),
+        ] {
+            let text = format!(
+                "debezium.source.schema.history.internal.kafka.topic=polled\n\
+                 debezium.source.schema.history.internal.kafka.bootstrap.servers={servers}\n\
+                 debezium.source.schema.history.internal.kafka.recovery.attempts=0\n\
+                 debezium.source.schema.history.internal.kafka.recovery.poll.interval.ms=3000\n\
+                 {records}"
+            );
+            let mut store = Kafka::start(Plan::new(&Properties::parse(&text)?, Some("n"))?)?;
+            let mut seen = 0;
+            let result = store
+                .recover(&mut |_| {
+                    seen += 1;
+                    Ok::<_, super::Error>(())
+                })
+                .await;
+            assert_eq!(
+                (records, result.is_ok(), seen),
+                (records, recovered, usize::from(recovered))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn java_only_client_options_are_translated_for_librdkafka() -> Result<(), Box<dyn StdError>> {
         let prefix = "debezium.source.schema.history.internal.";
@@ -449,8 +558,11 @@ mod tests {
         assert_eq!(store.consumer.get("sasl.username"), Some("u"));
         assert_eq!(store.consumer.get("key.deserializer"), None);
         assert_eq!(store.admin.get("queue.buffering.max.kbytes"), Some("2"));
-        assert_eq!(store.checking.get("client.id"), Some("n-topic-check"));
-        assert_eq!(store.checking.get("sasl.password"), Some("p"));
+        let Checking::Ready(check) = &store.checking else {
+            return Err("the topic check should wait for exists".into());
+        };
+        assert_eq!(check.admin.get("client.id"), Some("n-topic-check"));
+        assert_eq!(check.admin.get("sasl.password"), Some("p"));
         Ok(())
     }
 }
