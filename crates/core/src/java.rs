@@ -195,6 +195,76 @@ pub fn java_compare(left: &str, right: &str) -> Ordering {
     left.encode_utf16().cmp(right.encode_utf16())
 }
 
+const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+
+fn java_char(bytes: &[u8]) -> (usize, bool) {
+    let continues = |at: usize| bytes.get(at).is_some_and(|byte| byte & 0xc0 == 0x80);
+    let second = bytes.get(1).copied().unwrap_or_default();
+    match bytes.first().copied().unwrap_or_default() {
+        0..=0x7f => (1, true),
+        0xc2..=0xdf if continues(1) => (2, true),
+        lead @ 0xe0..=0xef => {
+            let overlong = lead == 0xe0 && second & 0xe0 == 0x80;
+            match bytes.len() {
+                1 => (1, false),
+                _ if overlong || !continues(1) => (1, false),
+                2 => (2, false),
+                _ if !continues(2) => (2, false),
+                _ => (3, lead != 0xed || second < 0xa0),
+            }
+        }
+        lead @ 0xf0..=0xf7 => {
+            let first = lead > 0xf4
+                || lead == 0xf0 && !(0x90..=0xbf).contains(&second)
+                || lead == 0xf4 && second & 0xf0 != 0x80
+                || !continues(1);
+            match bytes.len() {
+                1 => (1, false),
+                _ if first => (1, false),
+                2 => (2, false),
+                _ if !continues(2) => (2, false),
+                3 => (3, false),
+                _ if !continues(3) => (3, false),
+                _ => (4, true),
+            }
+        }
+        _ => (1, false),
+    }
+}
+
+pub fn java_utf8(bytes: &[u8], mut put: impl FnMut(&[u8])) {
+    let mut at = 0;
+    while at < bytes.len() {
+        let (length, valid) = java_char(&bytes[at..]);
+        put(if valid { &bytes[at..at + length] } else { REPLACEMENT });
+        at += length;
+    }
+}
+
+pub fn java_utf8_in_place(out: &mut Vec<u8>, start: usize) {
+    if str::from_utf8(&out[start..]).is_ok() {
+        return;
+    }
+    let end = out.len();
+    let mut length = 0;
+    java_utf8(&out[start..], |part| length += part.len());
+    let grown = length - (end - start);
+    out.resize(end + grown, 0);
+    out.copy_within(start..end, start + grown);
+    let (mut read, mut write) = (start + grown, start);
+    while read < out.len() {
+        let (length, valid) = java_char(&out[read..]);
+        if valid {
+            out.copy_within(read..read + length, write);
+            write += length;
+        } else {
+            out[write..write + REPLACEMENT.len()].copy_from_slice(REPLACEMENT);
+            write += REPLACEMENT.len();
+        }
+        read += length;
+    }
+}
+
 #[derive(Debug)]
 pub struct JavaText<T>(pub T);
 
@@ -372,8 +442,51 @@ mod tests {
 
     use super::{
         Form, JavaBytes, JavaDate, JavaDecimal, JavaFloat, JavaOrder, JavaReal, JavaZone,
-        ZonedDate, java_compare, java_hash,
+        ZonedDate, java_compare, java_hash, java_utf8, java_utf8_in_place,
     };
+
+    #[test]
+    fn bytes_decode_like_new_string_utf_8() {
+        let cases: [(&[u8], &str); 26] = [
+            (&[0xED, 0xA0, 0x80], "R"),
+            (&[0xE2, 0x82], "R"),
+            (&[0xF0, 0x90, 0x80], "R"),
+            (&[0xC0, 0xAF], "RR"),
+            (&[0xF4, 0x90, 0x80, 0x80], "RRRR"),
+            (&[0xE2, 0x82, 0x41], "RA"),
+            (&[0xF0, 0x90, 0x41], "RA"),
+            (&[0x80, 0x41], "RA"),
+            (&[0xFF], "R"),
+            (&[0xF8, 0x88, 0x80, 0x80, 0x80], "RRRRR"),
+            (&[0xE0, 0x80, 0x80], "RRR"),
+            (&[0xF0, 0x80, 0x80, 0x80], "RRRR"),
+            (&[0xC2], "R"),
+            (&[0xED, 0xA0, 0x41], "RA"),
+            (&[0xED, 0xA0], "R"),
+            (&[0xED, 0xBF, 0xBF, 0x41], "RA"),
+            (&[0xE0, 0x9F, 0x80], "RRR"),
+            (&[0xE0, 0xA0], "R"),
+            (&[0xED], "R"),
+            (&[0xF0, 0x8F, 0x80, 0x80], "RRRR"),
+            (&[0xF4, 0x90], "RR"),
+            (&[0xED, 0x9F, 0xBF], "\u{d7ff}"),
+            (&[0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80], "RR"),
+            (&[0xF0, 0x90, 0x80, 0x41], "RA"),
+            (&[0xE1, 0x80, 0xC0], "RR"),
+            (&[0xF5, 0x80], "RR"),
+        ];
+        for (bytes, java) in cases {
+            let java = java.replace('R', "\u{fffd}");
+            let mut out = Vec::new();
+            java_utf8(bytes, |part| out.extend_from_slice(part));
+            assert_eq!(str::from_utf8(&out), Ok(java.as_str()), "{bytes:x?}");
+            let mut out = b"ab".to_vec();
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(b"\xC3\xA9z");
+            java_utf8_in_place(&mut out, 1);
+            assert_eq!(str::from_utf8(&out), Ok(format!("ab{java}\u{e9}z").as_str()), "{bytes:x?}");
+        }
+    }
 
     #[test]
     fn not_finite_reals_print_like_double_to_string() {

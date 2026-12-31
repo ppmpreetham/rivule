@@ -7,7 +7,7 @@ use rivule_config::Properties;
 use rivule_core::{
     Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
 };
-use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
+use rivule_format::{CloudData, CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
 use smallvec::SmallVec;
@@ -839,17 +839,17 @@ impl Layout {
     ) -> Result<Option<Box<Clouded>>, Error> {
         let Format::CloudEvents(cloud) = &self.value else { return Ok(None) };
         let headed = cloud.headed();
-        if self.transforms.unwrap(plan.unwrap).is_some() && !headed {
+        if cud.is_some() || self.transforms.unwrap(plan.unwrap).is_some() && !headed {
             return Ok(None);
+        }
+        if headed && edits.shifts_source() {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "cloudevents with a header global metadata source after a TimezoneConverter on source fields is not supported".into(),
+            )));
         }
         if headed && bare {
             return Err(Error::Format(rivule_format::Error::CloudEvents(
                 "cloudevents with a header global metadata source after a HeaderToValue that describes the value is not supported".into(),
-            )));
-        }
-        if cud.is_some() || dropping.is_some() || edits.shifts_source() {
-            return Err(Error::Format(rivule_format::Error::CloudEvents(
-                "cloudevents after DropFields, Neo4jCudConverter or a TimezoneConverter on source fields is not supported".into(),
             )));
         }
         if S::CLOUD_ID.is_empty() {
@@ -867,6 +867,12 @@ impl Layout {
             value,
         };
         let codec = cloud.codec(&plan.place.topic, &shape).await?;
+        if dropping.is_some() && !matches!(codec.data, CloudData::Json) {
+            return Err(Error::Format(rivule_format::Error::CloudEvents(
+                "cloudevents after DropFields is only supported with JSON data without schemas"
+                    .into(),
+            )));
+        }
         Ok(Some(Box::new(Clouded::new::<S>(codec, cloud.extensions, cloud.names_events()))))
     }
 

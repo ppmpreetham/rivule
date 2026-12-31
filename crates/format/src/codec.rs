@@ -2,7 +2,7 @@ use std::io::Write;
 
 use arrayvec::ArrayVec;
 use rivule_config::{any_case, flag, java_trim};
-use rivule_core::{Decimals, Form, JsonOptions, Schema, Type};
+use rivule_core::{Decimals, Form, JsonOptions, Schema, Type, java_utf8};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
 
@@ -49,6 +49,8 @@ pub struct Settings {
     ce_decimals: Option<Box<str>>,
     #[serde(rename = ".json.replace.null.with.default", default)]
     ce_replaces_null: Option<Box<str>>,
+    #[serde(rename = ".json.converter.type", default)]
+    ce_converter: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type.decimal.format", default)]
     delegate_decimals: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type.replace.null.with.default", default)]
@@ -500,6 +502,11 @@ impl TryFrom<Settings> for Format {
                 Self::Protobuf(Registry::new(url))
             }
             Encoding::CloudEvents => {
+                if settings.ce_converter.is_some() {
+                    tracing::warn!(
+                        "json.converter.type has no effect on CloudEvents, as in Debezium"
+                    );
+                }
                 let cloud = Cloud::new(settings.cloud(), settings.cloud_apicurio()?)?;
                 Self::CloudEvents(Box::new(cloud))
             }
@@ -686,51 +693,9 @@ fn header_id(id: u32, bytes: bool) -> ArrayVec<u8, 24> {
     if bytes {
         text.extend(id);
     } else {
-        java_text(&id, |part| text.extend(part.iter().copied()));
+        java_utf8(&id, |part| text.extend(part.iter().copied()));
     }
     text
-}
-
-fn java_text(bytes: &[u8], mut put: impl FnMut(&[u8])) {
-    let continues = |at: usize| bytes.get(at).is_some_and(|byte| byte & 0xc0 == 0x80);
-    let rest = |at: usize| bytes.len() - at;
-    let mut at = 0;
-    while let Some(&lead) = bytes.get(at) {
-        let second = bytes.get(at + 1).copied().unwrap_or_default();
-        let (length, valid) = match lead {
-            0..=0x7f => (1, true),
-            0xc2..=0xdf if continues(at + 1) => (2, true),
-            0xe0..=0xef => {
-                let overlong = lead == 0xe0 && second & 0xe0 == 0x80;
-                match rest(at) {
-                    1 => (1, false),
-                    2 if overlong || !continues(at + 1) => (1, false),
-                    2 => (2, false),
-                    _ if overlong || !continues(at + 1) => (1, false),
-                    _ if !continues(at + 2) => (2, false),
-                    _ => (3, lead != 0xed || second < 0xa0),
-                }
-            }
-            0xf0..=0xf7 => {
-                let first = lead > 0xf4
-                    || lead == 0xf0 && !(0x90..=0xbf).contains(&second)
-                    || lead == 0xf4 && second & 0xf0 != 0x80
-                    || !continues(at + 1);
-                match rest(at) {
-                    1 => (1, false),
-                    _ if first => (1, false),
-                    2 => (2, false),
-                    _ if !continues(at + 2) => (2, false),
-                    3 => (3, false),
-                    _ if !continues(at + 3) => (3, false),
-                    _ => (4, true),
-                }
-            }
-            _ => (1, false),
-        };
-        put(if valid { &bytes[at..at + length] } else { "\u{fffd}".as_bytes() });
-        at += length;
-    }
 }
 
 fn frame(out: &mut Vec<u8>, id: u32) {
@@ -872,6 +837,7 @@ mod tests {
         let cloud = Format::try_from(settings(&[
             ("", "cloudevents"),
             (".json.decimal.format", "numeric"),
+            (".json.converter.type", "not a type"),
         ])?)?;
         assert!(matches!(cloud, Format::CloudEvents(_)));
         assert!(

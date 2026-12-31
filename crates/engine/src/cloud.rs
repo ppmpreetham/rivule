@@ -22,7 +22,7 @@ use serde_json::error::Category;
 use serde_json::value::RawValue;
 
 use super::context::Stamp;
-use super::edit::{Edited, STRINGIFIED};
+use super::edit::{Edited, Edits, STRINGIFIED};
 use super::header::Plain;
 use super::stringify::Retype;
 use super::transaction::FIELDS;
@@ -259,14 +259,14 @@ impl Carried<'_> {
 }
 
 enum Origin<'a, S> {
-    Stamp(&'a S),
+    Stamp(&'a S, &'a Edits),
     Header(&'a Carried<'a>),
 }
 
 impl<S: Source> Origin<'_, S> {
     fn put<M: SerializeMap>(&self, field: &str, name: &str, map: &mut M) -> Result<(), M::Error> {
         match self {
-            Self::Stamp(source) => source.write_field(field, name, map),
+            Self::Stamp(source, edits) => edits.write_source(*source, field, name, map),
             Self::Header(carried) => carried.put(field, name, map),
         }
     }
@@ -956,7 +956,7 @@ impl<R: Row, S: Source> Event<'_, R, S> {
             map.serialize_entry("iodebeziumop", &stamp.op)?;
             for Extension { field, name, text } in extensions {
                 let extended = &mut Extended { map: &mut *map, text: *text };
-                stamp.source.write_field(field, name, extended)?;
+                self.body.extra.edits.write_source(&stamp.source, field, name, extended)?;
             }
             let block = stamp.transaction.as_ref();
             map.serialize_entry(&**id, &block.map(|block| block.id.as_str()))?;
@@ -992,7 +992,7 @@ impl<R: Row, S: Source> Serialize for Event<'_, R, S> {
         let meta = self.meta;
         let origin = &match &meta.header {
             Some(header) => Origin::Header(&header.source),
-            None => Origin::Stamp(&self.body.stamp.source),
+            None => Origin::Stamp(&self.body.stamp.source, self.body.extra.edits),
         };
         let connector = &Field(origin, "connector");
         let mut map = serializer.serialize_map(None)?;
