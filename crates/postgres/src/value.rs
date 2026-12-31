@@ -838,6 +838,43 @@ mod tests {
     }
 
     #[test]
+    fn zoned_timestamps_from_any_session_zone_convert_to_utc() {
+        let zoned = Type::TIMESTAMPTZ.oid();
+        for (mode, text, expected) in [
+            ("isostring", "2024-01-01 05:30:00+05:30", json!("2024-01-01T00:00:00.000000Z")),
+            ("isostring", "1900-01-01 05:53:28.5+05:53:28", json!("1900-01-01T00:00:00.500000Z")),
+            ("isostring", "2023-12-31 21:00:00-03", json!("2024-01-01T00:00:00.000000Z")),
+            ("isostring", "0044-03-15 05:53:28+05:53:28 BC", json!("-0043-03-15T00:00:00.000000Z")),
+            (
+                "isostring",
+                "294277-01-01 05:29:59.999999+05:30",
+                json!("+294276-12-31T23:59:59.999999Z"),
+            ),
+            (
+                "structured",
+                "2024-01-01 05:30:00+05:30",
+                json!({"year": 2024, "month": 1, "day": 1, "hour": 0, "minute": 0, "second": 0,
+                    "nanos": 0, "offsetSeconds": 0, "zoneId": "Z", "precision": 6,
+                    "specialValue": null}),
+            ),
+        ] {
+            assert_eq!(converted(mode, zoned, -1, text, Form::Text), Some(expected), "{text}");
+        }
+        let config = sample("");
+        let kind = Kind::resolve(zoned, "", 0, -1, config.time).expect("a kind");
+        let array = Value::new(
+            kind,
+            true,
+            r#"{"2024-01-01 05:30:00+05:30",NULL}"#,
+            Setup { config: &config, form: Form::Text },
+        );
+        assert_eq!(
+            array.and_then(|value| to_value(value).ok()),
+            Some(json!(["2024-01-01T00:00:00.000000Z", null]))
+        );
+    }
+
+    #[test]
     fn nanoseconds_outside_the_long_range_fail() {
         let stamp = Type::TIMESTAMP.oid();
         assert_eq!(converted("nanoseconds", stamp, -1, "1677-09-21 00:12:44", Form::Text), None);

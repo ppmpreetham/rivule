@@ -5,7 +5,7 @@ use std::time::Duration;
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexBuilder, RegexSet};
 use rivule_config::{Entries, Properties, any_case, flag, java_int, java_split, java_trim};
-use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, table_id};
+use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, java_zone, table_id};
 use rivule_engine::{Engine, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
@@ -40,8 +40,13 @@ const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
 const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
 const SYSTEM_SCHEMAS: [&str; 2] = ["pg_catalog", "information_schema"];
 
-pub const SESSION_OPTIONS: &str = "-c datestyle=ISO -c intervalstyle=postgres -c timezone=UTC \
-    -c bytea_output=hex -c lc_monetary=C";
+pub static SESSION_OPTIONS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "-c datestyle=ISO -c intervalstyle=postgres -c timezone={} -c bytea_output=hex \
+         -c lc_monetary=C",
+        java_zone()
+    )
+});
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

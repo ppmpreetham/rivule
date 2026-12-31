@@ -24,7 +24,7 @@ pub use event::{
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
 pub use java::{
     JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, java_compare,
-    java_hash,
+    java_hash, java_zone,
 };
 pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, FieldNamers, Kind as NameKind, Namer};
