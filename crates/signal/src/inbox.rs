@@ -7,6 +7,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{Message, TopicPartitionList};
 use rivule_client::KafkaOptions;
+use rivule_config::java_trim;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -22,6 +23,7 @@ pub struct Inbox<'s> {
     in_process: Option<&'s InProcess>,
     interval: Duration,
     last: Option<Instant>,
+    stopped: bool,
 }
 
 struct Kafka<'s> {
@@ -38,26 +40,36 @@ impl<'s> Inbox<'s> {
         if in_process.is_some() {
             tracing::info!("Reading signals from in-process channel");
         }
-        Ok(Self { file: settings.file(), kafka, in_process, interval, last: None })
+        Ok(Self { file: settings.file(), kafka, in_process, interval, last: None, stopped: false })
     }
 
     #[must_use]
     pub fn until_due(&self) -> Option<Duration> {
-        (self.file.is_some() || self.kafka.is_some() || self.in_process.is_some()).then(|| {
+        let reads = self.file.is_some() || self.kafka.is_some() || self.in_process.is_some();
+        (reads && !self.stopped).then(|| {
             self.last.map_or(Duration::ZERO, |last| self.interval.saturating_sub(last.elapsed()))
         })
     }
 
     pub fn read(&mut self) -> Vec<String> {
         self.last = Some(Instant::now());
-        let kafka = self.kafka.as_ref().map(|kafka| block_in_place(|| kafka.read().collect()));
-        let mut signals: Vec<String> = kafka.unwrap_or_default();
+        let kafka = self.kafka.as_ref().map(|kafka| block_in_place(|| kafka.read()));
+        let Some(mut signals) = kafka.unwrap_or_default() else {
+            tracing::warn!(
+                "a Kafka signal has no object data; signal polling stops like Java's signal processor after its NullPointerException"
+            );
+            self.stopped = true;
+            return Vec::new();
+        };
         signals.extend(self.file.map(lines).unwrap_or_default());
         signals
     }
 
     #[must_use]
     pub fn signal(&self) -> Option<Signal> {
+        if self.stopped {
+            return None;
+        }
         self.in_process?.read()
     }
 }
@@ -112,8 +124,8 @@ struct Record<'a> {
     id: Option<String>,
     #[serde(rename = "type", default, deserialize_with = "string")]
     kind: Option<String>,
-    #[serde(borrow)]
-    data: &'a RawValue,
+    #[serde(borrow, default)]
+    data: Option<&'a RawValue>,
 }
 
 fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -123,9 +135,33 @@ fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, 
     })
 }
 
-fn record(text: &str) -> String {
-    let record = serde_json::from_str::<Record<'_>>(text).ok();
-    record.and_then(|record| serde_json::to_string(&record).ok()).unwrap_or_else(|| text.into())
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    Signal(String),
+    Skipped,
+    NoData,
+}
+
+fn record(text: &str) -> Read {
+    if text.is_empty() {
+        return Read::Skipped;
+    }
+    let parsed = if java_trim(text).starts_with('{') {
+        serde_json::from_str::<Record<'_>>(text)
+    } else {
+        Err(serde::de::Error::custom("Expected data to start with an Object"))
+    };
+    let record = match parsed {
+        Ok(record) => record,
+        Err(error) => {
+            tracing::error!(%error, signal = text, "Skipped signal due to an error");
+            return Read::Skipped;
+        }
+    };
+    if record.data.is_none_or(|data| !data.get().starts_with('{')) {
+        return Read::NoData;
+    }
+    serde_json::to_string(&record).map_or(Read::Skipped, Read::Signal)
 }
 
 impl<'s> Kafka<'s> {
@@ -149,24 +185,33 @@ impl<'s> Kafka<'s> {
         Ok(Self { consumer, name, timeout: Duration::from_millis(settings.timeout) })
     }
 
-    fn read(&self) -> impl Iterator<Item = String> {
+    fn read(&self) -> Option<Vec<String>> {
         let messages = from_fn(|| {
             let message = self.consumer.poll(self.timeout)?;
             message.inspect_err(|error| tracing::warn!(%error, "cannot read the signal topic")).ok()
         });
-        messages.filter_map(|message| {
+        let signals = messages.filter_map(|message| {
             if message.key() != Some(self.name.as_bytes()) {
                 tracing::info!("a signal for another connector was skipped");
                 return None;
             }
-            Some(record(str::from_utf8(message.payload()?).ok()?))
-        })
+            Some(record(&String::from_utf8_lossy(message.payload()?)))
+        });
+        let read = signals.collect::<Vec<_>>();
+        if read.contains(&Read::NoData) {
+            return None;
+        }
+        let signals = read.into_iter().filter_map(|read| match read {
+            Read::Signal(text) => Some(text),
+            Read::Skipped | Read::NoData => None,
+        });
+        Some(signals.collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{complete, record};
+    use super::{Read, complete, record};
 
     #[test]
     fn file_signals_need_an_id_a_type_and_data() {
@@ -182,13 +227,30 @@ mod tests {
     fn kafka_signals_read_fields_like_document_get_string() {
         assert_eq!(
             record(r#"{"id":7,"type":true,"data":{"a":1}}"#),
-            r#"{"type":null,"data":{"a":1}}"#
+            Read::Signal(r#"{"type":null,"data":{"a":1}}"#.into())
         );
-        assert_eq!(record(r#"{"id":null,"data":{}}"#), r#"{"type":null,"data":{}}"#);
+        assert_eq!(
+            record(r#"{"id":null,"data":{}}"#),
+            Read::Signal(r#"{"type":null,"data":{}}"#.into())
+        );
         assert_eq!(
             record(r#"{"id":"1","type":"log","data":{}}"#),
-            r#"{"id":"1","type":"log","data":{}}"#
+            Read::Signal(r#"{"id":"1","type":"log","data":{}}"#.into())
         );
-        assert_eq!(record(r#"{"id":"1","type":"log"}"#), r#"{"id":"1","type":"log"}"#);
+    }
+
+    #[test]
+    fn kafka_signals_without_object_data_fail_like_java() {
+        for text in [
+            r#"{"id":"1","type":"log"}"#,
+            r#"{"id":"1","type":"log","data":null}"#,
+            r#"{"id":"1","type":"log","data":"x"}"#,
+            r#"{"id":"1","type":"log","data":[1]}"#,
+        ] {
+            assert_eq!(record(text), Read::NoData, "{text}");
+        }
+        for text in ["not json", "[]", r#"["1","log",{"a":1}]"#, "", "{"] {
+            assert_eq!(record(text), Read::Skipped, "{text}");
+        }
     }
 }
