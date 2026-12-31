@@ -4,8 +4,8 @@ use std::io::Write;
 use arrayvec::ArrayVec;
 use rivule_config::java_trim;
 use rivule_core::{
-    DOUBLE_VECTOR, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, Reshape, Row, SPARSE_VECTOR, Schema,
-    Source, Spatial, Type,
+    DOUBLE_VECTOR, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, Reshape, Row, SPARSE_VECTOR, Scalar,
+    Schema, Source, Spatial, Type,
 };
 use rivule_format::{JavaSink, write_java, write_json};
 use serde::Deserialize;
@@ -66,6 +66,7 @@ pub struct Edits {
     any: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct Edited<'a, R> {
     pub row: R,
     pub edits: &'a Edits,
@@ -240,10 +241,10 @@ impl Edits {
         &mut self,
         shaping: &Shaping,
         columns: impl Iterator<Item = usize>,
-    ) -> Result<bool, Error> {
+    ) -> Result<(), Error> {
         let mut columns = columns.peekable();
         if columns.peek().is_none() {
-            return Ok(false);
+            return Ok(());
         }
         let edit = match shaping {
             Shaping::Swap(srids) => {
@@ -256,8 +257,7 @@ impl Edits {
         columns.try_for_each(|column| {
             self.push(0, column, edit)?;
             self.push(1, column, edit)
-        })?;
-        Ok(true)
+        })
     }
 
     pub fn push(&mut self, side: usize, at: usize, edit: Edit) -> Result<(), Error> {
@@ -318,6 +318,11 @@ impl<R: Row> Fields for Edited<'_, R> {
 }
 
 impl<R: Row> Edited<'_, R> {
+    fn chain(&self, at: usize) -> &[Edit] {
+        let chains = self.edits.sides.get(self.side.min(1));
+        chains.and_then(|chains| chains.get(at)).map_or(&[], |chain| chain.as_slice())
+    }
+
     fn emit<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
         if self.edits.is_empty() {
             return if self.raw {
@@ -349,27 +354,74 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         let Some(chain) = self.chain else { return self.map.serialize_value(value) };
-        let (shapes, chain) = chain.split_at(chain.iter().take_while(|edit| edit.shapes()).count());
-        let (output, form) = (self.form, chain.first().map_or(self.form, |edit| edit.form()));
-        if shapes.is_empty() {
-            let edited = self.row.stored(self.at - 1, form);
-            let applied = edited.as_ref().map(|value| Applied { value, chain, form: output });
-            return self.map.serialize_value(&applied);
-        }
-        let spatial = shapes.iter().filter_map(|edit| edit.spatial(self.srids));
-        let spatial = spatial.collect::<ArrayVec<_, CHAIN>>();
-        let reshape =
-            if shapes.contains(&Edit::Vector) { Reshape::Json } else { Reshape::Spatial(&spatial) };
-        let edited = self.row.reshaped(self.at - 1, form, reshape);
-        self.map.serialize_value(&edited.as_ref().map(|value| Applied {
-            value,
-            chain,
-            form: output,
-        }))
+        let (row, at, srids, form) = (self.row, self.at - 1, self.srids, self.form);
+        self.map.serialize_value(&Column { row, at, chain, srids, form, raw: true })
     }
 
     fn end(self) -> Result<(), M::Error> {
         Ok(())
+    }
+}
+
+struct Column<'e, R> {
+    row: &'e R,
+    at: usize,
+    chain: &'e [Edit],
+    srids: &'e [Box<[i32]>],
+    form: Form,
+    raw: bool,
+}
+
+impl<R: Row> Serialize for Column<'_, R> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { row, at, srids, form: output, .. } = *self;
+        if self.chain.is_empty() {
+            return if self.raw {
+                row.stored(at, output).serialize(serializer)
+            } else {
+                row.value(at, output).serialize(serializer)
+            };
+        }
+        let (shapes, chain) =
+            self.chain.split_at(self.chain.iter().take_while(|edit| edit.shapes()).count());
+        let form = chain.first().map_or(output, |edit| edit.form());
+        if shapes.is_empty() {
+            let edited = row.stored(at, form);
+            let applied = edited.as_ref().map(|value| Applied { value, chain, form: output });
+            return applied.serialize(serializer);
+        }
+        let spatial = shapes.iter().filter_map(|edit| edit.spatial(srids));
+        let spatial = spatial.collect::<ArrayVec<_, CHAIN>>();
+        let reshape =
+            if shapes.contains(&Edit::Vector) { Reshape::Json } else { Reshape::Spatial(&spatial) };
+        let edited = row.reshaped(at, form, reshape);
+        edited.as_ref().map(|value| Applied { value, chain, form: output }).serialize(serializer)
+    }
+}
+
+impl<R: Row> Row for Edited<'_, R> {
+    type Key = R::Key;
+
+    fn key(self) -> Option<R::Key> {
+        self.row.key()
+    }
+
+    fn changes(self, old: Self) -> impl Iterator<Item = (impl Serialize, bool)> {
+        self.row.changes(old.row)
+    }
+
+    fn value(&self, at: usize, form: Form) -> Option<impl Serialize> {
+        let (row, chain, srids) = (&self.row, self.chain(at), &*self.edits.srids);
+        let null = chain.is_empty() && row.value(at, form).is_none();
+        (!null).then_some(Column { row, at, chain, srids, form, raw: self.raw })
+    }
+
+    fn scalar(&self, at: usize) -> Scalar<'_> {
+        if self.chain(at).is_empty() { self.row.scalar(at) } else { Scalar::Other }
+    }
+
+    fn reshaped(&self, at: usize, form: Form, reshape: Reshape<'_>) -> Option<impl Serialize> {
+        self.row.reshaped(at, form, reshape)
     }
 }
 

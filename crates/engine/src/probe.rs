@@ -60,8 +60,12 @@ impl<'p, F: Fn(&str) -> bool> Serializer for Probe<'p, F> {
 
     fn collect_str<T: std::fmt::Display + ?Sized>(self, value: &T) -> Found {
         let mut text = ArrayVec::<u8, TEXT>::new();
-        std::io::Write::write_fmt(&mut text, format_args!("{value}")).map_err(|_| Error)?;
-        self.serialize_str(str::from_utf8(&text).map_err(|_| Error)?)
+        if std::io::Write::write_fmt(&mut text, format_args!("{value}")).is_ok() {
+            return self.serialize_str(str::from_utf8(&text).map_err(|_| Error)?);
+        }
+        let mut long = String::new();
+        std::fmt::Write::write_fmt(&mut long, format_args!("{value}"))?;
+        self.serialize_str(&long)
     }
 
     fn serialize_str(self, text: &str) -> Found {

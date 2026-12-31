@@ -4,7 +4,7 @@ use arrayvec::ArrayString;
 use base64::display::Base64Display;
 use base64::engine::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use rivule_config::java_trim;
+use rivule_config::{java_double, java_trim};
 use rivule_core::{Fields, Form, JavaBuffer, RawBytes, Schema, Type};
 use rivule_storage::{ClaimSettings, Claims};
 use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct, StdError};
@@ -165,8 +165,9 @@ impl Enforce {
         };
         let max =
             number(settings.max.as_deref(), "max.bytes").ok_or(Error::Enforce("max.bytes"))??;
-        let ratio = settings.ratio.as_deref().map(str::trim).map(str::parse::<f64>);
-        let ratio = ratio.transpose().map_err(|_| Error::Enforce("compression.ratio"))?;
+        let ratio = settings.ratio.as_deref().map(java_double);
+        let ratio =
+            ratio.map(|ratio| ratio.ok_or(Error::Enforce("compression.ratio"))).transpose()?;
         let min = number(settings.min.as_deref(), "min.field.size").transpose()?.unwrap_or(25_000);
         let claim = match settings.strategy.as_deref().map_or("truncate", str::trim) {
             "truncate" => false,

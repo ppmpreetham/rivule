@@ -90,6 +90,7 @@ pub struct Engine {
     notifier: Option<Notifier>,
     tracer: Option<Tracer>,
     rechunked: bool,
+    traced: Vec<(usize, Carried)>,
     blocking: bool,
     schema_names: Adjuster,
     field_names: Adjustment,
@@ -252,6 +253,7 @@ impl Engine {
             transactions,
             tracer,
             rechunked: false,
+            traced: Vec::new(),
             blocking: false,
             notifier,
             naming,
@@ -523,6 +525,7 @@ impl Engine {
             scratch,
             namers,
             rechunked,
+            traced,
             blocking,
             ..
         } = self;
@@ -530,15 +533,16 @@ impl Engine {
         if splits {
             *rechunked = false;
         }
-        let known = Known { row: &channel.row, tracer: tracer.as_ref(), rechunked: *rechunked };
+        let known = Known::new(channel, tracer.as_ref(), *rechunked);
         let paths = Slot::paths(slots, channel);
-        let ask = |question| layout.answer(question, event, stamp, known);
+        let ask = |question, probed: &_| layout.answer((question, probed), event, stamp, known);
         let path = match layout.path::<S>(paths, channel, input, ask).await? {
             Some(Path::Routed(routed)) => {
                 if splits {
                     *rechunked = routed.chunked();
                 }
-                let ask = |question| layout.answer(question, event, stamp, known);
+                let ask =
+                    |question, probed: &_| layout.answer((question, probed), event, stamp, known);
                 layout.reroute::<R, S>(routed, channel, input, event, ask).await?
             }
             path => path,
@@ -549,7 +553,8 @@ impl Engine {
                     *rechunked = table.chunk.is_some();
                 }
                 let blocking = *blocking;
-                let writing = Writing { layout, batch, scratch, tracer: tracer.as_ref(), blocking };
+                let tracer = tracer.as_ref();
+                let writing = Writing { layout, batch, scratch, tracer, traced, blocking };
                 return emit_table(writing, table, channel, event, stamp).await;
             }
             Some(Path::Outbox(outbox, routes)) => match (event.op, &event.after) {
@@ -572,7 +577,7 @@ impl Engine {
             routes.clear();
         }
         let outlets = routes.entry_ref(lookup.as_slice()).or_default();
-        let ask = |question| match question {
+        let ask = |question, (): &()| match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Traced(name) => Ok(carried.as_ref().is_some_and(|it| it.contains_key(name))),
             Question::Keyless => Ok(routed.keyless(outbox)),
@@ -604,10 +609,10 @@ impl Engine {
         if !self.tombstones {
             return Ok(());
         }
-        let Self { layout, slots, batch, tracer, rechunked, .. } = self;
+        let Self { layout, slots, batch, tracer, rechunked, traced, .. } = self;
         let stamp = &Stamp::now(source, event.op);
-        let known = Known { row: &channel.row, tracer: tracer.as_ref(), rechunked: *rechunked };
-        let ask = |question| layout.answer(question, event, stamp, known);
+        let known = Known::new(channel, tracer.as_ref(), *rechunked);
+        let ask = |question, probed: &_| layout.answer((question, probed), event, stamp, known);
         let paths = Slot::paths(slots, channel);
         let path = layout.path::<S>(paths, channel, Input::Tombstone, ask).await?;
         let Some(Path::Tombstone(Tombstone { address, headers, partition })) = path else {
@@ -625,7 +630,8 @@ impl Engine {
         write_constants(headers, &mut draft)?;
         let delete = layout.path::<S>(paths, channel, Input::Delete, ask).await?;
         if let Some(Path::Table(table)) = delete {
-            write_additions(layout, &mut draft, table, table.shared, (event, stamp), (None, &[]))?;
+            let additions = (None, &traced[..]);
+            write_additions(layout, &mut draft, table, table.shared, (event, stamp), additions)?;
         }
         draft.finish();
         Ok(())
@@ -736,6 +742,7 @@ struct Writing<'a> {
     batch: &'a mut Batch,
     scratch: &'a mut Vec<u8>,
     tracer: Option<&'a Tracer>,
+    traced: &'a mut Vec<(usize, Carried)>,
     blocking: bool,
 }
 
@@ -839,11 +846,12 @@ async fn emit<R: Row, S: Source>(
     event: &Event<R>,
     stamp: &Stamp<S>,
 ) -> Result<(), Error> {
-    let Writing { layout, batch, scratch, tracer, blocking } = writing;
+    let Writing { layout, batch, scratch, tracer, traced, blocking } = writing;
+    trace(layout, table, tracer, (event, stamp), traced)?;
     let mut claimed = None;
     loop {
-        let writing =
-            Writing { layout, batch: &mut *batch, scratch: &mut *scratch, tracer, blocking };
+        let (batch, scratch, traced) = (&mut *batch, &mut *scratch, &mut *traced);
+        let writing = Writing { layout, batch, scratch, tracer, traced, blocking };
         match write(writing, table, channel, event, stamp, claimed.as_ref())? {
             None => return Ok(()),
             Some(Pending::Name(name)) => {
@@ -865,6 +873,29 @@ async fn emit<R: Row, S: Source>(
     }
 }
 
+fn trace<R: Row, S: Source>(
+    layout: &Layout,
+    table: &Table,
+    tracer: Option<&Tracer>,
+    (event, stamp): (&Event<R>, &Stamp<S>),
+    traced: &mut Vec<(usize, Carried)>,
+) -> Result<(), Error> {
+    traced.clear();
+    for trace in
+        tracer.into_iter().flat_map(|tracer| table.traces.iter().map(move |of| (tracer, of)))
+    {
+        let (tracer, Trace { step, column }) = trace;
+        let Some(settings) = layout.transforms.activate(*step) else { continue };
+        let scalar = event.after.as_ref().zip(*column).map(|(row, at)| row.scalar(at));
+        let text = context(scalar.as_ref());
+        if text.is_none() && settings.required() {
+            continue;
+        }
+        traced.push((*step, tracer.record(stamp, &settings.operation, text, settings.encoding)?));
+    }
+    Ok(())
+}
+
 fn write<R: Row, S: Source>(
     writing: Writing<'_>,
     table: &Table,
@@ -873,12 +904,15 @@ fn write<R: Row, S: Source>(
     stamp: &Stamp<S>,
     claimed: Option<&Claimed>,
 ) -> Result<Option<Pending>, Error> {
-    let Writing { layout, batch, scratch, tracer, blocking } = writing;
+    let Writing { layout, batch, scratch, traced, blocking, .. } = writing;
     let unwrap = layout.transforms.unwrap(table.unwrap);
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(None);
     }
-    let cud = match table.cud.as_deref().map(|cud| (cud, cud.verdict(event))) {
+    let edits = &table.edits;
+    let edited = |side| move |row| Edited { row, edits, raw: false, side, cuts: &[] };
+    let sides = (event.before.map(edited(0)), event.after.map(edited(1)));
+    let cud = match table.cud.as_deref().map(|cud| (cud, cud.verdict(event.op, sides))) {
         None => None,
         Some((_, Ok(Verdict::Drop))) => return Ok(None),
         Some((cud, Ok(Verdict::Emit(row, delete)))) => Some(CudValue { table: cud, row, delete }),
@@ -914,19 +948,6 @@ fn write<R: Row, S: Source>(
             out.extend_from_slice(value);
             Ok::<_, Error>(())
         })?;
-    }
-    let mut traced = Vec::new();
-    for trace in
-        tracer.into_iter().flat_map(|tracer| table.traces.iter().map(move |of| (tracer, of)))
-    {
-        let (tracer, Trace { step, column }) = trace;
-        let Some(settings) = layout.transforms.activate(*step) else { continue };
-        let scalar = event.after.as_ref().zip(*column).map(|(row, at)| row.scalar(at));
-        let text = context(scalar.as_ref());
-        if text.is_none() && settings.required() {
-            continue;
-        }
-        traced.push((*step, tracer.record(stamp, &settings.operation, text, settings.encoding)?));
     }
     let additions = (Some(valued), &traced[..]);
     write_additions(layout, &mut draft, table, usize::MAX, (event, stamp), additions)?;
@@ -1279,6 +1300,114 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn field_predicates_see_the_edited_value() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=b,v,a\n\
+            debezium.transforms.b.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.b.regex=(.*)\n\
+            debezium.transforms.b.replacement=before.$1\n\
+            debezium.transforms.b.predicate=p\n\
+            debezium.transforms.v.type=io.debezium.transforms.VectorToJsonConverter\n\
+            debezium.transforms.a.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.a.regex=(.*)\n\
+            debezium.transforms.a.replacement=after.$1\n\
+            debezium.transforms.a.predicate=p\n\
+            debezium.predicates=p\n\
+            debezium.predicates.p.type=io.debezium.transforms.predicates.FieldValueMatches\n\
+            debezium.predicates.p.field=after.v\n\
+            debezium.predicates.p.pattern=vector\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let vector = Schema {
+            items: Some(Box::new(Type::Double.into())),
+            ..Schema::logical(Type::Array, "io.debezium.data.DoubleVector")
+        };
+        let row =
+            Schema::from(Type::Struct).field("g", Geometry::schema()).field("v", vector.optional());
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        engine.emit(&channel, Change::Create(Shapes), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let topics = engine.batch.messages().map(|message| message.topic.to_owned());
+        assert_eq!(topics.collect::<Vec<_>>(), ["after.t.a"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cud_events_carry_the_edited_values() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=v,n\n\
+            debezium.transforms.v.type=io.debezium.transforms.VectorToJsonConverter\n\
+            debezium.transforms.n.type=io.debezium.transforms.Neo4jCudConverter\n\
+            debezium.transforms.n.output.mode=single\n\
+            debezium.transforms.n.table.a.node.labels=A\n\
+            debezium.transforms.n.table.a.node.id.properties=v\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let vector = Schema {
+            items: Some(Box::new(Type::Double.into())),
+            ..Schema::logical(Type::Array, "io.debezium.data.DoubleVector")
+        };
+        let row =
+            Schema::from(Type::Struct).field("g", Geometry::schema()).field("v", vector.optional());
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        engine.emit(&channel, Change::Create(Shapes), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        let cud = serde_json::from_str::<Value>(value["payload"].as_str().ok_or("no text")?)?;
+        assert_eq!(cud["ids"], json!({"v": "vector"}));
+        assert_eq!(cud["properties"], json!({}), "{cud}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn field_predicates_after_the_chunk_step_see_the_hypertable()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=b,h,a\n\
+            debezium.transforms.b.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.b.regex=(.*)\n\
+            debezium.transforms.b.replacement=before.$1\n\
+            debezium.transforms.b.predicate=p\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.a.type=org.apache.kafka.connect.transforms.RegexRouter\n\
+            debezium.transforms.a.regex=(.*)\n\
+            debezium.transforms.a.replacement=after.$1\n\
+            debezium.transforms.a.predicate=p\n\
+            debezium.predicates=p\n\
+            debezium.predicates.p.type=io.debezium.transforms.predicates.FieldValueMatches\n\
+            debezium.predicates.p.field=source.table\n\
+            debezium.predicates.p.pattern=metrics\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let hypertable = TableName::new("public", "metrics");
+        let lines = chunked(&mut engine, Some(Parent { hypertable, aggregate: None })).await?;
+        let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            topics[..3],
+            ["after.ts.public.metrics", "after.ts.public.metrics", CHUNK_TOPIC]
+        );
+        Ok(())
+    }
+
     const CHUNK_TOPIC: &str = "t._timescaledb_internal._hyper_1_2_chunk";
 
     const CHUNKED: &str = "debezium.source.topic.prefix=t\n\
@@ -1414,14 +1543,20 @@ mod tests {
             let names = headers.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
             let chunk =
                 ["__debezium_timescaledb_chunk_table", "__debezium_timescaledb_chunk_schema"];
+            let (tombstone, _, buried) = &lines[2];
+            let buried = buried.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>();
             if traced {
                 assert_eq!(topic, "seen.ts.public.metrics");
                 assert_eq!(names[..], ["traceparent", chunk[0], chunk[1]]);
+                assert_eq!(tombstone, &format!("seen.{CHUNK_TOPIC}"));
+                assert_eq!(buried[..], ["traceparent", chunk[0], chunk[1]]);
+                assert_eq!(lines[1].2[0], lines[2].2[0]);
             } else {
                 assert_eq!(topic, "ts.public.metrics");
                 assert_eq!(names[..], chunk);
+                assert_eq!(tombstone, CHUNK_TOPIC);
+                assert_eq!(buried[..], chunk);
             }
-            assert_eq!(lines[2].0, CHUNK_TOPIC);
         }
         Ok(())
     }

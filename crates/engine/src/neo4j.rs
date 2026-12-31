@@ -13,7 +13,6 @@ use serde_serializer_quick_unsupported::serializer_unsupported;
 use smallvec::SmallVec;
 
 use super::Error;
-use super::view::Event;
 
 const NODE_KEYS: [&str; 6] = [
     "node.mode",
@@ -486,20 +485,24 @@ impl CudTable {
         }
     }
 
-    pub fn verdict<R: Row>(&self, event: &Event<R>) -> Result<Verdict<R>, Error> {
+    pub fn verdict<R: Row>(
+        &self,
+        op: Operation,
+        (before, after): (Option<R>, Option<R>),
+    ) -> Result<Verdict<R>, Error> {
         let table = &self.table;
-        let (code, data, image) = match event.op {
+        let (code, data, image) = match op {
             Operation::Truncate | Operation::Message => {
-                let code = if event.op == Operation::Truncate { "t" } else { "m" };
+                let code = if op == Operation::Truncate { "t" } else { "m" };
                 tracing::warn!(
                     "Dropping non-DML operation '{code}' for mapped table '{table}'; the Neo4j CUD format cannot represent it (no label-scoped bulk delete and the event carries no row keys)"
                 );
                 return Ok(Verdict::Drop);
             }
-            Operation::Delete => ("d", event.before, "before"),
-            Operation::Create => ("c", event.after, "after"),
-            Operation::Update => ("u", event.after, "after"),
-            Operation::Read => ("r", event.after, "after"),
+            Operation::Delete => ("d", before, "before"),
+            Operation::Create => ("c", after, "after"),
+            Operation::Update => ("u", after, "after"),
+            Operation::Read => ("r", after, "after"),
         };
         let delete = code == "d";
         let Some(row) = data else {

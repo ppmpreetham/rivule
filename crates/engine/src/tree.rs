@@ -3,9 +3,9 @@ use smallvec::SmallVec;
 const DEPTH: usize = 16;
 
 #[derive(Debug)]
-pub struct Tree<P, T, const ROOTS: usize> {
+pub struct Tree<P, T, const ROOTS: usize, F = ()> {
     roots: [Next; ROOTS],
-    forks: Vec<(Question, [Next; 2])>,
+    forks: Vec<(Question, F, [Next; 2])>,
     leaves: Vec<(P, T)>,
 }
 
@@ -29,22 +29,23 @@ pub enum Question {
 #[derive(Debug)]
 pub enum Walk<P> {
     Ask(Question),
+    Probe(Question, P),
     Done(P),
 }
 
-impl<P, T, const ROOTS: usize> Default for Tree<P, T, ROOTS> {
+impl<P, T, const ROOTS: usize, F> Default for Tree<P, T, ROOTS, F> {
     fn default() -> Self {
         Self { roots: [Next::Unknown; ROOTS], forks: Vec::new(), leaves: Vec::new() }
     }
 }
 
-impl<P: PartialEq, T, const ROOTS: usize> Tree<P, T, ROOTS> {
+impl<P: PartialEq, T, const ROOTS: usize, F> Tree<P, T, ROOTS, F> {
     pub async fn find<E>(
         &mut self,
         root: usize,
-        mut ask: impl FnMut(Question) -> Result<bool, E>,
+        mut ask: impl FnMut(Question, &F) -> Result<bool, E>,
         walk: impl Fn(&[bool]) -> Result<Walk<P>, E>,
-        build: impl AsyncFn(&P) -> Result<T, E>,
+        (prepare, build): (impl Fn(Option<&P>) -> Result<F, E>, impl AsyncFn(&P) -> Result<T, E>),
     ) -> Result<&mut T, E> {
         let (mut fork, mut side) = (None, root);
         let mut answers = SmallVec::<[bool; DEPTH]>::new();
@@ -53,14 +54,20 @@ impl<P: PartialEq, T, const ROOTS: usize> Tree<P, T, ROOTS> {
             match *next {
                 Next::Leaf(at) => return Ok(&mut self.leaves[at].1),
                 Next::Fork(at) => {
-                    let answer = ask(self.forks[at].0)?;
+                    let (question, prepared, _) = &self.forks[at];
+                    let answer = ask(*question, prepared)?;
                     answers.push(answer);
                     (fork, side) = (Some(at), answer.into());
                 }
                 Next::Unknown => {
                     let grown = match walk(&answers)? {
                         Walk::Ask(question) => {
-                            self.forks.push((question, [Next::Unknown; 2]));
+                            self.forks.push((question, prepare(None)?, [Next::Unknown; 2]));
+                            Next::Fork(self.forks.len() - 1)
+                        }
+                        Walk::Probe(question, partial) => {
+                            let prepared = prepare(Some(&partial))?;
+                            self.forks.push((question, prepared, [Next::Unknown; 2]));
                             Next::Fork(self.forks.len() - 1)
                         }
                         Walk::Done(plan) => {
@@ -81,7 +88,7 @@ impl<P: PartialEq, T, const ROOTS: usize> Tree<P, T, ROOTS> {
 
     fn next(&mut self, fork: Option<usize>, side: usize) -> &mut Next {
         match fork {
-            Some(at) => &mut self.forks[at].1[side],
+            Some(at) => &mut self.forks[at].2[side],
             None => &mut self.roots[side],
         }
     }

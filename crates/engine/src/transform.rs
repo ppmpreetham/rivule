@@ -139,6 +139,15 @@ impl Plan {
         Ok(())
     }
 
+    fn asked(self, question: Question) -> Walk<Option<Self>> {
+        match question {
+            Question::Field { .. } if !self.edits.is_empty() || self.retabled => {
+                Walk::Probe(question, Some(self))
+            }
+            question => Walk::Ask(question),
+        }
+    }
+
     pub fn retopic(&self, topic: &str) -> Self {
         Self {
             place: self.place.retopic(topic),
@@ -697,13 +706,20 @@ impl Transforms {
         answers: &[bool],
     ) -> Result<Walk<Option<Plan>>, Error> {
         let (mut headers, mut answers) = (start.headers.to_vec(), answers.iter());
+        let mut traces = None;
         if start.follows_delete {
             let delete = Start { value: Value::Envelope, delete: true, lends: true, ..start };
-            if let Walk::Ask(question) = self.walk(delete, &mut answers, &mut headers)? {
-                return Ok(Walk::Ask(question));
+            match self.walk(delete, &mut answers, &mut headers, None)? {
+                Walk::Done(plan) => {
+                    traces = plan.map(|Plan { mut traces, shared, .. }| {
+                        traces.retain(|&step| step < shared);
+                        traces
+                    });
+                }
+                asked => return Ok(asked),
             }
         }
-        self.walk(start, &mut answers, &mut headers)
+        self.walk(start, &mut answers, &mut headers, traces)
     }
 
     fn walk<'h>(
@@ -711,17 +727,15 @@ impl Transforms {
         start: Start<'_, 'h>,
         answers: &mut Iter<'_, bool>,
         headers: &mut Vec<&'h str>,
+        traces: Option<Vec<usize>>,
     ) -> Result<Walk<Option<Plan>>, Error> {
         let Start { from, mut value, delete, .. } = start;
-        let mut plan = match start.base {
-            Some(base) => Plan { dead: false, reroute: None, ..base.retopic(start.topic) },
-            None => Plan::start(start.topic, start.names, start.dead, self.0.len()),
-        };
+        let mut plan = self.begin(start, traces);
         for (at, step) in self.0.iter().enumerate().skip(from) {
             match step.enter(&mut plan, (start, value), answers, headers, at) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(question) => return Ok(Walk::Ask(question)),
+                Err(question) => return Ok(plan.asked(question)),
             }
             match (&step.action, value) {
                 (Action::Route(route), _)
@@ -740,7 +754,8 @@ impl Transforms {
                 (Action::Route(route), _) => {
                     let renames = route.logical && route.renames(&plan.place.topic);
                     if renames && start.lends {
-                        return Ok(Walk::Done(None));
+                        plan.shared = plan.shared.min(at);
+                        return Ok(Walk::Done(Some(plan)));
                     }
                     plan.shared = if renames { plan.shared.min(at) } else { plan.shared };
                     plan.place = route.apply(plan.place, value == Value::Envelope);
@@ -812,6 +827,17 @@ impl Transforms {
             }
         }
         Ok(Walk::Done(Some(plan)))
+    }
+
+    fn begin(&self, start: Start<'_, '_>, traces: Option<Vec<usize>>) -> Plan {
+        let plan = match start.base {
+            Some(base) => Plan { dead: false, reroute: None, ..base.retopic(start.topic) },
+            None => Plan::start(start.topic, start.names, start.dead, self.0.len()),
+        };
+        match traces {
+            Some(traces) => Plan { traces, ..plan },
+            None => plan,
+        }
     }
 
     pub fn steps(&self) -> usize {
@@ -939,7 +965,7 @@ mod tests {
     fn done(of: &Transforms, start: Start<'_, '_>) -> Option<Plan> {
         match of.follow(start, &[]).expect("plan") {
             Walk::Done(plan) => plan,
-            Walk::Ask(question) => panic!("{question:?}"),
+            Walk::Ask(question) | Walk::Probe(question, _) => panic!("{question:?}"),
         }
     }
 
@@ -1087,7 +1113,7 @@ mod tests {
         assert!(matches!(walk(Input::Delete, &[]), Walk::Ask(asked) if asked == field));
         let topic = |answers: &[bool]| match walk(Input::Change, answers) {
             Walk::Done(plan) => plan.map(|plan| plan.place.topic),
-            Walk::Ask(_) => None,
+            Walk::Ask(_) | Walk::Probe(..) => None,
         };
         assert_eq!(topic(&[false, false]).as_deref(), Some("t"));
         assert_eq!(topic(&[false, true]).as_deref(), Some("t.flat"));
@@ -1096,7 +1122,7 @@ mod tests {
         assert!(matches!(walk(Input::Tombstone, &[]), Walk::Ask(asked) if asked == field));
         let tombstone = |answer| match walk(Input::Tombstone, &[answer]) {
             Walk::Done(plan) => plan.map(|plan| plan.place.topic),
-            Walk::Ask(_) => None,
+            Walk::Ask(_) | Walk::Probe(..) => None,
         };
         assert_eq!(tombstone(false).as_deref(), Some("t"));
         assert_eq!(tombstone(true).as_deref(), Some("t.flat"));
@@ -1113,7 +1139,7 @@ mod tests {
     fn topic(walk: Walk<Option<Plan>>) -> Option<String> {
         match walk {
             Walk::Done(plan) => plan.map(|plan| plan.place.topic),
-            Walk::Ask(question) => panic!("{question:?}"),
+            Walk::Ask(question) | Walk::Probe(question, _) => panic!("{question:?}"),
         }
     }
 

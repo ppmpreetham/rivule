@@ -215,11 +215,89 @@ pub fn java_int<T: TryFrom<i32>>(text: &str) -> Option<T> {
     T::try_from(text.parse::<i32>().ok()?).ok()
 }
 
+#[must_use]
+pub fn java_double(text: &str) -> Option<f64> {
+    let text = java_trim(text);
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let negative = text.starts_with('-');
+    match body {
+        "NaN" => return Some(f64::NAN),
+        "Infinity" if negative => return Some(f64::NEG_INFINITY),
+        "Infinity" => return Some(f64::INFINITY),
+        _ => {}
+    }
+    let number = text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text);
+    let digits = number.strip_prefix(['+', '-']).unwrap_or(number);
+    if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        return hex_double(hex).map(|value| if negative { -value } else { value });
+    }
+    let plain =
+        |byte: u8| byte.is_ascii_digit() || matches!(byte, b'.' | b'e' | b'E' | b'+' | b'-');
+    if !digits.bytes().all(plain)
+        || !digits.starts_with(|first: char| first == '.' || first.is_ascii_digit())
+    {
+        return None;
+    }
+    number.parse().ok()
+}
+
+fn hex_double(text: &str) -> Option<f64> {
+    let (mantissa, exponent) = text.split_once(['p', 'P'])?;
+    let exponent = exponent.strip_prefix('+').unwrap_or(exponent);
+    let unsigned = exponent.strip_prefix('-').unwrap_or(exponent);
+    if unsigned.is_empty() || !unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let limit = if exponent.starts_with('-') { -4096 } else { 4096 };
+    let exponent = exponent.parse::<i64>().unwrap_or(limit);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let (mut bits, mut shift, mut sticky) = (0_u128, 0_i64, false);
+    for (at, symbol) in whole.chars().chain(fraction.chars()).enumerate() {
+        let digit = u128::from(symbol.to_digit(16)?);
+        let fractional = at >= whole.len();
+        if bits >> 124 == 0 {
+            bits = bits << 4 | digit;
+            shift -= if fractional { 4 } else { 0 };
+        } else {
+            sticky |= digit != 0;
+            shift += if fractional { 0 } else { 4 };
+        }
+    }
+    let bits = bits | u128::from(sticky);
+    let scale = exponent.saturating_add(shift).clamp(-2200, 2200);
+    let scale = i32::try_from(scale).ok()?;
+    let half = scale / 2;
+    let value = bits as f64;
+    Some(value * 2_f64.powi(half) * 2_f64.powi(scale - half))
+}
+
 #[cfg(test)]
 mod tests {
     use serde::Deserialize;
 
-    use super::{Masked, Properties, flag, int, is_secret, items};
+    use super::{Masked, Properties, flag, int, is_secret, items, java_double};
+
+    #[test]
+    fn doubles_are_read_as_javas_parse_double() {
+        let read = |text| java_double(text).map(f64::to_bits);
+        assert_eq!(read(" 2.5 "), Some(2.5_f64.to_bits()));
+        assert_eq!(read("+1e2d"), Some(100_f64.to_bits()));
+        assert_eq!(read(".5"), Some(0.5_f64.to_bits()));
+        assert_eq!(read("0.1f"), Some(0.1_f64.to_bits()));
+        assert_eq!(read("-Infinity"), Some(f64::NEG_INFINITY.to_bits()));
+        assert!(java_double("NaN").is_some_and(f64::is_nan));
+        assert_eq!(read("0x1p3"), Some(8_f64.to_bits()));
+        assert_eq!(read("-0X1.8P-1d"), Some((-0.75_f64).to_bits()));
+        assert_eq!(read("0x.4p0"), Some(0.25_f64.to_bits()));
+        assert_eq!(java_double("0x1"), None);
+        assert_eq!(java_double("0xp1"), None);
+        for refused in ["inf", "infinity", "nan", "", "d", "e5", "1x", "+-1"] {
+            assert_eq!(java_double(refused), None, "{refused}");
+        }
+    }
 
     #[test]
     fn secrets_are_masked_like_configuration_with_masked_passwords() {
