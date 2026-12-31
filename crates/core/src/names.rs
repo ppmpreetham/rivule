@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde::Deserialize;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
@@ -178,7 +179,13 @@ impl Default for FieldNamers {
     }
 }
 
+static SHARED: LazyLock<Mutex<FieldNamers>> = LazyLock::new(Mutex::default);
+
 impl FieldNamers {
+    pub fn shared() -> MutexGuard<'static, Self> {
+        SHARED.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn get(&mut self, adjustment: Adjustment) -> Option<&mut Adjuster> {
         self.0
             .iter_mut()
@@ -252,5 +259,16 @@ mod tests {
         assert!(avro.remember("a.b", "a_b").is_ok());
         assert_eq!(namers.adjust(Adjustment::None, "a-b").expect("unchanged"), "a-b");
         assert!(namers.get(Adjustment::None).is_none());
+    }
+
+    #[test]
+    fn shared_field_namers_remember_names_for_the_whole_process_like_java() {
+        let first = FieldNamers::shared().adjust(Adjustment::Avro, "shared-namer").map(|_| ());
+        assert!(first.is_ok());
+        let other = std::thread::spawn(|| {
+            FieldNamers::shared().adjust(Adjustment::Avro, "shared.namer").map(|_| ())
+        });
+        let conflict = other.join().expect("joined").expect_err("conflict");
+        assert_eq!(&*conflict.conflict, "shared-namer");
     }
 }

@@ -66,6 +66,8 @@ pub enum Error {
     Expression(Box<str>, Box<str>),
     #[error("outbox events of schema version {0:?} carry payloads of different schemas")]
     OutboxVersion(Option<i32>),
+    #[error("{0}")]
+    OutboxValue(Box<str>),
     #[error("the option debezium.{0} is not supported")]
     UnknownOption(Box<str>),
     #[error("debezium.format.header must be json or simplestring")]
@@ -76,10 +78,8 @@ pub enum Error {
     NoType(Box<str>),
     #[error("the predicate {0} is not in debezium.predicates")]
     UnknownPredicate(Box<str>),
-    #[error(
-        "Only Struct objects supported for [Updating schema], found an outbox event key that is not a struct"
-    )]
-    OutboxCombined,
+    #[error("Only Struct objects supported for [Updating schema], found: {0}")]
+    OutboxCombined(&'static str),
     #[error("{0} is not a valid topic name")]
     Topic(Box<str>),
     #[error("a predicate needs a pattern and a valid field path, not {0:?}")]
