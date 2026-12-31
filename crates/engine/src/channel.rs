@@ -505,7 +505,12 @@ impl Layout {
                 .or_else(|| deleted.then_some(RouteBy::Deleted));
             let base = plan.retopic(&plan.place.topic);
             let name = name.into();
-            return Ok(Path::Routed(Box::new(Rerouted { base, column, name, legs: Legs::new(LEGS) })));
+            return Ok(Path::Routed(Box::new(Rerouted {
+                base,
+                column,
+                name,
+                legs: Legs::new(LEGS),
+            })));
         }
         if plan.dead {
             let address = self.address(&plan.place, key).await?;

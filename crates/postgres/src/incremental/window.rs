@@ -210,7 +210,8 @@ mod tests {
             high: snapshot("4294967308:4294967311:"),
         };
         assert_eq!(bounds.settles(epoch + 5), Some(false));
-        assert_eq!(bounds.settles(epoch + 12), None);
+        assert_eq!(bounds.settles(epoch + 12), Some(false));
+        assert_eq!(bounds.settles(epoch + 13), None);
         assert_eq!(bounds.settles(epoch + 20), Some(true));
     }
 }
