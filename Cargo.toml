@@ -75,7 +75,7 @@ pravega-client = "0.3"
 pravega-client-config = "0.3"
 pravega-client-shared = "0.3"
 prost = "0.14"
-rabbitmq-stream-client = "0.11"
+rabbitmq-stream-client = { version = "0.11", features = ["serde"] }
 rc2 = "0.9"
 rc4 = "0.2"
 ruzstd = "0.9"

@@ -1,3 +1,5 @@
+use std::pin::pin;
+use std::thread;
 use std::time::Duration;
 
 use async_nats::jetstream::context::{
@@ -5,13 +7,14 @@ use async_nats::jetstream::context::{
 };
 use async_nats::jetstream::stream::{Config, StorageType};
 use async_nats::jetstream::{Error as ApiError, ErrorCode};
-use async_nats::{ConnectOptions, Event, HeaderMap};
-use futures_util::future::ready;
+use async_nats::{Client, ConnectOptions, Event, HeaderMap, ToServerAddrs};
+use futures_util::future::{ready, select};
 use futures_util::stream::iter;
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
 use rivule_client::Keystore;
 use serde::Deserialize;
-use tokio::sync::watch;
+use tokio::runtime::Builder;
+use tokio::sync::{oneshot, watch};
 
 use super::batch::{Batch, Message};
 use super::error::Error;
@@ -147,11 +150,15 @@ const CLOSED: &str = "Connection is Closed";
 
 pub struct Watched {
     lost: watch::Receiver<bool>,
-    started: watch::Sender<bool>,
+    _running: oneshot::Sender<()>,
 }
 
-pub fn watched(options: ConnectOptions) -> (ConnectOptions, Watched) {
+pub async fn connect<A>(options: ConnectOptions, servers: A) -> Result<(Client, Watched), Error>
+where
+    A: ToServerAddrs + Send + 'static,
+{
     let (lost, watch) = watch::channel(false);
+    let mut ended = lost.subscribe();
     let (started, reconnects) = watch::channel(false);
     let options =
         options
@@ -159,19 +166,29 @@ pub fn watched(options: ConnectOptions) -> (ConnectOptions, Watched) {
                 if *reconnects.borrow() { Duration::MAX } else { Duration::ZERO }
             })
             .event_callback(move |event| {
-                if matches!(event, Event::Disconnected) {
+                if matches!(event, Event::Disconnected | Event::Closed) {
                     lost.send_replace(true);
                 }
                 ready(())
             });
-    (options, Watched { lost: watch, started })
+    let (running, stopped) = oneshot::channel::<()>();
+    let (opened, client) = oneshot::channel();
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    thread::Builder::new().name("nats".into()).spawn(move || {
+        runtime.block_on(async move {
+            let client = options.connect(servers).await;
+            let open = client.is_ok();
+            started.send_replace(open);
+            if opened.send(client).is_ok() && open {
+                select(stopped, pin!(ended.wait_for(|&lost| lost))).await;
+            }
+        });
+    })?;
+    let client = client.await.map_err(Error::nats)?.map_err(Error::nats)?;
+    Ok((client, Watched { lost: watch, _running: running }))
 }
 
 impl Watched {
-    pub fn connected(&self) {
-        self.started.send_replace(true);
-    }
-
     pub fn check(&self) -> Result<(), Error> {
         if *self.lost.borrow() { Err(Error::nats(CLOSED)) } else { Ok(()) }
     }
@@ -238,10 +255,8 @@ impl Nats {
             }
             Login::Anonymous => options,
         };
-        let servers = settings.url.split(',').map(str::trim).collect::<Vec<_>>();
-        let (options, watched) = watched(options);
-        let client = options.connect(servers).await.map_err(Error::nats)?;
-        watched.connected();
+        let servers = settings.url.split(',').map(str::trim).map(Box::<str>::from);
+        let (client, watched) = connect(options, servers.collect::<Vec<_>>()).await?;
         let timeout = Duration::from_millis(settings.timeout);
         let context = ContextBuilder::new().timeout(timeout).ack_timeout(timeout).build(client);
         if settings.create {
@@ -313,7 +328,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::{Duration, sleep, timeout};
 
-    use super::{Login, Settings, watched};
+    use super::{Login, Settings, connect};
 
     fn settings(options: &str) -> Result<Settings, Box<dyn StdError>> {
         Ok(Properties::parse(&format!("url=nats://h\n{options}"))?.section("")?)
@@ -352,9 +367,7 @@ mod tests {
             socket.flush().await?;
             Ok::<_, std::io::Error>(listener)
         });
-        let (options, watched) = watched(ConnectOptions::new());
-        let client = options.connect(address.to_string()).await?;
-        watched.connected();
+        let (client, watched) = connect(ConnectOptions::new(), address.to_string()).await?;
         assert!(watched.check().is_ok());
         let listener = server.await??;
         timeout(Duration::from_secs(5), async {
@@ -367,8 +380,8 @@ mod tests {
             watched.check().map_err(|error| error.to_string()),
             Err("NATS did not accept the messages".into())
         );
+        assert!(timeout(Duration::from_secs(1), client.flush()).await?.is_err());
         assert!(timeout(Duration::from_millis(500), listener.accept()).await.is_err());
-        drop(client);
         Ok(())
     }
 }

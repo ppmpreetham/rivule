@@ -6040,6 +6040,7 @@ dependencies = [
  "rabbitmq-stream-protocol",
  "rand 0.10.5",
  "rustls-pemfile 2.2.0",
+ "serde",
  "thiserror 2.0.21",
  "tokio 1.54.2",
  "tokio-rustls 0.26.6",

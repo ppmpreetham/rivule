@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::batch::{Batch, Message};
 use super::error::Error;
-use super::nats::{Watched, watched};
+use super::nats::{Watched, connect};
 use super::retry::within;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,13 +97,11 @@ async fn answer_heartbeats(client: Client, inbox: String) -> Result<(), Error> {
 impl Stan {
     pub async fn connect(settings: Settings) -> Result<Self, Error> {
         let Settings { url, cluster, client: name } = settings;
-        let connect = async |options: ConnectOptions| {
-            let options = options.request_timeout(Some(TIMEOUT));
-            options.connect(url.as_str()).await.map_err(Error::nats)
+        let open = async || {
+            let options = ConnectOptions::new().request_timeout(Some(TIMEOUT));
+            connect(options, String::from(url.as_str())).await
         };
-        let (options, publishing) = watched(ConnectOptions::new());
-        let client = connect(options).await?;
-        publishing.connected();
+        let (client, publishing) = open().await?;
         let (inbox, connection) = (client.new_inbox(), Uuid::now_v7().simple().to_string());
         let request = Connect {
             client: name.as_str().into(),
@@ -111,9 +109,8 @@ impl Stan {
             protocol: PROTOCOL,
             connection: connection.as_str().into(),
         };
-        let (options, heartbeats) = watched(ConnectOptions::new());
-        answer_heartbeats(connect(options).await?, inbox).await?;
-        heartbeats.connected();
+        let (listener, heartbeats) = open().await?;
+        answer_heartbeats(listener, inbox).await?;
         let subject = format!("_STAN.discover.{cluster}");
         let answer = client.request(subject, request.encode_to_vec().into()).await;
         let answer = Connected::decode(answer.map_err(Error::nats)?.payload);
@@ -178,7 +175,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::time::{Duration, Instant, timeout, timeout_at};
 
-    use super::{Batch, Close, Connected, Stan, watched};
+    use super::{Batch, Close, Connected, Stan, connect};
 
     const INFO: &[u8] = b"INFO {\"server_id\":\"s\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true}\r\n";
 
@@ -233,9 +230,25 @@ mod tests {
             }
             Ok::<_, Box<dyn StdError + Send + Sync>>((published, overlapped))
         });
-        let (options, publishing) = watched(ConnectOptions::new());
-        let client = options.connect(address.to_string()).await?;
-        let (_, heartbeats) = watched(ConnectOptions::new());
+        let (client, publishing) = connect(ConnectOptions::new(), address.to_string()).await?;
+        let idle = TcpListener::bind("127.0.0.1:0").await?;
+        let other = idle.local_addr()?;
+        let idle = tokio::spawn(async move {
+            let (socket, _) = idle.accept().await?;
+            let mut socket = BufStream::new(socket);
+            socket.write_all(INFO).await?;
+            socket.flush().await?;
+            let mut line = String::new();
+            while socket.read_line(&mut line).await? > 0 {
+                if line.starts_with("PING") {
+                    socket.write_all(b"PONG\r\n").await?;
+                    socket.flush().await?;
+                }
+                line.clear();
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let (_listening, heartbeats) = connect(ConnectOptions::new(), other.to_string()).await?;
         let stan = Stan {
             client,
             watched: [publishing, heartbeats],
@@ -258,6 +271,7 @@ mod tests {
         drop(stan);
         let (published, overlapped) = server.await?.map_err(|error| error.to_string())?;
         assert_eq!((published, overlapped), (2, false));
+        timeout(Duration::from_secs(5), idle).await???;
         Ok(())
     }
 
