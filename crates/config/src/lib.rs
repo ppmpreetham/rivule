@@ -7,6 +7,10 @@ use serde::de::value::StringDeserializer;
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use serde::{Deserialize, Deserializer};
 
+mod uri;
+
+pub use uri::{JavaUri, UriError};
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("the properties file is not valid")]

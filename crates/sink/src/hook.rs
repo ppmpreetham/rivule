@@ -1,6 +1,6 @@
 use std::fmt::{self, Display, Formatter};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
@@ -17,11 +17,13 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::connect::dns::Name;
 use hyper_util::client::legacy::{Client, Error as ClientError};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
+use percent_encoding::{CONTROLS, utf8_percent_encode};
 use rivule_client::Keystore;
+use rivule_config::{JavaUri, UriError, java_trim};
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout};
 use tower_service::Service;
-use url::{Host, ParseError, Position, Url};
+use unicode_normalization::UnicodeNormalization;
 
 use super::error::Error;
 use super::retry::{Chain, Retry};
@@ -32,7 +34,7 @@ const CONNECT_GRACE: Duration = Duration::from_millis(50);
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const JAVA_AGENT: &str = "Java-http-client/21";
 
-pub struct Target(Url);
+pub struct Target(Box<str>);
 
 #[derive(Clone, Copy)]
 struct Resolver {
@@ -58,7 +60,7 @@ pub enum BadTarget {
     #[error(
         "The 'notification.http.url' value is invalid: HTTP notification URL is not a valid URL: {0}"
     )]
-    Parse(ParseError),
+    Parse(UriError),
     #[error(
         "The 'notification.http.url' value is invalid: HTTP notification URL must be a valid http(s) URL with a host"
     )]
@@ -69,8 +71,6 @@ pub enum BadTarget {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
-    #[error("Invalid URL: no host in '{0}'")]
-    NoHost(Box<str>),
     #[error("URL resolves to non-public address: {0}")]
     Private(JavaAddress),
     #[error("Cannot resolve host: {0}: {1}")]
@@ -81,6 +81,8 @@ pub enum Refusal {
 pub enum Failure<'h> {
     #[error(transparent)]
     Refused(#[from] Refusal),
+    #[error("port out of range:{0}")]
+    Port(i32),
     #[error("HTTP {}", .0.as_u16())]
     Status(StatusCode),
     #[error("HTTP connect timed out")]
@@ -169,52 +171,72 @@ impl From<ClientError> for Failure<'_> {
 
 impl Display for Target {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.as_str())
+        f.write_str(&self.0)
     }
 }
 
 impl Target {
     pub async fn new(text: Option<&str>, private: bool) -> Result<Self, BadTarget> {
-        let text = text.filter(|text| !text.trim().is_empty()).ok_or(BadTarget::Missing)?;
-        ["http://", "https://"]
-            .into_iter()
-            .find_map(|scheme| text.strip_prefix(scheme))
-            .filter(|rest| !rest.starts_with('/'))
-            .ok_or(BadTarget::Scheme)?;
-        let mut url = Url::parse(text).map_err(|error| match error {
-            ParseError::EmptyHost => BadTarget::Scheme,
-            error => BadTarget::Parse(error),
-        })?;
-        url.set_username("")
-            .and_then(|()| url.set_password(None))
-            .map_err(|()| BadTarget::Scheme)?;
-        let target = Self(url);
+        let text = text.filter(|text| !java_trim(text).is_empty()).ok_or(BadTarget::Missing)?;
+        let uri = JavaUri::parse(text).map_err(BadTarget::Parse)?;
+        if uri.host.is_none() || !matches!(uri.scheme, Some("http" | "https")) {
+            return Err(BadTarget::Scheme);
+        }
+        let target = Self(text.into());
         target.check(private).await.map_err(BadTarget::Refused)?;
         Ok(target)
+    }
+
+    fn parts(&self) -> JavaUri<'_> {
+        JavaUri::parse(&self.0).unwrap_or_default()
     }
 
     async fn check(&self, private: bool) -> Result<(), Refusal> {
         if private {
             return Ok(());
         }
-        match self.0.host() {
-            Some(Host::Ipv4(address)) => public(address.into()),
-            Some(Host::Ipv6(address)) => public(address.into()),
-            Some(Host::Domain(name)) => lookup_host((name, 0))
+        let host = self.parts().host.unwrap_or_default();
+        let bracketed = host.strip_prefix('[').and_then(|inner| inner.strip_suffix(']'));
+        let name = bracketed.map_or(host, |inner| inner.split('%').next().unwrap_or(inner));
+        let literal = java_ipv4(name).map(IpAddr::V4);
+        match literal.or_else(|| name.parse().ok().map(IpAddr::V6)) {
+            Some(address) => public(address),
+            None => lookup_host((name, 0))
                 .await
                 .map_err(|error| Refusal::Unresolved(name.into(), error))?
                 .try_for_each(|address| public(address.ip())),
-            None => Err(Refusal::NoHost(self.0.as_str().into())),
+        }
+    }
+
+    fn port(&self) -> Option<i32> {
+        self.parts().port.filter(|port| u16::try_from(*port).is_err())
+    }
+
+    fn authority(&self) -> String {
+        let JavaUri { scheme, host, port, .. } = self.parts();
+        let default = if scheme == Some("https") { 443 } else { 80 };
+        match port.filter(|port| *port != default) {
+            Some(port) => format!("{}:{port}", host.unwrap_or_default()),
+            None => host.unwrap_or_default().to_owned(),
         }
     }
 
     fn uri(&self) -> Bytes {
-        Bytes::copy_from_slice(self.0[..Position::AfterQuery].as_bytes())
+        let JavaUri { scheme, path, query, .. } = self.parts();
+        let path = path.filter(|path| !path.is_empty()).unwrap_or("/");
+        let target = match query.filter(|query| !query.is_empty()) {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        };
+        let target = target.nfc().collect::<String>();
+        let target = utf8_percent_encode(&target, CONTROLS);
+        let uri = format!("{}://{}{target}", scheme.unwrap_or_default(), self.authority());
+        Bytes::from(uri)
     }
 
     fn host(&self) -> Result<Option<HeaderValue>, http::Error> {
-        let host = &self.0[Position::BeforeHost..Position::AfterPort];
-        let host = (self.0.scheme() == "http").then(|| HeaderValue::from_str(host));
+        let plain = self.parts().scheme == Some("http");
+        let host = plain.then(|| HeaderValue::from_str(&self.authority()));
         Ok(host.transpose()?)
     }
 }
@@ -232,15 +254,32 @@ impl Service<Name> for Resolver {
         let private = self.private;
         Box::pin(async move {
             let host = name.as_str();
-            let addresses = lookup_host((host, 0)).await;
-            let addresses = addresses.map_err(|error| Refusal::Unresolved(host.into(), error))?;
-            let addresses = addresses.collect::<Vec<_>>();
+            let addresses = match java_ipv4(host) {
+                Some(address) => vec![SocketAddr::new(address.into(), 0)],
+                None => lookup_host((host, 0))
+                    .await
+                    .map_err(|error| Refusal::Unresolved(host.into(), error))?
+                    .collect(),
+            };
             if !private {
                 addresses.iter().try_for_each(|address| public(address.ip()))?;
             }
             Ok(addresses.into_iter())
         })
     }
+}
+
+fn java_ipv4(name: &str) -> Option<Ipv4Addr> {
+    if !name.contains('.') {
+        let digits = name.bytes().all(|digit| digit.is_ascii_digit());
+        return digits.then(|| name.parse::<u32>().ok().map(Ipv4Addr::from))?;
+    }
+    let mut parts = name.split('.');
+    let mut octets = [0; 4];
+    for octet in &mut octets {
+        *octet = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(Ipv4Addr::from(octets))
 }
 
 fn header_value(text: &str) -> Result<HeaderValue, Box<str>> {
@@ -293,7 +332,9 @@ impl Hook {
             .http1_title_case_headers(true)
             .build(connector);
         let (uri, host) = (target.uri(), target.host()?);
-        Uri::from_maybe_shared(uri.slice(..)).map_err(http::Error::from)?;
+        if target.port().is_none() {
+            Uri::from_maybe_shared(uri.slice(..)).map_err(http::Error::from)?;
+        }
         Ok(Self { client, timeout, target, uri, host, authorization, private })
     }
 
@@ -305,6 +346,9 @@ impl Hook {
         self.target.check(self.private).await?;
         if let Some(Err(value)) = &self.authorization {
             return Err(Failure::Header(value));
+        }
+        if let Some(port) = self.target.port() {
+            return Err(Failure::Port(port));
         }
         let body = Bytes::from(body);
         let retries = attempts.get() - 1;
@@ -449,13 +493,50 @@ mod tests {
         assert_eq!(message(Some("http:host/x"), true).await, scheme);
         assert_eq!(message(Some("http:/host/x"), true).await, scheme);
         assert_eq!(message(Some("http:///x"), true).await, scheme);
-        let invalid = "HTTP notification URL is not a valid URL: invalid port number";
-        assert_eq!(message(Some("http://h:99999/x"), true).await, invalid);
+        assert_eq!(message(Some("http://h_1/x"), true).await, scheme);
+        assert_eq!(message(Some("http://h:99999999999/x"), true).await, scheme);
+        let invalid = "HTTP notification URL is not a valid URL: Illegal character in authority at index 8: http://a b/x";
+        assert_eq!(message(Some("http://a b/x"), true).await, invalid);
+        let escape = "HTTP notification URL is not a valid URL: Malformed escape pair at index 10: http://h/a%zz";
+        assert_eq!(message(Some("http://h/a%zz"), true).await, escape);
+        assert_eq!(message(Some("http://h:99999/x"), true).await, "");
         let loopback = "URL resolves to non-public address: 127.0.0.1";
         assert_eq!(message(Some("http://127.0.0.1:1/x"), false).await, loopback);
         let loopback = "URL resolves to non-public address: 0:0:0:0:0:0:0:1";
         assert_eq!(message(Some("http://[::1]:1/x"), false).await, loopback);
+        let private = "URL resolves to non-public address: 10.0.0.1";
+        assert_eq!(message(Some("http://010.0.0.1/x"), false).await, private);
+        let loopback = "URL resolves to non-public address: 127.0.0.1";
+        assert_eq!(message(Some("http://2130706433/x"), false).await, loopback);
         assert_eq!(message(Some("https://localhost:1/x"), true).await, "");
+    }
+
+    #[tokio::test]
+    async fn a_port_out_of_range_fails_each_delivery_like_java() -> Result<(), Box<dyn Error>> {
+        let target = Target::new(Some("http://u:p@h:70000/x"), true).await?;
+        assert_eq!(target.to_string(), "http://u:p@h:70000/x");
+        let hook = Hook::new(target, Duration::from_secs(1), None, true)?;
+        let failure = hook.post(b"{}".to_vec(), NonZeroU32::MAX).await.err();
+        let failure = failure.map(|failure| failure.to_string());
+        assert_eq!(failure.as_deref(), Some("port out of range:70000"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_request_target_is_encoded_like_the_java_client() -> Result<(), Box<dyn Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(serve(listener, &["204 No Content"]));
+        let url = format!("http://LocalHost:{port}/e\u{301}\u{20ac}%41?#frag");
+        let hook =
+            Hook::new(Target::new(Some(&url), true).await?, Duration::from_secs(5), None, true)?;
+        hook.post(b"{}".to_vec(), NonZeroU32::MIN).await.map_err(|failure| failure.to_string())?;
+        let requests = server.await??;
+        let lines = requests.iter().map(|request| request.lines().next()).collect::<Vec<_>>();
+        assert_eq!(lines, [Some("POST /%C3%A9%E2%82%AC%41 HTTP/1.1")]);
+        let hosts = requests.iter().map(|request| header(request, "host")).collect::<Vec<_>>();
+        assert_eq!(hosts, [Some(format!("LocalHost:{port}").as_str())]);
+        Ok(())
     }
 
     type Server = JoinHandle<io::Result<Vec<String>>>;

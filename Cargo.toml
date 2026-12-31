@@ -118,7 +118,7 @@ tower-service = "0.3"
 tracing = "0.1"
 zeroize = "1"
 x509-cert = { version = "0.3", default-features = false, features = ["std"] }
-url = "2"
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4", "v7"] }
 whoami = "2"
 windows-permissions = "0.2"

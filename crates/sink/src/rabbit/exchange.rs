@@ -425,7 +425,7 @@ mod tests {
     use std::error::Error as StdError;
     use std::io::Read;
     use std::net::TcpListener;
-    use std::thread::{JoinHandle, spawn};
+    use std::thread::spawn;
     use std::time::Duration;
 
     use lapin::uri::{AMQPScheme, AMQPUri};
@@ -434,6 +434,8 @@ mod tests {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
+    use tokio::sync::oneshot::{Receiver, channel};
+    use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
     use super::{DEFAULT_VERSIONS, Login, Names, RabbitMq, Roots, Security, has_port};
@@ -525,9 +527,21 @@ mod tests {
         Ok(())
     }
 
-    type Server = (u16, JoinHandle<Option<[u8; 8]>>);
+    const PATIENCE: Duration = Duration::from_secs(10);
 
-    fn server() -> Result<Server, Box<dyn StdError>> {
+    type Header = Option<[u8; 8]>;
+
+    fn header(listener: &TcpListener, config: ServerConfig) -> Header {
+        let (socket, _) = listener.accept().ok()?;
+        socket.set_read_timeout(Some(PATIENCE)).ok()?;
+        let connection = ServerConnection::new(config.into()).ok()?;
+        let mut stream = StreamOwned::new(connection, socket);
+        let mut header = [0; 8];
+        stream.read_exact(&mut header).ok()?;
+        Some(header)
+    }
+
+    fn server() -> Result<(u16, Receiver<Header>), Box<dyn StdError>> {
         let chain = CertificateDer::pem_file_iter(format!("{DATA}server.crt"))?;
         let key = PrivateKeyDer::from_pem_file(format!("{DATA}server.key"))?;
         let config = ServerConfig::builder_with_provider(default_provider().into())
@@ -536,35 +550,33 @@ mod tests {
             .with_single_cert(chain.collect::<Result<_, _>>()?, key)?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
-        let accepted = spawn(move || {
-            let (socket, _) = listener.accept().ok()?;
-            let connection = ServerConnection::new(config.into()).ok()?;
-            let mut stream = StreamOwned::new(connection, socket);
-            let mut header = [0; 8];
-            stream.read_exact(&mut header).ok()?;
-            Some(header)
-        });
-        Ok((port, accepted))
+        let (sender, received) = channel();
+        spawn(move || sender.send(header(&listener, config)));
+        Ok((port, received))
     }
 
-    async fn handshake(options: &str) -> Result<Option<[u8; 8]>, Box<dyn StdError>> {
-        let (port, accepted) = server()?;
+    async fn handshake(options: &str) -> Result<(Header, JoinHandle<bool>), Box<dyn StdError>> {
+        let (port, received) = server()?;
         let options = format!(
             "debezium.sink.rabbitmq.connection.port={port}\n\
              debezium.sink.rabbitmq.connection.host=127.0.0.1\n\
              debezium.sink.rabbitmq.connection.ssl.enabled=true\n{options}"
         );
         let properties = Properties::parse(&options)?;
-        let connected = timeout(Duration::from_secs(10), RabbitMq::connect(&properties)).await?;
-        assert!(connected.is_err());
-        Ok(accepted.join().map_err(|_| "the server failed")?)
+        let connecting = tokio::spawn(async move { RabbitMq::connect(&properties).await.is_ok() });
+        Ok((timeout(PATIENCE, received).await??, connecting))
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn an_unchecked_certificate_is_trusted_like_java() -> Result<(), Box<dyn StdError>> {
-        assert_eq!(handshake("").await?, Some(*b"AMQP\x00\x00\x09\x01"));
+        let (header, connecting) = handshake("").await?;
+        assert_eq!(header, Some(*b"AMQP\x00\x00\x09\x01"));
+        connecting.abort();
+        assert!(!connecting.await.unwrap_or_default());
         let checked = "debezium.sink.rabbitmq.connection.ssl.validate.server.certificate=true";
-        assert_eq!(handshake(checked).await?, None);
+        let (header, connecting) = handshake(checked).await?;
+        assert_eq!(header, None);
+        assert!(!timeout(PATIENCE, connecting).await??);
         Ok(())
     }
 }

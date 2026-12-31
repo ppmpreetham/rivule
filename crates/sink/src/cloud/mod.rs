@@ -15,7 +15,7 @@ use reqsign::aws::{DefaultCredentialProvider, DefaultCredentialProviderBuilder, 
 use reqsign::{Signer, default_context};
 use reqwest::Client;
 use rivule_client::cloud::{AWS, CloudError, Retry, exchange, http_client};
-use rivule_config::Properties;
+use rivule_config::{JavaUri, Properties};
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 
@@ -98,6 +98,7 @@ impl<K: reqsign::SigningCredential> Cloud<K> {
 impl Aws {
     fn new(properties: &Properties, prefix: &str, service: &str) -> Result<(Self, String), Error> {
         let AwsSettings { region, endpoint, profile } = properties.section(prefix)?;
+        endpoint.as_deref().map(JavaUri::parse).transpose()?;
         let provider = match profile {
             None => DefaultCredentialProvider::new(),
             Some(profile) => DefaultCredentialProviderBuilder::new()
