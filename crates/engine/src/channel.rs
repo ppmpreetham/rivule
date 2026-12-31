@@ -1,6 +1,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use arrayvec::ArrayVec;
+use hashlink::LruCache;
+use hashlink::linked_hash_map::RawEntryMut;
 use rivule_config::Properties;
 use rivule_core::{
     Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
@@ -59,7 +61,7 @@ pub struct Channel {
 
 pub type Paths = Tree<Option<Plan>, Option<Path>, 3, Probed>;
 
-pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1, Probed>>;
+pub type Legs = LruCache<String, Tree<Option<Plan>, Option<Path>, 1, Probed>>;
 
 #[derive(Default)]
 pub struct Probed {
@@ -154,7 +156,7 @@ pub struct Dropping {
     key_name: Option<Box<str>>,
     mask: Vec<u64>,
     key_mask: Vec<u64>,
-    variants: hashbrown::HashMap<Box<[u64]>, Variant>,
+    variants: LruCache<Box<[u64]>, Variant>,
     schemaless: bool,
 }
 
@@ -190,15 +192,15 @@ impl Dropping {
         self.mask.iter().any(|&word| word != 0)
     }
 
-    pub fn known(&self) -> bool {
-        self.schemaless || self.variants.contains_key(self.mask.as_slice())
+    pub fn known(&mut self) -> bool {
+        self.schemaless || self.variants.get(self.mask.as_slice()).is_some()
     }
 
     pub fn current(&self) -> Option<Dropped<'_>> {
         if !self.mask.iter().any(|&word| word != 0) {
             return None;
         }
-        let variant = self.variants.get(self.mask.as_slice());
+        let variant = self.variants.peek(self.mask.as_slice());
         if variant.is_none() && !self.schemaless {
             return None;
         }
@@ -503,7 +505,7 @@ impl Layout {
                 .or_else(|| deleted.then_some(RouteBy::Deleted));
             let base = plan.retopic(&plan.place.topic);
             let name = name.into();
-            return Ok(Path::Routed(Box::new(Rerouted { base, column, name, legs: Legs::new() })));
+            return Ok(Path::Routed(Box::new(Rerouted { base, column, name, legs: Legs::new(LEGS) })));
         }
         if plan.dead {
             let address = self.address(&plan.place, key).await?;
@@ -552,10 +554,13 @@ impl Layout {
         } else {
             text
         };
-        if legs.len() >= LEGS && !legs.contains_key(topic) {
-            legs.clear();
-        }
-        let leg = legs.entry_ref(topic).or_default();
+        let leg = match legs.raw_entry_mut().from_key(topic) {
+            RawEntryMut::Occupied(mut occupied) => {
+                occupied.to_back();
+                occupied.into_mut()
+            }
+            RawEntryMut::Vacant(vacant) => vacant.insert(topic.into(), Tree::default()).1,
+        };
         let walk = |answers: &[bool]| {
             let unwrap = self.transforms.unwrap(base.unwrap).into_iter();
             let added = unwrap
@@ -1013,7 +1018,7 @@ impl Layout {
                 place.key_name.as_deref().or(key.name.as_deref()).unwrap_or_default().into()
             }),
             mask: vec![0; words],
-            variants: hashbrown::HashMap::new(),
+            variants: LruCache::new(VARIANTS),
             schemaless: !self.value.depends_on_schema() && !self.key.depends_on_schema(),
         })))
     }
@@ -1049,9 +1054,6 @@ impl Layout {
             }
             _ => None,
         };
-        if dropping.variants.len() >= VARIANTS {
-            dropping.variants.clear();
-        }
         dropping.variants.insert(dropping.mask.as_slice().into(), Variant { value, key });
         Ok(())
     }
