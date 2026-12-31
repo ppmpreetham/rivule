@@ -105,13 +105,14 @@ fn conninfo(config: &Config, files: &Files) -> String {
     let quote = |value: &str| value.replace('\'', "''");
     let start = format!(
         "host='{}' port={} user='{}' password='{}' dbname='{}' sslmode={} \
-         replication=database application_name='{STREAMING}' options='{SESSION_OPTIONS}'",
+         replication=database application_name='{STREAMING}' options='{}'",
         quote(&config.host),
         config.port,
         quote(&config.user),
         quote(&config.password),
         quote(&config.database),
         files.mode,
+        SESSION_OPTIONS.as_str(),
     );
     let start = if files.direct { start + " sslnegotiation=direct" } else { start };
     files.paths().fold(start, |text, (name, path)| {

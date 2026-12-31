@@ -156,7 +156,7 @@ pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
         client.password(password);
     }
     if to.usage != Usage::Timescale {
-        client.options(SESSION_OPTIONS);
+        client.options(SESSION_OPTIONS.as_str());
     }
     let usage = to.usage;
     let fallback = session.fallback();
