@@ -173,14 +173,7 @@ fn valid(schema: &Schema<'_>, value: &Value) -> bool {
                 .as_deref()
                 .is_some_and(|keys| keys.r#type != Type::String || keys.optional) =>
         {
-            let sides = [("key", schema.keys.as_deref()), ("value", schema.values.as_deref())];
-            let entry = |entry: &Value| {
-                entry.is_object()
-                    && sides.iter().all(|&(side, schema)| {
-                        schema.is_none_or(|schema| member(schema, entry.get(side)))
-                    })
-            };
-            value.as_array().is_some_and(|entries| entries.iter().all(entry))
+            value.as_array().is_some_and(Vec::is_empty)
         }
         Type::Map => value.as_object().is_some_and(|entries| {
             entries
@@ -307,5 +300,15 @@ mod tests {
         assert!(converted(nan).contains(r#""default":"NaN""#));
         let long = with_default(Type::Int64.into(), &serde_json::json!(3_000_000_000_i64));
         assert!(converted(long).contains(r#""default":3000000000"#));
+    }
+
+    #[test]
+    fn only_empty_defaults_of_maps_without_string_keys_are_valid() {
+        let map = || Schema::map(Type::Int32.into(), Type::Int32.into());
+        let entries = serde_json::json!([{ "key": 1, "value": 2 }]);
+        assert!(!converted(with_default(map(), &entries)).contains(r#""default""#));
+        let pairs = serde_json::json!([[1, 2]]);
+        assert!(!converted(with_default(map(), &pairs)).contains(r#""default""#));
+        assert!(converted(with_default(map(), &serde_json::json!([]))).contains(r#""default":[]"#));
     }
 }
