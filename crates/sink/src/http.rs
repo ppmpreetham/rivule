@@ -9,7 +9,7 @@ use bytes::Bytes;
 use reqwest::Client;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
-use rivule_config::Properties;
+use rivule_config::{JavaUri, Properties};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -103,6 +103,7 @@ impl Http {
             _ => "application/json",
         };
         let auth = Auth::new(properties, &format!("{PREFIX}{AUTH}"))?;
+        JavaUri::parse(&settings.url)?;
         Ok(Self { client, settings, content_type, body: Vec::new(), auth })
     }
 

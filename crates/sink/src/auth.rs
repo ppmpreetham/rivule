@@ -6,7 +6,7 @@ use hmac::digest::FixedOutputReset;
 use hmac::{HmacReset, KeyInit, Mac};
 use reqwest::header::AUTHORIZATION;
 use reqwest::{Client, Method, RequestBuilder, Response};
-use rivule_config::{Properties, any_case};
+use rivule_config::{JavaUri, Properties, any_case};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::Sha256;
@@ -226,13 +226,27 @@ impl Auth {
         let (Some(kind), Some(chosen)) = (kind, chosen) else { return Ok(None) };
         let token = |grant| Self::Token { grant, token: None };
         Ok(Some(match chosen.as_str() {
-            "jwt" => token(Grant::Jwt(properties.lenient(&format!("{prefix}jwt."), &[])?)),
+            "jwt" => {
+                let jwt = properties.lenient::<Jwt>(&format!("{prefix}jwt."), &[])?;
+                for path in ["authenticate", "refreshToken"] {
+                    JavaUri::parse(&format!("{}auth/{path}", jwt.url)).map_err(|error| {
+                        let text = format!("Could not parse JWT authentication URL: {}", jwt.url);
+                        Error::Url(text.into(), error)
+                    })?;
+                }
+                token(Grant::Jwt(jwt))
+            }
             "oauth2" => {
                 let prefix = format!("{prefix}oauth2.");
                 let params = format!("{prefix}params.");
                 let params = properties.pairs(&params);
+                let settings = properties.lenient::<OAuth>(&prefix, &["params."])?;
+                JavaUri::parse(&settings.token_url).map_err(|error| {
+                    let text = format!("Could not parse OAuth2 token URL: {}", settings.token_url);
+                    Error::Url(text.into(), error)
+                })?;
                 token(Grant::OAuth {
-                    settings: properties.lenient(&prefix, &["params."])?,
+                    settings,
                     params: params.map(|(name, value)| (name.into(), value.into())).collect(),
                 })
             }
@@ -288,7 +302,7 @@ mod tests {
 
     use rivule_config::Properties;
 
-    use super::ignored;
+    use super::{Auth, ignored};
 
     #[test]
     fn options_of_other_types_are_named() -> Result<(), Box<dyn StdError>> {
@@ -300,6 +314,25 @@ mod tests {
         assert_eq!(names(Some("standard-webhooks")), ["jwt.url", "oauth2.scope"]);
         assert_eq!(names(None), ["jwt.url", "oauth2.scope", "webhook.secret"]);
         assert_eq!(names(Some("basic")), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn urls_are_parsed_like_java_net_uri() -> Result<(), Box<dyn StdError>> {
+        let failure = |text: &str| -> Result<String, Box<dyn StdError>> {
+            let properties = Properties::parse(text)?;
+            Ok(Auth::new(&properties, "a.")
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default())
+        };
+        let jwt = "a.type=jwt\na.jwt.username=u\na.jwt.password=p\na.jwt.url=http://h/a b/";
+        let text = "Could not parse JWT authentication URL: http://h/a b/";
+        assert_eq!(failure(jwt)?, text);
+        let oauth = "a.type=oauth2\na.oauth2.client_id=i\na.oauth2.client_secret=s\n\
+                     a.oauth2.token_url=http://h/%zz";
+        assert_eq!(failure(oauth)?, "Could not parse OAuth2 token URL: http://h/%zz");
+        assert_eq!(failure(&oauth.replace("%zz", "t"))?, "");
         Ok(())
     }
 }

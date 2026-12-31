@@ -30,6 +30,10 @@ pub enum Error {
     NoToken,
     #[error("debezium.sink.http.url is not set")]
     NoUrl,
+    #[error(transparent)]
+    Uri(#[from] rivule_config::UriError),
+    #[error("{0}")]
+    Url(Box<str>, #[source] rivule_config::UriError),
     #[error("a header cannot be sent over HTTP")]
     Header,
     #[error("Kafka did not accept the messages")]

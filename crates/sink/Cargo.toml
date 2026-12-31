@@ -54,7 +54,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 tower-service.workspace = true
 tracing.workspace = true
-url.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -6993,7 +6993,7 @@ dependencies = [
  "tokio 1.54.2",
  "tower-service",
  "tracing",
- "url",
+ "unicode-normalization",
  "uuid 1.29.3",
 ]
 
