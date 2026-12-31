@@ -303,7 +303,7 @@ async fn read_first(
     relations: &mut Relations,
 ) -> Result<Option<(usize, Filled)>, Error> {
     let size = catalog.config.chunk_size;
-    let Queue { tables, position, changed, .. } = queue;
+    let Queue { tables, position, resumed, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let (schema, name) = request.names().ok_or(Error::NoTable)?;
     let place = match relations.find(schema, name).filter(|_| position.is_some()) {
@@ -321,10 +321,12 @@ async fn read_first(
             _ => None,
         };
         let classes = chunk.classes(end.is_some());
-        (*position, *changed) = (end.map(|end| Position { last: None, end, rows, classes }), true);
+        let last = resumed.take().map(|((last, _), _)| last);
+        (*position, *changed) = (end.map(|end| Position { last, end, rows, classes }), true);
     }
     let Some(Position { last, end, .. }) = position else { return Ok(None) };
-    if last.is_some() {
+    if let Some(last) = last {
+        chunk.fits(last)?;
         chunk.fits(end)?;
     }
     let filled = chunk.between(last.as_ref(), end).read(size).await?;

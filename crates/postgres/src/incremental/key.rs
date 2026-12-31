@@ -175,7 +175,7 @@ pub fn serialize(edge: Option<&Edge>, classes: &[Class]) -> String {
     hex
 }
 
-fn write(writer: &mut Writer, class: &Class, text: &str) {
+fn write<'k>(writer: &mut Writer<'k>, class: &'k Class, text: &str) {
     let written = match class {
         Class::Integer => text.parse().map(|value| integer(writer, value)).is_ok(),
         Class::Long => text.parse().map(|value| long(writer, value)).is_ok(),
@@ -205,7 +205,10 @@ fn write(writer: &mut Writer, class: &Class, text: &str) {
         }
         Class::Object(kind) => {
             writer.object(&PG_OBJECT);
-            writer.string(kind);
+            if !writer.recall(Shared::TypeName(kind)) {
+                let handle = writer.string(kind);
+                writer.remember(Shared::TypeName(kind), handle);
+            }
             writer.string(text);
             true
         }
@@ -215,47 +218,52 @@ fn write(writer: &mut Writer, class: &Class, text: &str) {
     }
 }
 
-fn integer(writer: &mut Writer, value: i32) {
+fn integer(writer: &mut Writer<'_>, value: i32) {
     if !writer.shared(&INTEGER, Shared::Integer(value)) {
         writer.int(value);
     }
 }
 
-fn long(writer: &mut Writer, value: i64) {
+fn long(writer: &mut Writer<'_>, value: i64) {
     if !writer.shared(&LONG, Shared::Long(value)) {
         writer.long(value);
     }
 }
 
-fn float(writer: &mut Writer, value: f32) {
+fn float(writer: &mut Writer<'_>, value: f32) {
     writer.object(&FLOAT);
     let value = if value.is_nan() { f32::NAN } else { value };
     writer.int(value.to_bits().cast_signed());
 }
 
-fn double(writer: &mut Writer, value: f64) {
+fn double(writer: &mut Writer<'_>, value: f64) {
     writer.object(&DOUBLE);
     let value = if value.is_nan() { f64::NAN } else { value };
     writer.long(value.to_bits().cast_signed());
 }
 
-fn unique(writer: &mut Writer, uuid: Uuid) {
+fn unique(writer: &mut Writer<'_>, uuid: Uuid) {
     let (most, least) = uuid.as_u64_pair();
     writer.object(&UUID);
     writer.long(least.cast_signed());
     writer.long(most.cast_signed());
 }
 
-fn decimal(writer: &mut Writer, text: &str) -> bool {
+fn decimal(writer: &mut Writer<'_>, text: &str) -> bool {
     let special = SPECIALS.iter().find(|(name, _)| *name == text).map(|(_, constant)| *constant);
     if special.is_none() && parse_decimal(text).is_none() {
         return false;
     }
-    writer.object(&SPECIAL_DECIMAL);
     if let Some(constant) = special {
+        if writer.recall(Shared::Special(constant)) {
+            return true;
+        }
+        let handle = writer.object(&SPECIAL_DECIMAL);
+        writer.remember(Shared::Special(constant), handle);
         writer.null();
         writer.enumeration(&SPECIAL_VALUE, constant);
     } else {
+        writer.object(&SPECIAL_DECIMAL);
         big_decimal(writer, text);
         writer.null();
     }
@@ -273,7 +281,7 @@ fn parse_decimal(text: &str) -> Option<(BigInt, i32)> {
     Some((BigInt::parse_bytes(&digits, 10)?, scale))
 }
 
-fn big_decimal(writer: &mut Writer, text: &str) -> bool {
+fn big_decimal(writer: &mut Writer<'_>, text: &str) -> bool {
     let Some((unscaled, scale)) = parse_decimal(text) else { return false };
     let (sign, magnitude) = unscaled.to_bytes_be();
     let (signum, magnitude) = match sign {
@@ -281,14 +289,22 @@ fn big_decimal(writer: &mut Writer, text: &str) -> bool {
         Sign::NoSign => (0, Vec::new()),
         Sign::Plus => (1, magnitude),
     };
+    let compact = text.strip_prefix(['-', '+']).unwrap_or(text).len() <= 18;
+    let small = i8::try_from(&unscaled).ok().filter(|value| compact && (-16..=16).contains(value));
+    let small = small.map(Shared::BigInteger);
     writer.object(&BIG_DECIMAL);
     writer.int(scale);
-    writer.object(&BIG_INTEGER);
-    for value in [-1, -1, -2, -2, signum] {
-        writer.int(value);
+    if !small.is_some_and(|small| writer.recall(small)) {
+        let handle = writer.object(&BIG_INTEGER);
+        if let Some(small) = small {
+            writer.remember(small, handle);
+        }
+        for value in [-1, -1, -2, -2, signum] {
+            writer.int(value);
+        }
+        writer.bytes(&magnitude);
+        writer.end();
     }
-    writer.bytes(&magnitude);
-    writer.end();
     writer.end();
     true
 }
@@ -332,7 +348,13 @@ fn moment(at: Stamp) -> Option<Moment> {
     })
 }
 
-fn time(writer: &mut Writer, kind: u8, at: Moment, offset: Option<i32>) {
+fn time(writer: &mut Writer<'_>, kind: u8, at: Moment, offset: Option<i32>) {
+    let infinities = if kind == LOCAL_DATE { &DATE_INFINITY } else { &TIME_INFINITY };
+    let infinite = infinities.iter().position(|infinite| *infinite == at);
+    let infinite = infinite.map(|at| Shared::Infinity(kind, at));
+    if infinite.is_some_and(|infinite| writer.recall(infinite)) {
+        return;
+    }
     let mut data = Vec::with_capacity(20);
     data.push(kind);
     data.extend(at.year.to_be_bytes());
@@ -357,7 +379,10 @@ fn time(writer: &mut Writer, kind: u8, at: Moment, offset: Option<i32>) {
             data.extend(seconds.to_be_bytes());
         }
     }
-    writer.object(&TIME);
+    let handle = writer.object(&TIME);
+    if let Some(infinite) = infinite {
+        writer.remember(infinite, handle);
+    }
     writer.block(&data);
 }
 
@@ -755,6 +780,37 @@ mod tests {
             ),
             edge(r#"["happy"]"#)
         );
+    }
+
+    #[test]
+    fn objects_java_writes_once_are_referred_back_to() {
+        let json = || Class::Object("json".into());
+        let cases: [(&str, Vec<Class>, &str); 4] = [
+            (
+                "aced0005757200135b4c6a6176612e6c616e672e4f626a6563743b90ce589f1073296c02000078700000000473720024696f2e646562657a69756d2e646174612e5370656369616c56616c7565446563696d616c00000000000000010200024c000c646563696d616c56616c75657400164c6a6176612f6d6174682f426967446563696d616c3b4c000c7370656369616c56616c75657400334c696f2f646562657a69756d2f646174612f5370656369616c56616c7565446563696d616c245370656369616c56616c75653b7870737200146a6176612e6d6174682e426967446563696d616c54c71557f981284f0300024900057363616c654c0006696e7456616c7400164c6a6176612f6d6174682f426967496e74656765723b787200106a6176612e6c616e672e4e756d62657286ac951d0b94e08b020000787000000012737200146a6176612e6d6174682e426967496e74656765728cfc9f1fa93bfb1d030006490008626974436f756e744900096269744c656e67746849001366697273744e6f6e7a65726f427974654e756d49000c6c6f776573745365744269744900067369676e756d5b00096d61676e69747564657400025b427871007e0008fffffffffffffffffffffffefffffffe00000001757200025b42acf317f8060854e0020000787000000001017878707371007e00027371007e0006000000007371007e000afffffffffffffffffffffffefffffffe000000017571007e000d00000001017878707371007e00027371007e0006000000117371007e000afffffffffffffffffffffffefffffffe000000017571007e000d00000001017878707371007e00027371007e0006000000117371007e000afffffffffffffffffffffffefffffffeffffffff7571007e000d0000000101787870",
+                vec![Decimal, Decimal, Decimal, Decimal],
+                r#"["0.000000000000000001","1","0.00000000000000001","-0.00000000000000001"]"#,
+            ),
+            (
+                "aced0005757200135b4c6a6176612e6c616e672e4f626a6563743b90ce589f1073296c02000078700000000673720024696f2e646562657a69756d2e646174612e5370656369616c56616c7565446563696d616c00000000000000010200024c000c646563696d616c56616c75657400164c6a6176612f6d6174682f426967446563696d616c3b4c000c7370656369616c56616c75657400334c696f2f646562657a69756d2f646174612f5370656369616c56616c7565446563696d616c245370656369616c56616c75653b7870707e720031696f2e646562657a69756d2e646174612e5370656369616c56616c7565446563696d616c245370656369616c56616c756500000000000000001200007872000e6a6176612e6c616e672e456e756d000000000000000012000078707400034e414e7371007e0002737200146a6176612e6d6174682e426967446563696d616c54c71557f981284f0300024900057363616c654c0006696e7456616c7400164c6a6176612f6d6174682f426967496e74656765723b787200106a6176612e6c616e672e4e756d62657286ac951d0b94e08b020000787000000000737200146a6176612e6d6174682e426967496e74656765728cfc9f1fa93bfb1d030006490008626974436f756e744900096269744c656e67746849001366697273744e6f6e7a65726f427974654e756d49000c6c6f776573745365744269744900067369676e756d5b00096d61676e69747564657400025b427871007e000dfffffffffffffffffffffffefffffffe00000001757200025b42acf317f8060854e00200007870000000010178787071007e00057371007e00027371007e000b0000000171007e001178707371007e00027371007e000b000000007371007e000ffffffffffffffffffffffffefffffffe000000017571007e001200000001117878707371007e00027371007e000b000000007371007e000ffffffffffffffffffffffffefffffffe000000017571007e00120000000111787870",
+                vec![Decimal, Decimal, Decimal, Decimal, Decimal, Decimal],
+                r#"["NaN","1","NaN","0.1","17","17"]"#,
+            ),
+            (
+                "aced0005757200135b4c6a6176612e6c616e672e4f626a6563743b90ce589f1073296c0200007870000000067372000d6a6176612e74696d652e536572955d84ba1b2248b20c000078707707030059af6b06157871007e00037371007e0002770805ee943c910510e87871007e00047371007e000277090a116bd2d20810e8007871007e0005",
+                vec![Date, Date, DateTime, DateTime, Instant, Instant],
+                r#"["infinity","infinity","-infinity","-infinity","infinity","infinity"]"#,
+            ),
+            (
+                "aced0005757200135b4c6a6176612e6c616e672e4f626a6563743b90ce589f1073296c0200007870000000037372001c6f72672e706f737467726573716c2e7574696c2e50476f626a6563744bf895caac6f64440200024c0004747970657400124c6a6176612f6c616e672f537472696e673b4c000576616c756571007e000378707400046a736f6e740001317371007e000271007e0005740001327371007e00027400056a736f6e6274000133",
+                vec![json(), json(), Class::Object("jsonb".into())],
+                r#"["1","2","3"]"#,
+            ),
+        ];
+        for (java, classes, values) in cases {
+            assert_eq!(serialize(Some(&edge(values)), &classes), java, "{values}");
+            assert_eq!(texts(java), edge(values), "{values}");
+        }
     }
 
     #[test]

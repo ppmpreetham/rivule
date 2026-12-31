@@ -357,7 +357,7 @@ impl<'c> Connector<'c, Connected> {
     fn started(&self) -> Result<(), Error> {
         self.config.backoff.checked()?;
         self.engine.meters().register();
-        Ok(())
+        self.config.overrides().map(drop)
     }
 
     async fn first_offset(&mut self, slot: &Slot) -> Result<Offset, Error> {
@@ -370,9 +370,11 @@ impl<'c> Connector<'c, Connected> {
             None => current_lsn(&self.client).await?,
         };
         let xid = current_xid(&self.client).await?;
-        let offset = Offset::starting(start, xid, Utc::now().timestamp_micros());
+        let mut offset = Offset::starting(start, xid, Utc::now().timestamp_micros());
         if reads {
-            self.snapshot(slot, &offset).await?;
+            if let Some(micros) = self.snapshot(slot, &offset).await? {
+                offset.micros = micros;
+            }
         } else {
             self.skipped().await?;
         }
@@ -394,7 +396,7 @@ impl<'c> Connector<'c, Connected> {
         Ok(Slot { start: Some(start.parse()?), exported, fresh: true })
     }
 
-    async fn snapshot(&mut self, slot: &Slot, offset: &Offset) -> Result<(), Error> {
+    async fn snapshot(&mut self, slot: &Slot, offset: &Offset) -> Result<Option<i64>, Error> {
         let (begin, consistent) = opening(self.config.isolation, slot.fresh);
         let (begin, consistent) = if let Some(id) = &slot.exported {
             let begin =
@@ -403,7 +405,7 @@ impl<'c> Connector<'c, Connected> {
         } else {
             (Cow::Borrowed(begin), consistent)
         };
-        let scope = Scope::Captured(&self.config.overrides, consistent);
+        let scope = Scope::Captured(self.config.overrides()?, consistent);
         self.catalog().snapshot(&begin, scope, offset).await
     }
 }
@@ -414,12 +416,14 @@ impl Catalog<'_, '_> {
         begin: &str,
         scope: Scope<'_>,
         offset: &Offset,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<i64>, Error> {
         let snapshot = &self.engine.meters().snapshot;
         snapshot.started();
         initial(self.engine, Status::Started, &[]).await?;
         let read = match self.read_tables(begin, scope, offset).await {
-            Ok(()) => self.client.batch_execute("ROLLBACK").await.map_err(Error::from),
+            Ok(micros) => {
+                self.client.batch_execute("ROLLBACK").await.map(|()| micros).map_err(Error::from)
+            }
             Err(error) => {
                 if let Err(cause) = self.client.batch_execute("ROLLBACK").await {
                     tracing::warn!(%cause, "the snapshot transaction was not rolled back");
@@ -428,7 +432,7 @@ impl Catalog<'_, '_> {
             }
         };
         let read = match read {
-            Ok(()) if self.engine.until_beat().is_some() => self.beat().await,
+            Ok(micros) if self.engine.until_beat().is_some() => self.beat().await.map(|()| micros),
             read => read,
         };
         if let Err(error) = &read {
@@ -446,7 +450,7 @@ impl Catalog<'_, '_> {
             Status::Aborted
         };
         let notified = initial(self.engine, status, &[]).await;
-        read.and(notified)
+        read.and_then(|micros| notified.map(|()| micros))
     }
 
     pub async fn beat(&mut self) -> Result<(), Error> {
@@ -462,7 +466,7 @@ impl Catalog<'_, '_> {
         begin: &str,
         scope: Scope<'_>,
         offset: &Offset,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<i64>, Error> {
         let requested = scope.patterns()?;
         self.client.batch_execute(begin).await?;
         let offset = &Offset { micros: transaction_micros(self.client).await?, ..*offset };
@@ -539,9 +543,11 @@ impl Catalog<'_, '_> {
             ];
             initial(self.engine, Status::TableScanCompleted, &data).await?;
         }
+        let micros = held.is_some().then_some(offset.micros);
         let held = held.map(|held| Held { snapshot: SnapshotRecord::Last, ..held });
         release(self.engine, self.config, offset, held).await?;
-        Ok(self.engine.flush().await?)
+        self.engine.flush().await?;
+        Ok(micros)
     }
 
     async fn lock(&self, tables: &[Found]) -> Result<(), Error> {
@@ -693,7 +699,7 @@ impl Connector<'_, Positioned<'_>> {
             let read = attendance.unless_stopped(Box::pin(read)).await;
             engine.set_blocking(false);
             match read {
-                Ok(Some(())) => {}
+                Ok(Some(_)) => {}
                 Ok(None) => {
                     if !running && engine.meters().snapshot.is_running() {
                         interrupted(engine, true).await;

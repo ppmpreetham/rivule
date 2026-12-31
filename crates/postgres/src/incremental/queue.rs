@@ -26,6 +26,7 @@ pub struct Queue {
     pub(super) signals: VecDeque<Signal>,
     pub(super) tables: VecDeque<Request>,
     pub(super) position: Option<Position>,
+    pub(super) resumed: Option<(Keys, Option<u64>)>,
     pub(super) correlation: Option<Box<str>>,
     pub changed: bool,
 }
@@ -127,7 +128,7 @@ impl Queue {
 
     pub fn skip(&mut self) {
         self.tables.pop_front();
-        (self.position, self.changed) = (None, true);
+        (self.position, self.resumed, self.changed) = (None, None, true);
     }
 
     pub fn stop<'a>(&mut self, expanded: &[&'a str]) -> (Vec<&'a str>, bool) {
@@ -162,12 +163,20 @@ impl Serialize for Queue {
         let mut map = serializer.serialize_map(None)?;
         if !self.tables.is_empty() {
             let position = self.position.as_ref();
-            let classes = position.map_or(&[][..], |position| &position.classes);
-            let last = position.and_then(|position| position.last.as_ref());
+            let (last, classes) = match (position, &self.resumed) {
+                (Some(position), _) => (position.last.as_ref(), &*position.classes),
+                (None, Some(((last, classes), _))) => (Some(last), &**classes),
+                (None, None) => (None, &[][..]),
+            };
             map.serialize_entry(PRIMARY_KEY, &serialize(last, classes))?;
             let end = position.map(|position| &position.end);
             map.serialize_entry(MAXIMUM_KEY, &serialize(end, classes))?;
-            if let Some(rows) = position.and_then(|position| position.rows) {
+            let rows = match (position, &self.resumed) {
+                (Some(position), _) => position.rows,
+                (None, Some((_, rows))) => *rows,
+                (None, None) => None,
+            };
+            if let Some(rows) = rows {
                 map.serialize_entry(TOTAL_ROWS, &rows.to_string())?;
             }
             let collections = self.tables.iter().map(Request::stored).collect::<Vec<_>>();
@@ -254,27 +263,22 @@ impl Stored {
             .ok(),
             Some(value) => value.as_u64(),
         };
-        let position = match (maximum, primary) {
-            _ if tables.is_empty() => None,
+        let (position, resumed) = match (maximum, primary) {
+            _ if tables.is_empty() => (None, None),
             _ if !current => {
                 tracing::warn!(
                     "the saved incremental snapshot position belongs to a table that is not read; the next table is read from its start"
                 );
-                None
+                (None, None)
             }
             (Some((end, classes)), last) => {
-                Some(Position { last: last.map(|(last, _)| last), end, rows, classes })
+                (Some(Position { last: last.map(|(last, _)| last), end, rows, classes }), None)
             }
-            (None, Some(_)) => {
-                tracing::warn!(
-                    "the incremental snapshot offset has a chunk position but no maximum key; the table is read again from its start"
-                );
-                None
-            }
-            (None, None) => None,
+            (None, primary) => (None, primary.map(|primary| (primary, rows))),
         };
         let correlation = self.correlation.map(Into::into);
-        Ok(Queue { signals: signals.collect(), tables, position, correlation, changed: false })
+        let signals = signals.collect();
+        Ok(Queue { signals, tables, position, resumed, correlation, changed: false })
     }
 }
 
@@ -419,6 +423,24 @@ mod tests {
         assert!(position.last.is_none());
         assert_eq!(&*position.end, [Some("5".into())]);
         assert_eq!((position.rows, queue.correlation.as_deref()), (Some(7), Some("sig-1")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_chunk_position_without_a_maximum_key_is_kept_like_java() -> Result<(), serde_json::Error> {
+        let mut offset = java_offset();
+        offset["incremental_snapshot_primary_key"] = FIVE.into();
+        offset["incremental_snapshot_maximum_key"] = "aced000570".into();
+        let mut queue = serde_json::from_value::<Queue>(offset)?;
+        assert!(queue.position.is_none());
+        let ((last, _), rows) = queue.resumed.as_ref().expect("a chunk position");
+        assert_eq!((&**last, *rows), (&[Some("5".into())][..], Some(7)));
+        let saved = serde_json::to_value(&queue)?;
+        assert_eq!(saved["incremental_snapshot_total_rows"], "7");
+        assert_eq!(saved["incremental_snapshot_primary_key"], FIVE);
+        assert_eq!(saved["incremental_snapshot_maximum_key"], "aced000570");
+        queue.skip();
+        assert!(queue.resumed.is_none());
         Ok(())
     }
 

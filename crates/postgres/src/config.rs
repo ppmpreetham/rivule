@@ -122,7 +122,9 @@ pub struct Config {
     #[serde(rename = "snapshot.select.statement.overrides")]
     overridden: Option<String>,
     #[serde(skip)]
-    pub overrides: Selects,
+    overrides: Selects,
+    #[serde(skip)]
+    unparsed: Option<Box<str>>,
     #[serde(rename = "snapshot.include.collection.list")]
     snapshot_include: Option<String>,
     #[serde(rename = "snapshot.max.threads", default = "default::max_threads")]
@@ -648,10 +650,6 @@ impl Config {
             (locking, _) => locking,
         };
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
-        let overrides = overrides.transpose().unwrap_or_else(|error| {
-            problems.refuse(error);
-            None
-        });
         config.check_ranges(problems);
         if config.poll_millis().is_some_and(|millis| millis > POLL_CAPPED) {
             tracing::warn!(
@@ -691,12 +689,17 @@ impl Config {
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let timescale = timescale::Settings::all(properties)?;
-        let overrides = overrides.unwrap_or_default();
-        let signal_parts = config.signal_collection().and_then(identifier_parts);
+        let (overrides, unparsed) = match overrides {
+            Some(Ok(overrides)) => (overrides, None),
+            Some(Err(name)) => (Selects::default(), Some(name)),
+            None => (Selects::default(), None),
+        };
+        let signal_parts = config.signal_collection().and_then(|text| identifier_parts(text).ok());
         let config = Self {
             tls,
             timescale,
             overrides,
+            unparsed,
             locking,
             backoff,
             identities,
@@ -838,6 +841,13 @@ impl Config {
                 "heartbeat.interval.ms was internally set to 600000 ms since lsn.flush.mode=CONNECTOR_AND_DRIVER requires periodic opportunities to propagate LSNs to Kafka. If this behavior is not desired, explicitly set heartbeat.interval.ms to more than 0 or enable provide.transaction.metadata."
             );
             properties.set(HEARTBEAT.into(), "600000".into());
+        }
+    }
+
+    pub fn overrides(&self) -> Result<&Selects, Error> {
+        match &self.unparsed {
+            Some(name) => Err(Error::TableName(name.as_ref().into())),
+            None => Ok(&self.overrides),
         }
     }
 
@@ -983,7 +993,7 @@ impl Config {
     }
 }
 
-fn overrides(properties: &Properties, list: &str) -> Result<Selects, Error> {
+fn overrides(properties: &Properties, list: &str) -> Result<Selects, Box<str>> {
     let mut selects = Vec::new();
     for table in java_split(list, ',').map(java_trim) {
         let Some(statement) = properties.get(&format!("{SOURCE}{OVERRIDE}{table}")) else {
@@ -995,7 +1005,7 @@ fn overrides(properties: &Properties, list: &str) -> Result<Selects, Error> {
         if table.is_empty() {
             continue;
         }
-        let id = table_id(table).ok_or_else(|| Error::TableName(table.into()))?;
+        let id = table_id(table).map_err(|unparsed| unparsed.to_string().into_boxed_str())?;
         selects.push((id, java_trim(statement).to_owned()));
     }
     Ok(selects.into_iter().collect())
@@ -1533,7 +1543,6 @@ mod tests {
             "snapshot.fetch.size=2147483648",
             "snapshot.max.threads=2147483648",
             "snapshot.delay.ms=9223372036854775808",
-            "snapshot.select.statement.overrides=public..a\nsnapshot.select.statement.overrides.public..a=SELECT 1",
         ] {
             assert!(parse(&format!("{REQUIRED}{bad}")).is_err(), "{bad}");
         }
@@ -1650,6 +1659,20 @@ mod tests {
         );
         let config = parse(&trailing).expect("config");
         assert_eq!(config.overrides.select("public.a"), Select::Statement("SELECT 1 AS id"));
+    }
+
+    #[test]
+    fn an_unparsable_override_name_fails_only_when_the_snapshot_starts() {
+        let text = format!(
+            "{REQUIRED}snapshot.select.statement.overrides=public.a,public..b,public.c\n\
+            snapshot.select.statement.overrides.public.a=SELECT 1\n\
+            snapshot.select.statement.overrides.public..b=SELECT 2"
+        );
+        let config = parse(&text).expect("config");
+        let error = config.overrides().err().map(|error| error.to_string());
+        assert_eq!(error.as_deref(), Some("Unexpected input: ."));
+        let unused = format!("{REQUIRED}snapshot.select.statement.overrides=public..b");
+        assert!(parse(&unused).expect("config").overrides().is_ok());
     }
 
     #[test]

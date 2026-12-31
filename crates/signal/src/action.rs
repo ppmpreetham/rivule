@@ -301,8 +301,8 @@ fn keyed(conditions: Vec<Condition>) -> Result<Selects, Error> {
     let mut keyed = Vec::<(String, String)>::with_capacity(conditions.len());
     for Condition { data_collection, filter } in conditions {
         let data_collection = data_collection.unwrap_or_default();
-        let id =
-            table_id(&data_collection).ok_or_else(|| Error::TableId(data_collection.into()))?;
+        let id = table_id(&data_collection)
+            .map_err(|unparsed| Error::TableId(unparsed.to_string().into_boxed_str()))?;
         let filter = filter.ok_or(Error::NullPointer)?;
         if let Some((_, merged)) = keyed.iter().find(|(known, _)| *known == id) {
             return Err(Error::DuplicateCondition(
@@ -366,7 +366,10 @@ mod tests {
         let missing = request(r#"{"data-collection":"s.b"}"#);
         assert_eq!(missing.as_deref(), Some("java.lang.NullPointerException"));
         assert_eq!(request(r#"{"data-collection":"s.a","filter":""}"#), None);
-        assert!(request(r#"{"data-collection":"\"s","filter":""}"#).is_some());
+        let unparsed = request(r#"{"data-collection":"\"s","filter":""}"#);
+        assert_eq!(unparsed.as_deref(), Some(r#"Invalid identifier: "s"#));
+        let unexpected = request(r#"{"data-collection":"s..a","filter":""}"#);
+        assert_eq!(unexpected.as_deref(), Some("Unexpected input: ."));
         assert_eq!(
             request(r#"{"data-collection":"s.a","filter":{}}"#).as_deref(),
             Some("java.lang.NullPointerException")

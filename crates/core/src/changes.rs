@@ -113,6 +113,14 @@ enum LooseText<'a> {
 #[derive(Deserialize)]
 struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Unparsed {
+    #[error("Unexpected input: {0}")]
+    Unexpected(char),
+    #[error("Invalid identifier: {0}")]
+    Identifier(Box<str>),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Invalid {
     #[error("Invalid identifier: {0}")]
@@ -182,8 +190,7 @@ pub const fn java_whitespace(char: char) -> bool {
     )
 }
 
-#[must_use]
-pub fn identifier_parts(text: &str) -> Option<Vec<String>> {
+pub fn identifier_parts(text: &str) -> Result<Vec<String>, Unparsed> {
     let (mut parts, mut state, mut chars) =
         (Vec::<String>::new(), Parse::Start, text.chars().peekable());
     while let Some(char) = chars.next() {
@@ -191,7 +198,9 @@ pub fn identifier_parts(text: &str) -> Option<Vec<String>> {
             (Parse::Plain, _) if java_whitespace(char) => Parse::Ended,
             (Parse::Start | Parse::Next | Parse::Ended, _) if java_whitespace(char) => state,
             (Parse::Plain | Parse::Ended, '.') => Parse::Next,
-            (Parse::Ended, _) | (Parse::Start | Parse::Next, '.') => return None,
+            (Parse::Ended, _) | (Parse::Start | Parse::Next, '.') => {
+                return Err(Unparsed::Unexpected(char));
+            }
             (Parse::Start | Parse::Next, '"' | '\'' | '`') => {
                 parts.push(String::new());
                 Parse::Quoted(char)
@@ -209,11 +218,13 @@ pub fn identifier_parts(text: &str) -> Option<Vec<String>> {
             }
         };
     }
-    matches!(state, Parse::Plain | Parse::Ended).then_some(parts)
+    match state {
+        Parse::Plain | Parse::Ended => Ok(parts),
+        _ => Err(Unparsed::Identifier(text.into())),
+    }
 }
 
-#[must_use]
-pub fn table_id(text: &str) -> Option<String> {
+pub fn table_id(text: &str) -> Result<String, Unparsed> {
     identifier_parts(text).map(|parts| parts[..parts.len().min(3)].join("."))
 }
 
@@ -262,7 +273,7 @@ impl<'a> TableChange<'a> {
 impl TableId {
     pub fn parse(text: &str) -> Result<Self, Invalid> {
         let invalid = || Invalid::Id(text.into());
-        let mut parts = identifier_parts(text).ok_or_else(invalid)?.into_iter();
+        let mut parts = identifier_parts(text).map_err(|_| invalid())?.into_iter();
         let (first, second, third) = (parts.next(), parts.next(), parts.next());
         Ok(match (first, second, third) {
             (Some(table), None, _) => Self { catalog: None, schema: None, table },
@@ -337,9 +348,9 @@ mod tests {
 
     #[test]
     fn identifiers_skip_java_whitespace_only() {
-        assert_eq!(identifier_parts("s .\u{1f}t\u{3000}"), Some(vec!["s".into(), "t".into()]));
-        assert_eq!(identifier_parts("s.\u{a0}t"), Some(vec!["s".into(), "\u{a0}t".into()]));
-        assert_eq!(identifier_parts("s.t\u{85}"), Some(vec!["s".into(), "t\u{85}".into()]));
+        assert_eq!(identifier_parts("s .\u{1f}t\u{3000}"), Ok(vec!["s".into(), "t".into()]));
+        assert_eq!(identifier_parts("s.\u{a0}t"), Ok(vec!["s".into(), "\u{a0}t".into()]));
+        assert_eq!(identifier_parts("s.t\u{85}"), Ok(vec!["s".into(), "t\u{85}".into()]));
     }
 
     const ALTER: &str = r#"{
@@ -454,10 +465,21 @@ mod tests {
     fn table_ids_follow_java_parsing() {
         let ids = [" s1 . a ", r#""s.1"."a""b""#, "d.s.t.x", "a..b", r#""open"#, "s 1.a"];
         let expected = [Some("s1.a"), Some(r#"s.1.a"b"#), Some("d.s.t"), None, None, None];
-        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
+        assert_eq!(ids.map(|id| table_id(id).ok()), expected.map(|id| id.map(String::from)));
         let ids = [r#"s"1.a"#, r#""".a"#, "`s`.'a'", "a."];
         let expected = [Some(r#"s"1.a"#), Some(".a"), Some("s.a"), None];
-        assert_eq!(ids.map(table_id), expected.map(|id| id.map(String::from)));
+        assert_eq!(ids.map(|id| table_id(id).ok()), expected.map(|id| id.map(String::from)));
+        let errors = ["a..b", ".a", "s 1.a", r#""open"#, "a.", " "].map(|id| table_id(id).err());
+        let errors = errors.map(|error| error.map(|error| error.to_string()));
+        let expected = [
+            "Unexpected input: .",
+            "Unexpected input: .",
+            "Unexpected input: 1",
+            r#"Invalid identifier: "open"#,
+            "Invalid identifier: a.",
+            "Invalid identifier:  ",
+        ];
+        assert_eq!(errors, expected.map(|text| Some(text.to_owned())));
         let one = TableId::parse("t").expect("an id");
         assert_eq!((one.names(), one.to_string()), (None, "t".into()));
     }
