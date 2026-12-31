@@ -526,7 +526,7 @@ mod tests {
         let arena = Bump::new();
         let text = r#"{"a":1e999,"b":-1e999,"c":[1.5,2e400]}"#;
         let document = DROP.parse(text, &arena, None).expect("expands");
-        let json = serde_json::to_string(&document.with(Form::Text)).unwrap_or_default();
+        let json = serde_json::to_string(&document.with(Form::TEXT)).unwrap_or_default();
         assert_eq!(json, r#"{"a":"Infinity","b":"-Infinity","c":[1.5,"Infinity"]}"#);
         let mut plain = Vec::new();
         rivule_format::write_java(&document.with(Form::String), &mut plain).expect("text");

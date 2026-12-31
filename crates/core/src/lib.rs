@@ -12,7 +12,10 @@ mod structured;
 mod text;
 mod wkb;
 
-pub use blob::{Blob, Bytes, Form, HexBytes, HexText, RawBytes, bits, unscaled};
+pub use blob::{
+    Blob, Bytes, Decimals, Form, HexBytes, HexText, JsonOptions, RawBytes, bits, decimal_text,
+    unscaled,
+};
 pub use changes::{
     ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, identifier_parts,
     same_name, table_id,
@@ -23,12 +26,14 @@ pub use event::{
 };
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
 pub use java::{
-    JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, java_compare,
-    java_hash,
+    JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaOrder, JavaReal, JavaText, JsonNumber,
+    java_compare, java_hash,
 };
 pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, FieldNamers, Kind as NameKind, Namer};
-pub use schema::{DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Type};
+pub use schema::{
+    DECIMAL, DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Shown, Type,
+};
 pub use structured::{Moment, Structure, Structured, TimeOfDay};
 pub use text::serialize_text;
 pub use wkb::{Spatial, skipped_ewkb};

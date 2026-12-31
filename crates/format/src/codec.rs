@@ -2,7 +2,7 @@ use std::io::Write;
 
 use arrayvec::ArrayVec;
 use rivule_config::{any_case, flag, java_trim};
-use rivule_core::{Form, Schema, Type};
+use rivule_core::{Decimals, Form, JsonOptions, Schema, Type};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::ser::SerializerConfig;
 
@@ -41,6 +41,18 @@ pub struct Settings {
     _cache: Option<u32>,
     #[serde(rename = ".json.schemas.cache.size", default)]
     _cloud_cache: Option<u32>,
+    #[serde(rename = ".decimal.format", default)]
+    decimals: Option<Box<str>>,
+    #[serde(rename = ".replace.null.with.default", default)]
+    replaces_null: Option<Box<str>>,
+    #[serde(rename = ".json.decimal.format", default)]
+    ce_decimals: Option<Box<str>>,
+    #[serde(rename = ".json.replace.null.with.default", default)]
+    ce_replaces_null: Option<Box<str>>,
+    #[serde(rename = ".delegate.converter.type.decimal.format", default)]
+    delegate_decimals: Option<Box<str>>,
+    #[serde(rename = ".delegate.converter.type.replace.null.with.default", default)]
+    delegate_replaces_null: Option<Box<str>>,
     #[serde(rename = ".schema.registry.url")]
     registry: Option<String>,
     #[serde(rename = ".apicurio.registry.url")]
@@ -151,7 +163,7 @@ pub struct Settings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plain {
-    Json { schemas: bool },
+    Json { schemas: bool, options: JsonOptions },
     Text,
     Header,
 }
@@ -175,8 +187,8 @@ pub struct Headed {
 
 #[derive(Debug)]
 pub enum Codec {
-    Json,
-    JsonSchema(Box<str>),
+    Json(JsonOptions),
+    JsonSchema(Box<str>, JsonOptions),
     Text,
     Header,
     Raw,
@@ -184,6 +196,36 @@ pub enum Codec {
     Protobuf { id: u32, root: Root },
     Bytes(Box<Self>),
     Null,
+}
+
+pub fn json_options(
+    decimals: Option<&str>,
+    replaces_null: Option<&str>,
+) -> Result<JsonOptions, Error> {
+    let invalid = |name: &str, value: &str, expected: &str| {
+        Error::Converter(
+            format!("Invalid value {value} for configuration {name}: {expected}").into(),
+        )
+    };
+    let decimals = match decimals.map(java_trim) {
+        None => Decimals::Base64,
+        Some(text) if text.eq_ignore_ascii_case("base64") => Decimals::Base64,
+        Some(text) if text.eq_ignore_ascii_case("numeric") => Decimals::Numeric,
+        Some(text) => {
+            let expected = "String must be one of (case insensitive): NUMERIC, BASE64";
+            return Err(invalid("decimal.format", text, expected));
+        }
+    };
+    let replaces_null = match replaces_null {
+        None => true,
+        Some(text) if java_trim(text).eq_ignore_ascii_case("true") => true,
+        Some(text) if java_trim(text).eq_ignore_ascii_case("false") => false,
+        Some(text) => {
+            let expected = "Expected value to be either true or false";
+            return Err(invalid("replace.null.with.default", text, expected));
+        }
+    };
+    Ok(JsonOptions { decimals, replaces_null })
 }
 
 fn any_case_option<'de, D: serde::Deserializer<'de>>(
@@ -375,6 +417,8 @@ impl Settings {
     fn cloud(&self) -> CloudSettings {
         let text = |value: &Option<Box<str>>| value.as_deref().map(Into::into);
         CloudSettings {
+            json_decimals: text(&self.ce_decimals),
+            json_replaces_null: text(&self.ce_replaces_null),
             serializer: self.ce_serializer,
             data: self.ce_data,
             json_schemas: text(&self.ce_json_schemas),
@@ -392,9 +436,13 @@ impl Settings {
     fn delegate(&self) -> Result<Option<Plain>, Error> {
         Ok(match self.delegate.as_deref() {
             None => None,
-            Some("org.apache.kafka.connect.json.JsonConverter") => {
-                Some(Plain::Json { schemas: self.delegate_schemas })
-            }
+            Some("org.apache.kafka.connect.json.JsonConverter") => Some(Plain::Json {
+                schemas: self.delegate_schemas,
+                options: json_options(
+                    self.delegate_decimals.as_deref(),
+                    self.delegate_replaces_null.as_deref(),
+                )?,
+            }),
             Some("org.apache.kafka.connect.storage.StringConverter") => Some(Plain::Text),
             Some(other) => return Err(Error::Delegate(other.into())),
         })
@@ -418,6 +466,18 @@ impl TryFrom<Settings> for Format {
 
     fn try_from(settings: Settings) -> Result<Self, Error> {
         let apicurio = settings.apicurio()?;
+        let plain_json = matches!(settings.encoding, Encoding::Json | Encoding::JsonByteArray)
+            && settings.apicurio.is_none();
+        let options = if plain_json {
+            json_options(settings.decimals.as_deref(), settings.replaces_null.as_deref())?
+        } else {
+            JsonOptions::KAFKA
+        };
+        if !plain_json && (settings.decimals.is_some() || settings.replaces_null.is_some()) {
+            tracing::warn!(
+                "decimal.format and replace.null.with.default are ignored with this format"
+            );
+        }
         let registry = |name| {
             if let Some(apicurio) = apicurio {
                 return Ok(apicurio);
@@ -430,7 +490,7 @@ impl TryFrom<Settings> for Format {
                 Self::Registered(registry("json")?)
             }
             Encoding::Json | Encoding::JsonByteArray => {
-                Self::Plain(Plain::Json { schemas: settings.schemas })
+                Self::Plain(Plain::Json { schemas: settings.schemas, options })
             }
             Encoding::SimpleString => Self::Plain(Plain::Text),
             Encoding::Binary => Self::Binary(settings.delegate()?),
@@ -452,10 +512,10 @@ impl Plain {
         Ok(match self {
             Self::Text => Codec::Text,
             Self::Header => Codec::Header,
-            Self::Json { schemas: false } => Codec::Json,
-            Self::Json { schemas: true } => {
-                let schema = text::json_text(schema)?;
-                Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into())
+            Self::Json { schemas: false, options } => Codec::Json(options),
+            Self::Json { schemas: true, options } => {
+                let schema = text::json_text(&schema.shown(options.decimals))?;
+                Codec::JsonSchema(format!(r#"{{"schema":{schema},"payload":"#).into(), options)
             }
         })
     }
@@ -472,7 +532,7 @@ impl Format {
 
     #[must_use]
     pub const fn depends_on_schema(&self) -> bool {
-        !matches!(self, Self::Plain(Plain::Json { schemas: false }))
+        !matches!(self, Self::Plain(Plain::Json { schemas: false, .. }))
     }
 
     #[must_use]
@@ -526,7 +586,8 @@ impl Format {
             Self::Registered(registry) => {
                 let text = text::json_text(schema)?;
                 let id = registry.register(topic, role, "KCONNECT", &text).await?;
-                Ok(Codec::JsonSchema(format!(r#"{{"schemaId":{id},"payload":"#).into()))
+                let prefix = format!(r#"{{"schemaId":{id},"payload":"#).into();
+                Ok(Codec::JsonSchema(prefix, JsonOptions::KAFKA))
             }
         }
     }
@@ -540,7 +601,7 @@ impl Codec {
 
     #[must_use]
     pub const fn writes_null(&self) -> bool {
-        matches!(self, Self::Json | Self::JsonSchema(_))
+        matches!(self, Self::Json(_) | Self::JsonSchema(..))
     }
 
     pub fn headers(&self) -> impl Iterator<Item = (&str, &[u8])> {
@@ -562,15 +623,15 @@ impl Codec {
             return inner.encode(view, out);
         }
         let value = &view(match self {
-            Self::Json | Self::JsonSchema(_) => Form::Text,
+            Self::Json(options) | Self::JsonSchema(_, options) => Form::Text(*options),
             Self::Text | Self::Header => Form::String,
             Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Bytes(_) | Self::Null => {
                 Form::Binary
             }
         });
         match self {
-            Self::Json => text::write_json(value, out)?,
-            Self::JsonSchema(prefix) => {
+            Self::Json(_) => text::write_json(value, out)?,
+            Self::JsonSchema(prefix, _) => {
                 out.extend_from_slice(prefix.as_bytes());
                 text::write_json(value, &mut *out)?;
                 out.push(b'}');
@@ -683,11 +744,89 @@ mod tests {
 
     use allocation_counter::measure;
     use chrono::NaiveDate;
-    use rivule_core::{Moment, RawBytes, Schema, Structure, Structured, Type};
+    use rivule_core::{
+        Decimals, Form, JsonOptions, Moment, RawBytes, Schema, Structure, Structured, Type,
+    };
     use serde::Serialize;
 
-    use super::{ApicurioText, Codec, DECIMAL, Error, Headed, Names, Root, header_id};
+    use super::{
+        ApicurioText, Codec, DECIMAL, Error, Format, Headed, Names, Plain, Root, Settings,
+        header_id,
+    };
     use crate::registry::Role;
+
+    fn settings(entries: &[(&str, &str)]) -> Result<Settings, serde_json::Error> {
+        let map = entries.iter().map(|&(key, value)| (key.into(), value.into()));
+        serde_json::from_value(serde_json::Value::Object(map.collect()))
+    }
+
+    #[test]
+    fn json_converter_options_follow_kafka() -> Result<(), Box<dyn StdError>> {
+        let numeric = JsonOptions { decimals: Decimals::Numeric, replaces_null: false };
+        let format = Format::try_from(settings(&[
+            ("", "json"),
+            (".decimal.format", " Numeric "),
+            (".replace.null.with.default", " FALSE"),
+        ])?)?;
+        assert!(
+            matches!(format, Format::Plain(Plain::Json { schemas: true, options }) if options == numeric)
+        );
+        let schema = Schema::logical(Type::Bytes, DECIMAL).parameter("scale", "2").optional();
+        let schema = Schema { default: serde_json::value::to_raw_value("BM4=").ok(), ..schema };
+        let codec = Plain::Json { schemas: true, options: numeric }.codec(&schema)?;
+        let mut out = Vec::new();
+        let mut seen = None;
+        codec.encode(|form| seen = Some(form), &mut out)?;
+        assert_eq!(seen, Some(Form::Text(numeric)));
+        assert!(str::from_utf8(&out)?.contains(r#""default":12.30}"#), "{out:?}");
+        let delegate = Format::try_from(settings(&[
+            ("", "binary"),
+            (".delegate.converter.type", "org.apache.kafka.connect.json.JsonConverter"),
+            (".delegate.converter.type.decimal.format", "NUMERIC"),
+        ])?)?;
+        let expected = JsonOptions { replaces_null: true, ..numeric };
+        assert!(
+            matches!(delegate, Format::Binary(Some(Plain::Json { options, .. })) if options == expected)
+        );
+        for (key, value, message) in [
+            (
+                ".decimal.format",
+                "foo",
+                "Invalid value foo for configuration decimal.format: String must be one of (case insensitive): NUMERIC, BASE64",
+            ),
+            (
+                ".replace.null.with.default",
+                "yes",
+                "Invalid value yes for configuration replace.null.with.default: Expected value to be either true or false",
+            ),
+        ] {
+            let failed = Format::try_from(settings(&[("", "json"), (key, value)])?);
+            assert_eq!(failed.err().map(|error| error.to_string()).as_deref(), Some(message));
+        }
+        let avro = Format::try_from(settings(&[
+            ("", "avro"),
+            (".schema.registry.url", "http://r"),
+            (".decimal.format", "x"),
+        ])?);
+        assert!(avro.is_ok());
+        let spaced =
+            Format::try_from(settings(&[("", "json"), (".replace.null.with.default", " yes ")])?);
+        assert!(
+            spaced
+                .err()
+                .is_some_and(|error| error.to_string().starts_with("Invalid value  yes  for"))
+        );
+        let cloud = Format::try_from(settings(&[
+            ("", "cloudevents"),
+            (".json.decimal.format", "numeric"),
+        ])?)?;
+        assert!(matches!(cloud, Format::CloudEvents(_)));
+        assert!(
+            Format::try_from(settings(&[("", "cloudevents"), (".json.decimal.format", "x")])?)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[derive(Serialize)]
     struct Event {

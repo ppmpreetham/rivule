@@ -2,7 +2,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use arrayvec::ArrayVec;
 use rivule_config::Properties;
-use rivule_core::{Chunk, Description, Fields, Form, Namer, Operation, Row, Schema, Source, Type};
+use rivule_core::{
+    Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
+};
 use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
@@ -313,7 +315,7 @@ impl Layout {
             demands,
             key,
             value: if demands.schemas {
-                Format::Plain(Plain::Json { schemas: true })
+                Format::Plain(Plain::Json { schemas: true, options: JsonOptions::KAFKA })
             } else {
                 format(properties, "debezium.format.value")?.with_header_bytes(bytes)
             },

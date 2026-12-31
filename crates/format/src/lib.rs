@@ -10,11 +10,11 @@ pub use cloud::{
     Cloud, CloudCodec, Data as CloudData, Metadata as CloudMetadata, Origin as CloudOrigin,
     Shape as CloudShape, extension_name,
 };
-pub use codec::{Codec, Format, Plain, Settings};
+pub use codec::{Codec, Format, Plain, Settings, json_options};
 pub use registry::Role;
 pub use text::{JavaSink, NULL_HEADER, encode as write_java, write_json};
 
-const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
+use rivule_core::DECIMAL;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -46,4 +46,6 @@ pub enum Error {
     ApicurioOption(Box<str>),
     #[error("{0}")]
     Token(Box<str>),
+    #[error("{0}")]
+    Converter(Box<str>),
 }

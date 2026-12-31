@@ -603,7 +603,7 @@ mod tests {
             |unit, form| serde_json::to_value(Shifted(Shift { zone, unit }, 0, form)).ok();
         let date = Value::from(JavaDate::millis(-7_200_000, Form::String).to_string());
         assert_eq!(shifted(Unit::Date, Form::String), Some(date));
-        assert_eq!(shifted(Unit::Date, Form::Text), Some(json!(-7_200_000)));
+        assert_eq!(shifted(Unit::Date, Form::TEXT), Some(json!(-7_200_000)));
         assert_eq!(shifted(Unit::Milli, Form::String), Some(json!(-7_200_000)));
     }
 

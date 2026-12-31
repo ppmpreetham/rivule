@@ -1,9 +1,17 @@
 use std::borrow::Cow;
+use std::iter::repeat;
 
-use serde::Serialize;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde::ser::{Error as _, SerializeMap};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 use serde_json::value::RawValue;
 
+use super::{Decimals, JsonNumber, decimal_text};
+
 pub const JSON: &str = "io.debezium.data.Json";
+pub const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 pub const DOUBLE_VECTOR: &str = "io.debezium.data.DoubleVector";
 pub const FLOAT_VECTOR: &str = "io.debezium.data.FloatVector";
 pub const SPARSE_VECTOR: &str = "io.debezium.data.SparseDoubleVector";
@@ -45,36 +53,169 @@ impl Type {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Schema<'a> {
     pub r#type: Type,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<Field<'a>>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub keys: Option<Box<Self>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub values: Option<Box<Self>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<Self>>,
     pub optional: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<Cow<'a, str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<Cow<'a, str>>,
-    #[serde(skip_serializing_if = "Parameters::is_empty")]
     pub parameters: Parameters<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub default: Option<Box<RawValue>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Field<'a> {
-    #[serde(flatten)]
     pub schema: Node<'a>,
-    #[serde(rename = "field")]
     pub name: Cow<'a, str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Shown<'s, 'a> {
+    schema: &'s Schema<'a>,
+    decimals: Decimals,
+}
+
+#[derive(Clone, Copy)]
+struct ShownField<'s, 'a>(&'s Field<'a>, Decimals);
+
+impl Serialize for Shown<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        self.entries(&mut map)?;
+        map.end()
+    }
+}
+
+impl Serialize for ShownField<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        self.0.schema.as_ref().shown(self.1).entries(&mut map)?;
+        map.serialize_entry("field", &self.0.name)?;
+        map.end()
+    }
+}
+
+impl Serialize for Schema<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.shown(Decimals::Base64).serialize(serializer)
+    }
+}
+
+impl Serialize for Field<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ShownField(self, Decimals::Base64).serialize(serializer)
+    }
+}
+
+impl Shown<'_, '_> {
+    fn entries<M: SerializeMap>(self, map: &mut M) -> Result<(), M::Error> {
+        let Self { schema, decimals } = self;
+        map.serialize_entry("type", &schema.r#type)?;
+        if let Some(fields) = &schema.fields {
+            map.serialize_entry("fields", &ShownFields(fields, decimals))?;
+        }
+        for (key, inner) in
+            [("keys", &schema.keys), ("values", &schema.values), ("items", &schema.items)]
+        {
+            if let Some(inner) = inner {
+                map.serialize_entry(key, &inner.shown(decimals))?;
+            }
+        }
+        map.serialize_entry("optional", &schema.optional)?;
+        if let Some(name) = &schema.name {
+            map.serialize_entry("name", name)?;
+        }
+        if let Some(version) = schema.version {
+            map.serialize_entry("version", &version)?;
+        }
+        if let Some(doc) = &schema.doc {
+            map.serialize_entry("doc", doc)?;
+        }
+        if !schema.parameters.is_empty() {
+            map.serialize_entry("parameters", &schema.parameters)?;
+        }
+        match (&schema.default, decimals) {
+            (Some(default), Decimals::Numeric) if schema.has_decimal() => {
+                let value = serde_json::from_str(default.get()).map_err(M::Error::custom)?;
+                map.serialize_entry("default", &Numbers { schema: Some(schema), value: &value })
+            }
+            (Some(default), _) => map.serialize_entry("default", default),
+            (None, _) => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Numbers<'s, 'a> {
+    schema: Option<&'s Schema<'a>>,
+    value: &'s Value,
+}
+
+impl<'s, 'a> Numbers<'s, 'a> {
+    const fn inner(schema: Option<&'s Schema<'a>>, value: &'s Value) -> Self {
+        Self { schema, value }
+    }
+}
+
+impl Serialize for Numbers<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(schema) = self.schema else { return self.value.serialize(serializer) };
+        match self.value {
+            Value::String(encoded) if schema.name.as_deref() == Some(DECIMAL) => {
+                let bytes = STANDARD.decode(encoded).map_err(S::Error::custom)?;
+                let scale = schema.parameters.get("scale").and_then(|scale| scale.parse().ok());
+                let scale = scale.ok_or_else(|| S::Error::custom("a decimal has no scale"))?;
+                JsonNumber(decimal_text(&bytes, scale)).serialize(serializer)
+            }
+            Value::Array(items) if schema.r#type == Type::Array => serializer
+                .collect_seq(items.iter().map(|item| Self::inner(schema.items.as_deref(), item))),
+            Value::Array(entries) if schema.r#type == Type::Map => {
+                serializer.collect_seq(entries.iter().map(|entry| Pair { schema, entry }))
+            }
+            Value::Object(entries) if schema.r#type == Type::Map => serializer.collect_map(
+                entries
+                    .iter()
+                    .map(|(key, value)| (key, Self::inner(schema.values.as_deref(), value))),
+            ),
+            Value::Object(entries) if schema.r#type == Type::Struct => {
+                serializer.collect_map(entries.iter().map(|(key, value)| {
+                    let mut fields = schema.fields.iter().flatten();
+                    let field = fields.find(|field| field.name == **key);
+                    (key, Self { schema: field.map(|field| field.schema.as_ref()), value })
+                }))
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+struct Pair<'s, 'a> {
+    schema: &'s Schema<'a>,
+    entry: &'s Value,
+}
+
+impl Serialize for Pair<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Value::Array(pair) = self.entry else { return self.entry.serialize(serializer) };
+        let sides = [self.schema.keys.as_deref(), self.schema.values.as_deref()]
+            .into_iter()
+            .chain(repeat(None));
+        serializer
+            .collect_seq(pair.iter().zip(sides).map(|(value, side)| Numbers::inner(side, value)))
+    }
+}
+
+struct ShownFields<'s, 'a>(&'s [Field<'a>], Decimals);
+
+impl Serialize for ShownFields<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|field| ShownField(field, self.1)))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -124,6 +265,18 @@ impl From<Type> for Schema<'_> {
 }
 
 impl<'a> Schema<'a> {
+    #[must_use]
+    pub const fn shown(&self, decimals: Decimals) -> Shown<'_, 'a> {
+        Shown { schema: self, decimals }
+    }
+
+    fn has_decimal(&self) -> bool {
+        let inner = [&self.keys, &self.values, &self.items];
+        self.name.as_deref() == Some(DECIMAL)
+            || inner.into_iter().flatten().any(|schema| schema.has_decimal())
+            || self.fields.iter().flatten().any(|field| field.schema.as_ref().has_decimal())
+    }
+
     #[must_use]
     pub fn logical(r#type: Type, name: impl Into<Cow<'a, str>>) -> Self {
         Self { name: Some(name.into()), version: Some(1), ..r#type.into() }
@@ -201,5 +354,40 @@ impl Parameters<'_> {
 impl Serialize for Parameters<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_map(self.0.iter().map(|(key, value)| (key, value)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::value::to_raw_value;
+
+    use super::{DECIMAL, Decimals, Schema, Type};
+
+    #[test]
+    fn numeric_json_writes_decimal_defaults_as_numbers_like_kafka() {
+        let decimal = |scale: &'static str, encoded: &str| {
+            let schema = Schema::logical(Type::Bytes, DECIMAL).parameter("scale", scale).optional();
+            Schema { default: to_raw_value(encoded).ok(), ..schema }
+        };
+        let schema = Schema::logical(Type::Struct, "x")
+            .field("b", decimal("7", "AOThwA=="))
+            .field("c", decimal("7", "AQ=="))
+            .field("t", Schema { default: to_raw_value("AQ==").ok(), ..Type::Bytes.into() });
+        let base64 = serde_json::to_string(&schema).unwrap_or_default();
+        let numeric = serde_json::to_string(&schema.shown(Decimals::Numeric)).unwrap_or_default();
+        assert_eq!(
+            base64
+                .replace(r#""AOThwA==""#, "1.5000000")
+                .replace(r#""AQ==","field":"c""#, r#"1E-7,"field":"c""#),
+            numeric
+        );
+        assert!(numeric.contains(r#""default":1.5000000,"field":"b""#), "{numeric}");
+        assert!(numeric.contains(r#""default":"AQ==","field":"t""#), "{numeric}");
+        assert_eq!(serde_json::to_string(&schema.shown(Decimals::Base64)).ok(), Some(base64));
+        let item = Schema::logical(Type::Bytes, DECIMAL).parameter("scale", "2").optional();
+        let list = Schema::array(item).optional();
+        let list = Schema { default: serde_json::from_str(r#"["BM4=",null]"#).ok(), ..list };
+        let numeric = serde_json::to_string(&list.shown(Decimals::Numeric)).unwrap_or_default();
+        assert!(numeric.ends_with(r#""default":[12.30,null]}"#), "{numeric}");
     }
 }

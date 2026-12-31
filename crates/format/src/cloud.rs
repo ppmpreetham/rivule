@@ -1,5 +1,5 @@
 use rivule_config::{java_split, java_trim};
-use rivule_core::{Adjustment, NameKind, Namer, Schema, Type};
+use rivule_core::{Adjustment, JsonOptions, NameKind, Namer, Schema, Type};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::Error;
 use super::avro::{ANONYMOUS, Names};
-use super::codec::{Codec, avro, registered};
+use super::codec::{Codec, avro, json_options, registered};
 use super::registry::{Registry, Role};
 
 const DEFAULT_METADATA: &str =
@@ -25,6 +25,8 @@ pub enum Serializer {
 
 #[derive(Debug, Default)]
 pub struct CloudSettings {
+    pub json_decimals: Option<Box<str>>,
+    pub json_replaces_null: Option<Box<str>>,
     pub serializer: Option<Serializer>,
     pub data: Option<Serializer>,
     pub json_schemas: Option<Box<str>>,
@@ -43,6 +45,7 @@ pub struct Cloud {
     serializer: Serializer,
     data: Serializer,
     json_schemas: bool,
+    json: JsonOptions,
     registry: Option<(Registry, Box<str>)>,
     pub extensions: bool,
     adjustment: Adjustment,
@@ -200,9 +203,17 @@ impl Cloud {
                     ));
                 }
             };
+        let json = match (serializer, data) {
+            (Serializer::Avro, Serializer::Avro) => JsonOptions::KAFKA,
+            _ => json_options(
+                settings.json_decimals.as_deref(),
+                settings.json_replaces_null.as_deref(),
+            )?,
+        };
         Ok(Self {
             serializer,
             data,
+            json,
             json_schemas: match data {
                 Serializer::Avro => true,
                 Serializer::Json => {
@@ -337,7 +348,7 @@ impl Cloud {
         };
         let (data, id) = match (self.data, &self.registry) {
             (Serializer::Json, _) if self.json_schemas => {
-                let text = super::text::json_text(&data_schema)?;
+                let text = super::text::json_text(&data_schema.shown(self.json.decimals))?;
                 let name = match self.metadata.name {
                     Origin::Header => {
                         let named = data_schema.name.as_deref().unwrap_or_default();
@@ -367,7 +378,7 @@ impl Cloud {
             _ => None,
         };
         let event = match (self.serializer, &self.registry) {
-            (Serializer::Json, _) => Codec::Json,
+            (Serializer::Json, _) => Codec::Json(self.json),
             (Serializer::Avro, Some((registry, _))) => {
                 avro(registry, topic, Role::Value, &self.event_schema(shape)?).await?.0
             }

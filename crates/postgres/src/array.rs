@@ -169,7 +169,7 @@ mod tests {
 
     fn converted(kind: Kind, text: &str, options: &str) -> Option<Json> {
         let config = sample(options);
-        to_value(Array::value(kind, text, Setup { config: &config, form: Form::Text })?).ok()
+        to_value(Array::value(kind, text, Setup { config: &config, form: Form::TEXT })?).ok()
     }
 
     #[test]

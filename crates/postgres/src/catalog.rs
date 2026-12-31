@@ -616,7 +616,7 @@ impl Definition<'_> {
         if field.is_none() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
-        let setup = Setup { config, form: Form::Text };
+        let setup = Setup { config, form: Form::TEXT };
         let declared = |(kind, array): (Kind, bool), expression| {
             let structured = !array && kind.is_struct(config.decimal);
             let text = structured.then(|| struct_default(kind, self.type_name(), expression))??;

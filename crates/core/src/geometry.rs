@@ -237,14 +237,14 @@ mod tests {
 
     #[test]
     fn point_carries_its_wkb() {
-        let json = serde_json::to_string(&Point::new(1.0, 1.0, Form::Text)).expect("json");
+        let json = serde_json::to_string(&Point::new(1.0, 1.0, Form::TEXT)).expect("json");
         assert_eq!(json, r#"{"x":1.0,"y":1.0,"wkb":"AQEAAAAAAAAAAADwPwAAAAAAAPA/","srid":null}"#);
     }
 
     #[test]
     fn ewkb_carries_its_srid() {
         let json = |text, extended| {
-            let ewkb = Ewkb::parse(text, extended, Form::Text)?;
+            let ewkb = Ewkb::parse(text, extended, Form::TEXT)?;
             serde_json::to_string(&ewkb).ok()
         };
         let point = "0101000020730C00001C7C613255DE6540787AA52C435C42C0";
