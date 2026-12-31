@@ -6752,6 +6752,7 @@ version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "envy",
+ "fancy-regex",
  "java-properties",
  "serde",
  "serde_ignored",
