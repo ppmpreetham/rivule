@@ -10,7 +10,7 @@ use rabbitmq_stream_client::types::{
     StreamCreator, SuperStreamProducer,
 };
 use rabbitmq_stream_client::{
-    ConfirmationStatus, Environment, NoDedup, Producer, TlsConfiguration,
+    Client, ClientOptions, ConfirmationStatus, Environment, NoDedup, Producer, TlsConfiguration,
 };
 use rivule_config::{Properties, flag};
 use serde::{Deserialize, Deserializer};
@@ -23,6 +23,8 @@ use crate::error::Error;
 const PREFIX: &str = "debezium.sink.rabbitmqstream.";
 const FRAME: usize = 1000 * 1000;
 const OVERHEAD: usize = 32;
+const NEGOTIATED: usize = 1024 * 1024;
+const HEADER: usize = 64;
 const UNITS: [(&str, u32); 4] = [("kb", 1), ("mb", 2), ("gb", 3), ("tb", 4)];
 const ROUTE_BY_ID: RoutingStrategy =
     RoutingStrategy::HashRoutingStrategy(HashRoutingMurmurStrategy { routing_extractor: &id });
@@ -79,8 +81,8 @@ struct Settings {
     null: String,
     #[serde(rename = "rpctimeout")]
     _rpc_timeout: Option<String>,
-    #[serde(rename = "requestedmaxframesize")]
-    _frame: Option<String>,
+    #[serde(rename = "requestedmaxframesize", default)]
+    frame: u32,
     #[serde(rename = "maxproducersbyconnection")]
     _max_producers: Option<String>,
     #[serde(rename = "maxtrackingconsumersbyconnection")]
@@ -180,9 +182,12 @@ fn bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::E
     bytes.map(Some).ok_or_else(|| serde::de::Error::custom("too many bytes"))
 }
 
-fn size(message: &Message<'_>) -> usize {
+fn size(message: &Message<'_>, filter: Option<&str>) -> usize {
     let part = |part: Option<&[u8]>| part.map_or(0, <[u8]>::len) + OVERHEAD;
-    let headers = message.headers().map(|(name, value)| name.len() + part(Some(value)));
+    let headers = message.headers().map(|(name, value)| {
+        let filtered = if filter == Some(name) { part(Some(value)) } else { 0 };
+        name.len() + part(Some(value)) + filtered
+    });
     part(message.key) + part(message.value) + headers.sum::<usize>()
 }
 
@@ -191,6 +196,17 @@ fn existing(created: Result<(), StreamCreateError>) -> Result<(), StreamCreateEr
         Err(StreamCreateError::Create { status: ResponseCode::StreamAlreadyExists, .. }) => Ok(()),
         created => created,
     }
+}
+
+fn filter_value(record: &Record, name: &str) -> String {
+    let value = record.application_properties().and_then(|all| all.get(name));
+    let value = value.and_then(|value| value.to_owned().try_into().ok());
+    value.unwrap_or_else(|| {
+        tracing::warn!(
+            "Property '{name}' not found in message application properties. Filter will return null."
+        );
+        String::new()
+    })
 }
 
 fn id(record: &Record) -> String {
@@ -219,6 +235,42 @@ impl Settings {
         builder.build().map_err(Error::StreamTls)
     }
 
+    fn options(&self) -> Result<ClientOptions, Error> {
+        Ok(ClientOptions::builder()
+            .host(&self.host)
+            .port(self.port)
+            .user(&self.username)
+            .password(&self.password)
+            .v_host(&self.vhost)
+            .heartbeat(self.heartbeat)
+            .max_frame_size(self.frame)
+            .client_provided_name(self.id.as_str().into())
+            .load_balancer_mode(true)
+            .tls(self.tls()?)
+            .build())
+    }
+
+    fn frame(&self) -> usize {
+        match usize::try_from(self.frame) {
+            Ok(0) | Err(_) => FRAME,
+            Ok(frame) => frame.min(NEGOTIATED).saturating_sub(HEADER).min(FRAME),
+        }
+    }
+
+    async fn partitions(&self, name: &str) -> Result<(), Error> {
+        let client = Client::connect(self.options()?).await?;
+        let partitions = client.partitions(name.into()).await;
+        if let Err(error) = client.close().await {
+            tracing::warn!(%error, "the RabbitMQ stream locator connection did not close");
+        }
+        let partitions = partitions?;
+        if partitions.is_ok() && !partitions.streams.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NoPartitions(name.into()))
+        }
+    }
+
     fn record(&self, message: &Message<'_>) -> Result<Record, Error> {
         let mut properties = Record::builder().application_properties();
         for (name, value) in message.unique_headers() {
@@ -234,17 +286,7 @@ impl Settings {
 impl RabbitStream {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
         let settings = properties.section_without::<Settings>(PREFIX, &[])?;
-        let environment = Environment::builder()
-            .host(&settings.host)
-            .port(settings.port)
-            .username(&settings.username)
-            .password(&settings.password)
-            .virtual_host(&settings.vhost)
-            .heartbeat(settings.heartbeat)
-            .client_provided_name(&settings.id)
-            .load_balancer_mode(true)
-            .tls(settings.tls()?);
-        let environment = environment.build().await?;
+        let environment = Environment::from_client_option(settings.options()?).await?;
         Ok(Self { environment, settings, targets: HashMap::new() })
     }
 
@@ -278,12 +320,10 @@ impl RabbitStream {
         Self::create(environment, settings, name).await?;
         let filter = settings.filter.as_deref().map(|name| {
             let name = name.to_owned();
-            move |record: &Record| {
-                let value = record.application_properties().and_then(|all| all.get(name.as_str()));
-                value.and_then(|value| value.to_owned().try_into().ok()).unwrap_or_default()
-            }
+            move |record: &Record| filter_value(record, &name)
         });
         Ok(if settings.partitioned {
+            settings.partitions(name).await?;
             let producer = environment.super_stream_producer(ROUTE_BY_ID);
             let producer =
                 filter.into_iter().fold(producer, |of, name| of.filter_value_extractor(name));
@@ -315,15 +355,16 @@ impl RabbitStream {
                 }
             };
             let mut records = Vec::with_capacity(messages.len());
-            let mut room = FRAME;
+            let frame = settings.frame();
+            let mut room = frame;
             for message in messages {
-                let size = size(message);
-                if size > FRAME {
+                let size = size(message, settings.filter.as_deref());
+                if size > frame {
                     return Err(Error::TooLarge(size));
                 }
                 if size > room {
                     target.send(take(&mut records)).await?;
-                    room = FRAME;
+                    room = frame;
                 }
                 room -= size;
                 records.push(settings.record(message)?);
@@ -366,10 +407,41 @@ impl Target {
 
 #[cfg(test)]
 mod tests {
-    use rabbitmq_stream_client::error::StreamCreateError;
-    use rabbitmq_stream_client::types::ResponseCode;
+    use std::error::Error as StdError;
 
-    use super::existing;
+    use rabbitmq_stream_client::error::StreamCreateError;
+    use rabbitmq_stream_client::types::{Message as Record, ResponseCode};
+    use rivule_config::Properties;
+
+    use super::{FRAME, PREFIX, Settings, existing, filter_value};
+
+    fn settings(option: &str) -> Result<Settings, Box<dyn StdError>> {
+        let properties = Properties::parse(&format!("{PREFIX}{option}"))?;
+        Ok(properties.section_without::<Settings>(PREFIX, &[])?)
+    }
+
+    #[test]
+    fn the_requested_frame_size_bounds_the_chunks_like_the_negotiated_one()
+    -> Result<(), Box<dyn StdError>> {
+        assert_eq!(settings("host=h")?.frame(), FRAME);
+        assert_eq!(settings("requestedMaxFrameSize=0")?.frame(), FRAME);
+        assert_eq!(settings("requestedMaxFrameSize=131072")?.frame(), 131_008);
+        assert_eq!(settings("requestedMaxFrameSize=4000000")?.frame(), FRAME);
+        Ok(())
+    }
+
+    #[test]
+    fn the_filter_value_comes_from_the_named_application_property() {
+        let record = Record::builder()
+            .application_properties()
+            .insert("region", "eu")
+            .message_builder()
+            .body("v")
+            .build();
+        assert_eq!(filter_value(&record, "region"), "eu");
+        assert_eq!(filter_value(&record, "other"), "");
+        assert_eq!(filter_value(&Record::builder().body("v").build(), "region"), "");
+    }
 
     #[test]
     fn only_an_existing_stream_is_used_like_the_java_creator() {
