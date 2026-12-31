@@ -775,7 +775,7 @@ impl Transforms {
                 {
                     match answers.next() {
                         None => return Ok(Walk::Ask(Question::Keyless)),
-                        Some(false) => return Err(Error::OutboxCombined),
+                        Some(false) => return Err(Error::OutboxCombined("an outbox event key")),
                         Some(true) => plan.unkeyed = true,
                     }
                     plan.place = route.apply(plan.place, false);

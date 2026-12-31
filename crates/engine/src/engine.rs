@@ -97,7 +97,6 @@ pub struct Engine {
     blocking: bool,
     schema_names: Adjuster,
     field_names: Adjustment,
-    namers: FieldNamers,
     scratch: Vec<u8>,
     meters: &'static Meters,
     naming: Naming,
@@ -272,7 +271,6 @@ impl Engine {
             scratch: Vec::new(),
             schema_names,
             field_names,
-            namers: FieldNamers::default(),
             meters,
         })
     }
@@ -411,7 +409,7 @@ impl Engine {
     }
 
     pub fn field_name<'a>(&mut self, column: &'a str) -> Result<Cow<'a, str>, Error> {
-        Ok(self.namers.adjust(self.field_names, column)?)
+        Ok(FieldNamers::shared().adjust(self.field_names, column)?)
     }
 
     pub async fn define(&mut self, table: Description<'_>) -> Result<Channel, Error> {
@@ -549,7 +547,6 @@ impl Engine {
             envelopes,
             tracer,
             scratch,
-            namers,
             rechunked,
             traced,
             blocking,
@@ -594,7 +591,7 @@ impl Engine {
         let carried = tracer.as_ref().map(|it| outbox.trace(it, Some(row), stamp)).transpose()?;
         let outbox = outbox.ready(row)?;
         arena.reset();
-        let routed = &outbox.read(row, arena, namers)?;
+        let routed = &outbox.read(row, arena)?;
         let named = outbox.envelope(envelopes, &channel.row, routed, scratch)?;
         let shape = routed.document.map(|it| it.shape).filter(|_| layout.value.depends_on_schema());
         lookup.clear();
@@ -606,7 +603,7 @@ impl Engine {
         let ask = |question, (): &()| match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Traced(name) => Ok(carried.as_ref().is_some_and(|it| it.contains_key(name))),
-            Question::Keyless => Ok(routed.keyless(outbox)),
+            Question::Keyless => outbox.keyless(routed, &channel.row),
             Question::Span { .. } | Question::Rechunked => Ok(false),
             Question::Field { step, .. } => {
                 let value = Value { outbox, event: routed, form: Form::Java };
@@ -2551,6 +2548,176 @@ mod tests {
         assert_eq!(names.collect::<Vec<_>>(), [true, true]);
         let other = engine.emit(&channel, Change::Create(Line("{}")), Origin { name: "n" }, None);
         assert!(matches!(other.await, Err(Error::OutboxVersion(None))));
+        Ok(())
+    }
+
+    fn outbox_row(text: Schema<'static>, at: Option<Schema<'static>>) -> Schema<'static> {
+        let row = Schema::logical(Type::Struct, "t.a.Value")
+            .field("id", Schema::from(Type::String))
+            .field("text", text)
+            .field("v", Schema::from(Type::Int32).optional());
+        match at {
+            Some(at) => row.field("at", at),
+            None => row,
+        }
+    }
+
+    async fn outbox_tables(
+        options: &str,
+        [(a, at_a), (b, at_b)]: [(Schema<'static>, Schema<'static>); 2],
+    ) -> Result<Result<bool, Error>, Box<dyn StdError>> {
+        outbox_rows(options, [outbox_row(a, Some(at_a)), outbox_row(b, Some(at_b))]).await
+    }
+
+    async fn outbox_rows(
+        options: &str,
+        rows: [Schema<'static>; 2],
+    ) -> Result<Result<bool, Error>, Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=id\n\
+            debezium.transforms.o.table.field.event.key=id\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.o.table.fields.additional.placement=at:envelope\n{options}"
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let mut outcome = Ok(false);
+        for (name, row) in ["a", "b"].into_iter().zip(rows) {
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some(name),
+                key: Some(schema()),
+                row,
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            outcome =
+                engine.emit(&channel, Change::Create(Line("1")), Origin { name: "n" }, None).await;
+        }
+        Ok(outcome)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_fields_missing_from_one_table_are_checked_by_name_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        let ignore = "debezium.transforms.o.table.field.additional.missing=ignore\n";
+        let string = || Schema::from(Type::String);
+        let rows = |first, second| [outbox_row(string(), first), outbox_row(string(), second)];
+        let text = |outcome: Result<bool, Error>| outcome.err().map(|error| error.to_string());
+        let later = outbox_rows(ignore, rows(None, Some(string().optional())));
+        assert_eq!(text(later.await?).as_deref(), Some("at is not a valid field name"));
+        let required = outbox_rows(ignore, rows(Some(string()), None));
+        assert_eq!(
+            text(required.await?).as_deref(),
+            Some(
+                "Conversion error: null value for field that is required and has no default value"
+            )
+        );
+        let defaulted = Schema { default: serde_json::value::to_raw_value("x").ok(), ..string() };
+        assert!(outbox_rows(ignore, rows(Some(defaulted), None)).await?.is_ok());
+        let optional = outbox_rows(ignore, rows(Some(string().optional()), None));
+        assert!(optional.await?.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_versions_check_values_against_the_first_schema_as_java()
+    -> Result<(), Box<dyn StdError>> {
+        let version = "debezium.transforms.o.table.field.event.schema.version=v\n";
+        let string = || Schema::from(Type::String);
+        let decimal = || Schema::logical(Type::Bytes, "org.apache.kafka.connect.data.Decimal");
+        let bytes =
+            outbox_tables(version, [(string(), string()), (Schema::from(Type::Bytes), string())]);
+        assert!(matches!(bytes.await?, Err(Error::OutboxVersion(None))));
+        let optional =
+            outbox_tables(version, [(string(), string()), (string().optional(), string())]);
+        assert!(optional.await?.is_ok());
+        let json = Schema::logical(Type::String, "io.debezium.data.Json");
+        assert!(outbox_tables(version, [(string(), string()), (json, string())]).await?.is_ok());
+        let at = outbox_tables(version, [(string(), string()), (string(), decimal())]);
+        assert!(matches!(at.await?, Err(Error::OutboxVersion(None))));
+        let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
+        let time = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Time");
+        assert!(outbox_tables(version, [(string(), date), (string(), time)]).await?.is_ok());
+        let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
+        let stamp = Schema::logical(Type::Int64, "org.apache.kafka.connect.data.Timestamp");
+        assert!(outbox_tables(version, [(string(), date), (string(), stamp)]).await?.is_ok());
+        let plain = Schema::from(Type::Int32);
+        let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
+        let dated = outbox_tables(version, [(string(), plain), (string(), date)]);
+        assert!(matches!(dated.await?, Err(Error::OutboxVersion(None))));
+        let items = |kind| Schema::array(Schema::from(kind).optional());
+        let arrays = outbox_tables(
+            version,
+            [(items(Type::Int32), string()), (items(Type::Int64), string())],
+        );
+        assert!(matches!(arrays.await?, Err(Error::OutboxVersion(None))));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_router_after_the_outbox_names_the_key_class_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=o,r\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.route.by.field=text\n\
+            debezium.transforms.o.table.field.event.key=id\n\
+            debezium.transforms.o.table.field.event.payload=text\n\
+            debezium.transforms.r.type=io.debezium.transforms.ByLogicalTableRouter\n\
+            debezium.transforms.r.topic.regex=outbox.event.(.*)\n\
+            debezium.transforms.r.topic.replacement=routed\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let keys = [
+            (Schema::from(Type::String), "java.lang.String"),
+            (Schema::from(Type::Int64), "java.lang.Long"),
+            (Schema::from(Type::Bytes), "java.nio.HeapByteBuffer"),
+            (
+                Schema::logical(Type::Bytes, "org.apache.kafka.connect.data.Decimal"),
+                "java.math.BigDecimal",
+            ),
+        ];
+        for (at, (key, class)) in keys.into_iter().enumerate() {
+            let table = Description {
+                topic: "t.a",
+                database: None,
+                table: Some(["a", "b", "c", "d"][at]),
+                key: Some(schema()),
+                row: Schema::logical(Type::Struct, "t.a.Value")
+                    .field("id", key)
+                    .field("text", Schema::from(Type::String)),
+                chunk: None,
+            };
+            let channel = engine.define(table).await?;
+            let emitted =
+                engine.emit(&channel, Change::Create(Line("1")), Origin { name: "n" }, None);
+            let error = emitted.await.err().map(|error| error.to_string()).unwrap_or_default();
+            let expected =
+                format!("Only Struct objects supported for [Updating schema], found: {class}");
+            assert_eq!(error, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_envelopes_cached_by_payload_check_additional_fields()
+    -> Result<(), Box<dyn StdError>> {
+        let string = || Schema::from(Type::String);
+        let same = outbox_tables("", [(string(), string()), (string(), string().optional())]);
+        assert!(same.await?.is_ok());
+        let other =
+            outbox_tables("", [(string(), string()), (string(), Schema::from(Type::Int64))]);
+        assert!(matches!(other.await?, Err(Error::OutboxVersion(None))));
+        let payload = outbox_tables(
+            "",
+            [(string(), string()), (Schema::from(Type::Bytes), Schema::from(Type::Int64))],
+        );
+        assert!(payload.await?.is_ok());
         Ok(())
     }
 

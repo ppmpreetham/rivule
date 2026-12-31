@@ -1,8 +1,10 @@
 use bumpalo::Bump;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+
 use hashlink::LruCache;
 use rivule_config::{any_case, flag};
 use rivule_core::{
-    Adjustment, Field as Column, FieldNamers, Form, Node, Row, Scalar, Schema, Source, Type,
+    Adjustment, Field as Column, FieldNamers, Form, Node, Row, Scalar, Schema, Source, Type, deep,
 };
 use rivule_format::Codec;
 use rivule_sink::Draft;
@@ -208,18 +210,25 @@ struct Trace {
     required: bool,
 }
 
-const ENVELOPES: usize = 10_000;
+const SEGMENTS: usize = 16;
+const ENVELOPES: usize = 10_000 / SEGMENTS;
+const END: u8 = 0xff;
+const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
+const DATES: [&str; 3] =
+    ["org.apache.kafka.connect.data.Date", "org.apache.kafka.connect.data.Time", CONNECT_TIMESTAMP];
+
+type Segments = Box<[LruCache<Box<[u8]>, Envelope>; SEGMENTS]>;
 
 #[derive(Default)]
 pub struct Envelopes {
     versions: hashbrown::HashMap<(usize, Option<i32>), Envelope>,
-    schemas: hashbrown::HashMap<usize, LruCache<Box<[u8]>, Box<str>>>,
+    schemas: hashbrown::HashMap<usize, Segments>,
+    classes: Vec<u8>,
 }
 
 struct Envelope {
     route: Box<str>,
-    payload: Box<[u8]>,
-    expanded: bool,
+    classes: Box<[u8]>,
 }
 
 pub type Outlets = Tree<Option<Plan>, Option<Outlet>, 1>;
@@ -247,12 +256,6 @@ pub struct Event<'a, R> {
     pub document: Option<Document<'a>>,
     tombstone: bool,
     pub dead: bool,
-}
-
-impl<R: Row> Event<'_, R> {
-    pub fn keyless(&self, outbox: &Outbox) -> bool {
-        self.row.scalar(outbox.key) == Scalar::Null
-    }
 }
 
 pub struct Value<'a, R> {
@@ -315,6 +318,144 @@ fn stamp(settings: &Settings, row: &Schema<'_>) -> Result<Option<(usize, Box<str
             "Unsupported field type INT64 (without logical schema name) for event timestamp".into(),
         )),
     })
+}
+
+fn segments() -> Segments {
+    Box::new(std::array::from_fn(|_| LruCache::new(ENVELOPES)))
+}
+
+fn cached<'s>(
+    segments: &'s mut Segments,
+    key: &[u8],
+    envelope: impl FnOnce() -> Envelope,
+) -> &'s Envelope {
+    let segment = &mut segments[segment(key)];
+    if !segment.contains_key(key) {
+        segment.insert(key.into(), envelope());
+    }
+    segment.get(key).unwrap_or_else(|| unreachable!())
+}
+
+fn segment(key: &[u8]) -> usize {
+    let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(key);
+    usize::try_from(hash >> 60).unwrap_or_default()
+}
+
+fn class(schema: &Schema<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+    out.push(match (schema.optional, &schema.default) {
+        (true, _) => b'?',
+        (false, Some(_)) => b'd',
+        (false, None) => b'!',
+    });
+    out.extend_from_slice(schema.r#type.name().as_bytes());
+    out.push(b':');
+    deep(|| shape(schema, out))
+}
+
+fn shape(schema: &Schema<'_>, out: &mut Vec<u8>) -> Result<(), Error> {
+    let inner = |schema: &Option<Box<Schema<'_>>>, out: &mut Vec<u8>| match schema {
+        Some(schema) => deep(|| shape(schema, out)),
+        None => Ok(()),
+    };
+    match schema.r#type {
+        Type::Struct => {
+            out.push(b's');
+            serde_json::to_writer(&mut *out, schema)?;
+        }
+        Type::Array => {
+            out.push(b'a');
+            inner(&schema.items, out)?;
+        }
+        Type::Map => {
+            out.push(b'm');
+            inner(&schema.keys, out)?;
+            inner(&schema.values, out)?;
+        }
+        kind => {
+            match schema.name.as_deref() {
+                Some(DECIMAL) => out.push(b'D'),
+                Some(name) if DATES.contains(&name) => out.push(b'T'),
+                _ => out.extend_from_slice(kind.name().as_bytes()),
+            }
+            out.push(b';');
+        }
+    }
+    Ok(())
+}
+
+struct Slot<'s> {
+    name: &'s str,
+    flag: u8,
+    kind: &'s str,
+    class: &'s [u8],
+}
+
+impl<'s> Slot<'s> {
+    fn read(slot: &'s [u8]) -> Self {
+        let (name, rest) = slot.split_at(slot.iter().position(|&byte| byte == 0).unwrap_or(0));
+        let rest = rest.get(1..).unwrap_or_default();
+        let (flag, rest) = rest.split_first().map_or((b'?', rest), |(flag, rest)| (*flag, rest));
+        let (kind, class) = rest.split_at(rest.iter().position(|&byte| byte == b':').unwrap_or(0));
+        let name = std::str::from_utf8(name).unwrap_or_default();
+        let kind = std::str::from_utf8(kind).unwrap_or_default();
+        Self { name, flag, kind, class }
+    }
+
+    const fn label(&self) -> &str {
+        if self.name.is_empty() { PAYLOAD } else { self.name }
+    }
+}
+
+enum Misfit {
+    Class,
+    Java(Box<str>),
+}
+
+impl Envelope {
+    fn new(route: &str, classes: &[u8]) -> Self {
+        Self { route: route.into(), classes: classes.into() }
+    }
+
+    fn fits(
+        &self,
+        classes: &[u8],
+        nulls: impl Iterator<Item = bool>,
+        written: bool,
+    ) -> Result<(), Misfit> {
+        let first = || self.classes.split(|&byte| byte == END).map(Slot::read);
+        let now = || classes.split(|&byte| byte == END).map(Slot::read);
+        for (slot, null) in now().zip(nulls) {
+            let Some(known) = first().find(|known| known.name == slot.name) else {
+                return Err(Misfit::Java(
+                    format!("{} is not a valid field name", slot.name).into(),
+                ));
+            };
+            if null && known.flag != b'?' {
+                return Err(Misfit::Java(
+                    format!(
+                        "Invalid value: null used for required field: \"{}\", schema type: {}",
+                        known.label(),
+                        known.kind
+                    )
+                    .into(),
+                ));
+            }
+            if !null && known.class != slot.class {
+                return Err(match (known.class.first(), slot.class.first()) {
+                    (Some(b's'), Some(b's')) => Misfit::Java("Struct schemas do not match.".into()),
+                    _ => Misfit::Class,
+                });
+            }
+        }
+        let missing = |known: &Slot<'_>| now().all(|slot| slot.name != known.name);
+        if written && first().any(|known| known.flag == b'!' && missing(&known)) {
+            return Err(Misfit::Java(
+                "Conversion error: null value for field that is required and has no default value"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn column<'s, 'a>(row: &'s Schema<'a>, at: usize) -> &'s Column<'a> {
@@ -434,12 +575,7 @@ impl Outbox {
         Ok(Planned { invalid, stamp, outbox, trace })
     }
 
-    pub fn read<'a, R: Row>(
-        &self,
-        row: &'a R,
-        arena: &'a Bump,
-        namers: &mut FieldNamers,
-    ) -> Result<Event<'a, R>, Error> {
+    pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
         let text = |scalar| match scalar {
             Scalar::Text(text) => Some(text),
             Scalar::Hashed(hex) => Some(&*arena.alloc_str(&hex)),
@@ -456,7 +592,7 @@ impl Outbox {
         let blank = null || payload.is_some_and(|text| text.bytes().all(|byte| byte <= b' '));
         let document = self.expansion.and_then(|(expansion, names)| match payload {
             Some(text) => expansion
-                .parse(text, arena, namers.get(names))
+                .parse(text, arena, FieldNamers::shared().get(names))
                 .inspect_err(|error| tracing::warn!(%error, "an outbox payload stays text"))
                 .ok(),
             None if null => None,
@@ -483,36 +619,65 @@ impl Outbox {
         event: &Event<'_, R>,
         scratch: &mut Vec<u8>,
     ) -> Result<&'e str, Error> {
-        if self.fields.is_none() {
-            return Ok("");
-        }
+        let Some(fields) = &self.fields else { return Ok("") };
+        let Envelopes { versions, schemas, classes } = envelopes;
         scratch.clear();
-        match &event.document {
-            Some(document) => serde_json::to_writer(&mut *scratch, &document.shape)?,
-            None => {
-                serde_json::to_writer(&mut *scratch, column(row, self.payload).schema.as_ref())?;
-            }
+        classes.clear();
+        classes.push(0);
+        if let Some(document) = &event.document {
+            serde_json::to_writer(&mut *scratch, &document.shape)?;
+            classes.extend_from_slice(b"?STRUCT:x");
+            classes.extend_from_slice(scratch);
+        } else {
+            let payload = column(row, self.payload).schema.as_ref();
+            serde_json::to_writer(&mut *scratch, payload)?;
+            class(payload, classes)?;
         }
-        let payload = scratch.as_slice();
-        let Envelopes { versions, schemas } = envelopes;
-        if self.version.is_none() {
-            let known = schemas.entry(self.step).or_insert_with(|| LruCache::new(ENVELOPES));
-            if !known.contains_key(payload) {
-                known.insert(payload.into(), event.route.into());
-            }
-            return Ok(known.get(payload).map_or("", |route| &**route));
+        for Field { name, at } in fields {
+            classes.push(END);
+            classes.extend_from_slice(name.as_bytes());
+            classes.push(0);
+            class(column(row, *at).schema.as_ref(), classes)?;
         }
-        let expanded = event.document.is_some();
-        let envelope = versions.entry((self.step, event.version)).or_insert_with(|| Envelope {
-            route: event.route.into(),
-            payload: payload.into(),
-            expanded,
-        });
-        let null = event.row.scalar(self.payload) == Scalar::Null;
-        if !null && (expanded || envelope.expanded) && *envelope.payload != *payload {
-            return Err(Error::OutboxVersion(event.version));
+        let envelope = match self.version {
+            None => cached(schemas.entry(self.step).or_insert_with(segments), scratch, || {
+                Envelope::new(event.route, classes)
+            }),
+            Some(_) => versions
+                .entry((self.step, event.version))
+                .or_insert_with(|| Envelope::new(event.route, classes)),
+        };
+        let slots = std::iter::once(self.payload).chain(fields.iter().map(|field| field.at));
+        let nulls = slots.map(|at| event.row.scalar(at) == Scalar::Null);
+        match envelope.fits(classes, nulls, !event.tombstone) {
+            Ok(()) => {}
+            Err(Misfit::Class) => return Err(Error::OutboxVersion(event.version)),
+            Err(Misfit::Java(text)) => return Err(Error::OutboxValue(text)),
         }
         Ok(&envelope.route)
+    }
+
+    pub fn keyless<R: Row>(&self, event: &Event<'_, R>, row: &Schema<'_>) -> Result<bool, Error> {
+        if event.row.scalar(self.key) == Scalar::Null {
+            return Ok(true);
+        }
+        let schema = column(row, self.key).schema.as_ref();
+        Err(Error::OutboxCombined(match (schema.r#type, schema.name.as_deref()) {
+            (_, Some(DECIMAL)) => "java.math.BigDecimal",
+            (_, Some(name)) if DATES.contains(&name) => "java.util.Date",
+            (Type::Int8, _) => "java.lang.Byte",
+            (Type::Int16, _) => "java.lang.Short",
+            (Type::Int32, _) => "java.lang.Integer",
+            (Type::Int64, _) => "java.lang.Long",
+            (Type::Float, _) => "java.lang.Float",
+            (Type::Double, _) => "java.lang.Double",
+            (Type::Boolean, _) => "java.lang.Boolean",
+            (Type::String, _) => "java.lang.String",
+            (Type::Bytes, _) => "java.nio.HeapByteBuffer",
+            (Type::Array, _) => "java.util.ArrayList",
+            (Type::Map, _) => "java.util.HashMap",
+            (Type::Struct, _) => "org.apache.kafka.connect.data.Struct",
+        }))
     }
 
     pub fn headers(&self) -> impl Iterator<Item = &str> {
@@ -610,5 +775,30 @@ impl<R: Row> Serialize for Value<'_, R> {
             map.serialize_entry(name, &self.event.row.value(*at, self.form))?;
         }
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ENVELOPES, Envelope, cached, segment, segments};
+
+    #[test]
+    fn envelopes_are_cached_in_sixteen_parts_of_625_like_java() {
+        let mut cache = segments();
+        let start = segment(&[0; 4]);
+        let keys = (0..u32::MAX).map(u32::to_be_bytes);
+        let mut same = keys.filter(|key| segment(key) == start);
+        let mut keys = (0..u32::MAX).map(u32::to_be_bytes);
+        let other = keys.find(|key| segment(key) != start).unwrap_or_default();
+        cached(&mut cache, &other, || Envelope::new("other", b""));
+        for key in same.by_ref().take(ENVELOPES) {
+            cached(&mut cache, &key, || Envelope::new("first", b""));
+        }
+        assert_eq!(ENVELOPES, 625);
+        assert!(cache[start].contains_key(&[0_u8; 4][..]));
+        let next = same.next().unwrap_or_default();
+        cached(&mut cache, &next, || Envelope::new("next", b""));
+        assert!(!cache[start].contains_key(&[0_u8; 4][..]));
+        assert_eq!(&*cached(&mut cache, &other, || Envelope::new("late", b"")).route, "other");
     }
 }
