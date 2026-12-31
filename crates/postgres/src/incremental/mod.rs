@@ -131,6 +131,10 @@ async fn emit(
     let retries = config.signals.emit_retries;
     for attempt in 1.. {
         let error = match write(client, config, &watermark.statement(mark, id)).await {
+            Ok(()) if attempt > 1 => {
+                tracing::debug!("Operation succeeded after {} retry attempt(s)", attempt - 1);
+                return Ok(());
+            }
             Ok(()) => return Ok(()),
             Err(error) if attempt > retries => return Err(Error::Watermark(mark, Box::new(error))),
             Err(error) => error,
@@ -138,13 +142,16 @@ async fn emit(
         let cause: &dyn std::error::Error = &error;
         tracing::info!(
             error = cause,
-            attempt,
-            retries,
-            "a watermark was not written, reconnecting"
+            "Operation failed with exception, will try and auto heal (if configured); attempt #{attempt} out of {retries}"
         );
+        tracing::info!("Closing JDBC connection and re-connecting");
+        client.__private_api_close();
         if let Err(error) = reconnect(config).await.map(|fresh| *client = fresh) {
             let cause: &dyn std::error::Error = &error;
-            tracing::info!(error = cause, attempt, retries, "the reconnection failed");
+            tracing::info!(
+                error = cause,
+                "Auto heal of Operation failed with exception, will retry later; attempt #{attempt} out of {retries}"
+            );
             sleep(Duration::from_millis(config.signals.emit_backoff.get())).await;
         }
     }
@@ -550,7 +557,8 @@ impl Connector<'_, Positioned<'_>> {
         offset: &Offset,
     ) -> Result<bool, Error> {
         let window = progress.incremental.window.as_mut();
-        if !window.is_some_and(|window| window.sees(offset.xid)) {
+        let seen = window.zip(offset.xid).is_some_and(|(window, xid)| window.sees(xid));
+        if !seen {
             return Ok(true);
         }
         let released = self.release(progress, offset).await?;

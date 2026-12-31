@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use pg_walstream::CancellationToken;
 use rivule_config::Properties;
-use rivule_engine::{Engine, Exporter, Meters, Problems, check_notifications};
+use rivule_engine::{Chain, Engine, Exporter, Meters, Problems, check_notifications};
 use rivule_postgres::{CONTEXT, Config, Error, NAME, run};
 use rustls::crypto::aws_lc_rs;
 use tracing_subscriber::EnvFilter;
@@ -130,7 +130,8 @@ async fn main() -> Result<ExitCode> {
         return finished.map(|()| ExitCode::SUCCESS);
     }
     if let Err(error) = finished {
-        tracing::error!("Debezium engine completed with a failure: {error}");
+        let cause: &dyn std::error::Error = &*error;
+        tracing::error!("Debezium engine completed with a failure: {}", Chain(cause));
     }
     Ok(ExitCode::from(interrupted.await.into_diagnostic()?))
 }
@@ -159,7 +160,9 @@ async fn capture(
     if !config.shutdown_on_completion && !signal.is_cancelled() {
         match &finished {
             Ok(()) => tracing::info!("Debezium engine completed normally"),
-            Err(error) => tracing::error!(%error, "Debezium engine completed with a failure"),
+            Err(error) => {
+                tracing::error!(error = %Chain(error), "Debezium engine completed with a failure");
+            }
         }
         tracing::warn!(
             "'debezium.shutdown.on.completion' is disabled; the process stays alive after the engine stopped"

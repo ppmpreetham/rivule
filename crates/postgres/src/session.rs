@@ -181,6 +181,10 @@ async fn retry(
         let (result, running) = Box::pin(attempt(config, engine, kept, stop)).await;
         let error = match result {
             Err(error) if error.is_retriable() => error,
+            Err(error) if running && !matches!(error, Error::Engine(_)) => {
+                failed(&error);
+                return Err(Error::Producer(Box::new(deliver(engine, error).await)));
+            }
             Err(error) => return Err(deliver(engine, error).await),
             result => return result,
         };
@@ -191,15 +195,20 @@ async fn retry(
         }
         let now = Instant::now();
         if running {
-            let cause: &dyn std::error::Error = &error;
-            tracing::error!(error = cause, "Producer failure");
+            failed(&error);
         }
         failures = failures.saturating_add(u32::from(running));
         let exhausted = failures > limit;
         if exhausted || !restarts.fail(running, now, &error) {
             save(engine, kept.saved.as_ref()).await;
             let error = deliver(engine, error).await;
-            return Err(if exhausted { error } else { Error::Restarts(Box::new(error)) });
+            return Err(if !exhausted {
+                Error::Restarts(Box::new(error))
+            } else if matches!(error, Error::Engine(_)) {
+                error
+            } else {
+                Error::Producer(Box::new(error))
+            });
         }
         let delay = match running.then(|| delays.next()).flatten() {
             Some(delay) => {
@@ -226,6 +235,11 @@ async fn retry(
         restarts.elapse(Instant::now());
         tracing::info!("Attempting to restart task.");
     }
+}
+
+fn failed(error: &Error) {
+    let cause: &dyn std::error::Error = error;
+    tracing::error!(error = cause, "Producer failure");
 }
 
 async fn deliver(engine: &mut Engine, error: Error) -> Error {

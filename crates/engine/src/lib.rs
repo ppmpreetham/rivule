@@ -41,6 +41,7 @@ pub use exporter::Exporter;
 pub use metrics::Meters;
 pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};
 pub use problems::Problems;
+pub use rivule_sink::Chain;
 pub use transaction::{Block, Collection, Part, Position, Transaction};
 pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_sections};
 

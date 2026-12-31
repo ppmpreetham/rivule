@@ -3,7 +3,7 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use arrayvec::ArrayString;
 use pg_walstream::Lsn;
 use rivule_engine::{Collection, Part, Position, Transaction};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::incremental::Queue;
 
@@ -16,12 +16,21 @@ pub struct Offset {
     pub commit: Option<Lsn>,
     #[serde(rename = "lsn_events_processed", default)]
     pub events: u64,
-    #[serde(rename = "txId")]
-    pub xid: u64,
+    #[serde(
+        rename = "txId",
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub xid: Option<u64>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub xmin: Option<u32>,
     #[serde(rename = "ts_usec")]
     pub micros: i64,
+}
+
+fn known<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<u64>::deserialize(deserializer)?.filter(|&xid| xid != 0))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,7 +71,9 @@ impl Display for Mark {
 impl Mark {
     pub fn new(offset: &Offset, lsn: Lsn) -> Self {
         let mut id = ArrayString::new();
-        id.push_str(itoa::Buffer::new().format(offset.xid));
+        if let Some(xid) = offset.xid {
+            id.push_str(itoa::Buffer::new().format(xid));
+        }
         Self { id, lsn, micros: offset.micros }
     }
 
@@ -93,7 +104,7 @@ pub enum Resume {
 }
 
 impl Offset {
-    pub const fn starting(lsn: Lsn, xid: u64, micros: i64) -> Self {
+    pub const fn starting(lsn: Lsn, xid: Option<u64>, micros: i64) -> Self {
         Self { lsn, processed: lsn, commit: None, events: 0, xid, xmin: None, micros }
     }
 
@@ -105,13 +116,13 @@ impl Offset {
         if commit < self.processed {
             return Resume::Transaction;
         }
-        let resume = if self.events > 0 && self.xid == u64::from(xid) {
+        let resume = if self.events > 0 && self.xid == Some(u64::from(xid)) {
             Resume::Event { last: self.lsn, processed: self.events }
         } else {
             self.events = 0;
             Resume::Live
         };
-        (self.xid, self.micros) = (u64::from(xid), micros);
+        (self.xid, self.micros) = (Some(u64::from(xid)), micros);
         resume
     }
 
@@ -146,14 +157,14 @@ impl Resume {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lsn, Offset, Resume, Saved};
+    use super::{Lsn, Mark, Offset, Resume, Saved};
 
     const OFFSET: Offset = Offset {
         lsn: Lsn(50),
         processed: Lsn(40),
         commit: Some(Lsn(40)),
         events: 2,
-        xid: 7,
+        xid: Some(7),
         xmin: None,
         micros: 0,
     };
@@ -179,7 +190,7 @@ mod tests {
         assert_eq!(offset.flushed(), Lsn(40));
         offset.pass(Lsn(80));
         assert_eq!(offset.flushed(), Lsn(80));
-        assert_eq!(Offset::starting(Lsn(9), 1, 0).flushed(), Lsn(9));
+        assert_eq!(Offset::starting(Lsn(9), Some(1), 0).flushed(), Lsn(9));
     }
 
     #[test]
@@ -195,11 +206,30 @@ mod tests {
     fn a_snapshot_keeps_the_full_xid8_until_a_streamed_transaction() -> Result<(), serde_json::Error>
     {
         let full = (1 << 32) + 7;
-        let mut offset = Offset::starting(Lsn(9), full, 0);
+        let mut offset = Offset::starting(Lsn(9), Some(full), 0);
         assert!(serde_json::to_string(&offset)?.contains(r#""txId":4294967303,"#));
-        assert_eq!(serde_json::from_str::<Offset>(&serde_json::to_string(&offset)?)?.xid, full);
+        assert_eq!(
+            serde_json::from_str::<Offset>(&serde_json::to_string(&offset)?)?.xid,
+            Some(full)
+        );
         offset.begin(Lsn(10), 7, 0);
-        assert_eq!(offset.xid, 7);
+        assert_eq!(offset.xid, Some(7));
+        Ok(())
+    }
+
+    #[test]
+    fn a_standby_start_leaves_the_txid_out_as_java() -> Result<(), serde_json::Error> {
+        let offset = Offset::starting(Lsn(9), None, 0);
+        let text = serde_json::to_string(&offset)?;
+        assert_eq!(
+            text,
+            r#"{"lsn":9,"lsn_proc":9,"lsn_commit":null,"lsn_events_processed":0,"ts_usec":0}"#
+        );
+        let java = r#"{"lsn_proc":9,"lsn":9,"ts_usec":0}"#;
+        assert_eq!(serde_json::from_str::<Offset>(java)?.xid, None);
+        let older = r#"{"lsn_proc":9,"lsn":9,"txId":0,"ts_usec":0}"#;
+        assert_eq!(serde_json::from_str::<Offset>(older)?.xid, None);
+        assert_eq!(Mark::new(&offset, Lsn(9)).id(), "");
         Ok(())
     }
 

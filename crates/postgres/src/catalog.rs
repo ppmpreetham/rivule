@@ -301,9 +301,10 @@ pub async fn current_lsn(client: &Client) -> Result<Lsn, Error> {
     Ok(row.get::<_, Option<&str>>(0).ok_or(Error::Malformed)?.parse()?)
 }
 
-pub async fn current_xid(client: &Client) -> Result<u64, Error> {
+pub async fn current_xid(client: &Client) -> Result<Option<u64>, Error> {
     let query = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN 0 ELSE txid_current() END)::int8";
-    Ok(client.query_one(query, &[]).await?.get::<_, i64>(0).cast_unsigned())
+    let xid = client.query_one(query, &[]).await?.get::<_, i64>(0);
+    Ok((xid > 0).then_some(xid.cast_unsigned()))
 }
 
 pub async fn transaction_micros(client: &Client) -> Result<i64, Error> {

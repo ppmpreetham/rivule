@@ -381,7 +381,7 @@ mod tests {
     };
     use crate::offset::Offset;
 
-    const STORED: Offset = Offset::starting(Lsn(500), 7, 0);
+    const STORED: Offset = Offset::starting(Lsn(500), Some(7), 0);
 
     fn start(existed: u64, default: u64, mismatch: Mismatch, flush: Flush) -> Start {
         let found = Positions { existed: Some(Lsn(existed)), default: Lsn(default), wal: Lsn(900) };

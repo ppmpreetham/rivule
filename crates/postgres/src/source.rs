@@ -76,7 +76,7 @@ impl<'a> Source<'a> {
             ts_ns: offset.micros * 1000,
             schema,
             table,
-            xid: Some(offset.xid),
+            xid: offset.xid,
             lsn: offset.lsn,
             xmin: offset.xmin,
             origin: None,

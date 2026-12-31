@@ -50,6 +50,8 @@ pub enum Error {
     Prerequisite(Box<str>, #[source] Box<Self>),
     #[error("Failed to start replication stream due to a non-retriable error")]
     Permanent(#[source] Box<Self>),
+    #[error("An exception occurred in the change event producer. This connector will be stopped.")]
+    Producer(#[source] Box<Self>),
     #[error("The maximum number of restart retries has been reached")]
     Restarts(#[source] Box<Self>),
     #[error("a query failed")]
@@ -332,6 +334,18 @@ mod tests {
             failed("replication slot \"s\" does not exist"),
             "Failed to start replication stream at 0/10"
         );
+    }
+
+    #[test]
+    fn a_stopping_producer_failure_is_wrapped_like_java_error_handler() {
+        let error = Error::Producer(Box::new(Error::Disconnected));
+        assert_eq!(
+            error.to_string(),
+            "An exception occurred in the change event producer. This connector will be stopped."
+        );
+        let cause = std::error::Error::source(&error).map(ToString::to_string);
+        assert_eq!(cause.as_deref(), Some("the catalog connection is closed"));
+        assert!(!error.is_retriable());
     }
 
     #[test]

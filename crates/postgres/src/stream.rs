@@ -589,6 +589,7 @@ impl Connector<'_, Positioned<'_>> {
             offset.advance(lsn);
         } else {
             offset.pass(lsn);
+            offset.xid = None;
             progress.found(lsn);
             progress.backlog.note(false, beats);
         }
@@ -608,9 +609,7 @@ impl Connector<'_, Positioned<'_>> {
         };
         let Self { config, engine, state, .. } = self;
         let source = progress.origin.mark(Source::new(config, ("", ""), &state.offset));
-        let transactional = message.transactional;
-        let xid = source.xid.filter(|_| transactional);
-        let (source, binary) = (Source { xid, ..source }, config.binary);
+        let (transactional, binary) = (message.transactional, config.binary);
         engine.meters().event(Operation::Message, source.metadata(), Utc::now().timestamp_millis());
         let (offset, transaction, attendance) = Self::split(config, state, progress.stop);
         let mark = Mark::new(offset, offset.lsn);

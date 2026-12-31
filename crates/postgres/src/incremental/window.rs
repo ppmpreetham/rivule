@@ -123,8 +123,8 @@ impl Window {
         released
     }
 
-    pub fn settles(&self, xid: u64) -> Option<bool> {
-        self.bounds()?.settles(xid).filter(|_| xid != 0)
+    pub fn settles(&self, xid: Option<u64>) -> Option<bool> {
+        self.bounds()?.settles(xid?)
     }
 
     pub const fn open(&mut self) {
