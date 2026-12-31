@@ -612,6 +612,8 @@ fn server_flag(text: &str) -> bool {
     words.iter().any(|word| text.trim().eq_ignore_ascii_case(word))
 }
 
+const HISTORY: &str = "schema.history.internal";
+
 impl Config {
     pub fn new(properties: &mut Properties) -> Result<Self, Error> {
         let mut problems = Problems::default();
@@ -622,7 +624,8 @@ impl Config {
 
     pub fn read(properties: &mut Properties, problems: &mut Problems) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
-        let mut shared = [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE]].concat();
+        let mut shared =
+            [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE, HISTORY]].concat();
         shared.extend(tls_keys.iter().map(String::as_str));
         let config: Self = properties.section_without(SOURCE, &shared)?;
         if let Some(list) =
@@ -1318,6 +1321,13 @@ mod tests {
 
     const REQUIRED: &str =
         "topic.prefix=t\ndatabase.hostname=h\ndatabase.user=u\ndatabase.dbname=d\n";
+
+    #[test]
+    fn schema_history_keys_are_accepted_as_java() {
+        let history = "schema.history.internal.file.filename=h.dat\nschema.history.internal.x=1";
+        assert!(parse(&format!("{REQUIRED}{history}")).is_ok());
+        assert!(parse(&format!("{REQUIRED}schema.historyx=1")).is_err());
+    }
 
     #[test]
     fn the_poll_interval_is_a_positive_integer_as_java() {
