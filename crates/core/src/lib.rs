@@ -35,5 +35,5 @@ pub use schema::{
     DECIMAL, DOUBLE_VECTOR, FLOAT_VECTOR, Field, JSON, Node, SPARSE_VECTOR, Schema, Shown, Type,
 };
 pub use structured::{Moment, Structure, Structured, TimeOfDay};
-pub use text::serialize_text;
+pub use text::{serialize_buffered, serialize_text};
 pub use wkb::{Spatial, skipped_ewkb};

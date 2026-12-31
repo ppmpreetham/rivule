@@ -4,8 +4,8 @@ use std::io::Write;
 use arrayvec::ArrayVec;
 use rivule_config::java_trim;
 use rivule_core::{
-    DOUBLE_VECTOR, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, Reshape, Row, SPARSE_VECTOR, Scalar,
-    Schema, Source, Spatial, Type,
+    DOUBLE_VECTOR, Decimals, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, JsonOptions, Reshape, Row,
+    SPARSE_VECTOR, Scalar, Schema, Source, Spatial, Type, serialize_buffered,
 };
 use rivule_format::{JavaSink, write_java, write_json};
 use serde::Deserialize;
@@ -19,6 +19,9 @@ use super::zone::Shift;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const CHAIN: usize = 3;
+const EDITED: usize = 1024;
+const STRINGIFIED: Form =
+    Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: false });
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +106,7 @@ struct EditMap<'m, M, R> {
     chains: &'m [Chain],
     srids: &'m [Box<[i32]>],
     form: Form,
+    raw: bool,
     at: usize,
     chain: Option<&'m Chain>,
 }
@@ -202,10 +206,13 @@ impl Edit {
     const fn form(self) -> Form {
         match self {
             Self::Decimal => Form::Java,
-            Self::Json | Self::Zone(_) | Self::Swap(_) | Self::Format(_) | Self::Vector => {
-                Form::TEXT
-            }
+            Self::Json => STRINGIFIED,
+            Self::Zone(_) | Self::Swap(_) | Self::Format(_) | Self::Vector => Form::TEXT,
         }
+    }
+
+    const fn retypes(self) -> bool {
+        matches!(self, Self::Json | Self::Decimal | Self::Vector)
     }
 
     const fn shapes(self) -> bool {
@@ -222,10 +229,14 @@ impl Edit {
     }
 
     fn schema(self, schema: &Schema<'_>) -> Option<Schema<'static>> {
+        if !self.retypes() {
+            return None;
+        }
         let typed = match self {
-            Self::Zone(_) | Self::Swap(_) | Self::Format(_) => return None,
-            Self::Json | Self::Decimal => Schema::from(Type::String),
             Self::Vector => Schema::logical(Type::String, JSON),
+            Self::Json | Self::Decimal | Self::Zone(_) | Self::Swap(_) | Self::Format(_) => {
+                Schema::from(Type::String)
+            }
         };
         Some(if schema.optional { typed.optional() } else { typed })
     }
@@ -333,7 +344,9 @@ impl<R: Row> Edited<'_, R> {
         }
         let chains = &self.edits.sides[self.side.min(1)];
         let srids = &self.edits.srids;
-        let mut edited = EditMap { map, row: &self.row, chains, srids, form, at: 0, chain: None };
+        let raw = self.raw;
+        let mut edited =
+            EditMap { map, row: &self.row, chains, srids, form, raw, at: 0, chain: None };
         if self.raw {
             self.row.write_stored(form, &mut edited)
         } else {
@@ -354,8 +367,8 @@ impl<M: SerializeMap, R: Row> SerializeMap for EditMap<'_, M, R> {
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         let Some(chain) = self.chain else { return self.map.serialize_value(value) };
-        let (row, at, srids, form) = (self.row, self.at - 1, self.srids, self.form);
-        self.map.serialize_value(&Column { row, at, chain, srids, form, raw: true })
+        let (row, at, srids, form, raw) = (self.row, self.at - 1, self.srids, self.form, self.raw);
+        self.map.serialize_value(&Column { row, at, chain, srids, form, raw })
     }
 
     fn end(self) -> Result<(), M::Error> {
@@ -372,30 +385,48 @@ struct Column<'e, R> {
     raw: bool,
 }
 
+impl<R: Row> Column<'_, R> {
+    fn unedited<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.raw {
+            self.row.stored(self.at, self.form).serialize(serializer)
+        } else {
+            self.row.value(self.at, self.form).serialize(serializer)
+        }
+    }
+
+    fn applied<S: Serializer>(
+        &self,
+        edited: Option<impl Serialize>,
+        chain: &[Edit],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match edited {
+            None if !self.chain.iter().any(|edit| edit.retypes()) => self.unedited(serializer),
+            edited => {
+                let form = self.form;
+                edited.as_ref().map(|value| Applied { value, chain, form }).serialize(serializer)
+            }
+        }
+    }
+}
+
 impl<R: Row> Serialize for Column<'_, R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let Self { row, at, srids, form: output, .. } = *self;
         if self.chain.is_empty() {
-            return if self.raw {
-                row.stored(at, output).serialize(serializer)
-            } else {
-                row.value(at, output).serialize(serializer)
-            };
+            return self.unedited(serializer);
         }
         let (shapes, chain) =
             self.chain.split_at(self.chain.iter().take_while(|edit| edit.shapes()).count());
         let form = chain.first().map_or(output, |edit| edit.form());
         if shapes.is_empty() {
-            let edited = row.stored(at, form);
-            let applied = edited.as_ref().map(|value| Applied { value, chain, form: output });
-            return applied.serialize(serializer);
+            return self.applied(row.stored(at, form), chain, serializer);
         }
         let spatial = shapes.iter().filter_map(|edit| edit.spatial(srids));
         let spatial = spatial.collect::<ArrayVec<_, CHAIN>>();
         let reshape =
             if shapes.contains(&Edit::Vector) { Reshape::Json } else { Reshape::Spatial(&spatial) };
-        let edited = row.reshaped(at, form, reshape);
-        edited.as_ref().map(|value| Applied { value, chain, form: output }).serialize(serializer)
+        self.applied(row.reshaped(at, form, reshape), chain, serializer)
     }
 }
 
@@ -441,7 +472,13 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
             }
             Some((&edit, rest)) => {
                 let inner = Applied { value: self.value, chain: rest, form: Form::TEXT };
-                serializer.collect_str(&Text(&inner, edit == Edit::Json))
+                let text = Text(&inner, edit == Edit::Json);
+                match self.form {
+                    Form::Text(_) => serializer.collect_str(&text),
+                    Form::Binary | Form::Java | Form::String => {
+                        serialize_buffered::<EDITED, S>(&text, serializer)
+                    }
+                }
             }
         }
     }
@@ -576,8 +613,168 @@ impl serde::ser::Error for Unnamed {
 
 #[cfg(test)]
 mod tests {
-    use super::{Stringify, StringifySettings};
+    use rivule_core::{Fields, Form, JsonOptions, Reshape, Row, Scalar};
+    use serde::Serialize;
+    use serde::ser::SerializeMap;
+    use serde_json::{Value, json};
+
+    use allocation_counter::measure;
+    use serde::Serializer;
+    use serde_serializer_quick_unsupported::serializer_unsupported;
+
+    use super::{Edit, Edited, Edits, Stringify, StringifySettings, Unnamed};
     use crate::Error;
+    use crate::zone::{Shift, Unit, Zone};
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Unset(bool);
+
+    impl Fields for Unset {
+        fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("c", &self.value(0, form))
+        }
+    }
+
+    impl Row for Unset {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl Serialize, bool)> {
+            [("c", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, form: Form) -> Option<impl Serialize> {
+            (!form.keeps_null()).then_some("2020-01-01T00:00:00Z")
+        }
+
+        fn stored(&self, _: usize, _: Form) -> Option<impl Serialize> {
+            self.0.then_some("2020-01-01T00:00:00Z")
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Null
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl Serialize> {
+            None::<()>
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Numbers;
+
+    impl Fields for Numbers {
+        fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("c", &self.value(0, form))
+        }
+    }
+
+    impl Row for Numbers {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl Serialize, bool)> {
+            [("c", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, form: Form) -> Option<impl Serialize> {
+            Some((form.is_numeric(), form.keeps_null()))
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Other
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl Serialize> {
+            None::<()>
+        }
+    }
+
+    struct Whole<'a, R>(Edited<'a, R>, Form);
+
+    impl<R: Row> Serialize for Whole<'_, R> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut map = serializer.serialize_map(None)?;
+            self.0.write(self.1, &mut map)?;
+            map.end()
+        }
+    }
+
+    fn edited<R: Row>(row: R, edit: Edit, form: Form) -> Option<Value> {
+        let mut edits = Edits::new(1);
+        edits.push(1, 0, edit).ok()?;
+        let raw = form == Form::String;
+        let edited = Edited { row, edits: &edits, raw, side: 1, cuts: &[] };
+        let column = serde_json::to_value(edited.value(0, form)).ok()?;
+        let whole = serde_json::to_value(Whole(edited, form)).ok()?;
+        (whole.get("c") == Some(&column)).then_some(column)
+    }
+
+    #[test]
+    fn a_shifted_null_column_keeps_its_default_while_stringified_nulls_stay_null() {
+        let zone = Zone::Named(chrono_tz::Europe::Berlin);
+        let shift = Edit::Zone(Shift { zone, unit: Unit::Zoned });
+        assert_eq!(edited(Unset(false), shift, Form::TEXT), Some(json!("2020-01-01T00:00:00Z")));
+        assert_eq!(edited(Unset(false), Edit::Json, Form::TEXT), Some(Value::Null));
+        let raw = JsonOptions { replaces_null: false, ..JsonOptions::KAFKA };
+        assert_eq!(edited(Unset(false), shift, Form::Text(raw)), Some(Value::Null));
+        assert_eq!(edited(Unset(false), shift, Form::String), Some(Value::Null));
+        assert_eq!(
+            edited(Unset(true), shift, Form::TEXT),
+            Some(json!("2020-01-01T01:00:00+01:00"))
+        );
+    }
+
+    struct Strings;
+
+    impl Serializer for Strings {
+        type Ok = ();
+        type Error = Unnamed;
+
+        serializer_unsupported! {
+            err = (Unnamed);
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes none unit unit_struct
+            unit_variant newtype_struct newtype_variant seq tuple tuple_struct tuple_variant map
+            struct struct_variant i128 u128
+        }
+
+        fn serialize_str(self, _: &str) -> Result<(), Unnamed> {
+            Ok(())
+        }
+
+        fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<(), Unnamed> {
+            value.serialize(self)
+        }
+    }
+
+    #[test]
+    fn edited_text_is_written_without_the_heap_by_serializers_that_only_take_str() {
+        let zone = Zone::Named(chrono_tz::Europe::Berlin);
+        let shift = Edit::Zone(Shift { zone, unit: Unit::Zoned });
+        let cases = [(Edit::Json, Unset(true)), (shift, Unset(true))];
+        for (edit, row) in cases {
+            let mut edits = Edits::new(1);
+            assert!(edits.push(1, 0, edit).is_ok());
+            let edited = Edited { row, edits: &edits, raw: false, side: 1, cuts: &[] };
+            let mut written = None;
+            let heap = measure(|| {
+                written =
+                    edited.value(0, Form::Binary).map(|value| value.serialize(Strings).is_ok());
+            });
+            assert_eq!((written, heap.count_total), (Some(true), 0));
+        }
+    }
+
+    #[test]
+    fn stringified_values_are_read_with_numeric_decimals_and_nulls_kept() {
+        assert_eq!(edited(Numbers, Edit::Json, Form::TEXT), Some(json!("[true,true]")));
+    }
 
     fn paths(fields: &str) -> Result<Stringify, Error> {
         Stringify::new(&StringifySettings { _type: String::new(), fields: fields.into() })

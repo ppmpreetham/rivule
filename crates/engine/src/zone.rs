@@ -11,7 +11,7 @@ use chrono::{
 use chrono_tz::Tz;
 use regex::Regex;
 use rivule_config::java_split;
-use rivule_core::{Form, JavaDate, Schema};
+use rivule_core::{Form, JavaDate, Schema, serialize_text};
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -524,7 +524,7 @@ impl Shift {
                 let seconds = self.zone.local(moment.naive_local()).map_err(S::Error::custom)?;
                 let target = FixedOffset::east_opt(i32::try_from(seconds).map_err(|_| failed())?)
                     .ok_or_else(failed)?;
-                serializer.collect_str(&Moment(moment.with_timezone(&target)))
+                serialize_text(&Moment(moment.with_timezone(&target)), serializer)
             }
             (Unit::ZonedTime, Captured::Text(text)) => {
                 let text = str::from_utf8(&text).map_err(|_| failed())?;
@@ -533,7 +533,7 @@ impl Shift {
                 let now = i32::try_from(now).map_err(|_| failed())?;
                 let shifted =
                     time.overflowing_add_signed(Duration::seconds(i64::from(now - original))).0;
-                serializer.collect_str(&Clock(shifted, now))
+                serialize_text(&Clock(shifted, now), serializer)
             }
             (unit, Captured::Int(value)) => {
                 let scale = match unit {

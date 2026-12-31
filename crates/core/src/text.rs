@@ -9,7 +9,14 @@ pub fn serialize_text<S: Serializer>(
     text: &impl Display,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let mut buffer = ArrayString::<CAPACITY>::new();
+    serialize_buffered::<CAPACITY, S>(text, serializer)
+}
+
+pub fn serialize_buffered<const N: usize, S: Serializer>(
+    text: &impl Display,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut buffer = ArrayString::<N>::new();
     match write!(buffer, "{text}") {
         Ok(()) => serializer.serialize_str(&buffer),
         Err(_) => serializer.collect_str(text),
