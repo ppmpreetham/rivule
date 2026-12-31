@@ -740,6 +740,7 @@ fn frame(out: &mut Vec<u8>, id: u32) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::error::Error as StdError;
 
     use allocation_counter::measure;
@@ -968,10 +969,46 @@ mod tests {
         let mut out = Vec::new();
         codec.encode(|_| Sparse { v: [Entry { key: 3, value: 1.0 }], w: [] }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x06\0\0\0\0\0\0\xf0\x3f\0\0");
-        let map = Schema::from(Type::Struct).field("v", entries());
-        assert!(Root::try_from(&map).is_err());
-        let maps = Schema::array(Schema::string_map().optional());
-        assert!(Root::try_from(&Schema::from(Type::Struct).field("h", maps)).is_err());
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Mapped {
+        hs: Option<Vec<BTreeMap<&'static str, &'static str>>>,
+        im: [Entry; 2],
+        h: BTreeMap<&'static str, Option<&'static str>>,
+    }
+
+    #[test]
+    fn protobuf_numbers_map_entries_like_confluent() -> Result<(), Box<dyn StdError>> {
+        let maps = Schema::array(Schema::string_map().optional()).optional();
+        let schema = Schema::logical(Type::Struct, "x.V")
+            .field("hs", maps)
+            .field("im", Schema::map(Type::Int16.into(), Type::Double.into()))
+            .field("h", Schema::string_map().optional());
+        let root = Root::try_from(&schema)?;
+        let text = root.to_string();
+        for line in [
+            "  repeated ConnectDefault1Entry hs = 1;",
+            "  repeated ConnectDefault2Entry im = 2;",
+            "  repeated ConnectDefault3Entry h = 3;",
+            "  message ConnectDefault1Entry {",
+            r#"    int32 key = 1 [(confluent.field_meta) = { params: [{ key: "connect.type", value: "int16" }] }];"#,
+            "    double value = 2;",
+            "  message ConnectDefault3Entry {",
+        ] {
+            assert!(text.lines().any(|seen| seen == line), "{line}\n{text}");
+        }
+        let codec = Codec::Protobuf { id: 5, root };
+        let im = [Entry { key: 3, value: 1.5 }, Entry { key: 1, value: 2.0 }];
+        let h = BTreeMap::from([("a", None), ("", Some("x"))]);
+        let mut out = Vec::new();
+        codec.encode(|_| Mapped { hs: Some(Vec::new()), im, h }, &mut out)?;
+        let java = b"\0\0\0\0\x05\0\x12\x0b\x08\x03\x11\0\0\0\0\0\0\xf8\x3f\x12\x0b\x08\x01\x11\0\0\0\0\0\0\0\x40\x1a\x03\x12\x01x\x1a\x03\x0a\x01a";
+        assert_eq!(out, java);
+        let im = [Entry { key: 3, value: 1.5 }, Entry { key: 1, value: 2.0 }];
+        let hs = Some(vec![BTreeMap::new()]);
+        assert!(codec.encode(|_| Mapped { hs, im, h: BTreeMap::new() }, &mut out).is_err());
         Ok(())
     }
 

@@ -1,11 +1,14 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexBuilder, RegexSet};
 use rivule_config::{Entries, Properties, any_case, flag, java_int, java_split, java_trim};
-use rivule_core::{JavaOrder, Operation, identifier_parts, java_hash, java_zone, table_id};
+use rivule_core::{
+    JavaOrder, Operation, identifier_parts, java_hash, java_zone, java_zone_offset, table_id,
+};
 use rivule_engine::{Engine, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
@@ -40,13 +43,23 @@ const VALIDATION_TIMEOUT: &str = "connection.validation.timeout.ms";
 const SYSTEM_TABLES: [&str; 1] = ["spatial_ref_sys"];
 const SYSTEM_SCHEMAS: [&str; 2] = ["pg_catalog", "information_schema"];
 
-pub static SESSION_OPTIONS: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "-c datestyle=ISO -c intervalstyle=postgres -c timezone={} -c bytea_output=hex \
-         -c lc_monetary=C",
-        java_zone()
-    )
+static SESSION_OPTIONS: LazyLock<[String; 2]> = LazyLock::new(|| {
+    [java_zone(), java_zone_offset()].map(|zone| {
+        format!(
+            "-c datestyle=ISO -c intervalstyle=postgres -c timezone={zone} -c bytea_output=hex \
+             -c lc_monetary=C"
+        )
+    })
 });
+static OFFSET_ZONE: AtomicBool = AtomicBool::new(false);
+
+pub fn session_options() -> &'static str {
+    &SESSION_OPTIONS[usize::from(OFFSET_ZONE.load(Ordering::Relaxed))]
+}
+
+pub fn offset_session(offset: bool) -> bool {
+    java_zone() != java_zone_offset() && OFFSET_ZONE.swap(offset, Ordering::Relaxed) != offset
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

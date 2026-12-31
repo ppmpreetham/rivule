@@ -190,7 +190,9 @@ impl<'m, 'o> Encoder<'m, 'o> {
         }
         match self.target {
             Target::Text(tag) => {
-                delimited(self.out, tag, bytes);
+                if !bytes.is_empty() {
+                    delimited(self.out, tag, bytes);
+                }
                 return Ok(());
             }
             Target::Decimal(scale) => {
@@ -218,7 +220,10 @@ impl<'m, 'o> Encoder<'m, 'o> {
         }
         let slot = self.slot()?;
         match &slot.kind {
-            Kind::Entry => {
+            Kind::Entry(_) if matches!(self.target, Target::Element(_)) => {
+                Err(Error::Mismatch("a map cannot be an array element"))
+            }
+            Kind::Entry(_) => {
                 Ok(Compound { out: self.out, shape: Shape::Entries(slot.tag), start: None })
             }
             Kind::Message(message) => {
@@ -359,9 +364,11 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
                 varint(self.out, length as u64);
                 (Shape::Elements(Target::Byte), None)
             }
-            Kind::String | Kind::Bytes | Kind::Decimal { .. } | Kind::Entry | Kind::Message(_) => {
-                (Shape::Elements(Target::Element(slot)), None)
-            }
+            Kind::String
+            | Kind::Bytes
+            | Kind::Decimal { .. }
+            | Kind::Entry(_)
+            | Kind::Message(_) => (Shape::Elements(Target::Element(slot)), None),
             _ if length == Some(0) => (Shape::Elements(Target::Packed(slot)), None),
             _ => {
                 key(self.out, slot.tag, DELIMITED);
