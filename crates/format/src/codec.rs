@@ -1,6 +1,9 @@
+use std::borrow::Cow;
 use std::io::Write;
+use std::sync::LazyLock;
 
 use arrayvec::ArrayVec;
+use regex::Regex;
 use rivule_config::{any_case, flag, java_trim};
 use rivule_core::{Decimals, Form, JsonOptions, Schema, Type, java_utf8};
 use serde::{Deserialize, Serialize};
@@ -14,7 +17,9 @@ use super::registry::{Apicurio, Auth, IfExists, Registry, Role, Secret, Token};
 use super::text;
 use super::{DECIMAL, Error};
 
-const DECIMAL_TAG: &str = r#""logicalType":"decimal","#;
+static DECIMAL_TAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#""logicalType":"decimal",|,"scale":-[0-9]+|"scale":-[0-9]+,"#).ok()
+});
 const MAGIC: u8 = 0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -682,9 +687,14 @@ pub async fn registered(
     role: Role,
     text: &str,
 ) -> Result<(Codec, u32), Error> {
-    let schema = Box::new(text.replace(DECIMAL_TAG, "").parse()?);
+    let schema = local(text)?;
     let id = registry.register(topic, role, "AVRO", text).await?;
     Ok((Codec::Avro { id, schema, header: None }, id))
+}
+
+fn local(text: &str) -> Result<Box<serde_avro_fast::Schema>, Error> {
+    let plain = DECIMAL_TAG.as_ref().map_or(Cow::Borrowed(text), |tag| tag.replace_all(text, ""));
+    Ok(Box::new(plain.parse()?))
 }
 
 fn header_id(id: u32, bytes: bool) -> ArrayVec<u8, 24> {
@@ -1053,6 +1063,36 @@ mod tests {
             let length = u8::try_from(value.len())?;
             assert_eq!(out, [&b"\0\0\0\0\x05\0\x0a"[..], &[length], value].concat());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn avro_decimals_with_a_negative_scale_are_plain_bytes_as_avro_ignores_them()
+    -> Result<(), Box<dyn StdError>> {
+        let decimal = Schema::logical(Type::Bytes, DECIMAL)
+            .parameter("scale", "-2")
+            .parameter("connect.decimal.precision", "5");
+        let text = super::avro::schema_text(&Schema::from(Type::Struct).field("d", decimal))?;
+        let schema = super::local(&text)?;
+        let codec = Codec::Avro { id: 5, schema, header: None };
+        let mut out = Vec::new();
+        codec.encode(|form| Priced { d: RawBytes(&[123], form) }, &mut out)?;
+        assert_eq!(out, b"\0\0\0\0\x05\x02\x7b");
+        Ok(())
+    }
+
+    #[test]
+    fn protobuf_decimals_write_a_negative_scale_like_confluent() -> Result<(), Box<dyn StdError>> {
+        let decimal = Schema::logical(Type::Bytes, DECIMAL)
+            .parameter("scale", "-2")
+            .parameter("connect.decimal.precision", "5");
+        let wrapped = Root::try_from(&Schema::from(Type::Struct).field("d", decimal))?;
+        assert!(wrapped.to_string().contains(r#""-2""#), "{wrapped}");
+        let wrapped = Codec::Protobuf { id: 5, root: wrapped };
+        let mut out = Vec::new();
+        wrapped.encode(|form| Priced { d: RawBytes(&[123], form) }, &mut out)?;
+        let value = b"\x0a\x10\x0a\x01\x7b\x10\x03\x18\xfe\xff\xff\xff\xff\xff\xff\xff\xff\x01";
+        assert_eq!(out, [&b"\0\0\0\0\x05\0"[..], value].concat());
         Ok(())
     }
 

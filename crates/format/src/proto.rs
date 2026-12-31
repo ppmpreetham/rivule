@@ -1,4 +1,5 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
+use std::str::FromStr;
 
 use rivule_core::{Field, Schema, Type, deep};
 
@@ -37,7 +38,7 @@ pub enum Kind {
     Double,
     String,
     Bytes,
-    Decimal { precision: u32, scale: u32 },
+    Decimal { precision: u32, scale: i32 },
     Entry(Box<str>),
     Message(Message),
 }
@@ -125,10 +126,12 @@ impl Slot {
     }
 }
 
+fn parameter<T: FromStr>(schema: &Schema<'_>, key: &str) -> Option<T> {
+    schema.parameters.get(key).and_then(|text| text.parse().ok())
+}
+
 impl Kind {
     fn new(schema: &Schema<'_>, names: &mut Names) -> Result<Self, Error> {
-        let number =
-            |key| schema.parameters.get(key).and_then(|text| text.parse().ok()).unwrap_or(0);
         if schema.name.as_deref().is_some_and(|name| CONNECT_TEMPORAL.contains(&name)) {
             return Err(Error::ProtobufSchema("a Kafka Connect date, time or timestamp"));
         }
@@ -142,8 +145,8 @@ impl Kind {
             Type::Double => Self::Double,
             Type::String => Self::String,
             Type::Bytes if schema.name.as_deref() == Some(DECIMAL) => Self::Decimal {
-                precision: number("connect.decimal.precision"),
-                scale: number("scale"),
+                precision: parameter(schema, "connect.decimal.precision").unwrap_or(0),
+                scale: parameter(schema, "scale").unwrap_or(0),
             },
             Type::Bytes => Self::Bytes,
             Type::Array => return Err(Error::ProtobufSchema("an array in an array")),

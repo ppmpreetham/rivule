@@ -107,18 +107,64 @@ impl Display for JavaBuffer {
 #[derive(Debug, Clone, Copy)]
 pub struct JavaDecimal<'a> {
     pub text: &'a str,
-    pub scale: usize,
+    pub scale: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Scientific<'a> {
+    pub coefficient: &'a str,
+    pub shift: u32,
+}
+
+impl Display for Scientific<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        let (sign, digits) =
+            self.coefficient.strip_prefix('-').map_or(("", self.coefficient), |rest| ("-", rest));
+        let digits = digits.trim_start_matches('0');
+        let (sign, digits) = if digits.is_empty() { ("", "0") } else { (sign, digits) };
+        let (first, rest) = digits.split_at(1);
+        f.write_str(sign)?;
+        f.write_str(first)?;
+        if !rest.is_empty() {
+            f.write_char('.')?;
+            f.write_str(rest)?;
+        }
+        write!(f, "E+{}", rest.len() as u64 + u64::from(self.shift))
+    }
+}
+
+#[must_use]
+pub fn shifted(text: &str, shift: u32) -> Option<&str> {
+    let number = text.strip_prefix('-').unwrap_or(text);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    let digits = !whole.is_empty() && whole.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits || fraction.bytes().any(|byte| byte != b'0') {
+        return None;
+    }
+    if whole.bytes().all(|byte| byte == b'0') {
+        return Some("0");
+    }
+    let cut = whole.len().checked_sub(usize::try_from(shift).ok()?)?;
+    let signed = text.len() - number.len() + cut;
+    whole[cut..].bytes().all(|byte| byte == b'0').then(|| &text[..signed])
 }
 
 impl Display for JavaDecimal<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let text = self.text;
+        let Ok(scale) = usize::try_from(self.scale) else {
+            let shift = self.scale.unsigned_abs();
+            return match shifted(text, shift) {
+                Some(coefficient) => Display::fmt(&Scientific { coefficient, shift }, f),
+                None => f.write_str(text),
+            };
+        };
         let (sign, number) = text.strip_prefix('-').map_or(("", text), |rest| ("-", rest));
         if !number.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
             return f.write_str(text);
         }
         let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-        let pad = self.scale.saturating_sub(fraction.len());
+        let pad = scale.saturating_sub(fraction.len());
         let digits = || whole.bytes().chain(fraction.bytes()).chain(repeat_n(b'0', pad));
         let total = whole.len() + fraction.len() + pad;
         let places = fraction.len() + pad;
@@ -153,12 +199,15 @@ impl Serialize for JavaDecimal<'_> {
 
 impl<'a> JavaDecimal<'a> {
     #[must_use]
-    pub fn exact(text: &'a str, scale: usize) -> Option<Self> {
+    pub fn exact(text: &'a str, scale: i32) -> Option<Self> {
+        let Ok(places) = usize::try_from(scale) else {
+            return shifted(text, scale.unsigned_abs()).map(|_| Self { text, scale });
+        };
         let number = text.strip_prefix('-').unwrap_or(text);
         let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
         let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
         let exact = !whole.is_empty() && digits(whole) && digits(fraction);
-        (exact && fraction.len() <= scale).then_some(Self { text, scale })
+        (exact && fraction.len() <= places).then_some(Self { text, scale })
     }
 }
 
@@ -167,9 +216,15 @@ pub struct JsonNumber<T>(pub T);
 
 impl<T: Display> Serialize for JsonNumber<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut text = ArrayString::<NUMBER>::new();
-        write!(text, "{}", self.0).map_err(S::Error::custom)?;
-        let raw = serde_json::from_str::<&RawValue>(&text).map_err(S::Error::custom)?;
+        let mut short = ArrayString::<NUMBER>::new();
+        let mut long = String::new();
+        let text = if write!(short, "{}", self.0).is_ok() {
+            short.as_str()
+        } else {
+            write!(long, "{}", self.0).map_err(S::Error::custom)?;
+            long.as_str()
+        };
+        let raw = serde_json::from_str::<&RawValue>(text).map_err(S::Error::custom)?;
         raw.serialize(serializer)
     }
 }
