@@ -4,8 +4,9 @@ use arrayvec::ArrayString;
 use base64::display::Base64Display;
 use base64::engine::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use rivule_config::{java_double, java_trim};
-use rivule_core::{Fields, Form, JavaBuffer, RawBytes, Schema, Type};
+use num_bigint::BigInt;
+use rivule_config::{java_double, java_int, java_trim};
+use rivule_core::{Fields, Form, JavaBuffer, JavaReal, RawBytes, Schema, Type};
 use rivule_storage::{ClaimSettings, Claims};
 use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct, StdError};
 use serde::{Deserialize, Serialize, Serializer};
@@ -15,6 +16,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::expression::Expression;
 use super::partition::Magnitude;
+use super::route::KeyField;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 
@@ -61,21 +63,38 @@ impl Claim {
         class: Option<&str>,
         storage: &ClaimSettings,
     ) -> Result<Self, Error> {
+        const CLASS: &str = "claim.check.storage.class";
+        const COLUMNS: &str = "claim.check.columns.include.list";
         let class = match class.map(java_trim) {
-            None | Some("") => return Err(Error::Enforce("claim.check.storage.class")),
+            None => {
+                return Err(invalid("null", CLASS, "Must be set when strategy is 'claim_check'"));
+            }
+            Some("") => {
+                return Err(invalid("", CLASS, "Must be set when strategy is 'claim_check'"));
+            }
             Some(class) => class,
         };
-        let columns = settings.columns.as_deref().unwrap_or_default().split(',');
-        let columns = columns.map(java_trim).filter(|column| !column.is_empty());
+        let listed = settings.columns.as_deref().map_or("", java_trim);
+        let columns = listed.split(',').map(java_trim).filter(|column| !column.is_empty());
         let selectors =
             columns.map(|column| Expression::whole(column, true)).collect::<Result<Box<_>, _>>()?;
         if selectors.is_empty() {
-            return Err(Error::Enforce("claim.check.columns.include.list"));
+            let message = "Must contain at least one column when strategy is 'claim_check'";
+            return Err(invalid(JavaList(listed), COLUMNS, message));
         }
         if class != STORAGE {
-            return Err(Error::ClaimStorage(class.into()));
+            let message = format!(
+                "Unable to instantiate claim-check storage class: Unable to find class {class}"
+            );
+            return Err(invalid(class, CLASS, &message));
         }
-        let store = Claims::new(storage).map_err(|error| Error::Claim(error.to_string().into()))?;
+        let store = Claims::new(storage).map_err(|error| {
+            invalid(
+                class,
+                CLASS,
+                &format!("Unable to configure claim-check storage class: {error}"),
+            )
+        })?;
         Ok(Self { selectors, store })
     }
 
@@ -117,6 +136,7 @@ pub struct Enforcing {
     pub step: usize,
     pub topic: Box<str>,
     pub claimable: Box<[Claimable]>,
+    pub identity: Option<KeyField>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -170,29 +190,63 @@ impl<'a> Cut<'a> {
 
 impl Enforce {
     pub fn new(settings: &EnforceSettings) -> Result<Self, Error> {
-        let number = |value: Option<&str>, name| {
-            value.map(|value| value.trim().parse::<i32>().map_err(|_| Error::Enforce(name)))
+        let int = |value: Option<&str>, name, default: Option<i32>| match value {
+            None => default.ok_or_else(|| {
+                let message = format!(
+                    "Missing required configuration \"{name}\" which has no default value."
+                );
+                Error::Enforce(message.into())
+            }),
+            Some(text) => java_int(java_trim(text))
+                .ok_or_else(|| invalid(text, name, "Not a number of type INT")),
         };
-        let max =
-            number(settings.max.as_deref(), "max.bytes").ok_or(Error::Enforce("max.bytes"))??;
-        let ratio = settings.ratio.as_deref().map(java_double);
-        let ratio =
-            ratio.map(|ratio| ratio.ok_or(Error::Enforce("compression.ratio"))).transpose()?;
-        let min = number(settings.min.as_deref(), "min.field.size").transpose()?.unwrap_or(25_000);
-        let claim = match settings.strategy.as_deref().map_or("truncate", str::trim) {
+        let max = int(settings.max.as_deref(), "max.bytes", None)?;
+        let ratio = match settings.ratio.as_deref() {
+            None => 1.0,
+            Some(text) => java_double(text)
+                .ok_or_else(|| invalid(text, "compression.ratio", "Not a number of type DOUBLE"))?,
+        };
+        let min = int(settings.min.as_deref(), "min.field.size", Some(25_000))?;
+        let claim = match settings.strategy.as_deref().map_or("truncate", java_trim) {
             "truncate" => false,
             "claim_check" => true,
-            _ => return Err(Error::Enforce("strategy")),
+            other => {
+                let message = "String must be one of: truncate, claim_check";
+                return Err(invalid(other, "strategy", message));
+            }
         };
-        let ratio = ratio.unwrap_or(1.0);
         if max <= 0 {
-            return Err(Error::Enforce("max.bytes"));
+            return Err(invalid(max, "max.bytes", "Must be a positive integer"));
         }
         if ratio <= 0.0 {
-            return Err(Error::Enforce("compression.ratio"));
+            return Err(invalid(JavaReal(ratio), "compression.ratio", "Must be a positive number"));
         }
-        let min = usize::try_from(min).map_err(|_| Error::Enforce("min.field.size"))?;
+        let min = usize::try_from(min)
+            .map_err(|_| invalid(min, "min.field.size", "Must be non-negative"))?;
         Ok(Self { max: max.into(), ratio, min, claim })
+    }
+}
+
+fn invalid(value: impl Display, name: &str, message: &str) -> Error {
+    Error::Enforce(format!("Invalid value {value} for configuration {name}: {message}").into())
+}
+
+struct JavaList<'a>(&'a str);
+
+impl Display for JavaList<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        let space = |char: char| matches!(char, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r');
+        f.write_char('[')?;
+        if !self.0.is_empty() {
+            for (at, item) in self.0.split(',').enumerate() {
+                let item = item.trim_matches(space);
+                if at > 0 {
+                    f.write_str(", ")?;
+                }
+                f.write_str(item)?;
+            }
+        }
+        f.write_char(']')
     }
 }
 
@@ -253,10 +307,10 @@ impl Enforcing {
         envelope: &Schema<'_>,
         key: Option<&Schema<'_>>,
         fixed: u64,
-        (step, topic, claimable): (usize, Box<str>, Box<[Claimable]>),
+        (step, topic, claimable, identity): (usize, Box<str>, Box<[Claimable]>, Option<KeyField>),
     ) -> Self {
         let (value, key) = (Shape::of(envelope), key.map(Shape::of));
-        Self { settings, value, key, fixed, step, topic, claimable }
+        Self { settings, value, key, fixed, step, topic, claimable, identity }
     }
 
     pub const fn max(&self) -> i64 {
@@ -455,16 +509,22 @@ impl Write for Count {
     }
 }
 
+fn unscaled_len(text: &str) -> Option<usize> {
+    if let Some(magnitude) = Magnitude::parse(text) {
+        return Some(magnitude.signed_len());
+    }
+    let mantissa = text.split_once(['E', 'e']).map_or(text, |(mantissa, _)| mantissa);
+    let digits = mantissa.bytes().filter(|&byte| byte != b'.').collect::<Vec<_>>();
+    Some(BigInt::parse_bytes(&digits, 10)?.to_signed_bytes_be().len())
+}
+
 #[derive(Clone, Copy)]
 struct Sizer<'a>(&'a Shape);
 
 impl Sizer<'_> {
     fn text(self, bytes: usize, decimal: Option<&str>) -> Result<u64, Failed> {
         match self.0 {
-            Shape::Decimal => {
-                let magnitude = decimal.and_then(Magnitude::parse).ok_or(Failed)?;
-                Ok(24 + magnitude.signed_len() as u64)
-            }
+            Shape::Decimal => Ok(24 + decimal.and_then(unscaled_len).ok_or(Failed)? as u64),
             Shape::Bytes(_) => Ok(24 + bytes as u64),
             _ => Ok(56 + bytes as u64),
         }
@@ -534,8 +594,11 @@ impl<'a> Serializer for Sizer<'a> {
     fn collect_str<T: Display + ?Sized>(self, text: &T) -> Result<u64, Failed> {
         if matches!(self.0, Shape::Decimal) {
             let mut buffer = ArrayString::<1200>::new();
-            write!(buffer, "{text}").map_err(|_| Failed)?;
-            return self.text(buffer.len(), Some(&buffer));
+            if write!(buffer, "{text}").is_ok() {
+                return self.text(buffer.len(), Some(&buffer));
+            }
+            let text = text.to_string();
+            return self.text(text.len(), Some(&text));
         }
         let mut count = Count::default();
         write!(count, "{text}").map_err(|_| Failed)?;
@@ -934,7 +997,89 @@ mod tests {
     use base64::engine::Engine;
     use base64::engine::general_purpose::STANDARD;
 
-    use super::{Cut, Cuts, Encoded, Magnitude, Prefix};
+    use rivule_storage::ClaimSettings;
+    use serde_json::{Value, json};
+
+    use super::{Claim, Cut, Cuts, Encoded, Enforce, EnforceSettings, Magnitude, Prefix, Shape};
+
+    fn refused(options: Value, class: Option<&str>) -> String {
+        let mut settings = json!({"type": "io.debezium.transforms.EnforceRecordSize"});
+        if let (Some(settings), Value::Object(options)) = (settings.as_object_mut(), options) {
+            settings.extend(options);
+        }
+        let settings = serde_json::from_value::<EnforceSettings>(settings).expect("settings");
+        let storage = serde_json::from_value::<ClaimSettings>(json!({})).expect("storage");
+        match Enforce::new(&settings) {
+            Err(error) => error.to_string(),
+            Ok(_) => Claim::new(&settings, class, &storage)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn config_errors_read_like_kafka() {
+        let invalid = |value: &str, name: &str, message: &str| {
+            format!("Invalid value {value} for configuration {name}: {message}")
+        };
+        let cases = [
+            (
+                json!({}),
+                "Missing required configuration \"max.bytes\" which has no default value."
+                    .to_owned(),
+            ),
+            (json!({"max.bytes": " 1x"}), invalid(" 1x", "max.bytes", "Not a number of type INT")),
+            (json!({"max.bytes": "0"}), invalid("0", "max.bytes", "Must be a positive integer")),
+            (
+                json!({"max.bytes": "9", "compression.ratio": "a"}),
+                invalid("a", "compression.ratio", "Not a number of type DOUBLE"),
+            ),
+            (
+                json!({"max.bytes": "9", "compression.ratio": "-2"}),
+                invalid("-2.0", "compression.ratio", "Must be a positive number"),
+            ),
+            (
+                json!({"max.bytes": "9", "min.field.size": "-1"}),
+                invalid("-1", "min.field.size", "Must be non-negative"),
+            ),
+            (
+                json!({"max.bytes": "9", "strategy": "Truncate"}),
+                invalid("Truncate", "strategy", "String must be one of: truncate, claim_check"),
+            ),
+            (
+                json!({"max.bytes": "9", "strategy": "claim_check"}),
+                invalid(
+                    "null",
+                    "claim.check.storage.class",
+                    "Must be set when strategy is 'claim_check'",
+                ),
+            ),
+        ];
+        for (options, message) in cases {
+            assert_eq!(refused(options, None), message);
+        }
+        let claim = json!({"max.bytes": "9", "strategy": "claim_check", "claim.check.columns.include.list": " , "});
+        let message = "Must contain at least one column when strategy is 'claim_check'";
+        assert_eq!(
+            refused(claim, Some("x.Y")),
+            invalid("[, ]", "claim.check.columns.include.list", message)
+        );
+        let claim = json!({"max.bytes": "9", "strategy": "claim_check", "claim.check.columns.include.list": "doc"});
+        let message = "Unable to instantiate claim-check storage class: Unable to find class x.Y";
+        assert_eq!(
+            refused(claim, Some(" x.Y ")),
+            invalid("x.Y", "claim.check.storage.class", message)
+        );
+    }
+
+    #[test]
+    fn decimals_of_any_length_are_measured() {
+        let big = format!("1{}", "0".repeat(1100));
+        assert_eq!(Shape::Decimal.size(big.as_str()), 24 + 457);
+        assert_eq!(Shape::Decimal.size(&format_args!("-{big}")), 24 + 457);
+        assert_eq!(Shape::Decimal.size(&format_args!("{big}.5")), 24 + 458);
+    }
 
     #[test]
     fn later_steps_cut_what_earlier_steps_left() {

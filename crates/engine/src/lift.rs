@@ -127,6 +127,7 @@ impl Serialize for Table<'_> {
 pub struct Lift {
     pub field: Box<str>,
     pub origin: Origin,
+    pub step: usize,
 }
 
 #[derive(Debug, Default)]
@@ -180,13 +181,17 @@ impl Lift {
         matches!(self.origin, Origin::Schema(_))
     }
 
-    pub fn source_schema(id: &str, value: &Schema<'_>, row: &Schema<'_>) -> Result<Self, Error> {
+    pub fn source_schema(
+        (id, step): (&str, usize),
+        value: &Schema<'_>,
+        row: &Schema<'_>,
+    ) -> Result<Self, Error> {
         let taken = value.fields.iter().flatten().any(|existing| existing.name == "sourceSchema");
         if taken {
             return Err(Error::LiftField("sourceSchema".into()));
         }
         let origin = Origin::Schema(Box::new(SourceSchema::new(id, row)?));
-        Ok(Self { field: "sourceSchema".into(), origin })
+        Ok(Self { field: "sourceSchema".into(), origin, step })
     }
 }
 
@@ -248,7 +253,7 @@ impl HeaderToValue {
             if field.contains('.') || taken {
                 return Err(Error::LiftField(field.as_ref().into()));
             }
-            lifts.push(Lift { field: field.as_ref().into(), origin });
+            lifts.push(Lift { field: field.as_ref().into(), origin, step });
         }
         Ok(())
     }
@@ -269,6 +274,14 @@ impl Lift {
 }
 
 impl Lifts {
+    pub fn gone(&self, name: &str, source: Option<usize>, before: usize) -> bool {
+        self.moved.iter().any(|moved| {
+            *moved.name == *name
+                && moved.step < before
+                && source.is_none_or(|source| moved.step > source)
+        })
+    }
+
     pub fn moves(&self, name: &str, source: Option<usize>, valued: Option<bool>) -> bool {
         let Some(valued) = valued else { return false };
         self.moved.iter().any(|moved| {

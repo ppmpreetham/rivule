@@ -1,3 +1,4 @@
+use rivule_config::java_trim;
 use rivule_core::{Fields, Form, Row, Source};
 use rivule_format::write_json;
 use serde::ser::SerializeMap;
@@ -9,6 +10,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::context::Stamp;
 use super::enforce::{Claimable, Cut, Cuts};
+use super::route::KeyField;
 use super::view::{Event, Extra, Keyed, View};
 
 pub struct Request {
@@ -63,7 +65,7 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 fn sanitize(topic: &str) -> String {
-    let topic = if topic.trim().is_empty() { "unknown-topic" } else { topic };
+    let topic = if java_trim(topic).is_empty() { "unknown-topic" } else { topic };
     let keep = |char: char| char.is_ascii_alphanumeric() || matches!(char, '_' | '.' | '=' | '-');
     topic.chars().map(|char| if keep(char) { char } else { '_' }).collect()
 }
@@ -132,6 +134,7 @@ pub struct Oversized<'a, R: Row, S> {
     pub topic: &'a str,
     pub step: usize,
     pub claimable: &'a [Claimable],
+    pub identity: Option<&'a KeyField>,
     pub event: &'a Event<R>,
     pub stamp: &'a Stamp<S>,
     pub blocking: bool,
@@ -168,8 +171,8 @@ where
             return Err(Error::Claim(message.into()));
         }
         let (partition, offset) = position(&self.stamp.source, self.blocking)?;
-        let key =
-            self.event.key.map(|key| Keyed { key, identity: None, form: Form::TEXT, skip: &[] });
+        let identity = self.identity;
+        let key = self.event.key.map(|key| Keyed { key, identity, form: Form::TEXT, skip: &[] });
         let value = View::new(self.event, None, self.stamp, Form::TEXT, self.extra);
         let document = Document {
             topic: self.topic,
