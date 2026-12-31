@@ -20,7 +20,6 @@ const LARGEST: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "controller.uri", default = "default_uri")]
     uri: String,
@@ -46,7 +45,7 @@ pub struct Pravega {
 
 impl Pravega {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section::<Settings>(PREFIX)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[])?;
         let config = ClientConfigBuilder::default()
             .controller_uri(PravegaNodeUri::from(settings.uri.as_str()))
             .build()

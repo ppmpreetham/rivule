@@ -13,7 +13,6 @@ const PREFIX: &str = "debezium.sink.kafka.";
 const PRODUCER: &str = "producer.";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "wait.message.delivery.timeout.ms", default)]
     wait: u64,
@@ -23,7 +22,7 @@ pub struct Kafka(KafkaProducer);
 
 impl Kafka {
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let Settings { wait } = properties.section_without(PREFIX, &[PRODUCER])?;
+        let Settings { wait } = properties.lenient(PREFIX, &[PRODUCER])?;
         let options = KafkaOptions::from_java(properties.pairs("debezium.sink.kafka.producer."))?;
         let wait = Some(wait).filter(|&wait| wait > 0).map(Duration::from_millis);
         Ok(Self(KafkaProducer::new(options.pairs(), wait)?))

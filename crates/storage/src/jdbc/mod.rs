@@ -17,7 +17,6 @@ use super::Error;
 const POSTGRES: &str = "jdbc:postgresql:";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "connection.url", alias = "url")]
     url: String,

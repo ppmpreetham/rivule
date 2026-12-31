@@ -25,7 +25,6 @@ const ILLEGAL: i32 = 13;
 const STORED: [i32; 4] = [0, 10, 11, 12];
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "producer.name.srv.addr")]
     servers: String,
@@ -168,7 +167,7 @@ impl Settings {
 
 impl RocketMq {
     pub fn new(properties: &Properties, key: Body) -> Result<Self, Error> {
-        let settings = properties.section::<Settings>(PREFIX)?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[])?;
         if settings.acl && (settings.access_key.is_empty() || settings.secret_key.is_empty()) {
             return Err(Error::NoAccessKey);
         }

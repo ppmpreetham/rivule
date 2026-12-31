@@ -36,13 +36,11 @@ pub enum Grant {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Webhook {
     secret: String,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Jwt {
     username: String,
     password: String,
@@ -54,7 +52,6 @@ pub struct Jwt {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct OAuth {
     #[serde(alias = "client-id")]
     client_id: String,
@@ -229,18 +226,18 @@ impl Auth {
         let (Some(kind), Some(chosen)) = (kind, chosen) else { return Ok(None) };
         let token = |grant| Self::Token { grant, token: None };
         Ok(Some(match chosen.as_str() {
-            "jwt" => token(Grant::Jwt(properties.section(&format!("{prefix}jwt."))?)),
+            "jwt" => token(Grant::Jwt(properties.lenient(&format!("{prefix}jwt."), &[])?)),
             "oauth2" => {
                 let prefix = format!("{prefix}oauth2.");
                 let params = format!("{prefix}params.");
                 let params = properties.pairs(&params);
                 token(Grant::OAuth {
-                    settings: properties.section_without(&prefix, &["params."])?,
+                    settings: properties.lenient(&prefix, &["params."])?,
                     params: params.map(|(name, value)| (name.into(), value.into())).collect(),
                 })
             }
             "standard-webhooks" => {
-                let Webhook { secret } = properties.section(&format!("{prefix}webhook."))?;
+                let Webhook { secret } = properties.lenient(&format!("{prefix}webhook."), &[])?;
                 let secret = secret.strip_prefix(SECRET_PREFIX).unwrap_or(&secret);
                 let key = STANDARD.decode(secret).ok().filter(|key| (24..=64).contains(&key.len()));
                 let mac = key.and_then(|key| HmacReset::new_from_slice(&key).ok());

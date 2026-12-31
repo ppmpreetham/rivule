@@ -17,7 +17,6 @@ const PROTOCOL: i32 = 1;
 const CLOSING: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     url: String,
     #[serde(rename = "cluster.id")]

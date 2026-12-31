@@ -1,20 +1,18 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::io::Cursor;
 use std::mem::take;
 use std::time::Duration;
 
 use iso8601_duration::Duration as IsoDuration;
+use murmur3::murmur3_32;
 use rabbitmq_stream_client::error::StreamCreateError;
-use rabbitmq_stream_client::types::{
-    ByteCapacity, HashRoutingMurmurStrategy, Message as Record, ResponseCode, RoutingStrategy,
-    StreamCreator, SuperStreamProducer,
-};
+use rabbitmq_stream_client::types::{ByteCapacity, Message as Record, ResponseCode, StreamCreator};
 use rabbitmq_stream_client::{
-    Client, ClientOptions, ConfirmationStatus, Environment, NoDedup, Producer, TlsConfiguration,
+    Client, ClientOptions, Dedup, Environment, NoDedup, Producer, ProducerBuilder, TlsConfiguration,
 };
 use rivule_config::{Properties, flag};
 use serde::{Deserialize, Deserializer};
-use tokio::sync::mpsc::channel;
 use tokio::time::timeout;
 
 use crate::batch::{Batch, Message};
@@ -26,11 +24,10 @@ const OVERHEAD: usize = 32;
 const NEGOTIATED: usize = 1024 * 1024;
 const HEADER: usize = 64;
 const UNITS: [(&str, u32); 4] = [("kb", 1), ("mb", 2), ("gb", 3), ("tb", 4)];
-const ROUTE_BY_ID: RoutingStrategy =
-    RoutingStrategy::HashRoutingStrategy(HashRoutingMurmurStrategy { routing_extractor: &id });
+const CLIENT: &str = "clientProperty.";
+const SEED: u32 = 104_729;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(default = "default::host", alias = "connection.host")]
     host: String,
@@ -48,6 +45,14 @@ struct Settings {
     id: String,
     #[serde(rename = "tls.enable", default, deserialize_with = "flag")]
     tls: bool,
+    #[serde(rename = "tls.verify.hostname", default, deserialize_with = "flag")]
+    verify: bool,
+    #[serde(rename = "tls.truststore.password")]
+    _trust_password: Option<String>,
+    #[serde(rename = "tls.keystore.filepath")]
+    _key_store: Option<String>,
+    #[serde(rename = "tls.keystore.password")]
+    key_password: Option<String>,
     #[serde(rename = "tls.truststore.type", default)]
     _truststore: Store,
     #[serde(rename = "tls.truststore.filepath")]
@@ -71,6 +76,8 @@ struct Settings {
     partitions: usize,
     #[serde(rename = "superstream.bindingkeys")]
     binding_keys: Option<Vec<String>>,
+    #[serde(rename = "producer.name")]
+    name: Option<String>,
     #[serde(rename = "producer.filtervalue")]
     filter: Option<String>,
     #[serde(rename = "producer.batchsize", default = "default::batch")]
@@ -156,9 +163,14 @@ mod default {
     }
 }
 
+enum Writer {
+    Plain(Producer<NoDedup>),
+    Named(Producer<Dedup>),
+}
+
 enum Target {
-    Stream(Producer<NoDedup>),
-    Partitions(Box<SuperStreamProducer<NoDedup>>),
+    Stream(Writer),
+    Partitions(Vec<(String, Option<Writer>)>),
 }
 
 pub struct RabbitStream {
@@ -209,9 +221,26 @@ fn filter_value(record: &Record, name: &str) -> String {
     })
 }
 
-fn id(record: &Record) -> String {
-    let id = record.properties().and_then(|properties| properties.message_id.as_ref());
-    id.and_then(|id| id.to_owned().try_into().ok()).unwrap_or_default()
+fn route(key: &str, partitions: usize) -> usize {
+    let hash = murmur3_32(&mut Cursor::new(key.as_bytes()), SEED).unwrap_or_default();
+    usize::try_from(hash).map_or(0, |hash| hash % partitions.max(1))
+}
+
+fn configured<T>(producer: ProducerBuilder<T>, settings: &Settings) -> ProducerBuilder<T> {
+    let producer = producer.batch_size(settings.batch.max(1));
+    let filter = settings.filter.as_deref().map(|name| {
+        let name = name.to_owned();
+        move |record: &Record| filter_value(record, &name)
+    });
+    filter.into_iter().fold(producer, ProducerBuilder::filter_value_extractor)
+}
+
+fn client_properties(properties: &Properties) {
+    for (name, _) in properties.pairs(&format!("{PREFIX}{CLIENT}")) {
+        tracing::warn!(
+            "{PREFIX}{CLIENT}{name} has no effect, the client crate sends only its own client properties"
+        );
+    }
 }
 
 impl Settings {
@@ -257,7 +286,7 @@ impl Settings {
         }
     }
 
-    async fn partitions(&self, name: &str) -> Result<(), Error> {
+    async fn partitions(&self, name: &str) -> Result<Vec<String>, Error> {
         let client = Client::connect(self.options()?).await?;
         let partitions = client.partitions(name.into()).await;
         if let Err(error) = client.close().await {
@@ -265,27 +294,75 @@ impl Settings {
         }
         let partitions = partitions?;
         if partitions.is_ok() && !partitions.streams.is_empty() {
-            Ok(())
+            Ok(partitions.streams)
         } else {
             Err(Error::NoPartitions(name.into()))
         }
     }
 
-    fn record(&self, message: &Message<'_>) -> Result<Record, Error> {
+    fn record(&self, message: &Message<'_>, partitions: usize) -> Result<(usize, Record), Error> {
         let mut properties = Record::builder().application_properties();
         for (name, value) in message.unique_headers() {
             properties = properties.insert(name, str::from_utf8(value)?);
         }
         let key = message.key_text()?.ok_or(Error::NoKey)?;
+        let route = if partitions > 1 { route(key, partitions) } else { 0 };
         let record =
             properties.message_builder().properties().message_id(key.to_owned()).message_builder();
-        Ok(record.body(message.value.unwrap_or(self.null.as_bytes())).build())
+        Ok((route, record.body(message.value.unwrap_or(self.null.as_bytes())).build()))
+    }
+
+    fn warn(&self) {
+        if !self.tls {
+            return;
+        }
+        if !self.verify {
+            tracing::warn!(
+                "{PREFIX}tls.verify.hostname=false has no effect, the server name is always checked"
+            );
+        }
+        if self.key_password.is_some() {
+            tracing::warn!(
+                "{PREFIX}tls.keyStore.password has no effect, the PEM key must not be encrypted"
+            );
+        }
+    }
+
+    fn producer(&self) -> Option<&str> {
+        self.name.as_deref().filter(|name| !name.is_empty())
+    }
+}
+
+impl Writer {
+    async fn open(
+        environment: &Environment,
+        settings: &Settings,
+        name: &str,
+    ) -> Result<Self, Error> {
+        let producer = environment.producer();
+        Ok(match settings.producer() {
+            Some(producer_name) => {
+                Self::Named(configured(producer.name(producer_name), settings).build(name).await?)
+            }
+            None => Self::Plain(configured(producer, settings).build(name).await?),
+        })
+    }
+
+    async fn send(&mut self, records: Vec<Record>) -> Result<usize, Error> {
+        let count = records.len();
+        let sent = match self {
+            Self::Plain(producer) => producer.batch_send_with_confirm(records).await?,
+            Self::Named(producer) => producer.batch_send_with_confirm(records).await?,
+        };
+        Ok(count.saturating_sub(sent.iter().filter(|status| status.confirmed()).count()))
     }
 }
 
 impl RabbitStream {
     pub async fn connect(properties: &Properties) -> Result<Self, Error> {
-        let settings = properties.section_without::<Settings>(PREFIX, &[])?;
+        let settings = properties.lenient::<Settings>(PREFIX, &[CLIENT])?;
+        client_properties(properties);
+        settings.warn();
         let environment = Environment::from_client_option(settings.options()?).await?;
         Ok(Self { environment, settings, targets: HashMap::new() })
     }
@@ -318,21 +395,11 @@ impl RabbitStream {
         name: &str,
     ) -> Result<Target, Error> {
         Self::create(environment, settings, name).await?;
-        let filter = settings.filter.as_deref().map(|name| {
-            let name = name.to_owned();
-            move |record: &Record| filter_value(record, &name)
-        });
         Ok(if settings.partitioned {
-            settings.partitions(name).await?;
-            let producer = environment.super_stream_producer(ROUTE_BY_ID);
-            let producer =
-                filter.into_iter().fold(producer, |of, name| of.filter_value_extractor(name));
-            Target::Partitions(producer.build(name).await?.into())
+            let partitions = settings.partitions(name).await?;
+            Target::Partitions(partitions.into_iter().map(|partition| (partition, None)).collect())
         } else {
-            let producer = environment.producer().batch_size(settings.batch.max(1));
-            let producer =
-                filter.into_iter().fold(producer, |of, name| of.filter_value_extractor(name));
-            Target::Stream(producer.build(name).await?)
+            Target::Stream(Writer::open(environment, settings, name).await?)
         })
     }
 
@@ -354,7 +421,8 @@ impl RabbitStream {
                     place.insert(Self::open(environment, settings, name).await?)
                 }
             };
-            let mut records = Vec::with_capacity(messages.len());
+            let partitions = target.width();
+            let mut records: Vec<Vec<Record>> = (0..partitions).map(|_| Vec::new()).collect();
             let frame = settings.frame();
             let mut room = frame;
             for message in messages {
@@ -363,44 +431,53 @@ impl RabbitStream {
                     return Err(Error::TooLarge(size));
                 }
                 if size > room {
-                    target.send(take(&mut records)).await?;
+                    target.send(environment, settings, &mut records).await?;
                     room = frame;
                 }
                 room -= size;
-                records.push(settings.record(message)?);
+                let (route, record) = settings.record(message, partitions)?;
+                records[route].push(record);
             }
-            target.send(records).await?;
+            target.send(environment, settings, &mut records).await?;
         }
         Ok(())
     }
 }
 
 impl Target {
-    async fn send(&mut self, records: Vec<Record>) -> Result<(), Error> {
-        let failed = match self {
-            Self::Stream(producer) => {
-                let count = records.len();
-                let sent = producer.batch_send_with_confirm(records).await?;
-                count.saturating_sub(sent.iter().filter(|status| status.confirmed()).count())
+    const fn width(&self) -> usize {
+        match self {
+            Self::Stream(_) => 1,
+            Self::Partitions(partitions) => partitions.len(),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        environment: &Environment,
+        settings: &Settings,
+        records: &mut [Vec<Record>],
+    ) -> Result<(), Error> {
+        let mut failed = 0;
+        match self {
+            Self::Stream(writer) => {
+                for chunk in records.iter_mut().filter(|chunk| !chunk.is_empty()) {
+                    failed += writer.send(take(chunk)).await?;
+                }
             }
-            Self::Partitions(producer) => {
-                let mut pending = Vec::with_capacity(records.len());
-                for record in records {
-                    let (sender, receiver) = channel(1);
-                    let confirm = move |status: Result<ConfirmationStatus, _>| {
-                        let _ = sender.try_send(status.is_ok_and(|status| status.confirmed()));
-                        async {}
+            Self::Partitions(partitions) => {
+                for ((name, writer), chunk) in partitions.iter_mut().zip(records) {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let writer = match writer {
+                        Some(writer) => writer,
+                        None => writer.insert(Writer::open(environment, settings, name).await?),
                     };
-                    producer.send(record, confirm).await?;
-                    pending.push(receiver);
+                    failed += writer.send(take(chunk)).await?;
                 }
-                let mut failed = 0;
-                for mut confirmed in pending {
-                    failed += usize::from(confirmed.recv().await != Some(true));
-                }
-                failed
             }
-        };
+        }
         Error::rejected(failed)
     }
 }
@@ -413,11 +490,39 @@ mod tests {
     use rabbitmq_stream_client::types::{Message as Record, ResponseCode};
     use rivule_config::Properties;
 
-    use super::{FRAME, PREFIX, Settings, existing, filter_value};
+    use super::{CLIENT, FRAME, PREFIX, Settings, existing, filter_value, route};
 
     fn settings(option: &str) -> Result<Settings, Box<dyn StdError>> {
         let properties = Properties::parse(&format!("{PREFIX}{option}"))?;
-        Ok(properties.section_without::<Settings>(PREFIX, &[])?)
+        Ok(properties.lenient::<Settings>(PREFIX, &[CLIENT])?)
+    }
+
+    #[test]
+    fn a_named_producer_deduplicates_and_an_empty_name_is_none_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        assert_eq!(settings("producer.name=orders")?.producer(), Some("orders"));
+        assert_eq!(settings("producer.name=")?.producer(), None);
+        assert_eq!(settings("host=h")?.producer(), None);
+        Ok(())
+    }
+
+    #[test]
+    fn client_properties_and_unknown_keys_are_accepted_like_java() -> Result<(), Box<dyn StdError>>
+    {
+        assert_eq!(settings("clientProperty.connection_name=x")?.batch, 100);
+        assert_eq!(settings("no.such.option=1")?.batch, 100);
+        assert!(settings("producer.batchSize=x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn super_stream_partitions_follow_the_java_murmur3_hash_routing() {
+        assert_eq!(route("hello", 3), 0);
+        assert_eq!(route("{\"id\":1}", 3), 2);
+        assert_eq!(route("{\"id\":1}", 5), 1);
+        assert_eq!(route("b", 3), 2);
+        assert_eq!(route("c", 5), 2);
+        assert_eq!(route("a", 1), 0);
     }
 
     #[test]

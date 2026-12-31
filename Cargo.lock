@@ -6943,6 +6943,7 @@ dependencies = [
  "iso8601-duration",
  "lapin",
  "md-5 0.11.0",
+ "murmur3",
  "percent-encoding",
  "pravega-client",
  "pravega-client-config",

@@ -74,8 +74,6 @@ pub enum Error {
     StreamOpen(#[from] rabbitmq_stream_client::error::ProducerCreateError),
     #[error("the RabbitMQ stream did not accept the messages")]
     StreamPublish(#[from] rabbitmq_stream_client::error::ProducerPublishError),
-    #[error("the RabbitMQ super stream did not accept the messages")]
-    SuperStream(#[from] rabbitmq_stream_client::error::SuperStreamProducerPublishError),
     #[error("the partitions of the RabbitMQ super stream {0} cannot be read")]
     NoPartitions(Box<str>),
     #[error("this sink needs a key for each message")]

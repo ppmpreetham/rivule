@@ -37,7 +37,6 @@ const TEMPORARY: [ErrorCode; 5] = [
 ];
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     url: String,
     #[serde(rename = "stream-name", default = "default::stream")]

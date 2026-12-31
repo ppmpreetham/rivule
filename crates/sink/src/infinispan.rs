@@ -23,7 +23,6 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const RETRY: Retry = Retry::constant(3, Duration::from_millis(200));
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Settings {
     #[serde(rename = "server.host")]
     host: String,
@@ -48,7 +47,7 @@ pub struct Infinispan {
 
 impl Infinispan {
     pub fn new(properties: &Properties, key: Body, value: Body) -> Result<Self, Error> {
-        let Settings { host, port, cache, user, password } = properties.section(PREFIX)?;
+        let Settings { host, port, cache, user, password } = properties.lenient(PREFIX, &[])?;
         let cache = utf8_percent_encode(&cache, NON_ALPHANUMERIC);
         Ok(Self {
             client: Client::builder().redirect(Policy::none()).timeout(TIMEOUT).build()?,

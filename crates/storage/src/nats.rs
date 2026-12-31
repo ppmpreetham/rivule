@@ -28,7 +28,7 @@ const URL_SAFE_LENIENT: GeneralPurpose = GeneralPurpose::new(
 );
 
 #[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Connection {
     url: String,
     #[serde(rename = "connection.timeout.ms")]
@@ -146,7 +146,7 @@ impl Connection {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     #[serde(rename = "bucket.name")]
     bucket: String,
@@ -162,11 +162,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self { bucket: "debezium-offsets".into(), retry: true, delay: 1000, retries: 3 }
     }
-}
-
-impl Settings {
-    pub const KEYS: [&'static str; 4] =
-        ["bucket.name", "retry.enabled", "retry.delay.ms", "max.retries"];
 }
 
 pub struct Nats {
@@ -341,7 +336,23 @@ mod tests {
     use tokio::io::{AsyncWriteExt, duplex};
     use tokio::time::sleep;
 
-    use super::{LONGEST_NAME, Object, entry, read_chunks};
+    use rivule_config::Properties;
+
+    use super::{Connection, LONGEST_NAME, Object, Settings, entry, read_chunks};
+
+    #[test]
+    fn connection_and_store_options_share_the_prefix_and_unknown_keys_are_ignored_like_java() {
+        let text = "x.url=nats://h:1\nx.bucket.name=b\nx.no.such.key=1\nx.max.retries=2";
+        let properties = Properties::parse(text).expect("properties");
+        let connection: Connection =
+            properties.section_within("x.", &Connection::KEYS).expect("connection");
+        let settings: Settings = properties.lenient("x.", &Connection::KEYS).expect("settings");
+        assert_eq!(connection.url, "nats://h:1");
+        assert_eq!((settings.bucket.as_str(), settings.retries), ("b", 2));
+        assert!(properties.lenient::<Settings>("x.", &[]).is_ok());
+        let bad = Properties::parse("x.max.retries=many").expect("properties");
+        assert!(bad.lenient::<Settings>("x.", &Connection::KEYS).is_err());
+    }
 
     #[tokio::test]
     async fn each_chunk_has_its_own_wait() {

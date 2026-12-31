@@ -21,7 +21,6 @@ fn owned((key, value): (&str, &str)) -> (String, String) {
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     topic: String,
     #[serde(default = "one")]
