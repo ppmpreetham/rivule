@@ -68,7 +68,7 @@ impl Class {
             return None;
         }
         Some(match kind {
-            Kind::Int(Width::Short | Width::Int) => Self::Integer,
+            Kind::Int(Width::Tiny | Width::Short | Width::Int) => Self::Integer,
             Kind::Int(Width::Long | Width::Oid) => Self::Long,
             Kind::Bool => Self::Boolean,
             Kind::Real => Self::Float,

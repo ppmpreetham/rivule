@@ -18,7 +18,7 @@ use tokio_postgres::{Client, Config as ClientConfig, Error as PgError, NoTls, Ro
 
 use super::config::{Action, Autocreate, Config, Filters, offset_session, session_options};
 use super::error::Error;
-use super::kind::Kind;
+use super::kind::{DECIMAL, Kind, NUMERIC};
 use super::literal::struct_default;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
@@ -530,7 +530,10 @@ impl Catalog<'_, '_> {
         of: &[Definition<'_>],
     ) -> Result<Table, Error> {
         let visible = |column: &str| self.filters.column(schema, name, column);
-        let mut columns = of.iter().map(|of| of.column(self.config, visible)).collect::<Box<[_]>>();
+        let mut columns = of
+            .iter()
+            .map(|of| of.column(self.config, (schema, name), visible))
+            .collect::<Box<[_]>>();
         let keys = self.filters.key_columns(schema, name, of.iter().map(|of| of.name));
         let keys = if keys.is_empty() { Definition::keys(of) } else { keys };
         if let Some(twice) = keys.iter().enumerate().find(|&(at, key)| keys[..at].contains(key)) {
@@ -565,6 +568,7 @@ impl Catalog<'_, '_> {
                 };
                 Ok(shape.field(columns[at].label().to_owned(), column))
             }
+            None if of[at].unscaled() => Err(Error::Unscaled(of[at].name.into())),
             None => Ok::<_, Error>(shape),
         };
         let mut shown = (0..of.len()).filter(|&at| columns[at].visible);
@@ -626,12 +630,17 @@ impl Definition<'_> {
         keys
     }
 
-    fn column(&self, config: &Config, visible: impl Fn(&str) -> bool) -> Column {
+    fn column(
+        &self,
+        config: &Config,
+        (schema, table): (&str, &str),
+        visible: impl Fn(&str) -> bool,
+    ) -> Column {
         let kind = self.kind(config);
         let aliased = self.base.class == ENUM && *self.declared != *self.base.name;
         let optional = (!self.required, self.default.filter(|_| !aliased));
         let field = kind.map(|kind| Field::new(kind, optional, self.type_name(), config));
-        if field.is_none() {
+        if field.is_none() && !self.unscaled() {
             tracing::warn!(column = self.name, "the type is not supported, the column is omitted");
         }
         let setup = Setup { config, form: Form::TEXT };
@@ -642,12 +651,20 @@ impl Definition<'_> {
         };
         if kind.zip(self.default).and_then(|(kind, default)| declared(kind, default)).is_some() {
             tracing::warn!(
-                "Struct can't be used as default value for column '{}', will use null instead.",
+                "Struct can't be used as default value for column '{schema}.{table}.{}', will use null instead.",
                 self.name
             );
         }
         let visible = visible(self.name);
         Column { name: self.name.into(), label: None, visible, field, mapping: None }
+    }
+
+    fn unscaled(&self) -> bool {
+        let numeric = |code| matches!(code, NUMERIC | DECIMAL);
+        let scale = self.measure.is_some_and(|(_, scale)| scale == UNSET);
+        scale
+            && self.element.is_none()
+            && matches!(self.typing, Typing::Jdbc(code) | Typing::Fallback(code) if numeric(code))
     }
 
     fn is_string(&self) -> bool {
@@ -821,6 +838,7 @@ impl Definition<'_> {
                 }
             }
         };
+        let opaque = || opaque() && !self.unscaled();
         kind.or_else(|| opaque().then_some(Kind::Unknown)).map(|kind| (kind, array))
     }
 }
@@ -1142,6 +1160,10 @@ mod tests {
             column("g", 92, r#","nativeType":1083"#, ""),
             column("h", 4, r#","nativeType":1083"#, r#","scale":3"#),
             column("i", 4, r#","nativeType":1007"#, ""),
+            column("j", -6, r#","nativeType":23"#, ""),
+            column("k", -8, r#","nativeType":25"#, ""),
+            column("l", 2, r#","nativeType":25"#, ""),
+            column("m", 3, "", r#","scale":1"#),
         ];
         let text = format!(
             r#"{{"type":"ALTER","id":"s.t","table":{{"primaryKeyColumnNames":[],"columns":[{}]}}}}"#,
@@ -1160,6 +1182,15 @@ mod tests {
         assert_eq!(adaptive[4], Some((Kind::Bits { length: -1 }, false)));
         assert_eq!(adaptive[7], Some((Kind::Int(Width::Int), false)));
         assert_eq!(adaptive[8], Some((Kind::Int(Width::Int), true)));
+        assert_eq!(adaptive[9], Some((Kind::Int(Width::Tiny), false)));
+        assert_eq!(adaptive[10], Some((Kind::RowId, false)));
+        assert_eq!(adaptive[11], None);
+        let unscaled = table.columns.iter().map(|column| Definition::listed(column, None, &[]));
+        let unscaled = unscaled.map(|listed| listed.unscaled()).collect::<Vec<_>>();
+        assert_eq!(unscaled.iter().filter(|&&unscaled| unscaled).count(), 1);
+        assert!(unscaled[11]);
+        let opaque = kinds("debezium.source.include.unknown.datatypes=true");
+        assert_eq!(opaque[11], None);
         let structured = kinds("debezium.source.time.precision.mode=structured");
         let structure = |at: usize| match structured[at] {
             Some((Kind::Structured(structure), false)) => Some(structure),
@@ -1212,7 +1243,8 @@ mod tests {
             untyped: false,
         };
         let default = |declared| {
-            let field = column(declared).column(&config, |_| true).field.expect("a field");
+            let field =
+                column(declared).column(&config, ("s", "t"), |_| true).field.expect("a field");
             field.schema(Some("sad,ok"), &config).expect("a schema").default.is_some()
         };
         assert!(default("mood"));

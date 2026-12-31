@@ -9,14 +9,15 @@ use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, T
 const ENUM: i8 = b'e'.cast_signed();
 const DEFAULT_PRECISION: i32 = 6;
 const BIT: i32 = -7;
+const TINYINT: i32 = -6;
 const SMALLINT: i32 = 5;
 const INTEGER: i32 = 4;
 const BIGINT: i32 = -5;
 const FLOAT: i32 = 6;
 const REAL: i32 = 7;
 const DOUBLE: i32 = 8;
-const NUMERIC: i32 = 2;
-const DECIMAL: i32 = 3;
+pub const NUMERIC: i32 = 2;
+pub const DECIMAL: i32 = 3;
 const CHAR: i32 = 1;
 const VARCHAR: i32 = 12;
 const LONGVARCHAR: i32 = -1;
@@ -29,6 +30,7 @@ const LONGVARBINARY: i32 = -4;
 const BLOB: i32 = 2004;
 const CLOB: i32 = 2005;
 const BOOLEAN: i32 = 16;
+const ROWID: i32 = -8;
 const DATALINK: i32 = 70;
 const NCHAR: i32 = -15;
 const NVARCHAR: i32 = -9;
@@ -50,6 +52,7 @@ pub enum Kind {
     Text(Text),
     Unstreamed,
     Bytes,
+    RowId,
     Bit,
     Bits { length: i32 },
     Date(Calendar),
@@ -122,6 +125,7 @@ pub enum Unit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Width {
+    Tiny,
     Short,
     Int,
     Long,
@@ -228,6 +232,7 @@ impl Kind {
             BIT if length > 1 => Self::Bits { length },
             BIT | BOOLEAN => Self::Bool,
             BLOB | BINARY | VARBINARY | LONGVARBINARY => Self::Bytes,
+            TINYINT => Self::Int(Width::Tiny),
             SMALLINT => Self::Int(Width::Short),
             INTEGER => Self::Int(Width::Int),
             BIGINT => Self::Int(Width::Long),
@@ -239,6 +244,7 @@ impl Kind {
             CHAR | NCHAR | NVARCHAR | LONGNVARCHAR | NCLOB | VARCHAR | LONGVARCHAR | CLOB
             | DATALINK => Self::Text(Text::Plain),
             SQLXML => Self::Text(Text::Xml),
+            ROWID => Self::RowId,
             DATE if structured => Self::Structured(Structure::Date),
             DATE => Self::Date(time.date()),
             TIME if structured => Self::Structured(Structure::Time(scale)),
@@ -382,7 +388,7 @@ impl Kind {
         !matches!(
             self,
             Self::Bool
-                | Self::Int(_)
+                | Self::Int(Width::Short | Width::Int | Width::Long | Width::Oid)
                 | Self::Real
                 | Self::Double
                 | Self::Text(_)
@@ -397,7 +403,8 @@ impl Kind {
     pub const fn throws(self) -> bool {
         matches!(
             self,
-            Self::Date(_)
+            Self::Int(Width::Tiny)
+                | Self::Date(_)
                 | Self::Time(_)
                 | Self::TimeTz
                 | Self::Timestamp(_)
@@ -441,6 +448,7 @@ impl Kind {
             Self::Bytes => "\\x",
             Self::Date(_) | Self::Timestamp(_) => "1970-01-01",
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
+            Self::RowId => return (Self::Bits { length: 0 }, ""),
             Self::Time(_) | Self::TimeTz => "00:00:00",
             Self::Structured(structure) => match structure {
                 Structure::Date | Structure::Timestamp(_) => "1970-01-01",
@@ -463,6 +471,7 @@ impl Kind {
         let time = |r#type, name: &'static str| Schema::logical(r#type, name);
         match self {
             Self::Bool | Self::Bit => Connect::Boolean.into(),
+            Self::Int(Width::Tiny) => Connect::Int8.into(),
             Self::Int(Width::Short) => Connect::Int16.into(),
             Self::Int(Width::Int) => Connect::Int32.into(),
             Self::Int(Width::Long | Width::Oid) => Connect::Int64.into(),
@@ -491,6 +500,7 @@ impl Kind {
                 Connect::Bytes.into()
             }
             Self::Bytes | Self::Unknown | Self::Unstreamed => Connect::String.into(),
+            Self::RowId => Connect::Bytes.into(),
             Self::Bits { length } => Schema::logical(Connect::Bytes, "io.debezium.data.Bits")
                 .parameter("length", length.to_string()),
             Self::Date(Calendar::Days) => time(Connect::Int32, "io.debezium.time.Date"),
@@ -689,7 +699,8 @@ mod tests {
             (2014, 4, -1, adaptive, Some(Kind::TimestampTz { width: Some(4) })),
             (2014, 35, 12, adaptive, Some(Kind::TimestampTz { width: None })),
             (2014, 35, 3, adaptive, Some(Kind::TimestampTz { width: Some(3) })),
-            (-6, 3, 0, adaptive, None),
+            (-6, 3, 0, adaptive, Some(Kind::Int(Width::Tiny))),
+            (-8, -1, -1, adaptive, Some(Kind::RowId)),
             (1111, 0, 0, adaptive, None),
             (2003, 0, 0, adaptive, None),
         ] {

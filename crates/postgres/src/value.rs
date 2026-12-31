@@ -344,6 +344,7 @@ impl<'a> Value<'a> {
     pub fn scalar(kind: Kind, text: &'a str, setup: Setup<'a>) -> Option<Self> {
         Some(match kind {
             Kind::Bool => Self::Bool(text.starts_with('t')),
+            Kind::Int(Width::Tiny) => Self::Int(tiny(text)?),
             Kind::Int(_) => Self::Int(text.parse().ok()?),
             Kind::Real => Self::Real(JavaFloat(text.parse().ok()?, setup.form)),
             Kind::Double => Self::double(text, setup.form)?,
@@ -353,6 +354,7 @@ impl<'a> Value<'a> {
             Kind::Money => Self::money(text, setup)?,
             Kind::Text(_) | Kind::Unstreamed => Self::Text(text),
             Kind::Unknown => Self::Unknown(Unknown::new(text, false, setup)),
+            Kind::RowId => return None,
             Kind::Bytes => match setup.config.binary {
                 BinaryMode::Hex => Self::Text(text.strip_prefix("\\x")?),
                 BinaryMode::Bytes => {
@@ -447,6 +449,7 @@ impl<'a> Value<'a> {
                 BinaryMode::Base64 => return Err(Fault::Binary),
             },
             (Kind::Text(_), false) => Self::Text(text),
+            (Kind::RowId, false) => return Err(Fault::Unexpected),
             (Kind::Bytes, true) => Self::Marker([Marker::Bytes(text, setup.form)]),
             (Kind::Int(Width::Int | Width::Long) | Kind::Date(Calendar::Days), true) => {
                 Self::Codes(text.as_bytes())
@@ -595,6 +598,18 @@ impl<'a> Value<'a> {
     }
 }
 
+fn tiny(text: &str) -> Option<i64> {
+    let wide = match text {
+        "t" => 1,
+        "f" => 0,
+        _ => text
+            .parse::<i64>()
+            .ok()
+            .or_else(|| text.parse::<f64>().ok().map(|number| i64::from(number as i32)))?,
+    };
+    Some(i64::from(wide as i8))
+}
+
 fn infinity(text: &str) -> Option<usize> {
     ["infinity", "-infinity"].iter().position(|infinite| *infinite == text)
 }
@@ -631,7 +646,31 @@ mod tests {
     use tokio_postgres::types::Type;
 
     use super::super::config::{TimeMode, sample};
-    use super::{Kind, Setup, Value};
+    use super::super::kind::Width;
+    use super::{Fault, Kind, Setup, Value};
+
+    #[test]
+    fn tiny_ints_wrap_like_byte_value_and_row_ids_are_unexpected() {
+        let config = sample("");
+        let setup = Setup { config: &config, form: Form::TEXT };
+        let tiny = |text| {
+            Value::scalar(Kind::Int(Width::Tiny), text, setup)
+                .and_then(|value| to_value(value).ok())
+        };
+        for (text, expected) in
+            [("7", 7), ("300", 44), ("-129", 127), ("t", 1), ("f", 0), ("1.9", 1), ("1e10", -1)]
+        {
+            assert_eq!(tiny(text), Some(json!(expected)), "{text}");
+        }
+        assert_eq!(tiny("x"), None);
+        assert!(matches!(Fault::of(Kind::Int(Width::Tiny), false, "x"), Fault::Convert));
+        assert!(Value::scalar(Kind::RowId, "\\x01", setup).is_none());
+        assert!(matches!(Fault::of(Kind::RowId, false, "a"), Fault::Unexpected));
+        assert!(matches!(Value::unchanged(Kind::RowId, false, setup), Err(Fault::Unexpected)));
+        let (kind, text) = Kind::RowId.zero();
+        let zero = Value::declared(kind, false, text, setup).and_then(|value| to_value(value).ok());
+        assert_eq!(zero, Some(json!("")));
+    }
 
     #[test]
     fn string_decimals_take_the_column_scale_like_set_scale() {
