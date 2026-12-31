@@ -408,7 +408,7 @@ impl<'c> Connector<'c, Connected> {
     }
 }
 
-impl Catalog<'_> {
+impl Catalog<'_, '_> {
     pub async fn snapshot(
         &mut self,
         begin: &str,
@@ -645,8 +645,7 @@ impl Catalog<'_> {
                         return Err(Error::RowSize);
                     }
                     release(engine, config, offset, held.take()).await?;
-                    timescale::refresh(hypertables.as_deref_mut(), engine, &mut table.channel)
-                        .await?;
+                    timescale::refresh(hypertables, engine, &mut table.channel).await?;
                 }
                 if let Some(previous) = pending.replace(row) {
                     let snapshot = marker(place, &Place { first: scanned == 2, last: false });

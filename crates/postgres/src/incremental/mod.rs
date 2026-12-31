@@ -291,7 +291,7 @@ async fn finish(
 }
 
 async fn read_first(
-    catalog: &mut Catalog<'_>,
+    catalog: &mut Catalog<'_, '_>,
     queue: &mut Queue,
     relations: &mut Relations,
 ) -> Result<Option<(usize, Filled)>, Error> {
@@ -326,7 +326,7 @@ async fn read_first(
 }
 
 async fn read_next(
-    catalog: &mut Catalog<'_>,
+    catalog: &mut Catalog<'_, '_>,
     queue: &mut Queue,
     scanned: &mut u64,
     relations: &mut Relations,
@@ -360,7 +360,7 @@ async fn read_next(
     Ok(None)
 }
 
-async fn unknown_schema(catalog: &Catalog<'_>, request: Option<&Request>) {
+async fn unknown_schema(catalog: &Catalog<'_, '_>, request: Option<&Request>) {
     let Some(request) = request else { return };
     let tables = captured_tables(catalog.client, catalog.filters).await;
     let tables = tables.unwrap_or_else(|error| {
@@ -594,8 +594,7 @@ impl Connector<'_, Positioned<'_>> {
         let Progress { tables, origin, stop, .. } = progress;
         let table = tables.at_mut(window.place);
         if window.rows(table, config).next().is_some() {
-            let hypertables = self.hypertables.as_deref_mut();
-            timescale::refresh(hypertables, self.engine, &mut table.channel).await?;
+            timescale::refresh(&mut self.hypertables, self.engine, &mut table.channel).await?;
         }
         let table = &*table;
         for row in window.rows(table, config) {

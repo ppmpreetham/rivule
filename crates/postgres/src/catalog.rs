@@ -23,7 +23,7 @@ use super::literal::struct_default;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
 use super::table::{Column, Field, Table};
-use super::timescale::Hypertables;
+use super::timescale::{self, Hypertables};
 use super::tls::{self, Fallback};
 use super::value::{Setup, Value};
 
@@ -400,15 +400,15 @@ pub fn table_name(row: &Row) -> String {
     format!("{}.{}", row.get::<_, &str>(1), row.get::<_, &str>(2))
 }
 
-impl<'c> Catalog<'c> {
-    pub fn new(
+impl<'c, 'h> Catalog<'c, 'h> {
+    pub const fn new(
         client: &'c Client,
         config: &'c Config,
         filters: &'c Filters<'c>,
         engine: &'c mut Engine,
-        hypertables: &'c mut Option<Box<Hypertables>>,
+        hypertables: &'c mut [Hypertables<'h>],
     ) -> Self {
-        Self { client, config, filters, engine, hypertables: hypertables.as_deref_mut() }
+        Self { client, config, filters, engine, hypertables }
     }
 }
 
@@ -416,15 +416,15 @@ pub fn qualified(schema: &str, table: &str) -> String {
     format!("{}.{}", escape_identifier(schema), escape_identifier(table))
 }
 
-pub struct Catalog<'c> {
+pub struct Catalog<'c, 'h> {
     pub client: &'c Client,
     pub config: &'c Config,
     pub filters: &'c Filters<'c>,
     pub engine: &'c mut Engine,
-    pub hypertables: Option<&'c mut Hypertables>,
+    pub hypertables: &'c mut [Hypertables<'h>],
 }
 
-impl Catalog<'_> {
+impl Catalog<'_, '_> {
     pub async fn table(&mut self, id: u32, schema: &str, name: &str) -> Result<Table, Error> {
         self.columns(id, schema, name, true).await
     }
@@ -549,12 +549,7 @@ impl Catalog<'_> {
         let row = shown.try_fold(row, |shape, at| describe(shape, at, true))?;
         let mut key = keys.iter().copied();
         let key = key.try_fold(Connect::Struct.into(), |shape, at| describe(shape, at, false))?;
-        let chunk = match (&self.config.timescale, self.hypertables.as_deref()) {
-            (Some(settings), Some(hypertables)) if settings.holds(schema) => {
-                Some(hypertables.cached(schema, name))
-            }
-            _ => None,
-        };
+        let chunk = timescale::chunk(self.hypertables, schema, name);
         let description = Description {
             topic: &self.engine.data_topic(schema, name),
             database: Some(&self.config.database),

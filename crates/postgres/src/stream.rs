@@ -695,8 +695,7 @@ impl Connector<'_, Positioned<'_>> {
         let Progress { tables, incremental, origin, stop, .. } = progress;
         let Some(place) = tables.place(relation) else { return Ok(()) };
         let table = tables.at_mut(place);
-        let hypertables = self.hypertables.as_deref_mut();
-        timescale::refresh(hypertables, self.engine, &mut table.channel).await?;
+        timescale::refresh(&mut self.hypertables, self.engine, &mut table.channel).await?;
         let table = &*table;
         let row = |tuple, old| Row { table, config, tuple, old };
         let emitted = match change {

@@ -3,8 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use arrayvec::ArrayVec;
 use rivule_config::Properties;
 use rivule_core::{
-    Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Parent, Row, Schema, Source,
-    Type,
+    Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
 };
 use rivule_format::{CloudShape, Codec, Format, Plain, Role, Settings, write_java};
 use rivule_sink::{Demands, Draft};
@@ -23,7 +22,7 @@ use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
 use super::route::{Destination, adjusted};
 use super::span::{Tracer, context};
-use super::transform::{Deletes, Input, Plan, Reference, Start, Transforms, Unwrap};
+use super::transform::{Deletes, Input, Names, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
 
@@ -65,7 +64,7 @@ pub type Legs = hashbrown::HashMap<String, Tree<Option<Plan>, Option<Path>, 1, P
 #[derive(Default)]
 pub struct Probed {
     edits: Edits,
-    retabled: bool,
+    names: Names,
 }
 
 #[derive(Clone, Copy)]
@@ -82,8 +81,8 @@ pub struct Rerouted {
 }
 
 impl Rerouted {
-    pub const fn chunked(&self) -> bool {
-        self.base.chunk.is_some()
+    pub const fn names(&self) -> Option<usize> {
+        self.base.names.via()
     }
 }
 
@@ -113,27 +112,32 @@ pub struct Table {
     pub traces: Box<[Trace]>,
     pub enforce: Option<Enforcing>,
     pub cud: Option<Box<CudTable>>,
-    pub chunk: Option<Chunked>,
-    pub retabled: bool,
-    pub lost: bool,
+    pub chunks: Box<[Chunked]>,
+    pub names: Names,
+    pub lost: Box<[usize]>,
 }
 
 #[derive(Clone, Copy)]
 pub struct Known<'a> {
     pub row: &'a Schema<'a>,
     pub tracer: Option<&'a Tracer>,
-    pub rechunked: bool,
+    pub rechunked: Option<usize>,
     pub chunk: Option<&'a Chunk>,
 }
 
 impl<'a> Known<'a> {
-    pub const fn new(channel: &'a Channel, tracer: Option<&'a Tracer>, rechunked: bool) -> Self {
+    pub const fn new(
+        channel: &'a Channel,
+        tracer: Option<&'a Tracer>,
+        rechunked: Option<usize>,
+    ) -> Self {
         Self { row: &channel.row, tracer, rechunked, chunk: channel.chunk.as_ref() }
     }
 }
 
 pub struct Chunked {
     pub step: usize,
+    pub link: usize,
     pub headers: Box<[Constant]>,
 }
 
@@ -254,7 +258,7 @@ impl Layout {
     fn enforcing<S: Source>(
         &self,
         plan: &Plan,
-        key: Option<&Schema<'_>>,
+        (key, chunk): (Option<&Schema<'_>>, Option<&Chunk>),
         row: &Schema<'_>,
     ) -> Option<Enforcing> {
         let (step, topic) = plan.enforce.as_ref()?;
@@ -264,7 +268,8 @@ impl Layout {
         let changed = changed.filter_map(|&at| self.transforms.changed(at));
         let lists =
             changed.map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
-        let headers = self.context.len() + lists.sum::<usize>();
+        let chunked = applied(chunk, &plan.chunks).filter(|(at, _)| at < step).count();
+        let headers = self.context.len() + lists.sum::<usize>() + chunked;
         let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
         let claimable = (*step, topic.as_ref().into(), self.claimable(*step, topic, row));
         Some(Enforcing::new(settings, &envelope, key, fixed, claimable))
@@ -348,7 +353,7 @@ impl Layout {
         match question {
             Question::Moved => Ok(event.moved.is_some()),
             Question::Traced(_) | Question::Keyless => Ok(false),
-            Question::Rechunked => Ok(known.rechunked),
+            Question::Rechunked => Ok(known.rechunked.is_some()),
             Question::Span { step, header } => {
                 let (Some(tracer), Some(settings)) = (known.tracer, self.transforms.activate(step))
                 else {
@@ -381,9 +386,8 @@ impl Layout {
                 }
                 let (edits, lifts) = (&probed.edits, &Lifts::default());
                 let extra = Extra { skip: &skip, edits, lifts, cuts: &[], stored: false };
-                let parent = known.chunk.and_then(|chunk| chunk.parent.as_ref());
-                let target = parent.filter(|_| probed.retabled).map(Parent::target);
-                let stamp = &stamp.retabled(target.map(|name| [&*name.schema, &*name.table]));
+                let names = chunk_names(known.chunk, probed.names, known.rechunked);
+                let stamp = &stamp.retabled(names);
                 let view = View::new(event, unwrap, stamp, Form::Java, extra);
                 view.map_or(Ok(false), |view| self.transforms.test(step, &view))
             }
@@ -480,7 +484,7 @@ impl Layout {
     ) -> Result<Probed, Error> {
         let Some(Some(plan)) = plan else { return Ok(Probed::default()) };
         let edits = self.edits::<S>(plan, &channel.row, channel.table.as_deref())?;
-        Ok(Probed { edits, retabled: plan.retabled })
+        Ok(Probed { edits, names: plan.names })
     }
 
     async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
@@ -560,7 +564,7 @@ impl Layout {
             let lists = base.changed.iter().filter_map(|&at| self.transforms.changed(at));
             let lists =
                 lists.flat_map(|of| [&of.different, &of.same]).flatten().map(String::as_str);
-            let chunked = chunk_headers(channel.chunk.as_ref().filter(|_| base.chunk.is_some()));
+            let chunked = applied(channel.chunk.as_ref(), &base.chunks).map(|(_, header)| header);
             let headers = self.headers().chain(lists).chain(added.map(|of| &*of.name));
             let headers = headers.chain(chunked.map(|(name, _)| name)).collect::<Vec<_>>();
             self.transforms.follow(Start::reroute::<S>(topic, input, base, &headers), answers)
@@ -681,15 +685,18 @@ impl Layout {
         })
     }
 
-    fn chunked(&self, plan: &Plan, chunk: Option<&Chunk>) -> Result<Option<Chunked>, Error> {
-        let Some(step) = plan.chunk else { return Ok(None) };
-        let mut headers = Vec::new();
-        for (name, value) in chunk_headers(chunk) {
-            let mut bytes = Vec::new();
-            self.text.encode(|_| value, &mut bytes)?;
-            headers.push((name.into(), bytes.into()));
-        }
-        Ok(Some(Chunked { step, headers: headers.into() }))
+    fn chunked(&self, plan: &Plan, chunk: Option<&Chunk>) -> Result<Box<[Chunked]>, Error> {
+        let Some(chunk) = chunk else { return Ok(Box::default()) };
+        let chunked = plan.chunks.iter().map(|&(step, link)| {
+            let mut headers = Vec::new();
+            for (name, value) in chunk_headers(chunk, link) {
+                let mut bytes = Vec::new();
+                self.text.encode(|_| value, &mut bytes)?;
+                headers.push((name.into(), bytes.into()));
+            }
+            Ok(Chunked { step, link, headers: headers.into() })
+        });
+        chunked.collect()
     }
 
     async fn table<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Table, Error> {
@@ -705,7 +712,7 @@ impl Layout {
         let original = row;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
-        let enforce = self.enforcing::<S>(plan, key, &row);
+        let enforce = self.enforcing::<S>(plan, (key, chunk), &row);
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
@@ -781,9 +788,9 @@ impl Layout {
             traces,
             enforce,
             cud,
-            chunk: self.chunked(plan, chunk)?,
-            retabled: plan.retabled,
-            lost: plan.lost,
+            chunks: self.chunked(plan, chunk)?,
+            names: plan.names,
+            lost: plan.lost[..].into(),
         })
     }
 
@@ -894,9 +901,9 @@ impl Layout {
             });
             let lists = lists.collect::<Vec<_>>();
             let context = context.iter().filter(|(name, _)| !gone(name, None)).copied();
-            let earlier = chunk.filter(|_| plan.chunk.is_some_and(|step| step < at));
-            let chunked = chunk_headers(earlier).filter(|(name, _)| !gone(name, plan.chunk));
-            let context = context.chain(chunked).collect::<Vec<_>>();
+            let chunked = applied(chunk, &plan.chunks)
+                .filter(|(step, (name, _))| *step < at && !gone(name, Some(*step)));
+            let context = context.chain(chunked.map(|(_, header)| header)).collect::<Vec<_>>();
             let available = Available { context: &context, references: &references, lists: &lists };
             let value = (stage == flat).then_some(value);
             lift.lift(&available, value, &mut fields, &mut moved, (at, stage))?;
@@ -956,7 +963,7 @@ impl Layout {
                 };
                 plan.edits.iter().any(|&(step, ..)| step < at && vector(step))
             };
-            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, keys, json))
+            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, (at, keys), json))
         });
         steps.collect()
     }
@@ -1111,14 +1118,49 @@ pub fn late(draft: &mut Draft<'_>, codec: &Codec) {
     }
 }
 
-pub fn chunk_headers(chunk: Option<&Chunk>) -> impl Iterator<Item = (&'static str, &str)> {
-    let parented = chunk.and_then(|chunk| Some((chunk, chunk.parent.as_ref()?)));
-    parented.into_iter().flat_map(|(chunk, parent)| {
-        let names = [&chunk.name, &parent.hypertable];
+pub fn chunk_headers(chunk: &Chunk, link: usize) -> impl Iterator<Item = (&'static str, &str)> {
+    let found = chunk.links.get(link);
+    let parented = found.and_then(|found| Some((chunk.names(found.from), found.parent.as_ref()?)));
+    parented.into_iter().flat_map(|(from, parent)| {
+        let names = [from, &parent.hypertable];
         let values = names.into_iter().flat_map(|name| [&*name.table, &*name.schema]);
         let count = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
         CHUNK.into_iter().zip(values).take(count)
     })
+}
+
+fn applied<'c>(
+    chunk: Option<&'c Chunk>,
+    chunks: &'c [(usize, usize)],
+) -> impl Iterator<Item = (usize, (&'static str, &'c str))> {
+    chunks.iter().flat_map(move |&(step, link)| {
+        let headers = chunk.into_iter().flat_map(move |chunk| chunk_headers(chunk, link));
+        headers.map(move |header| (step, header))
+    })
+}
+
+pub fn chunk_names(
+    chunk: Option<&Chunk>,
+    names: Names,
+    inherited: Option<usize>,
+) -> Option<[&str; 2]> {
+    let via = match names {
+        Names::Inherited => inherited,
+        names => names.via(),
+    };
+    let target = chunk?.names(Some(via?));
+    Some([&*target.schema, &*target.table])
+}
+
+impl Table {
+    pub fn names(&self, step: usize) -> Names {
+        let applied = self.chunks.iter().rev().find(|chunked| chunked.step < step);
+        match (self.names, applied) {
+            (Names::Inherited, _) => Names::Inherited,
+            (_, Some(chunked)) => Names::Link(chunked.link),
+            (_, None) => Names::Own,
+        }
+    }
 }
 
 fn list_schema(name: &str) -> Schema<'_> {

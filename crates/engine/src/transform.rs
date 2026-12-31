@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::slice::Iter;
 
 use rivule_config::{Properties, any_case, flag, java_split, java_trim};
-use rivule_core::{Chunk, Namer, Operation, Source};
+use rivule_core::{Chunk, Link, Namer, Operation, Source};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +57,7 @@ enum Action {
     Enforce(Enforce, Option<Box<Claim>>),
     Cud(Box<Cud>),
     Shape(Shaping),
-    Chunk(Box<str>),
+    Chunk(Box<str>, usize),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,10 +78,28 @@ pub struct Plan {
     pub traces: Vec<usize>,
     pub enforce: Option<(usize, Box<str>)>,
     pub cud: Option<usize>,
-    pub chunk: Option<usize>,
-    pub retabled: bool,
-    pub lost: bool,
+    pub chunks: Vec<(usize, usize)>,
+    pub names: Names,
+    pub lost: Vec<usize>,
     pub unkeyed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Names {
+    #[default]
+    Own,
+    Link(usize),
+    Inherited,
+}
+
+impl Names {
+    #[must_use]
+    pub const fn via(self) -> Option<usize> {
+        match self {
+            Self::Link(at) => Some(at),
+            Self::Own | Self::Inherited => None,
+        }
+    }
 }
 
 impl Plan {
@@ -103,37 +121,43 @@ impl Plan {
             traces: Vec::new(),
             enforce: None,
             cud: None,
-            chunk: None,
-            retabled: false,
-            lost: false,
+            chunks: Vec::new(),
+            names: Names::Own,
+            lost: Vec::new(),
             unkeyed: false,
         }
     }
 
     fn rechunk(
         &mut self,
-        prefix: &str,
+        (prefix, transform): (&str, usize),
         start: Start<'_, '_>,
         at: usize,
         answers: &mut Iter<'_, bool>,
         headers: &mut Vec<&str>,
     ) -> Result<(), Question> {
-        let Some(chunk) = start.chunk else { return Ok(()) };
-        let Some(parent) = &chunk.parent else {
-            self.lost = true;
+        let Some(chunk) = start.chunk.filter(|_| self.names != Names::Inherited) else {
             return Ok(());
         };
         if start.moved == Some(OLD_KEY)
+            && self.names == Names::Own
             && *answers.next().ok_or(Question::Moved)?
             && *answers.next().ok_or(Question::Rechunked)?
         {
-            self.retabled = true;
+            self.names = Names::Inherited;
             return Ok(());
         }
+        let Some((link, Link { parent, .. })) = chunk.link(transform, self.names.via()) else {
+            return Ok(());
+        };
+        let Some(parent) = parent else {
+            self.lost.push(link);
+            return Ok(());
+        };
         let target = parent.target();
         self.place = self.place.retopic(&format!("{prefix}{}.{}", target.schema, target.table));
-        self.chunk = Some(at);
-        self.retabled = true;
+        self.chunks.push((at, link));
+        self.names = Names::Link(link);
         let added = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
         headers.extend(&CHUNK[..added]);
         Ok(())
@@ -141,7 +165,7 @@ impl Plan {
 
     fn asked(self, question: Question) -> Walk<Option<Self>> {
         match question {
-            Question::Field { .. } if !self.edits.is_empty() || self.retabled => {
+            Question::Field { .. } if !self.edits.is_empty() || self.names != Names::Own => {
                 Walk::Probe(question, Some(self))
             }
             question => Walk::Ask(question),
@@ -165,9 +189,9 @@ impl Plan {
             traces: self.traces[..].into(),
             enforce: self.enforce.as_ref().map(|(at, topic)| (*at, topic.as_ref().into())),
             cud: self.cud,
-            chunk: self.chunk,
-            retabled: self.retabled,
-            lost: self.lost,
+            chunks: self.chunks[..].into(),
+            names: self.names,
+            lost: self.lost[..].into(),
             unkeyed: self.unkeyed,
             edits: self
                 .edits
@@ -322,15 +346,9 @@ fn sections(properties: &Properties) -> impl Iterator<Item = String> {
     names.map(|name| format!("debezium.transforms.{name}."))
 }
 
-pub fn timescale_section(properties: &Properties) -> Result<Option<String>, Error> {
-    let is_timescale =
-        |section: &String| properties.get(&format!("{section}type")) == Some(TIMESCALE_CLASS);
-    let mut found = sections(properties).filter(is_timescale);
-    let section = found.next();
-    if found.next().is_some() {
-        return Err(Error::Timescales);
-    }
-    Ok(section)
+pub fn timescale_sections(properties: &Properties) -> impl Iterator<Item = String> {
+    sections(properties)
+        .filter(|section| properties.get(&format!("{section}type")) == Some(TIMESCALE_CLASS))
 }
 
 #[must_use]
@@ -341,7 +359,7 @@ pub fn timescale_option(key: &str) -> bool {
 fn timescale(properties: &Properties, section: &str) -> Action {
     let prefix = properties.get(&format!("{section}target.topic.prefix"));
     let prefix = prefix.map(java_trim).filter(|prefix| !prefix.is_empty());
-    Action::Chunk(format!("{}.", prefix.unwrap_or(TIMESCALE_PREFIX)).into())
+    Action::Chunk(format!("{}.", prefix.unwrap_or(TIMESCALE_PREFIX)).into(), 0)
 }
 
 fn srids(text: &str) -> Result<Box<[i32]>, Error> {
@@ -556,8 +574,8 @@ impl Step {
         {
             return Ok(false);
         }
-        if let (Action::Chunk(prefix), Value::Envelope) = (&self.action, value) {
-            plan.rechunk(prefix, start, at, answers, headers)?;
+        if let (Action::Chunk(prefix, transform), Value::Envelope) = (&self.action, value) {
+            plan.rechunk((prefix, *transform), start, at, answers, headers)?;
         }
         Ok(true)
     }
@@ -680,8 +698,14 @@ impl Transforms {
         for name in predicates.map(str::trim).filter(|name| !name.is_empty()) {
             Predicate::check(properties, name)?;
         }
-        timescale_section(properties)?;
-        let steps = sections(properties).map(|section| Step::new(properties, &section));
+        let mut chunks = 0..;
+        let steps = sections(properties).map(|section| {
+            let mut step = Step::new(properties, &section)?;
+            if let Action::Chunk(_, transform) = &mut step.action {
+                *transform = chunks.next().unwrap_or_default();
+            }
+            Ok(step)
+        });
         steps.collect::<Result<_, _>>().map(Self)
     }
 
@@ -820,7 +844,7 @@ impl Transforms {
                     | Action::Enforce(..)
                     | Action::Cud(_)
                     | Action::Shape(_)
-                    | Action::Chunk(_),
+                    | Action::Chunk(..),
                     _,
                 )
                 | (_, Value::Flat) => {}
@@ -944,11 +968,11 @@ impl Transforms {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Chunk, Parent, Schema, TableName, Type, source};
+    use rivule_core::{Chunk, Link, Parent, Schema, TableName, Type, source};
 
     use super::{
-        Format, Input, Place, Plan, Properties, Question, Reference, Shaping, Start, Transforms,
-        Walk, srids,
+        Format, Input, Names, Place, Plan, Properties, Question, Reference, Shaping, Start,
+        Transforms, Walk, srids,
     };
 
     source! {
@@ -1208,20 +1232,59 @@ mod tests {
             io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n",
         );
         let hypertable = TableName::new("public", "h");
+        let parent = Some(Parent { hypertable, aggregate: None });
         let chunk = Chunk {
             name: TableName::new("_timescaledb_internal", "c"),
-            parent: Some(Parent { hypertable, aggregate: None }),
+            links: [Link { transform: 0, from: None, parent }].into(),
         };
         let start = || Start::new::<Origin<'_>>("t", Input::Change, &[]).chunk(Some(&chunk));
         assert!(matches!(walked(&of, start(), &[]), Walk::Ask(Question::Moved)));
         assert!(matches!(walked(&of, start(), &[true]), Walk::Ask(Question::Rechunked)));
         let plan = |answers: &[bool]| match walked(&of, start(), answers) {
-            Walk::Done(Some(plan)) => (plan.place.topic, plan.chunk, plan.retabled),
+            Walk::Done(Some(plan)) => (plan.place.topic, plan.chunks, plan.names),
             other => panic!("{other:?}"),
         };
-        assert_eq!(plan(&[true, true]), ("t".into(), None, true));
-        assert_eq!(plan(&[true, false]), ("timescaledb.public.h".into(), Some(0), true));
-        assert_eq!(plan(&[false]), ("timescaledb.public.h".into(), Some(0), true));
+        assert_eq!(plan(&[true, true]), ("t".into(), vec![], Names::Inherited));
+        let moved = ("timescaledb.public.h".into(), vec![(0, 0)], Names::Link(0));
+        assert_eq!(plan(&[true, false]), moved);
+        assert_eq!(plan(&[false]), moved);
+    }
+
+    #[test]
+    fn each_timescale_step_follows_its_own_links() {
+        let of = transforms(
+            "debezium.transforms=a,b,c\n\
+            debezium.transforms.a.type=\
+            io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.b.type=\
+            io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.b.target.topic.prefix=second\n\
+            debezium.transforms.c.type=\
+            io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n",
+        );
+        let parent = |schema, table| {
+            Some(Parent { hypertable: TableName::new(schema, table), aggregate: None })
+        };
+        let chunk = Chunk {
+            name: TableName::new("_timescaledb_internal", "c"),
+            links: [
+                Link { transform: 0, from: None, parent: None },
+                Link { transform: 1, from: None, parent: parent("public", "h") },
+                Link { transform: 2, from: Some(1), parent: parent("public", "g") },
+                Link { transform: 2, from: None, parent: None },
+            ]
+            .into(),
+        };
+        let start = Start::new::<Origin<'_>>("t", Input::Delete, &[]).chunk(Some(&chunk));
+        let Walk::Done(Some(plan)) = walked(&of, start, &[]) else { panic!() };
+        let created = Start::new::<Origin<'_>>("t", Input::Change, &[]).chunk(Some(&chunk));
+        let Walk::Done(Some(inherited)) = walked(&of, created, &[true, true]) else { panic!() };
+        assert_eq!((inherited.names, inherited.lost), (Names::Inherited, vec![]));
+        assert_eq!(plan.place.topic, "timescaledb.public.g");
+        assert_eq!(
+            (plan.chunks, plan.names, plan.lost),
+            (vec![(1, 1), (2, 2)], Names::Link(2), vec![0])
+        );
     }
 
     #[test]

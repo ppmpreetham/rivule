@@ -42,7 +42,7 @@ pub use metrics::Meters;
 pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};
 pub use problems::Problems;
 pub use transaction::{Block, Collection, Part, Position, Transaction};
-pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_section};
+pub use transform::{TIMESCALE_SECTIONS, timescale_option, timescale_sections};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -154,8 +154,6 @@ pub enum Error {
     Refused(Box<dyn std::error::Error + Send + Sync>),
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
-    #[error("only one TimescaleDb transform can be configured")]
-    Timescales,
     #[error("{0} is not supported")]
     Metrics(&'static str),
     #[error(
