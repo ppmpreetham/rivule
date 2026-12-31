@@ -122,6 +122,7 @@ pub struct Shifts {
     pub before: Vec<(usize, Shift)>,
     pub after: Vec<(usize, Shift)>,
     pub source: Vec<(Box<str>, Shift)>,
+    pub skipped: Vec<(usize, Box<str>, &'static str)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,12 +323,16 @@ impl Converter {
             Pick::Exclude(_) => !side(prefix, name),
             Pick::Nothing => false,
         };
-        for (at, field) in row.fields.iter().flatten().enumerate() {
-            for (prefix, list) in [("before", &mut shifts.before), ("after", &mut shifts.after)] {
+        for (side, prefix) in ["before", "after"].into_iter().enumerate() {
+            for (at, field) in row.fields.iter().flatten().enumerate() {
                 if !chosen(prefix, &field.name) {
                     continue;
                 }
-                if let Some(unit) = self.unit(field.schema.as_ref(), &field.name, false) {
+                let schema = field.schema.as_ref();
+                if let Some(logical) = unsupported(schema) {
+                    shifts.skipped.push((side, field.name.as_ref().into(), logical));
+                } else if let Some(unit) = self.unit(schema, &field.name, false) {
+                    let list = if side == 0 { &mut shifts.before } else { &mut shifts.after };
                     list.push((at, Shift { zone: self.zone, unit }));
                 }
             }
@@ -337,10 +342,12 @@ impl Converter {
                 if !chosen("source", &field.name) {
                     continue;
                 }
-                if let Some(unit) = self.unit(field.schema.as_ref(), &field.name, true) {
-                    shifts
-                        .source
-                        .push((field.name.as_ref().into(), Shift { zone: self.zone, unit }));
+                let schema = field.schema.as_ref();
+                if let Some(logical) = unsupported(schema) {
+                    shifts.skipped.push((2, field.name.as_ref().into(), logical));
+                } else if let Some(unit) = self.unit(schema, &field.name, true) {
+                    let shift = Shift { zone: self.zone, unit };
+                    shifts.source.push((field.name.as_ref().into(), shift));
                 }
             }
         }
@@ -355,14 +362,6 @@ impl Converter {
             (Some("io.debezium.time.NanoTimestamp"), _) => Unit::Nano,
             (Some("io.debezium.time.Timestamp"), _) => Unit::Milli,
             (Some("org.apache.kafka.connect.data.Timestamp"), _) => Unit::Date,
-            (Some(logical), _) if UNSUPPORTED.contains(&logical) => {
-                tracing::warn!(
-                    logical,
-                    field = name,
-                    "TimezoneConverter skips an unsupported logical type"
-                );
-                return None;
-            }
             (None, "ts_ms") if source => Unit::EpochMilli,
             (None, "ts_us") if source => Unit::EpochMicro,
             (None, "ts_ns") if source => Unit::EpochNano,
@@ -370,6 +369,11 @@ impl Converter {
         };
         Some(unit)
     }
+}
+
+fn unsupported(schema: &Schema<'_>) -> Option<&'static str> {
+    let name = schema.name.as_deref()?;
+    UNSUPPORTED.into_iter().find(|logical| *logical == name)
 }
 
 fn list_parts(item: &str) -> Vec<&str> {
@@ -582,11 +586,37 @@ fn parse_time(text: &str) -> Option<(NaiveTime, i32)> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Form, JavaDate};
+    use rivule_core::{Form, JavaDate, Schema, Type};
     use serde::{Serialize, Serializer};
     use serde_json::{Value, json};
 
-    use super::{Shift, Unit, Zone};
+    use super::{Converter, Settings, Shift, Unit, Zone};
+
+    #[test]
+    fn unsupported_types_are_kept_for_each_side_in_java_order() -> Result<(), crate::Error> {
+        let settings = Settings {
+            _type: String::new(),
+            zone: "UTC".into(),
+            include: Some("t.a:after.d,t.a:t,t.a:ts".into()),
+            exclude: None,
+        };
+        let converter = Converter::new(&settings)?;
+        let row = Schema::from(Type::Struct)
+            .field("d", Schema::logical(Type::Int32, "io.debezium.time.Date"))
+            .field("ts", Schema::logical(Type::Int64, "io.debezium.time.MicroTimestamp"))
+            .field("t", Schema::logical(Type::Int64, "io.debezium.time.MicroTime"));
+        let shifts = converter.shifts("t.a", Some("a"), &row, &Schema::from(Type::Struct));
+        let skipped =
+            shifts.skipped.iter().map(|(side, field, logical)| (*side, &**field, *logical));
+        let expected = [
+            (0, "t", "io.debezium.time.MicroTime"),
+            (1, "d", "io.debezium.time.Date"),
+            (1, "t", "io.debezium.time.MicroTime"),
+        ];
+        assert_eq!(skipped.collect::<Vec<_>>(), expected);
+        assert_eq!((shifts.before.len(), shifts.after.len()), (1, 1));
+        Ok(())
+    }
 
     struct Shifted(Shift, i64, Form);
 

@@ -16,7 +16,7 @@ use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
 use super::edit::{Edit, Edits, Shaping};
-use super::enforce::{Claimable, Enforcing};
+use super::enforce::{Claimable, Enforce, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
@@ -112,7 +112,7 @@ pub struct Table {
     pub lifts: Lifts,
     pub bare: Option<Codec>,
     pub traces: Box<[Trace]>,
-    pub enforce: Option<Enforcing>,
+    pub enforce: Box<[Enforcing]>,
     pub cud: Option<Box<CudTable>>,
     pub chunks: Box<[Chunked]>,
     pub names: Names,
@@ -262,19 +262,30 @@ impl Layout {
         plan: &Plan,
         (key, chunk): (Option<&Schema<'_>>, Option<&Chunk>),
         row: &Schema<'_>,
-    ) -> Option<Enforcing> {
-        let (step, topic) = plan.enforce.as_ref()?;
-        let settings = self.transforms.enforce(*step)?;
+    ) -> Box<[Enforcing]> {
+        let steps = plan.enforce.iter();
+        let steps =
+            steps.filter_map(|(at, topic)| Some((*at, &**topic, self.transforms.enforce(*at)?)));
+        steps.map(|step| self.enforcing_at::<S>(plan, (key, chunk), row, step)).collect()
+    }
+
+    fn enforcing_at<S: Source>(
+        &self,
+        plan: &Plan,
+        (key, chunk): (Option<&Schema<'_>>, Option<&Chunk>),
+        row: &Schema<'_>,
+        (step, topic, settings): (usize, &str, Enforce),
+    ) -> Enforcing {
         let envelope = envelope_schema::<S>(&plan.place.envelope_name, row);
-        let changed = plan.changed.iter().filter(|&&at| at < *step);
+        let changed = plan.changed.iter().filter(|&&at| at < step);
         let changed = changed.filter_map(|&at| self.transforms.changed(at));
         let lists =
             changed.map(|of| usize::from(of.different.is_some()) + usize::from(of.same.is_some()));
-        let chunked = applied(chunk, &plan.chunks).filter(|(at, _)| at < step).count();
+        let chunked = applied(chunk, &plan.chunks).filter(|(at, _)| *at < step).count();
         let headers = self.context.len() + lists.sum::<usize>() + chunked;
         let fixed = 108 + topic.len() as u64 + 100 * headers as u64;
-        let claimable = (*step, topic.as_ref().into(), self.claimable(*step, topic, row));
-        Some(Enforcing::new(settings, &envelope, key, fixed, claimable))
+        let claimable = (step, topic.into(), self.claimable(step, topic, row));
+        Enforcing::new(settings, &envelope, key, fixed, claimable)
     }
 
     fn claimable(&self, step: usize, topic: &str, row: &Schema<'_>) -> Box<[Claimable]> {
@@ -726,7 +737,7 @@ impl Layout {
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
-        let enforced = plan.enforce.as_ref().map(|(at, _)| *at);
+        let enforced = plan.enforce.first().map(|(at, _)| *at);
         if plan.cud.zip(enforced).is_some_and(|(step, enforced)| enforced < step) {
             return Err(Error::Neo4j(
                 "Neo4jCudConverter after EnforceRecordSize is not supported".into(),
@@ -943,6 +954,7 @@ impl Layout {
                 for (field, shift) in shifts.source {
                     edits.shift_source(field, shift)?;
                 }
+                edits.skip(shifts.skipped);
             }
             if let Some(shaping) = self.transforms.shaping(*at) {
                 let fields = edited.fields.as_deref().unwrap_or_default();

@@ -154,7 +154,17 @@ impl<'a> Cut<'a> {
 
     #[must_use]
     pub const fn marker(side: usize, at: usize, bytes: bool, marker: &'a str) -> Self {
-        Self { side, at, len: 0, bytes, marker: Some(marker) }
+        Self { side, at, len: usize::MAX, bytes, marker: Some(marker) }
+    }
+
+    pub fn merge(cuts: &mut Cuts<'a>, more: impl IntoIterator<Item = Self>) {
+        for cut in more {
+            match cuts.iter_mut().find(|old| (old.side, old.at) == (cut.side, cut.at)) {
+                Some(old) if cut.marker.is_none() => old.len = old.len.min(cut.len),
+                Some(old) => *old = cut,
+                None => cuts.push(cut),
+            }
+        }
     }
 }
 
@@ -716,10 +726,20 @@ impl<M: SerializeMap> SerializeMap for CutMap<'_, M> {
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), M::Error> {
         match self.cut {
             None => self.map.serialize_value(value),
-            Some(Cut { marker: Some(marker), bytes: true, .. }) => {
+            Some(Cut { marker: Some(marker), bytes: true, len: usize::MAX, .. }) => {
                 self.map.serialize_value(&RawBytes(marker.as_bytes(), self.form))
             }
-            Some(Cut { marker: Some(marker), .. }) => self.map.serialize_value(marker),
+            Some(Cut { marker: Some(marker), len: usize::MAX, .. }) => {
+                self.map.serialize_value(marker)
+            }
+            Some(Cut { marker: Some(marker), len, bytes: true, .. }) => {
+                let value = &RawBytes(marker.as_bytes(), self.form);
+                self.map.serialize_value(&Truncated { value, len, bytes: true, form: self.form })
+            }
+            Some(Cut { marker: Some(marker), len, .. }) => {
+                let value = marker;
+                self.map.serialize_value(&Truncated { value, len, bytes: false, form: self.form })
+            }
             Some(Cut { len, bytes, .. }) => {
                 self.map.serialize_value(&Truncated { value, len, bytes, form: self.form })
             }
@@ -914,7 +934,21 @@ mod tests {
     use base64::engine::Engine;
     use base64::engine::general_purpose::STANDARD;
 
-    use super::{Encoded, Magnitude, Prefix};
+    use super::{Cut, Cuts, Encoded, Magnitude, Prefix};
+
+    #[test]
+    fn later_steps_cut_what_earlier_steps_left() {
+        let cut = |side, at, len| Cut { side, at, len, bytes: false, marker: None };
+        let mut cuts = Cuts::new();
+        Cut::merge(&mut cuts, [cut(1, 0, 9)]);
+        Cut::merge(&mut cuts, [cut(1, 0, 4), Cut::marker(0, 2, false, "marker")]);
+        Cut::merge(&mut cuts, [cut(0, 2, 3), cut(1, 3, 7)]);
+        Cut::merge(&mut cuts, [Cut::marker(1, 3, true, "m")]);
+        let seen = cuts.iter().map(|cut| (cut.side, cut.at, cut.len, cut.marker));
+        let seen = seen.collect::<Vec<_>>();
+        let expected = [(1, 0, 4, None), (0, 2, 3, Some("marker")), (1, 3, usize::MAX, Some("m"))];
+        assert_eq!(seen, expected);
+    }
 
     #[test]
     fn decimals_are_measured_like_big_integer_bytes() {

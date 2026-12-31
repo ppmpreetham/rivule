@@ -66,6 +66,7 @@ pub struct Edits {
     sides: [Box<[Chain]>; 2],
     source: Vec<(Box<str>, Chain)>,
     srids: Vec<Box<[i32]>>,
+    skipped: Vec<(usize, Box<str>, &'static str)>,
     any: bool,
 }
 
@@ -245,7 +246,8 @@ impl Edit {
 impl Edits {
     pub fn new(columns: usize) -> Self {
         let side = || (0..columns).map(|_| Chain::new()).collect();
-        Self { sides: [side(), side()], source: Vec::new(), srids: Vec::new(), any: false }
+        let (source, srids, skipped) = (Vec::new(), Vec::new(), Vec::new());
+        Self { sides: [side(), side()], source, srids, skipped, any: false }
     }
 
     pub fn shape(
@@ -291,6 +293,19 @@ impl Edits {
         self.source[at].1.try_push(Edit::Zone(shift)).map_err(|_| Error::Edits)?;
         self.any = true;
         Ok(())
+    }
+
+    pub fn skip(&mut self, skipped: impl IntoIterator<Item = (usize, Box<str>, &'static str)>) {
+        self.skipped.extend(skipped);
+    }
+
+    pub fn warn_skipped(&self, before: bool, after: bool) {
+        let present = [before, after, true];
+        for (_, field, logical) in self.skipped.iter().filter(|(side, ..)| present[*side]) {
+            tracing::warn!(
+                "Skipping conversion for unsupported logical type: {logical} for field: {field}"
+            );
+        }
     }
 
     pub const fn shifts_source(&self) -> bool {
