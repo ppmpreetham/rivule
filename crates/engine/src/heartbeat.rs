@@ -16,26 +16,6 @@ struct Settings {
     server: String,
     #[serde(rename = "heartbeat.interval.ms", default)]
     interval: u64,
-    #[serde(rename = "topic.heartbeat.prefix", default = "default_prefix")]
-    prefix: String,
-    #[serde(rename = "topic.heartbeat.name", default)]
-    topic: String,
-}
-
-pub const fn topic_char(char: char) -> bool {
-    char.is_ascii_alphanumeric() || matches!(char, '.' | '_' | '-')
-}
-
-pub fn checked_topic(topic: String) -> Result<String, Error> {
-    if !topic.is_empty() && topic.chars().all(topic_char) {
-        Ok(topic)
-    } else {
-        Err(Error::Topic(topic.into()))
-    }
-}
-
-fn default_prefix() -> String {
-    "__debezium-heartbeat".into()
 }
 
 pub struct Heartbeat {
@@ -72,23 +52,13 @@ impl Heartbeat {
         if settings.interval == 0 {
             return Ok(None);
         }
-        let topic = checked_topic(if settings.topic.is_empty() {
-            naming.joined(&settings.prefix, &settings.server)
-        } else {
-            settings.topic
-        })?;
+        let topic = naming.heartbeat();
         let key = Schema::logical(Type::Struct, "io.debezium.connector.common.ServerNameKey")
             .field("serverName", Schema::from(Type::String));
         let row = Schema::logical(Type::Struct, "io.debezium.connector.common.Heartbeat")
             .field("ts_ms", Schema::from(Type::Int64));
-        let table = Description {
-            topic: &topic,
-            database: None,
-            table: None,
-            key: Some(key),
-            row,
-            chunk: None,
-        };
+        let table =
+            Description { topic, database: None, table: None, key: Some(key), row, chunk: None };
         Ok(Some(Self {
             channel: layout.define(slot, table).await?,
             server: settings.server.into(),

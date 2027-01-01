@@ -13,7 +13,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::Error;
 use super::channel::{Channel, Layout};
-use super::heartbeat::checked_topic;
 use super::naming::Naming;
 
 pub const FIELDS: [&str; 3] = ["id", "total_order", "data_collection_order"];
@@ -28,14 +27,8 @@ type Id = ArrayString<64>;
 struct Settings {
     #[serde(rename = "provide.transaction.metadata", default, deserialize_with = "flag")]
     provide: bool,
-    #[serde(rename = "topic.transaction", default = "default_topic")]
-    topic: String,
     #[serde(rename = "transaction.metadata.factory", default)]
     factory: Option<String>,
-}
-
-fn default_topic() -> String {
-    "transaction".into()
 }
 
 pub async fn open(
@@ -48,11 +41,10 @@ pub async fn open(
     if let Some(factory) = settings.factory.filter(|factory| factory != FACTORY) {
         return Err(Error::TransactionFactory(factory.into()));
     }
-    let topic = checked_topic(settings.topic)?;
     if !settings.provide {
         return Ok(None);
     }
-    let topic = naming.prefixed(&topic);
+    let topic = naming.transaction();
     let text = || Schema::from(Type::String);
     let count = || Schema::from(Type::Int64);
     let key = Schema::logical(Type::Struct, "io.debezium.connector.common.TransactionMetadataKey")
@@ -68,14 +60,8 @@ pub async fn open(
             .field("event_count", count().optional())
             .field("data_collections", Schema::array(collection).optional())
             .field("ts_ms", count());
-    let table = Description {
-        topic: &topic,
-        database: None,
-        table: None,
-        key: Some(key),
-        row,
-        chunk: None,
-    };
+    let table =
+        Description { topic, database: None, table: None, key: Some(key), row, chunk: None };
     Ok(Some(layout.define(slot, table).await?))
 }
 
@@ -526,7 +512,7 @@ mod tests {
         };
         for topic in ["", "a b"] {
             let error = opened(&format!("debezium.source.topic.transaction={topic}\n")).await?;
-            assert!(matches!(error, Some(Error::Topic(name)) if *name == *topic));
+            assert!(matches!(error, Some(Error::Strategy(_, _))));
         }
         assert!(opened("debezium.source.topic.transaction=tx-1\n").await?.is_none());
         Ok(())

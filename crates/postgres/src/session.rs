@@ -288,7 +288,10 @@ async fn work(
     };
     match connector {
         Some(Some(connector)) => Box::pin(connector.stream(stop)).await,
-        Some(None) if config.exit_after_snapshot => Ok(()),
+        Some(None) if config.exit_after_snapshot => {
+            tracing::info!("Initial snapshot delivered to the sink, stopping the engine");
+            Ok(())
+        }
         Some(None) => {
             tracing::info!("Streaming is not enabled in current configuration");
             stop.cancelled().await;

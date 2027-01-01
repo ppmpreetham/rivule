@@ -40,6 +40,7 @@ pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 pub use exporter::Exporter;
 pub use metrics::Meters;
+pub use naming::check_naming;
 pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};
 pub use problems::Problems;
 pub use rivule_sink::Chain;
@@ -80,8 +81,14 @@ pub enum Error {
     UnknownPredicate(Box<str>),
     #[error("Only Struct objects supported for [Updating schema], found: {0}")]
     OutboxCombined(&'static str),
-    #[error("{0} is not a valid topic name")]
-    Topic(Box<str>),
+    #[error("Call to constructor of class {0} failed")]
+    Strategy(&'static str, #[source] naming::Failure),
+    #[error(
+        "the topic naming strategy {0} is not supported, only io.debezium.schema.SchemaTopicNamingStrategy and io.debezium.schema.SchemaUnicodeTopicNamingStrategy are"
+    )]
+    NamingStrategy(Box<str>),
+    #[error("Unable to find class {0}")]
+    UnknownClass(Box<str>),
     #[error("a predicate needs a pattern and a valid field path, not {0:?}")]
     FieldPath(Box<str>),
     #[error("a predicate cannot be evaluated on the field {0}")]

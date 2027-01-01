@@ -229,6 +229,10 @@ pub struct Config {
     pub signals: Settings,
     #[serde(skip)]
     pub exit_after_snapshot: bool,
+    #[serde(rename = "tasks.max")]
+    tasks: Option<String>,
+    #[serde(rename = "database.names")]
+    database_names: Option<String>,
     #[serde(skip)]
     pub shutdown_on_completion: bool,
     #[serde(rename = "read.only", default, deserialize_with = "flag")]
@@ -645,6 +649,55 @@ impl Config {
         Ok(config)
     }
 
+    fn after_snapshot(&self, properties: &Properties, on_completion: bool) -> Option<Error> {
+        let set = |key| properties.get(key).filter(|text: &&str| !text.is_empty());
+        let channels = set("debezium.source.notification.enabled.channels").unwrap_or_default();
+        if !channels.split(',').any(|channel| java_trim(channel) == "sink") {
+            tracing::info!(
+                "'debezium.shutdown.after.snapshot' is enabled and the source doesn't enable the 'sink' notification channel: the server enabled it, with the internal topic '__debezium-server-snapshot-notifications', to know when the initial snapshot ends. These notifications are not delivered to the sink. Enable the 'sink' channel in 'debezium.source.notification.enabled.channels' to receive them."
+            );
+        }
+        let tasks = match self.tasks.as_deref().map(java_trim).filter(|text| !text.is_empty()) {
+            Some(text) => match java_int::<i32>(text) {
+                None => return Some(Error::TasksMax(text.into())),
+                tasks => tasks,
+            },
+            None => None,
+        };
+        let mode = set("debezium.source.snapshot.mode").unwrap_or("initial");
+        if !mode.eq_ignore_ascii_case("initial_only") {
+            return Some(Error::AfterSnapshot(mode.into()));
+        }
+        if let Some(tasks) = tasks.filter(|&tasks| tasks > 1) {
+            return Some(Error::AfterSnapshotTasks(tasks));
+        }
+        if let Some(names) = self.database_names.as_deref().filter(|names| !names.is_empty()) {
+            let mut named = names.split(',').map(java_trim).filter(|name| !name.is_empty());
+            if let Some(first) = named.next()
+                && named.any(|name| name != first)
+            {
+                return Some(Error::AfterSnapshotDatabases(names.into()));
+            }
+        }
+        (!on_completion).then_some(Error::AfterSnapshotCompletion)
+    }
+
+    fn task_options(&self) -> Option<Error> {
+        let tasks = self.tasks.as_deref().map(java_trim);
+        if tasks.and_then(java_int::<i32>).is_some_and(|tasks| tasks < 1) {
+            return Some(Error::TasksNotPositive);
+        }
+        if tasks.is_some_and(|tasks| tasks != "1") {
+            tracing::warn!("'tasks.max' is ignored: the Postgres connector always runs one task");
+        }
+        if self.database_names.is_some() {
+            tracing::warn!(
+                "'database.names' is ignored: the Postgres connector reads 'database.dbname'"
+            );
+        }
+        None
+    }
+
     pub fn read(properties: &mut Properties, problems: &mut Problems) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
         let mut shared =
@@ -699,13 +752,10 @@ impl Config {
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
         let shutdown_on_completion = flag("debezium.shutdown.on.completion").unwrap_or(true);
-        let shutdown = if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
-            Some(Error::AfterSnapshot)
-        } else if exit_after_snapshot && !shutdown_on_completion {
-            Some(Error::AfterSnapshotCompletion)
-        } else {
-            None
-        };
+        let shutdown = exit_after_snapshot
+            .then(|| config.after_snapshot(properties, shutdown_on_completion))
+            .flatten()
+            .or_else(|| config.task_options());
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let timescale = timescale::Settings::all(properties)?;
@@ -1363,6 +1413,59 @@ mod tests {
 
     const REQUIRED: &str =
         "topic.prefix=t\ndatabase.hostname=h\ndatabase.user=u\ndatabase.dbname=d\n";
+
+    #[test]
+    fn shutdown_after_snapshot_is_checked_like_the_server() {
+        let checked = |options: &str| {
+            let text = format!(
+                "debezium.source.{}\ndebezium.shutdown.after.snapshot=true\n{options}",
+                REQUIRED.trim().replace('\n', "\ndebezium.source.")
+            );
+            Properties::parse(&text)
+                .map_err(Error::from)
+                .and_then(|mut properties| Config::new(&mut properties))
+                .err()
+                .map(|error| error.to_string())
+        };
+        let only = "debezium.source.snapshot.mode=initial_only\n";
+        assert_eq!(
+            checked("").as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only', but the snapshot mode is 'initial'"
+            )
+        );
+        assert_eq!(checked("debezium.source.snapshot.mode=INITIAL_ONLY\n"), None);
+        assert_eq!(
+            checked(&format!("{only}debezium.source.tasks.max=2\n")).as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' supports a single task, but 'debezium.source.tasks.max' is 2"
+            )
+        );
+        assert_eq!(
+            checked(&format!("{only}debezium.source.tasks.max=two\n")).as_deref(),
+            Some("SRCFG00029: Expected an integer value, got \"two\"")
+        );
+        assert_eq!(checked(&format!("{only}debezium.source.tasks.max=1\n")), None);
+        assert_eq!(checked(&format!("{only}debezium.source.database.names=d, d,\n")), None);
+        assert_eq!(
+            checked(&format!("{only}debezium.source.database.names=d,e\n")).as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' supports a single database, but 'debezium.source.database.names' is 'd,e'"
+            )
+        );
+        assert_eq!(
+            checked(&format!("{only}debezium.shutdown.on.completion=false\n")).as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' requires 'debezium.shutdown.on.completion=true', otherwise the process keeps running after the engine stops"
+            )
+        );
+        assert!(parse(&format!("{REQUIRED}tasks.max=3\ndatabase.names=a,b")).is_ok());
+        assert_eq!(
+            checked("debezium.source.tasks.max=two\n").as_deref(),
+            Some("SRCFG00029: Expected an integer value, got \"two\"")
+        );
+        assert!(matches!(parse(&format!("{REQUIRED}tasks.max=0")), Err(Error::TasksNotPositive)));
+    }
 
     #[test]
     fn schema_history_keys_are_accepted_as_java() {

@@ -199,7 +199,7 @@ const fn body(format: &Format) -> Body {
 }
 
 impl Engine {
-    pub const SHARED: [&'static str; 31] = [
+    pub const SHARED: [&'static str; 33] = [
         "key.converter",
         "value.converter",
         "offset.storage",
@@ -217,6 +217,8 @@ impl Engine {
         "provide.transaction.metadata",
         "topic.transaction",
         "topic.delimiter",
+        "topic.naming.strategy",
+        "topic.cache.size",
         "transaction.metadata.factory",
         "notification.enabled.channels",
         "notification.sink.topic.name",
@@ -433,7 +435,7 @@ impl Engine {
     }
 
     #[must_use]
-    pub fn data_topic(&self, schema: &str, table: &str) -> String {
+    pub fn data_topic(&mut self, schema: &str, table: &str) -> String {
         self.naming.data(schema, table)
     }
 

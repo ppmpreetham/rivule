@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use miette::{IntoDiagnostic, Result, WrapErr, miette};
 use pg_walstream::CancellationToken;
 use rivule_config::Properties;
-use rivule_engine::{Chain, Engine, Exporter, Meters, Problems, check_notifications};
+use rivule_engine::{Chain, Engine, Exporter, Meters, Problems, check_naming, check_notifications};
 use rivule_postgres::{CONTEXT, Config, Error, NAME, run};
 use rustls::crypto::aws_lc_rs;
 use tracing_subscriber::EnvFilter;
@@ -85,7 +85,7 @@ fn dumps() -> io::Result<tokio::signal::windows::CtrlBreak> {
 #[tokio::main(worker_threads = 1)]
 async fn main() -> Result<ExitCode> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .with_writer(stderr)
         .init();
     aws_lc_rs::default_provider()
@@ -98,6 +98,7 @@ async fn main() -> Result<ExitCode> {
     let config = Config::read(&mut properties, &mut problems).into_diagnostic()?;
     let meters = Meters::open(&properties, CONTEXT, &mut problems).into_diagnostic()?;
     check_notifications(&properties, &mut problems).await.into_diagnostic()?;
+    check_naming(&properties, &mut problems).into_diagnostic()?;
     let exporter = Exporter::bind().await.into_diagnostic()?;
     let stop = CancellationToken::new();
     let signal = stop.child_token();
