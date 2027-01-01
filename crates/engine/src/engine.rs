@@ -25,7 +25,7 @@ use super::channel::{
 use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
 use super::context::{Retabled, Stamp};
-use super::edit::Edited;
+use super::edit::{Edited, Edits, STRINGIFIED, Texted};
 use super::enforce::{Cut, Cuts, Enforcing};
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
@@ -570,11 +570,11 @@ impl Engine {
             }
             path => path,
         };
+        if let Some(names) = path.as_deref().and_then(Path::names).filter(|_| splits) {
+            *rechunked = names.via();
+        }
         let (outbox, routes, row) = match path {
             Some(Path::Table(table)) => {
-                if splits {
-                    *rechunked = table.names.via();
-                }
                 let blocking = *blocking;
                 let tracer = tracer.as_ref();
                 let writing = Writing { layout, batch, scratch, tracer, traced, blocking };
@@ -643,7 +643,10 @@ impl Engine {
         };
         let mut draft = batch.draft(&address.topic);
         draft.partition(
-            partition.iter().rev().find_map(|router| router.partition(event, stamp, true)),
+            partition
+                .iter()
+                .rev()
+                .find_map(|router| router.partition(event, stamp, (&Edits::default(), true))),
         );
         if let Some(key) = event.key {
             address.write(&mut draft, key, None)?;
@@ -698,12 +701,19 @@ fn write_additions<R: Row, S: Source>(
         }
         let Some(unwrap) = unwrap.filter(|_| table.unwrap == Some(step)) else { continue };
         for (header, codec) in unwrap.headers.iter().zip(&table.reference_headers) {
-            if let Some(codec) = codec
-                && kept(&header.name, step)
-            {
-                draft.header(&header.name, |out| {
-                    codec.encode(|form| Single { of: header, stamp, form }, out)
-                })?;
+            match codec {
+                Some((codec, false)) if kept(&header.name, step) => {
+                    draft.header(&header.name, |out| {
+                        codec.encode(|form| Single { of: header, stamp, form }, out)
+                    })?;
+                }
+                Some((codec, true)) if kept(&header.name, step) => {
+                    let text = Single { of: header, stamp, form: STRINGIFIED };
+                    draft.header(&header.name, |out| {
+                        codec.encode(|form| Texted(&text, form), out)
+                    })?;
+                }
+                _ => {}
             }
         }
     }
@@ -1035,13 +1045,9 @@ fn write<'c, R: Row, S: Source>(
     };
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
-    draft.partition(
-        table
-            .partition
-            .iter()
-            .rev()
-            .find_map(|router| router.partition(event, &stamps.at(router.step), false)),
-    );
+    draft.partition(table.partition.iter().rev().find_map(|router| {
+        router.partition(event, &stamps.at(router.step), (&table.edits, false))
+    }));
     if let Some(key) = event.key {
         let key_codec = dropped.as_ref().and_then(|dropped| {
             let codec = dropped.variant.and_then(|variant| variant.key.as_ref());
@@ -1418,6 +1424,304 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    struct Counted;
+
+    impl Fields for Counted {
+        fn write<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("n", &7)
+        }
+    }
+
+    impl Row for Counted {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("n", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, _: Form) -> Option<impl serde::Serialize> {
+            Some(7)
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Int(7)
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            None::<()>
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partitions_hash_the_text_an_earlier_stringify_made() -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        let both = "after.n,before.n,source.ts_ms";
+        for (order, stringified, fields) in [
+            ("s,p", both, "after.n"),
+            ("p,s", both, "after.n"),
+            ("s,p", both, "before.n"),
+            ("s,p", both, "change.n"),
+            ("s,p", both, "source.ts_ms"),
+            ("p,s", both, "source.ts_ms"),
+            ("s,p", "source", "source.ts_ms"),
+            ("s,p", "after", "after.n"),
+        ] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms={order}\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={stringified}\n\
+                debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+                debezium.transforms.p.partition.payload.fields={fields}\n\
+                debezium.transforms.p.partition.topic.num=1000\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let source = Clouded { connector: "c", name: "n", ts_ms: 1234 };
+            engine.emit(&channel, Change::Update(Some(Counted), Counted), source, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            found.push(message.partition);
+        }
+        let text = |text| Ok::<_, std::fmt::Error>(Some((java_hash(text)? & i32::MAX) % 1000));
+        let expected =
+            [text("7")?, Some(7), text("7")?, text("7")?, text("1234")?, Some(234), None, None];
+        assert_eq!(found, expected);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Zoned;
+
+    impl Fields for Zoned {
+        fn write<M: SerializeMap>(&self, _: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("z", "2020-01-01T00:00:00Z")
+        }
+    }
+
+    impl Row for Zoned {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("z", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, _: Form) -> Option<impl serde::Serialize> {
+            Some("2020-01-01T00:00:00Z")
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Text("2020-01-01T00:00:00Z")
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            None::<()>
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partitions_and_routes_see_the_shifted_time() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=z,p\n\
+            debezium.transforms.z.type=io.debezium.transforms.TimezoneConverter\n\
+            debezium.transforms.z.converted.timezone=+05:30\n\
+            debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+            debezium.transforms.p.partition.payload.fields=after.z\n\
+            debezium.transforms.p.partition.topic.num=1000\n";
+        let mut found = Vec::new();
+        for text in [text.to_owned(), text.replace("transforms=z,p", "transforms=p,z")] {
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let zoned = Schema::logical(Type::String, "io.debezium.time.ZonedTimestamp");
+            let row = Schema::from(Type::Struct).field("z", zoned);
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            engine.emit(&channel, Change::Create(Zoned), Origin { name: "n" }, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+            let shifted = value["payload"]["after"]["z"].as_str().unwrap_or_default().to_owned();
+            found.push((message.partition, shifted));
+        }
+        let hashed = |text| Ok::<_, std::fmt::Error>(Some((java_hash(text)? & i32::MAX) % 1000));
+        assert_ne!(found[0].1, "2020-01-01T00:00:00Z");
+        assert_eq!(found[0].0, hashed(found[0].1.as_str())?);
+        assert_eq!(found[1].0, hashed("2020-01-01T00:00:00Z")?);
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Pointed;
+
+    impl Fields for Pointed {
+        fn write<M: SerializeMap>(&self, form: Form, map: &mut M) -> Result<(), M::Error> {
+            map.serialize_entry("g", &Ewkb::parse(POINT, true, form))
+        }
+    }
+
+    impl Row for Pointed {
+        type Key = Self;
+
+        fn key(self) -> Option<Self> {
+            None
+        }
+
+        fn changes(self, _: Self) -> impl Iterator<Item = (impl serde::Serialize, bool)> {
+            [("g", false)].into_iter()
+        }
+
+        fn value(&self, _: usize, form: Form) -> Option<impl serde::Serialize> {
+            Ewkb::parse(POINT, true, form)
+        }
+
+        fn scalar(&self, _: usize) -> Scalar<'_> {
+            Scalar::Other
+        }
+
+        fn reshaped(&self, _: usize, _: Form, _: Reshape<'_>) -> Option<impl serde::Serialize> {
+            None::<()>
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partitions_hash_nested_text_and_skip_what_became_text() -> Result<(), Box<dyn StdError>>
+    {
+        let mut found = Vec::new();
+        for (stringified, fields) in [
+            ("ts_ms", "after.g.srid"),
+            ("after.g.srid,before.g.srid", "after.g.srid"),
+            ("after.g,before.g", "after.g.srid"),
+            ("after", "change.g.srid"),
+        ] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms=s,p\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={stringified}\n\
+                debezium.transforms.p.type=io.debezium.transforms.partitions.PartitionRouting\n\
+                debezium.transforms.p.partition.payload.fields={fields}\n\
+                debezium.transforms.p.partition.topic.num=1000\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("g", Geometry::schema());
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let change = Change::Update(Some(Pointed), Pointed);
+            engine.emit(&channel, change, Origin { name: "n" }, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().next().ok_or("no message")?;
+            found.push(message.partition);
+        }
+        let text = Some((java_hash("4326")? & i32::MAX) % 1000);
+        assert_eq!(found, [Some(326), text, None, None]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_by_a_field_reads_the_text_an_earlier_stringify_made()
+    -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        for fields in ["after.n,before.n", "ts_ms"] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms=s,u\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={fields}\n\
+                debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+                debezium.transforms.u.route.by.field=n\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let origin = Origin { name: "n" };
+            let emitted = engine.emit(&channel, Change::Create(Counted), origin, None).await;
+            engine.batch.seal();
+            let topic = engine.batch.messages().next().map(|message| message.topic.to_owned());
+            found.push((emitted.is_ok(), topic));
+        }
+        assert_eq!(found, [(true, Some("7".into())), (false, None)]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn added_headers_carry_the_text_an_earlier_stringify_made()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=s,u\n\
+            debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+            debezium.transforms.s.fields=source.ts_ms\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.add.headers=source.ts_ms,name\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let source = Clouded { connector: "c", name: "n", ts_ms: 1234 };
+        engine.emit(&channel, Change::Create(Counted), source, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let mut headers = Vec::new();
+        for (name, bytes) in message.headers().filter(|(name, _)| !name.starts_with("__debezium."))
+        {
+            headers.push((name.to_owned(), serde_json::from_slice::<Value>(bytes)?));
+        }
+        let text = json!({"schema": {"type": "string", "optional": true}, "payload": "1234"});
+        let name = json!({"schema": {"type": "string", "optional": true}, "payload": "n"});
+        assert_eq!(headers, [("__source_ts_ms".into(), text), ("__name".into(), name)]);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn field_predicates_see_the_edited_value() -> Result<(), Box<dyn StdError>> {
         let text = "debezium.source.topic.prefix=t\n\
@@ -1647,6 +1951,51 @@ mod tests {
         assert_eq!(topics[..3], ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC]);
         assert_eq!(topics[3..], [CHUNK_TOPIC, CHUNK_TOPIC, "ts.public.metrics"]);
         let (_, created, _) = &lines[5];
+        assert_eq!(created["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_half_keeps_the_hypertable_source_the_delete_half_set()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=h\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.h.predicate=k\n\
+            debezium.transforms.h.negate=true\n\
+            debezium.predicates=k\n\
+            debezium.predicates.k.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.k.name=__debezium.oldkey\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let lines = chunked(&mut engine, Some(metrics())).await?;
+        let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
+        assert_eq!(topics[..3], ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC]);
+        assert_eq!(topics[3..], ["ts.public.metrics", CHUNK_TOPIC, CHUNK_TOPIC]);
+        let (_, created, _) = &lines[5];
+        assert_eq!(created["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_create_half_stays_when_a_later_step_drops_the_moved_delete_half()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=h,o\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.predicate=k\n\
+            debezium.predicates=k\n\
+            debezium.predicates.k.type=org.apache.kafka.connect.transforms.predicates.HasHeaderKey\n\
+            debezium.predicates.k.name=__debezium.newkey\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let lines = chunked(&mut engine, Some(metrics())).await?;
+        let topics = lines.iter().map(|(topic, ..)| topic.as_str()).collect::<Vec<_>>();
+        assert_eq!(topics, ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC, CHUNK_TOPIC]);
+        let (_, created, _) = &lines[3];
         assert_eq!(created["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
         Ok(())
     }

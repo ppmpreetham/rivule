@@ -80,23 +80,25 @@ struct IntoMap<'t, M, U: ?Sized> {
     child: Option<usize>,
 }
 
-struct Pick<'p, S> {
+struct Pick<'p, S, U: ?Sized> {
     path: &'p [&'p str],
     out: S,
-    form: Form,
+    context: Context<'p, U>,
+    knot: usize,
 }
 
-struct PickMap<'p, S: Serializer> {
+struct PickMap<'p, S: Serializer, U: ?Sized> {
     path: &'p [&'p str],
     out: Option<S>,
-    form: Form,
+    context: Context<'p, U>,
+    knot: usize,
     hit: bool,
     done: Option<S::Ok>,
 }
 
 struct Json<'a, T: ?Sized>(&'a T, Form);
 
-struct IsNull;
+pub struct IsNull;
 
 struct Child<'t> {
     paths: &'t Targets,
@@ -256,6 +258,10 @@ impl Targets {
         self.knots.get(at).is_some_and(|knot| knot.target)
     }
 
+    fn parent(&self, at: usize) -> bool {
+        self.knots.iter().any(|knot| knot.parent == Some(at))
+    }
+
     fn path(&self, at: usize) -> ArrayVec<&str, DEPTH> {
         let mut path = ArrayVec::<&str, DEPTH>::new();
         let mut at = Some(at);
@@ -353,7 +359,7 @@ impl<T: Serialize + ?Sized, U: Serialize + ?Sized> Serialize for Entry<'_, T, U>
             None => value.serialize(serializer),
             Some(at) if context.paths.target(at) => {
                 let path = context.paths.path(at);
-                let out = Pick { path: &path, out: serializer, form: context.form };
+                let out = Pick { path: &path, out: serializer, context, knot: at };
                 context.reference.serialize(out)
             }
             Some(at) => value.serialize(Inside { inner: serializer, context, at: Some(at) }),
@@ -589,11 +595,11 @@ impl<M: SerializeStruct, U: Serialize + ?Sized> SerializeStruct for IntoMap<'_, 
     }
 }
 
-impl<'p, S: Serializer> Serializer for Pick<'p, S> {
+impl<'p, S: Serializer, U: Serialize + ?Sized> Serializer for Pick<'p, S, U> {
     type Ok = S::Ok;
     type Error = S::Error;
-    type SerializeMap = PickMap<'p, S>;
-    type SerializeStruct = PickMap<'p, S>;
+    type SerializeMap = PickMap<'p, S, U>;
+    type SerializeStruct = PickMap<'p, S, U>;
 
     serializer_unsupported! {
         err = (S::Error::custom(UNPICKED));
@@ -621,39 +627,37 @@ impl<'p, S: Serializer> Serializer for Pick<'p, S> {
         value.serialize(self)
     }
 
-    fn serialize_map(self, _: Option<usize>) -> Result<PickMap<'p, S>, S::Error> {
-        Ok(PickMap {
-            path: self.path,
-            out: Some(self.out),
-            form: self.form,
-            hit: false,
-            done: None,
-        })
+    fn serialize_map(self, _: Option<usize>) -> Result<PickMap<'p, S, U>, S::Error> {
+        Ok(self.map())
     }
 
-    fn serialize_struct(self, _: &'static str, _: usize) -> Result<PickMap<'p, S>, S::Error> {
-        Ok(PickMap {
-            path: self.path,
-            out: Some(self.out),
-            form: self.form,
-            hit: false,
-            done: None,
-        })
+    fn serialize_struct(self, _: &'static str, _: usize) -> Result<PickMap<'p, S, U>, S::Error> {
+        Ok(self.map())
     }
 }
 
-impl<S: Serializer> PickMap<'_, S> {
+impl<'p, S: Serializer, U: ?Sized> Pick<'p, S, U> {
+    fn map(self) -> PickMap<'p, S, U> {
+        let Self { path, out, context, knot } = self;
+        PickMap { path, out: Some(out), context, knot, hit: false, done: None }
+    }
+}
+
+impl<S: Serializer, U: Serialize + ?Sized> PickMap<'_, S, U> {
     fn take<V: Serialize + ?Sized>(&mut self, value: &V) -> Result<(), S::Error> {
         if !self.hit {
             return Ok(());
         }
         self.hit = false;
         let Some(out) = self.out.take() else { return Ok(()) };
-        let form = self.form;
+        let (context, knot) = (self.context, self.knot);
         self.done = Some(match self.path {
             [_] if value.serialize(IsNull).unwrap_or(false) => out.serialize_none(),
-            [_] => out.serialize_some(&Json(value, form)),
-            [_, rest @ ..] => value.serialize(Pick { path: rest, out, form }),
+            [_] if context.paths.parent(knot) => {
+                out.serialize_some(&Json(&Within { value, context, at: Some(knot) }, context.form))
+            }
+            [_] => out.serialize_some(&Json(value, context.form)),
+            [_, rest @ ..] => value.serialize(Pick { path: rest, out, context, knot }),
             [] => out.serialize_none(),
         }?);
         Ok(())
@@ -668,7 +672,7 @@ impl<S: Serializer> PickMap<'_, S> {
     }
 }
 
-impl<S: Serializer> SerializeMap for PickMap<'_, S> {
+impl<S: Serializer, U: Serialize + ?Sized> SerializeMap for PickMap<'_, S, U> {
     type Ok = S::Ok;
     type Error = S::Error;
 
@@ -689,7 +693,7 @@ impl<S: Serializer> SerializeMap for PickMap<'_, S> {
     }
 }
 
-impl<S: Serializer> SerializeStruct for PickMap<'_, S> {
+impl<S: Serializer, U: Serialize + ?Sized> SerializeStruct for PickMap<'_, S, U> {
     type Ok = S::Ok;
     type Error = S::Error;
 
@@ -915,5 +919,22 @@ mod tests {
             let _ = serde_json::to_writer(&mut out, &retype);
         });
         assert_eq!(heap.count_total, 0);
+    }
+
+    #[test]
+    fn whole_structs_keep_the_text_an_earlier_step_made_of_their_fields() {
+        let value = json!({"after": {"g": {"wkb": "AAE=", "srid": 4326}}, "source": {"lsn": 7}});
+        let mut paths = Targets::default();
+        for path in [&["after", "g", "srid"][..], &["source", "lsn"], &["after", "g"], &["source"]]
+        {
+            paths.insert(path);
+        }
+        let retype = Retype { value: &value, reference: &value, paths: &paths, form: Form::TEXT };
+        let written = serde_json::to_value(&retype).unwrap_or_default();
+        let expected = json!({
+            "after": {"g": "{\"wkb\":\"AAE=\",\"srid\":\"4326\"}"},
+            "source": "{\"lsn\":\"7\"}"
+        });
+        assert_eq!(written, expected);
     }
 }

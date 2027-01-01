@@ -14,7 +14,7 @@ use serde_serializer_quick_unsupported::serializer_unsupported;
 
 use super::Error;
 use super::enforce::{Cut, CutMap};
-use super::stringify::Targets;
+use super::stringify::{IsNull, Targets};
 use super::zone::Shift;
 
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
@@ -57,6 +57,9 @@ pub struct Edits {
     paths: Targets,
     failure: Option<(Box<str>, bool)>,
     any: bool,
+    step: usize,
+    log: Vec<(usize, usize, usize)>,
+    texts: Vec<(usize, Box<str>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -187,7 +190,53 @@ impl Edits {
         let side = || (0..columns).map(|_| Chain::new()).collect();
         let (source, srids, skipped) = (Vec::new(), Vec::new(), Vec::new());
         let (paths, failure) = (Targets::default(), None);
-        Self { sides: [side(), side()], source, srids, skipped, paths, failure, any: false }
+        let (step, log, texts) = (0, Vec::new(), Vec::new());
+        Self {
+            sides: [side(), side()],
+            source,
+            srids,
+            skipped,
+            paths,
+            failure,
+            any: false,
+            step,
+            log,
+            texts,
+        }
+    }
+
+    pub const fn at(&mut self, step: usize) {
+        self.step = step;
+    }
+
+    pub fn text(&mut self, path: Box<str>) {
+        self.texts.push((self.step, path));
+    }
+
+    pub fn texted(&self, path: &str, step: usize) -> bool {
+        self.texts.iter().any(|(at, text)| *at < step && **text == *path)
+    }
+
+    pub fn edited(&self, side: usize, column: usize, step: usize) -> Option<(usize, bool)> {
+        let logged = self
+            .log
+            .iter()
+            .filter(|&&(at, logged, of)| at < step && logged == side && of == column);
+        let len = logged.count();
+        let chain = self.sides.get(side)?.get(column)?.get(..len)?;
+        let shaped = chain.iter().all(|edit| matches!(edit, Edit::Swap(_) | Edit::Format(_)));
+        (!shaped).then(|| (len, chain.iter().any(|edit| edit.retypes())))
+    }
+
+    pub fn column<'e, R: Row>(
+        &'e self,
+        row: &'e R,
+        (side, at, len): (usize, usize, usize),
+        form: Form,
+    ) -> impl Serialize + 'e {
+        let chain =
+            self.sides[side.min(1)].get(at).map_or(&[][..], |chain| &chain[..len.min(chain.len())]);
+        Column { row, at, chain, srids: &self.srids, form, raw: false }
     }
 
     pub fn shape(
@@ -219,6 +268,7 @@ impl Edits {
                 return Err(Error::ShapeAfterEdit);
             }
             chain.try_push(edit).map_err(|_| Error::Edits)?;
+            self.log.push((self.step, side, at));
             self.any = true;
         }
         Ok(())
@@ -473,6 +523,17 @@ impl<T: Serialize + ?Sized> Serialize for Applied<'_, T> {
                 write_text(&inner, edit == Edit::Json, self.form, serializer)
             }
         }
+    }
+}
+
+pub struct Texted<'a, T: ?Sized>(pub &'a T, pub Form);
+
+impl<T: Serialize + ?Sized> Serialize for Texted<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.serialize(IsNull).unwrap_or(false) {
+            return serializer.serialize_none();
+        }
+        write_text(self.0, true, self.1, serializer)
     }
 }
 

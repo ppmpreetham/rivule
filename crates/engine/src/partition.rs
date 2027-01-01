@@ -2,7 +2,7 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::io::Write;
 
 use arrayvec::ArrayVec;
-use rivule_core::{Form, Operation, Reshape, Row, Schema, Source, Type, java_hash};
+use rivule_core::{Form, Operation, Row, Schema, Source, Type, java_hash};
 use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_serializer_quick_unsupported::serializer_unsupported;
@@ -10,10 +10,12 @@ use smallvec::SmallVec;
 
 use super::Error;
 use super::context::{Stamp, reference_schema};
+use super::edit::{Edits, STRINGIFIED, Texted};
 use super::transform::Reference;
 use super::view::{Event, Single};
 
 const SEED: u64 = 9001;
+const PLACES: [&str; 2] = ["before", "after"];
 const TEXT: usize = 1100;
 pub const LIMBS: usize = 112;
 const DAY_MILLIS: i64 = 86_400_000;
@@ -86,9 +88,15 @@ pub struct Router {
 #[derive(Debug)]
 enum Resolved {
     Key(usize, Box<[usize]>, Kind),
-    Row(Side, usize, Box<[usize]>, Kind),
-    Json(Side, usize),
-    Stamp(Reference, Kind),
+    Row(Side, usize, Box<[usize]>, [Way; 2]),
+    Stamp(Reference, Kind, bool),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    Skip,
+    Raw(Kind, bool),
+    Chain(usize, Kind),
 }
 
 #[derive(Debug)]
@@ -135,7 +143,7 @@ impl Partitioning {
         key: Option<&Schema<'_>>,
         row: &Schema<'_>,
         (step, keys): (usize, bool),
-        json: impl Fn(usize) -> bool,
+        edits: &Edits,
     ) -> Router {
         let columns = row.fields.as_deref().unwrap_or_default();
         let column = |name: &str| columns.iter().position(|field| field.name == name);
@@ -147,16 +155,50 @@ impl Partitioning {
                 Some(Resolved::Key(column(name)?, picks, kind))
             }
             Target::Row(side, name, path) => column(name).and_then(|at| {
-                if json(at) {
-                    return path.is_empty().then_some(Resolved::Json(*side, at));
+                let schema = columns[at].schema.as_ref();
+                let nested = nested(schema, path);
+                let ways = [0, 1].map(|index| {
+                    let wanted =
+                        *side == Side::Change || usize::from(*side == Side::After) == index;
+                    let mut full = String::from(PLACES[index]);
+                    let mut blocked = !wanted;
+                    for part in std::iter::once(name).chain(path) {
+                        blocked |= edits.texted(&full, step);
+                        full.push('.');
+                        full.push_str(part);
+                    }
+                    match (blocked, edits.edited(index, at, step), &nested) {
+                        (true, ..) | (false, None, None) => Way::Skip,
+                        (false, Some(_), _) if !path.is_empty() => Way::Skip,
+                        (false, Some((len, true)), _) => Way::Chain(len, Kind::One(Leaf::Text)),
+                        (false, Some((len, false)), _) => {
+                            Kind::of(schema).map_or(Way::Skip, |kind| Way::Chain(len, kind))
+                        }
+                        (false, None, Some(_)) if edits.texted(&full, step) => {
+                            Way::Raw(Kind::One(Leaf::Text), true)
+                        }
+                        (false, None, Some((_, kind))) => Way::Raw(*kind, false),
+                    }
+                });
+                if ways.iter().all(|way| matches!(way, Way::Skip)) {
+                    return None;
                 }
-                let (picks, kind) = nested(columns[at].schema.as_ref(), path)?;
-                Some(Resolved::Row(*side, at, picks, kind))
+                let picks = nested.map_or_else(Box::default, |(picks, _)| picks);
+                Some(Resolved::Row(*side, at, picks, ways))
             }),
             Target::Stamp(text) => {
+                let place = text.split_once('.').map(|(place, _)| place);
+                if place.is_some_and(|place| edits.texted(place, step)) {
+                    return None;
+                }
                 let of = Reference::new("", text);
-                let kind = Kind::of(&reference_schema::<S>(&of)?)?;
-                Some(Resolved::Stamp(of, kind))
+                let texted = edits.texted(text, step);
+                let kind = if texted {
+                    Kind::One(Leaf::Text)
+                } else {
+                    Kind::of(&reference_schema::<S>(&of)?)?
+                };
+                Some(Resolved::Stamp(of, kind, texted))
             }
         });
         Router { step, fields: fields.collect(), count: self.count, murmur: self.murmur, keys }
@@ -242,7 +284,7 @@ impl Router {
         &self,
         event: &Event<R>,
         stamp: &Stamp<S>,
-        dead: bool,
+        (edits, dead): (&Edits, bool),
     ) -> Option<i32> {
         if matches!(event.op, Operation::Truncate | Operation::Message) {
             return None;
@@ -262,15 +304,28 @@ impl Router {
                 Resolved::Key(at, ref picks, kind) => current
                     .as_ref()
                     .and_then(|row| self.pick(kind, picks, row.value(at, Form::Java)?)),
-                Resolved::Row(..) | Resolved::Json(..) | Resolved::Stamp(..) if keys => None,
-                Resolved::Row(side, at, ref picks, kind) => on(side)
-                    .as_ref()
-                    .and_then(|row| self.pick(kind, picks, row.value(at, Form::Java)?)),
-                Resolved::Json(side, at) => on(side).as_ref().and_then(|row| {
-                    self.hash(Kind::One(Leaf::Text), row.reshaped(at, Form::Java, Reshape::Json)?)
+                Resolved::Row(..) | Resolved::Stamp(..) if keys => None,
+                Resolved::Row(side, at, ref picks, ways) => on(side).as_ref().and_then(|row| {
+                    let index = usize::from(match side {
+                        Side::Change => event.op != Operation::Delete,
+                        _ => side == Side::After,
+                    });
+                    match ways[index] {
+                        Way::Skip => None,
+                        Way::Raw(kind, text) => {
+                            let hasher = Hasher { kind, murmur: self.murmur, text };
+                            descend(picks, hasher, &row.value(at, Form::Java)?).ok().flatten()
+                        }
+                        Way::Chain(len, kind) => {
+                            self.hash(kind, edits.column(row, (index, at, len), Form::Java))
+                        }
+                    }
                 }),
-                Resolved::Stamp(ref of, kind) => {
+                Resolved::Stamp(ref of, kind, false) => {
                     self.hash(kind, Single { of, stamp, form: Form::Java })
+                }
+                Resolved::Stamp(ref of, kind, true) => {
+                    self.hash(kind, Texted(&Single { of, stamp, form: STRINGIFIED }, Form::Java))
                 }
             };
             if let Some(hashed) = hashed {
@@ -283,11 +338,11 @@ impl Router {
     }
 
     fn hash(&self, kind: Kind, value: impl Serialize) -> Option<i32> {
-        value.serialize(Hasher { kind, murmur: self.murmur }).ok().flatten()
+        value.serialize(Hasher { kind, murmur: self.murmur, text: false }).ok().flatten()
     }
 
     fn pick(&self, kind: Kind, picks: &[usize], value: impl Serialize) -> Option<i32> {
-        descend(picks, Hasher { kind, murmur: self.murmur }, &value).ok().flatten()
+        descend(picks, Hasher { kind, murmur: self.murmur, text: false }, &value).ok().flatten()
     }
 }
 
@@ -295,6 +350,7 @@ impl Router {
 struct Hasher {
     kind: Kind,
     murmur: bool,
+    text: bool,
 }
 
 type Found = Result<Option<i32>, Failed>;
@@ -381,7 +437,9 @@ impl Hasher {
     }
 
     fn java(leaf: Leaf, value: &(impl Serialize + ?Sized)) -> Result<i32, Failed> {
-        Ok(value.serialize(Self { kind: Kind::One(leaf), murmur: false })?.unwrap_or_default())
+        Ok(value
+            .serialize(Self { kind: Kind::One(leaf), murmur: false, text: false })?
+            .unwrap_or_default())
     }
 }
 
@@ -551,7 +609,11 @@ struct Pick<'p> {
 }
 
 fn descend(picks: &[usize], hasher: Hasher, value: &(impl Serialize + ?Sized)) -> Found {
-    if picks.is_empty() { value.serialize(hasher) } else { value.serialize(Pick { picks, hasher }) }
+    match (picks.is_empty(), hasher.text) {
+        (true, true) => Texted(value, Form::Java).serialize(Hasher { text: false, ..hasher }),
+        (true, false) => value.serialize(hasher),
+        (false, _) => value.serialize(Pick { picks, hasher }),
+    }
 }
 
 impl<'p> Serializer for Pick<'p> {
@@ -669,7 +731,7 @@ impl SerializeSeq for Sequence {
                 *power = power.wrapping_mul(31);
             }
             Self::List { leaf, hash, .. } => {
-                let element = Hasher { kind: Kind::One(*leaf), murmur: false };
+                let element = Hasher { kind: Kind::One(*leaf), murmur: false, text: false };
                 let code = value.serialize(element)?.unwrap_or_default();
                 *hash = hash.wrapping_mul(31).wrapping_add(code);
             }
@@ -813,11 +875,11 @@ mod tests {
 
     #[test]
     fn maps_and_nested_fields_hash_like_java() {
-        let map = |murmur| Hasher { kind: Kind::Map(Leaf::Text, Leaf::Text), murmur };
+        let map = |murmur| Hasher { kind: Kind::Map(Leaf::Text, Leaf::Text), murmur, text: false };
         assert_eq!(Pairs.serialize(map(false)).ok().flatten(), Some(112_494_636));
         let murmur = Murmur::of(&112_494_636_i32.to_le_bytes());
         assert_eq!(Pairs.serialize(map(true)).ok().flatten(), Some(murmur));
-        let int = Hasher { kind: Kind::One(Leaf::Int), murmur: false };
+        let int = Hasher { kind: Kind::One(Leaf::Int), murmur: false, text: false };
         let point = Some(Point { x: 1.5, inner: Inner { scale: 7 } });
         assert_eq!(descend(&[1, 0], int, &point).ok().flatten(), Some(7));
         assert_eq!(descend(&[1, 0], int, &None::<Point>).ok().flatten(), None);
@@ -848,8 +910,11 @@ mod tests {
         assert_eq!(decimal("-0.0000001"), Some(-24));
         assert_eq!(decimal("1E-7"), Some(38));
         assert_eq!(decimal("-123456789012345678901234567890123456789012.5"), Some(-353_812_690));
-        let buffer = [0_u8, 0xff, 0x10][..]
-            .serialize(Hasher { kind: Kind::One(Leaf::Bytes), murmur: false });
+        let buffer = [0_u8, 0xff, 0x10][..].serialize(Hasher {
+            kind: Kind::One(Leaf::Bytes),
+            murmur: false,
+            text: false,
+        });
         assert_eq!(buffer.ok().flatten(), Some(45_136));
     }
 

@@ -83,6 +83,7 @@ pub struct Plan {
     pub names: Names,
     pub lost: Vec<usize>,
     pub unkeyed: bool,
+    pub gone: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -126,7 +127,31 @@ impl Plan {
             names: Names::Own,
             lost: Vec::new(),
             unkeyed: false,
+            gone: false,
         }
+    }
+
+    fn dropped(self) -> Walk<Option<Self>> {
+        let gone = self.names.via().is_some();
+        Walk::Done(gone.then_some(Self { gone, ..self }))
+    }
+
+    fn inherits(
+        &mut self,
+        start: Start<'_, '_>,
+        answers: &mut Iter<'_, bool>,
+    ) -> Result<bool, Question> {
+        if start.chunk.is_none() || self.names == Names::Inherited {
+            return Ok(true);
+        }
+        let inherits = start.moved == Some(OLD_KEY)
+            && self.names == Names::Own
+            && *answers.next().ok_or(Question::Moved)?
+            && *answers.next().ok_or(Question::Rechunked)?;
+        if inherits {
+            self.names = Names::Inherited;
+        }
+        Ok(inherits)
     }
 
     fn rechunk(
@@ -134,26 +159,15 @@ impl Plan {
         (prefix, transform): (&str, usize),
         start: Start<'_, '_>,
         at: usize,
-        answers: &mut Iter<'_, bool>,
         headers: &mut Vec<&str>,
-    ) -> Result<(), Question> {
-        let Some(chunk) = start.chunk.filter(|_| self.names != Names::Inherited) else {
-            return Ok(());
-        };
-        if start.moved == Some(OLD_KEY)
-            && self.names == Names::Own
-            && *answers.next().ok_or(Question::Moved)?
-            && *answers.next().ok_or(Question::Rechunked)?
-        {
-            self.names = Names::Inherited;
-            return Ok(());
-        }
+    ) {
+        let Some(chunk) = start.chunk else { return };
         let Some((link, Link { parent, .. })) = chunk.link(transform, self.names.via()) else {
-            return Ok(());
+            return;
         };
         let Some(parent) = parent else {
             self.lost.push(link);
-            return Ok(());
+            return;
         };
         let target = parent.target();
         self.place = self.place.retopic(&format!("{prefix}{}.{}", target.schema, target.table));
@@ -161,7 +175,6 @@ impl Plan {
         self.names = Names::Link(link);
         let added = if parent.aggregate.is_some() { CHUNK.len() } else { 2 };
         headers.extend(&CHUNK[..added]);
-        Ok(())
     }
 
     fn asked(self, question: Question) -> Walk<Option<Self>> {
@@ -198,6 +211,7 @@ impl Plan {
             names: self.names,
             lost: self.lost[..].into(),
             unkeyed: self.unkeyed,
+            gone: self.gone,
             edits: self
                 .edits
                 .iter()
@@ -436,6 +450,14 @@ impl Reference {
         }
     }
 
+    pub fn path(&self) -> String {
+        match self.place {
+            Place::Envelope => self.field.as_ref().into(),
+            Place::Source => format!("source.{}", self.field),
+            Place::Transaction => format!("transaction.{}", self.field),
+        }
+    }
+
     fn list(prefix: &str, list: &str) -> Box<[Self]> {
         list.split(',')
             .map(str::trim)
@@ -574,15 +596,21 @@ impl Step {
         headers: &mut Vec<&str>,
         at: usize,
     ) -> Result<bool, Question> {
-        if let Some(condition) = &self.when
-            && !condition.applies(plan, value, (start.moved, start.traced), headers, answers, at)?
-        {
-            return Ok(false);
-        }
+        let applies = match &self.when {
+            Some(condition) => {
+                condition.applies(plan, value, (start.moved, start.traced), headers, answers, at)?
+            }
+            None => true,
+        };
         if let (Action::Chunk(prefix, transform), Value::Envelope) = (&self.action, value) {
-            plan.rechunk((prefix, *transform), start, at, answers, headers)?;
+            if plan.inherits(start, answers)? {
+                return Ok(applies);
+            }
+            if applies {
+                plan.rechunk((prefix, *transform), start, at, headers);
+            }
         }
-        Ok(true)
+        Ok(applies)
     }
 
     fn new(properties: &Properties, section: &str) -> Result<Self, Error> {
@@ -740,10 +768,12 @@ impl Transforms {
             let delete = Start { value: Value::Envelope, delete: true, lends: true, ..start };
             match self.walk(delete, &mut answers, &mut headers, None)? {
                 Walk::Done(plan) => {
-                    traces = plan.map(|Plan { mut traces, shared, .. }| {
-                        traces.retain(|&step| step < shared);
-                        traces
-                    });
+                    traces = plan.filter(|plan| !plan.gone).map(
+                        |Plan { mut traces, shared, .. }| {
+                            traces.retain(|&step| step < shared);
+                            traces
+                        },
+                    );
                 }
                 asked => return Ok(asked),
             }
@@ -805,10 +835,8 @@ impl Transforms {
                     plan.echoes.push(at);
                     headers.extend(unwrap.echoes().map(|of| &*of.name));
                 }
-                (Action::Unwrap(_) | Action::Outbox(..), Value::Null) => {
-                    return Ok(Walk::Done(None));
-                }
-                (Action::Outbox(..), Value::Envelope) if delete => return Ok(Walk::Done(None)),
+                (Action::Unwrap(_) | Action::Outbox(..), Value::Null) => return Ok(plan.dropped()),
+                (Action::Outbox(..), Value::Envelope) if delete => return Ok(plan.dropped()),
                 (Action::Outbox(..), Value::Envelope) => {
                     plan.outbox = Some(at);
                     break;
@@ -825,7 +853,7 @@ impl Transforms {
                 }
                 (Action::Activate(_), Value::Envelope) => plan.traces.push(at),
                 (Action::Describe, Value::Envelope) => plan.lifts.push((at, false)),
-                (Action::Cud(cud), Value::Null) if !cud.tombstones => return Ok(Walk::Done(None)),
+                (Action::Cud(cud), Value::Null) if !cud.tombstones => return Ok(plan.dropped()),
                 (Action::Cud(cud), Value::Envelope) if cud.maps(start.table) => {
                     plan.cud = Some(at);
                     break;
