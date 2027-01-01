@@ -12,6 +12,9 @@ use x509_cert::name::Name;
 use super::canonical;
 
 pub const FAILED: &str = "name constraints check failed";
+const UNSUPPORTED: &str = "Unsupported handshake message: certificate";
+const NO_HOST: &str =
+    "Cannot invoke \"String.equalsIgnoreCase(String)\" because \"<local3>\" is null";
 const MINIMUM: &str =
     "java.io.IOException: Non-zero minimum BaseDistance in name constraints not supported";
 const MAXIMUM: &str = "java.io.IOException: Maximum BaseDistance in name constraints not supported";
@@ -49,8 +52,11 @@ pub struct Constraints {
     distance: Option<&'static str>,
 }
 
-#[derive(Debug)]
-pub struct Unsupported(pub &'static str);
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stop {
+    Path(&'static str),
+    Raw(&'static str),
+}
 
 #[derive(Debug)]
 pub struct Invalid;
@@ -71,10 +77,7 @@ impl Constraints {
         Ok(Self { permitted, excluded, distance })
     }
 
-    fn allows(
-        &self,
-        relate: impl Fn(&Form) -> Result<Relation, Unsupported>,
-    ) -> Result<bool, Unsupported> {
+    fn allows(&self, relate: impl Fn(&Form) -> Result<Relation, Stop>) -> Result<bool, Stop> {
         for excluded in &self.excluded {
             if matches!(relate(excluded)?, Relation::Match | Relation::Narrows) {
                 return Ok(false);
@@ -108,9 +111,9 @@ pub fn permits(
     named: &[Vec<String>],
     subject: &Name,
     alternative: Option<&SubjectAltName>,
-) -> Result<bool, Unsupported> {
+) -> Result<bool, Stop> {
     if let Some(reason) = constraints.iter().find_map(|constraint| constraint.distance) {
-        return Err(Unsupported(reason));
+        return Err(Stop::Path(reason));
     }
     let parsed: Option<Vec<Form>> = alternative.and_then(|SubjectAltName(found)| {
         found.iter().map(|name| form(name, false).ok()).collect()
@@ -304,7 +307,7 @@ fn uri(text: &str) -> Result<Form, Invalid> {
     }
 }
 
-fn relation(constraint: &Form, name: &Form) -> Result<Relation, Unsupported> {
+fn relation(constraint: &Form, name: &Form) -> Result<Relation, Stop> {
     Ok(match (constraint, name) {
         (Form::Dns(constraint), Form::Dns(name)) => dns_relation(constraint, name),
         (Form::Email(constraint), Form::Email(name)) => email_relation(constraint, name),
@@ -313,22 +316,15 @@ fn relation(constraint: &Form, name: &Form) -> Result<Relation, Unsupported> {
         }
         (Form::Ip(constraint), Form::Ip(name)) => ip_relation(constraint, name),
         (Form::Uri(constraint), Form::Uri(name)) => {
-            uri_relation(constraint.as_ref(), name.as_ref())
+            uri_relation(constraint.as_ref(), name.as_ref())?
         }
-        (Form::Other(kind, constraint), Form::Other(other, name)) if kind == other => match kind {
-            8 if constraint == name => Relation::Match,
-            8 => return Err(Unsupported("Narrowing and widening are not supported for OIDNames")),
-            5 => {
-                return Err(Unsupported(
-                    "Narrowing, widening, and matching of names not supported for EDIPartyName",
-                ));
+        (Form::Other(kind, constraint), Form::Other(other, name)) if kind == other => {
+            if *kind == 8 && constraint == name {
+                Relation::Match
+            } else {
+                return Err(Stop::Raw(UNSUPPORTED));
             }
-            _ => {
-                return Err(Unsupported(
-                    "Narrowing, widening, and matching are not supported for OtherName.",
-                ));
-            }
-        },
+        }
         _ => Relation::Different,
     })
 }
@@ -442,19 +438,19 @@ fn ip_relation(constraint: &[u8], name: &[u8]) -> Relation {
     }
 }
 
-fn uri_relation(constraint: Option<&Host>, name: Option<&Host>) -> Relation {
-    let (Some(constraint), Some(name)) = (constraint, name) else { return Relation::Same };
+fn uri_relation(constraint: Option<&Host>, name: Option<&Host>) -> Result<Relation, Stop> {
+    let (Some(constraint), Some(name)) = (constraint, name) else { return Err(Stop::Raw(NO_HOST)) };
     if name.text.eq_ignore_ascii_case(&constraint.text) {
-        return Relation::Match;
+        return Ok(Relation::Match);
     }
     if !constraint.dns || !name.dns {
-        return Relation::Same;
+        return Ok(Relation::Same);
     }
     let constraint_domain = constraint.text.starts_with('.');
     let name_domain = name.text.starts_with('.');
     let bare = |text: &str| text.strip_prefix('.').unwrap_or(text).to_owned();
     let relation = dns_relation(&bare(&constraint.text), &bare(&name.text));
-    match relation {
+    Ok(match relation {
         Relation::Widens | Relation::Narrows if !constraint_domain && !name_domain => {
             Relation::Same
         }
@@ -466,7 +462,7 @@ fn uri_relation(constraint: Option<&Host>, name: Option<&Host>) -> Relation {
             }
         }
         other => other,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -478,8 +474,8 @@ mod tests {
     use x509_cert::name::Name;
 
     use super::{
-        Constraints, Invalid, MINIMUM, Relation, Unsupported, dns_relation, email_relation,
-        ip_relation, permits, uri,
+        Constraints, Invalid, MINIMUM, Relation, Stop, dns_relation, email_relation, ip_relation,
+        permits, uri,
     };
 
     #[test]
@@ -514,7 +510,7 @@ mod tests {
         assert!(Constraints::parse(&empty).is_ok());
         assert!(matches!(
             permits(&[parsed], &[], &Name::default(), None),
-            Err(Unsupported(reason)) if reason == MINIMUM
+            Err(Stop::Path(reason)) if reason == MINIMUM
         ));
     }
 

@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use x509_cert::der::oid::ObjectIdentifier;
 use x509_cert::ext::pkix::{
     CertificatePolicies, InhibitAnyPolicy, PolicyConstraints, PolicyMapping, PolicyMappings,
@@ -36,6 +38,10 @@ impl Policy {
         self.nodes = match (policies, self.nodes.take()) {
             (Some((critical, CertificatePolicies(policies))), Some(parents)) => {
                 let mut children: Vec<Node> = Vec::new();
+                let mut seen: HashSet<ObjectIdentifier> = HashSet::new();
+                let expected: HashSet<ObjectIdentifier> =
+                    parents.iter().flat_map(|parent| parent.expected.iter().copied()).collect();
+                let open = parents.iter().any(|parent| parent.valid == ANY);
                 let mut any = false;
                 for information in &policies {
                     let policy = information.policy_identifier;
@@ -48,16 +54,14 @@ impl Policy {
                     if qualified && critical {
                         return Err(QUALIFIERS);
                     }
-                    let expected = parents.iter().any(|parent| parent.expected.contains(&policy));
-                    let open = parents.iter().any(|parent| parent.valid == ANY);
-                    if (expected || open) && !children.iter().any(|child| child.valid == policy) {
+                    if (open || expected.contains(&policy)) && seen.insert(policy) {
                         children.push(Node { valid: policy, expected: vec![policy] });
                     }
                 }
                 if any && (self.any > 0 || (!last && issued_by_itself)) {
-                    for policy in parents.iter().flat_map(|parent| parent.expected.iter()) {
-                        if !children.iter().any(|child| child.valid == *policy) {
-                            children.push(Node { valid: *policy, expected: vec![*policy] });
+                    for &policy in parents.iter().flat_map(|parent| parent.expected.iter()) {
+                        if seen.insert(policy) {
+                            children.push(Node { valid: policy, expected: vec![policy] });
                         }
                     }
                 }
@@ -124,22 +128,63 @@ fn map(
         }
     }
     if !allowed {
-        nodes.retain(|node| {
-            !mappings.iter().any(|mapping| mapping.issuer_domain_policy == node.valid)
-        });
+        let issuers: HashSet<ObjectIdentifier> =
+            mappings.iter().map(|mapping| mapping.issuer_domain_policy).collect();
+        nodes.retain(|node| !issuers.contains(&node.valid));
         return Ok(());
     }
+    let mut subjects: HashMap<ObjectIdentifier, Vec<ObjectIdentifier>> = HashMap::new();
     for mapping in mappings {
-        let issuer = mapping.issuer_domain_policy;
-        let subjects = mappings
-            .iter()
-            .filter(|other| other.issuer_domain_policy == issuer)
-            .map(|other| other.subject_domain_policy);
-        if let Some(node) = nodes.iter_mut().find(|node| node.valid == issuer) {
-            node.expected = subjects.collect();
-        } else if nodes.iter().any(|node| node.valid == ANY) {
-            nodes.push(Node { valid: issuer, expected: subjects.collect() });
+        let domain = subjects.entry(mapping.issuer_domain_policy).or_default();
+        domain.push(mapping.subject_domain_policy);
+    }
+    let open = nodes.iter().any(|node| node.valid == ANY);
+    let mut placed: HashSet<ObjectIdentifier> = HashSet::new();
+    for node in nodes.iter_mut() {
+        if let Some(mapped) = subjects.get(&node.valid) {
+            node.expected.clear();
+            node.expected.extend_from_slice(mapped);
+            placed.insert(node.valid);
+        }
+    }
+    if open {
+        let mut issuers: Vec<ObjectIdentifier> = Vec::new();
+        for mapping in mappings {
+            let issuer = mapping.issuer_domain_policy;
+            if placed.insert(issuer) {
+                issuers.push(issuer);
+            }
+        }
+        for issuer in issuers {
+            let expected = subjects.remove(&issuer).unwrap_or_default();
+            nodes.push(Node { valid: issuer, expected });
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use x509_cert::der::oid::ObjectIdentifier;
+    use x509_cert::ext::pkix::PolicyMapping;
+
+    use super::{ANY, Node, map};
+
+    #[test]
+    fn thousands_of_mappings_are_applied_in_linear_time() {
+        let policy = |arc: u32| ObjectIdentifier::new(&format!("1.2.3.{arc}")).expect("oid");
+        let mappings: Vec<PolicyMapping> = (0..6000)
+            .map(|arc| PolicyMapping {
+                issuer_domain_policy: policy(arc % 3000),
+                subject_domain_policy: policy(arc + 10_000),
+            })
+            .collect();
+        let mut nodes = vec![Node { valid: ANY, expected: vec![ANY] }];
+        assert!(map(&mut nodes, &mappings, true).is_ok());
+        assert_eq!(nodes.len(), 3001);
+        assert_eq!(nodes[1].expected, vec![policy(10_000), policy(13_000)]);
+        let mut pruned = vec![Node { valid: policy(1), expected: vec![policy(1)] }];
+        assert!(map(&mut pruned, &mappings, false).is_ok());
+        assert!(pruned.is_empty());
+    }
 }

@@ -61,7 +61,10 @@ impl ServerCertVerifier for Verifier {
         let Some(roots) = &self.roots else { return Ok(ServerCertVerified::assertion()) };
         let chain: Option<Vec<Cert<'_>>> = iter::once(end_entity)
             .chain(intermediates)
-            .map(|cert| Cert::parse(cert).filter(Cert::constraints_sound))
+            .map(|cert| {
+                Cert::parse(cert)
+                    .filter(|cert| cert.extensions_decode() && cert.constraints_sound())
+            })
             .collect();
         let chain = chain.ok_or_else(|| Error::General(PARSE.into()))?;
         let trust = Trust::new(roots, &self.algorithms);

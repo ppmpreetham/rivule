@@ -22,14 +22,15 @@ use x509_cert::certificate::{TbsCertificate, Version};
 use x509_cert::der::asn1::{AnyRef, BitString, UintRef};
 use x509_cert::der::oid::db::rfc5912::{
     DSA_WITH_SHA_1, DSA_WITH_SHA_224, DSA_WITH_SHA_256, ECDSA_WITH_SHA_224, ECDSA_WITH_SHA_256,
-    ECDSA_WITH_SHA_384, ECDSA_WITH_SHA_512, ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES,
-    ID_CE_EXT_KEY_USAGE, ID_CE_INHIBIT_ANY_POLICY, ID_CE_KEY_USAGE, ID_CE_NAME_CONSTRAINTS,
-    ID_CE_POLICY_CONSTRAINTS, ID_CE_POLICY_MAPPINGS, ID_CE_SUBJECT_ALT_NAME,
-    ID_CE_SUBJECT_KEY_IDENTIFIER, ID_DSA, ID_EC_PUBLIC_KEY, ID_KP_SERVER_AUTH, ID_MGF_1,
-    ID_RSASSA_PSS, ID_SHA_1, ID_SHA_224, ID_SHA_256, ID_SHA_384, ID_SHA_512,
-    MD_2_WITH_RSA_ENCRYPTION, MD_5_WITH_RSA_ENCRYPTION, RSA_ENCRYPTION, SECP_224_R_1, SECP_256_R_1,
-    SECP_384_R_1, SECP_521_R_1, SHA_1_WITH_RSA_ENCRYPTION, SHA_224_WITH_RSA_ENCRYPTION,
-    SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION, SHA_512_WITH_RSA_ENCRYPTION,
+    ECDSA_WITH_SHA_384, ECDSA_WITH_SHA_512, ID_CE_AUTHORITY_KEY_IDENTIFIER,
+    ID_CE_BASIC_CONSTRAINTS, ID_CE_CERTIFICATE_POLICIES, ID_CE_EXT_KEY_USAGE,
+    ID_CE_INHIBIT_ANY_POLICY, ID_CE_KEY_USAGE, ID_CE_NAME_CONSTRAINTS, ID_CE_POLICY_CONSTRAINTS,
+    ID_CE_POLICY_MAPPINGS, ID_CE_SUBJECT_ALT_NAME, ID_CE_SUBJECT_KEY_IDENTIFIER, ID_DSA,
+    ID_EC_PUBLIC_KEY, ID_KP_SERVER_AUTH, ID_MGF_1, ID_RSASSA_PSS, ID_SHA_1, ID_SHA_224, ID_SHA_256,
+    ID_SHA_384, ID_SHA_512, MD_2_WITH_RSA_ENCRYPTION, MD_5_WITH_RSA_ENCRYPTION, RSA_ENCRYPTION,
+    SECP_224_R_1, SECP_256_R_1, SECP_384_R_1, SECP_521_R_1, SHA_1_WITH_RSA_ENCRYPTION,
+    SHA_224_WITH_RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
+    SHA_512_WITH_RSA_ENCRYPTION,
 };
 use x509_cert::der::oid::db::rfc8410::{ID_ED_448, ID_ED_25519};
 use x509_cert::der::oid::{AssociatedOid, ObjectIdentifier};
@@ -45,10 +46,27 @@ use x509_cert::name::Name;
 use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::{Certificate, attr::AttributeTypeAndValue};
 
-use names::{Constraints, Unsupported};
+use names::{Constraints, Stop};
 use policy::Policy;
 
 pub type Refusal = Cow<'static, str>;
+
+enum Failure {
+    Path(Refusal),
+    Raw(Refusal),
+}
+
+impl From<&'static str> for Failure {
+    fn from(reason: &'static str) -> Self {
+        Self::Path(Cow::Borrowed(reason))
+    }
+}
+
+impl From<Refusal> for Failure {
+    fn from(reason: Refusal) -> Self {
+        Self::Path(reason)
+    }
+}
 
 const BUILD: &str = "PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target";
 const VALIDATION: &str =
@@ -135,24 +153,11 @@ impl<'a> Cert<'a> {
             return None;
         }
         let extensions: &[Extension] = tbs.extensions().map_or(&[], Vec::as_slice);
-        let repeated = extensions.iter().enumerate().any(|(at, extension)| {
-            extensions[..at].iter().any(|earlier| earlier.extn_id == extension.extn_id)
-        });
-        let sound = extensions.iter().filter(|extension| extension.critical).all(|extension| {
-            let value = extension.extn_value.as_bytes();
-            match extension.extn_id {
-                ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
-                ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
-                ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).is_ok(),
-                ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value)
-                    .is_ok_and(|alternative| names::alternative(&alternative).is_ok()),
-                ID_CE_CERTIFICATE_POLICIES => CertificatePolicies::from_der(value).is_ok(),
-                ID_CE_POLICY_MAPPINGS => PolicyMappings::from_der(value).is_ok(),
-                ID_CE_POLICY_CONSTRAINTS => PolicyConstraints::from_der(value).is_ok(),
-                ID_CE_INHIBIT_ANY_POLICY => InhibitAnyPolicy::from_der(value).is_ok(),
-                _ => true,
-            }
-        });
+        let mut identifiers: Vec<ObjectIdentifier> =
+            extensions.iter().map(|extension| extension.extn_id).collect();
+        identifiers.sort_unstable();
+        let repeated = identifiers.windows(2).any(|pair| pair[0] == pair[1]);
+        let sound = extensions.iter().filter(|extension| extension.critical).all(decodes);
         let alternative =
             extensions.iter().find(|extension| extension.extn_id == ID_CE_SUBJECT_ALT_NAME);
         let named = !tbs.subject().is_empty()
@@ -177,6 +182,10 @@ impl<'a> Cert<'a> {
 
     fn subject(&self) -> &Name {
         self.tbs().subject()
+    }
+
+    pub fn extensions_decode(&self) -> bool {
+        self.tbs().extensions().into_iter().flatten().all(decodes)
     }
 
     pub fn constraints_sound(&self) -> bool {
@@ -274,7 +283,8 @@ impl<'a> Trust<'a> {
         for anchor in self.anchors.iter().filter(|anchor| selects(anchor, top)) {
             match self.walk(anchor, &path, now) {
                 Ok(()) => return Ok(anchor),
-                Err(reason) => failure = reason,
+                Err(Failure::Path(reason)) => failure = reason,
+                Err(Failure::Raw(reason)) => return Err(reason),
             }
         }
         Err(format!("{VALIDATION}{failure}").into())
@@ -284,7 +294,7 @@ impl<'a> Trust<'a> {
         let Some((leaf, pool)) = chain.split_first() else { return Err(BUILD.into()) };
         let mut path = vec![leaf];
         let mut budget = ATTEMPTS;
-        let anchor = self.search(pool, &mut path, &mut budget, now).ok_or(Cow::Borrowed(BUILD))?;
+        let anchor = self.search(pool, &mut path, &mut budget, now)?.ok_or(Cow::Borrowed(BUILD))?;
         let sub = path.get(1..).and_then(<[_]>::last).copied();
         serves(leaf, sub, anchor)
     }
@@ -295,37 +305,56 @@ impl<'a> Trust<'a> {
         path: &mut Vec<&'c Cert<'x>>,
         budget: &mut usize,
         now: u64,
-    ) -> Option<&Cert<'a>> {
-        *budget = budget.checked_sub(1)?;
-        let &current = path.last()?;
+    ) -> Result<Option<&Cert<'a>>, Refusal> {
+        let (Some(left), Some(&current)) = (budget.checked_sub(1), path.last()) else {
+            return Ok(None);
+        };
+        *budget = left;
         let issuer = current.issued();
         for anchor in self.anchors.iter().filter(|anchor| anchor.named() == issuer) {
-            *budget = budget.checked_sub(1)?;
-            if self.walk(anchor, path, now).is_ok() {
-                return Some(anchor);
+            let Some(left) = budget.checked_sub(1) else { return Ok(None) };
+            *budget = left;
+            match self.walk(anchor, path, now) {
+                Ok(()) => return Ok(Some(anchor)),
+                Err(Failure::Raw(reason)) => return Err(reason),
+                Err(Failure::Path(_)) => {}
             }
         }
         if path.len() >= LONGEST {
-            return None;
+            return Ok(None);
         }
         for (at, candidate) in pool.iter().enumerate() {
             let repeated = pool[..at].iter().any(|earlier| earlier.der == candidate.der);
             let fresh = !path.iter().any(|&cert| ptr::eq(cert, candidate));
             if !repeated && fresh && candidate.named() == issuer {
                 path.push(candidate);
-                if let Some(anchor) = self.search(pool, path, budget, now) {
-                    return Some(anchor);
+                if let Some(anchor) = self.search(pool, path, budget, now)? {
+                    return Ok(Some(anchor));
                 }
                 path.pop();
                 if *budget == 0 {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
-        None
+        Ok(None)
     }
 
-    fn walk(&self, anchor: &Cert<'_>, path: &[&Cert<'_>], now: u64) -> Result<(), Refusal> {
+    fn linked(&self, anchor: &Cert<'_>, path: &[&Cert<'_>]) -> usize {
+        let mut key = anchor.key();
+        let mut subject = anchor.named();
+        for (index, cert) in path.iter().rev().enumerate() {
+            if cert.issued() != subject || !self.signs(key, cert) {
+                return index;
+            }
+            key = cert.key();
+            subject = cert.named();
+        }
+        path.len()
+    }
+
+    fn walk(&self, anchor: &Cert<'_>, path: &[&Cert<'_>], now: u64) -> Result<(), Failure> {
+        let verified = self.linked(anchor, path);
         let length = path.len();
         let jdk = roots::JDK.contains(&fingerprint(anchor.der).as_str());
         let mut key = anchor.key();
@@ -336,6 +365,7 @@ impl<'a> Trust<'a> {
         for (index, cert) in path.iter().rev().enumerate() {
             let position = index + 1;
             let last = position == length;
+            let linked = index < verified;
             self.algorithm(cert, (position == 1).then_some(key), jdk)?;
             if !last {
                 if cert.extension::<KeyUsage>().is_some_and(|usage| !usage.key_cert_sign()) {
@@ -343,7 +373,7 @@ impl<'a> Trust<'a> {
                 }
                 room = constrained(cert, position, room)?;
             }
-            if !constraints.is_empty() && (last || !cert.self_issued()) {
+            if linked && !constraints.is_empty() && (last || !cert.self_issued()) {
                 let alternative = cert.alternative();
                 match names::permits(
                     &constraints,
@@ -353,25 +383,29 @@ impl<'a> Trust<'a> {
                 ) {
                     Ok(true) => {}
                     Ok(false) => return Err(names::FAILED.into()),
-                    Err(Unsupported(reason)) => return Err(reason.into()),
+                    Err(Stop::Path(reason)) => return Err(reason.into()),
+                    Err(Stop::Raw(reason)) => return Err(Failure::Raw(reason.into())),
                 }
             }
-            if let Some(found) = cert.extension::<NameConstraints>()
+            if linked
+                && let Some(found) = cert.extension::<NameConstraints>()
                 && let Ok(parsed) = Constraints::parse(&found)
             {
                 constraints.push(parsed);
             }
-            policy.check(cert, last)?;
+            if linked {
+                policy.check(cert, last)?;
+            }
             let validity = cert.tbs().validity();
             let start = validity.not_before.to_unix_duration().as_secs();
             let end = validity.not_after.to_unix_duration().as_secs();
             if now < start || now > end {
                 return Err(VALIDITY.into());
             }
-            if cert.issued() != subject {
+            if !linked && cert.issued() != subject {
                 return Err(CHAINING.into());
             }
-            if !self.signs(key, cert) {
+            if !linked && !self.signs(key, cert) {
                 return Err(SIGNATURE.into());
             }
             let usage = cert.extension::<KeyUsage>();
@@ -539,6 +573,24 @@ pub fn handshake(
             let public = key.subject_public_key.raw_bytes();
             candidate.verify_signature(public, message, signature).is_ok()
         })
+}
+
+fn decodes(extension: &Extension) -> bool {
+    let value = extension.extn_value.as_bytes();
+    match extension.extn_id {
+        ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
+        ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
+        ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).is_ok(),
+        ID_CE_AUTHORITY_KEY_IDENTIFIER => AuthorityKeyIdentifier::from_der(value).is_ok(),
+        ID_CE_SUBJECT_KEY_IDENTIFIER => SubjectKeyIdentifier::from_der(value).is_ok(),
+        ID_CE_SUBJECT_ALT_NAME if extension.critical => SubjectAltName::from_der(value)
+            .is_ok_and(|alternative| names::alternative(&alternative).is_ok()),
+        ID_CE_CERTIFICATE_POLICIES => CertificatePolicies::from_der(value).is_ok(),
+        ID_CE_POLICY_MAPPINGS => PolicyMappings::from_der(value).is_ok(),
+        ID_CE_POLICY_CONSTRAINTS => PolicyConstraints::from_der(value).is_ok(),
+        ID_CE_INHIBIT_ANY_POLICY => InhibitAnyPolicy::from_der(value).is_ok(),
+        _ => true,
+    }
 }
 
 fn selects(anchor: &Cert<'_>, top: &Cert<'_>) -> bool {
@@ -1088,6 +1140,46 @@ mod tests {
         ] {
             assert!(!handshake(&algorithms, issuer_pss.der, scheme, message, signature, false));
         }
+    }
+
+    #[test]
+    fn a_forged_chain_is_refused_before_policies_are_processed() {
+        assert_eq!(
+            check(CA, data!("chain_mapforged.crt")),
+            Err(format!("{VALIDATION}signature check failed"))
+        );
+        assert_eq!(
+            check(CA, data!("chain_mapinter_leaf.crt")),
+            Err(format!("{VALIDATION}encountered an issuerDomainPolicy of ANY_POLICY"))
+        );
+        assert_eq!(
+            check(CA, data!("chain_mapleafforged.crt")),
+            Err(format!("{VALIDATION}encountered an issuerDomainPolicy of ANY_POLICY"))
+        );
+    }
+
+    #[test]
+    fn an_extension_that_does_not_decode_refuses_the_certificate() {
+        let broken = certificate(data!("kuber.crt")).expect("der");
+        assert!(Cert::parse(&broken).is_none());
+        let loose = certificate(data!("akiber.crt")).expect("der");
+        let loose = Cert::parse(&loose).expect("a non-critical extension does not stop parsing");
+        assert!(!loose.extensions_decode());
+        let sound = certificate(data!("v3.crt")).expect("der");
+        assert!(Cert::parse(&sound).expect("parse").extensions_decode());
+    }
+
+    #[test]
+    fn unsupported_name_comparisons_fail_the_handshake_like_java() {
+        assert_eq!(
+            check(CA, data!("chain_mailleaf.crt")),
+            Err("Cannot invoke \"String.equalsIgnoreCase(String)\" because \"<local3>\" is null"
+                .into())
+        );
+        assert_eq!(
+            check(CA, data!("chain_ridleaf.crt")),
+            Err("Unsupported handshake message: certificate".into())
+        );
     }
 
     #[test]
