@@ -235,7 +235,24 @@ fn only(mut chars: impl Iterator<Item = char>, char: char) -> char {
     }
 }
 
+const UNCASED_IN_JAVA_21: [(char, char); 8] = [
+    ('\u{1c89}', '\u{1c89}'),
+    ('\u{a7cb}', '\u{a7cf}'),
+    ('\u{a7d2}', '\u{a7d5}'),
+    ('\u{a7da}', '\u{a7e2}'),
+    ('\u{ab6c}', '\u{ab6d}'),
+    ('\u{10d50}', '\u{10d65}'),
+    ('\u{16ea0}', '\u{16eb8}'),
+    ('\u{1df40}', '\u{1df7e}'),
+];
+
 fn fold(char: char) -> char {
+    if char == '\u{130}' {
+        return 'i';
+    }
+    if UNCASED_IN_JAVA_21.iter().any(|&(first, last)| (first..=last).contains(&char)) {
+        return char;
+    }
     let upper = only(char.to_uppercase(), char);
     only(upper.to_lowercase(), upper)
 }
@@ -243,6 +260,10 @@ fn fold(char: char) -> char {
 #[must_use]
 pub fn same_name(one: &str, other: &str) -> bool {
     one.chars().map(fold).eq(other.chars().map(fold))
+}
+
+fn same_lowercase(one: &str, other: &str) -> bool {
+    one.to_lowercase() == other.to_lowercase()
 }
 
 impl<'a> TableChange<'a> {
@@ -308,7 +329,10 @@ impl fmt::Display for TableId {
 
 impl TableDefinition<'_> {
     fn check(&self, id: &TableId) -> Result<(), Invalid> {
-        let missing = self.keys.iter().find(|key| self.column(key).is_none());
+        let defined = |key: &&Cow<'_, str>| {
+            self.columns.iter().any(|column| same_lowercase(&column.name, key))
+        };
+        let missing = self.keys.iter().find(|key| !defined(key));
         missing.map_or(Ok(()), |key| Err(Invalid::Key(key.as_ref().into(), id.to_string().into())))
     }
 
@@ -330,7 +354,7 @@ impl<'a> From<RawTable<'a>> for TableDefinition<'a> {
             raw;
         let mut columns = Vec::<ColumnDefinition<'a>>::with_capacity(listed.len());
         for column in listed {
-            let known = columns.iter_mut().find(|known| same_name(&known.name, &column.name));
+            let known = columns.iter_mut().find(|known| same_lowercase(&known.name, &column.name));
             if let Some(known) = known {
                 *known = ColumnDefinition { position: known.position, ..column };
             } else {
@@ -344,7 +368,9 @@ impl<'a> From<RawTable<'a>> for TableDefinition<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChangeKind, TableChange, TableId, identifier_parts, same_name, table_id};
+    use super::{
+        ChangeKind, TableChange, TableId, identifier_parts, same_lowercase, same_name, table_id,
+    };
 
     #[test]
     fn identifiers_skip_java_whitespace_only() {
@@ -459,6 +485,18 @@ mod tests {
     #[test]
     fn names_are_compared_like_java_equals_ignore_case() {
         assert!(same_name("ID", "id") && !same_name("Straße", "STRASSE") && !same_name("ab", "a"));
+        assert!(same_name("İD", "id") && same_name("ıd", "ID") && same_name("µ", "μ"));
+        assert!(same_name("ǅ", "ǆ") && same_name("\u{1f80}", "\u{1f88}"));
+        assert!(!same_name("\u{a7cb}", "\u{264}") && !same_name("\u{10d50}", "\u{10d70}"));
+        assert!(!same_name("\u{1c89}", "\u{1c8a}") && !same_name("\u{1df40}", "\u{1df41}"));
+    }
+
+    #[test]
+    fn editor_names_are_compared_like_java_to_lower_case() {
+        assert!(same_lowercase("ID", "id") && same_lowercase("ΟΔΟΣ", "οδος"));
+        assert!(
+            !same_lowercase("İD", "id") && !same_lowercase("ıd", "ID") && !same_lowercase("µ", "μ")
+        );
     }
 
     #[test]

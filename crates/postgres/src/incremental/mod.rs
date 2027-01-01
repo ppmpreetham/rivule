@@ -573,6 +573,7 @@ impl Connector<'_, Positioned<'_>> {
         if progress.incremental.window.as_ref().is_some_and(|window| window.closes_at(lsn)) {
             let offset = self.state.offset;
             self.release(progress, &offset).await?;
+            progress.incremental.closed &= !progress.draining();
         }
         Ok(())
     }

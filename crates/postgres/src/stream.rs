@@ -73,6 +73,10 @@ pub struct Progress<'s> {
 }
 
 impl Progress<'_> {
+    pub(super) const fn draining(&self) -> bool {
+        self.drain.is_some()
+    }
+
     fn found(&mut self, lsn: Lsn) {
         if self.search.take().is_some() {
             tracing::info!("WAL resume position '{lsn}' discovered");
