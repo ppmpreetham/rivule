@@ -80,9 +80,11 @@ impl Fault {
             }
             _ => false,
         };
+        let special = matches!(kind, Kind::Numeric { .. } | Kind::Loose { .. })
+            && matches!(text, "NaN" | "Infinity" | "-Infinity");
         match () {
             () if overflown => Self::Interval,
-            () if array || rounded || kind.throws() => Self::Convert,
+            () if array || rounded || special || kind.throws() => Self::Convert,
             () => Self::Unexpected,
         }
     }
@@ -135,6 +137,21 @@ impl Serialize for Failed<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Mismatch {
+    schema: i32,
+    value: i32,
+}
+
+impl Serialize for Mismatch {
+    fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(S::Error::custom(format_args!(
+            "Decimal value has mismatching scale for given Decimal schema. Schema has scale {}, value has scale {}.",
+            self.schema, self.value
+        )))
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Value<'a> {
@@ -166,6 +183,7 @@ pub enum Value<'a> {
     HstoreText(HstoreText<'a>),
     Money(Money<'a>),
     Padded(Padded<'a>),
+    Mismatch(Mismatch),
     JavaDecimal(JavaDecimal<'a>),
     Number(JsonNumber<JavaDecimal<'a>>),
     MoneyNumber(JsonNumber<Money<'a>>),
@@ -363,6 +381,9 @@ impl<'a> Value<'a> {
             Kind::Numeric { scale, .. } => {
                 Self::numeric(text, scale, setup.config.decimal, setup.form)?
             }
+            Kind::Loose { scale, padded, .. } => {
+                Self::loose(text, (scale, padded), setup.config.decimal, setup.form)?
+            }
             Kind::Money => Self::money(text, setup)?,
             Kind::Text(_) | Kind::Unstreamed => Self::Text(text),
             Kind::Unknown => Self::Unknown(Unknown::new(text, false, setup)),
@@ -534,6 +555,9 @@ impl<'a> Value<'a> {
                 (_, Some(scale)) => return Padded::value(text, scale),
                 (_, None) => text,
             })),
+            (DecimalMode::Precise, Some(_)) if matches!(text, "NaN" | "Infinity" | "-Infinity") => {
+                None
+            }
             (DecimalMode::Precise, Some(scale)) if form.is_java() => {
                 Padded::value(text, scale)?;
                 Some(Self::JavaDecimal(JavaDecimal { text, scale }))
@@ -556,8 +580,30 @@ impl<'a> Value<'a> {
         }
     }
 
+    fn loose(text: &'a str, listed: (i32, bool), mode: DecimalMode, form: Form) -> Option<Self> {
+        let (schema, padded) = listed;
+        let own = text.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+        let own = i32::try_from(own).ok()?;
+        let scale = if padded { own.max(schema) } else { own };
+        match mode {
+            DecimalMode::Double => return Self::double(text, form),
+            DecimalMode::String if JavaDecimal::exact(text, scale).is_none() => {
+                return Self::numeric(text, None, mode, form);
+            }
+            DecimalMode::String => return Padded::value(text, scale),
+            DecimalMode::Precise => {}
+        }
+        let decimal = JavaDecimal::exact(text, scale)?;
+        Some(match () {
+            () if form.is_java() => Self::JavaDecimal(decimal),
+            () if form.is_numeric() => Self::Number(JsonNumber(decimal)),
+            () if scale == schema => Self::Blob(Blob { bytes: unscaled(text, scale)?, form }),
+            () => Self::Mismatch(Mismatch { schema, value: scale }),
+        })
+    }
+
     fn money(text: &'a str, setup: Setup<'_>) -> Option<Self> {
-        let scale = setup.config.money_fraction_digits;
+        let scale = setup.config.money_scale();
         let money = Money { text, scale: None };
         match setup.config.decimal {
             DecimalMode::Precise if setup.form.is_numeric() => {
@@ -567,7 +613,7 @@ impl<'a> Value<'a> {
             }
             DecimalMode::Precise if !setup.form.is_java() => {
                 let amount = Money { scale: Some(scale), ..money }.amount()?;
-                let bytes = unscaled(&amount, i32::try_from(scale).ok()?)?;
+                let bytes = unscaled(&amount, scale)?;
                 Some(Self::Blob(Blob { bytes, form: setup.form }))
             }
             DecimalMode::Double => Self::double(&money.amount()?, setup.form),
@@ -723,7 +769,7 @@ mod tests {
         assert_eq!(text(negative, "1200.5"), None);
         assert!(matches!(Fault::of(negative, false, "12345"), Fault::Convert));
         assert!(matches!(Fault::of(fixed, false, "1.555"), Fault::Convert));
-        assert!(matches!(Fault::of(negative, false, "NaN"), Fault::Unexpected));
+        assert!(matches!(Fault::of(negative, false, "NaN"), Fault::Convert));
     }
 
     #[test]
@@ -760,6 +806,62 @@ mod tests {
         assert_eq!(java, Some(json!("-1.23E+4")));
         let java = Setup { form: Form::Java, ..setup };
         assert!(Value::scalar(negative, "12345", java).is_none());
+    }
+
+    #[test]
+    fn listed_numerics_keep_the_value_scale_like_with_scale_adjusted_if_needed() {
+        let written = |options: &str, kind, text, form| {
+            let config = sample(options);
+            let value = Value::scalar(kind, text, Setup { config: &config, form })?;
+            Some(serde_json::to_string(&value).map_err(|error| error.to_string()))
+        };
+        let numeric = Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: true });
+        let unscaled = Kind::Loose { precision: 7, scale: 0, padded: true };
+        let variable = Kind::Loose { precision: 131_089, scale: 2, padded: true };
+        let jdbc = Kind::Loose { precision: 9, scale: 2, padded: false };
+        let precise = "";
+        for (kind, text, number, java) in [
+            (unscaled, "12.345", "12.345", r#""12.345""#),
+            (unscaled, "7.000", "7.000", r#""7.000""#),
+            (variable, "3.5", "3.50", r#""3.50""#),
+            (variable, "1.2345", "1.2345", r#""1.2345""#),
+            (jdbc, "3.5", "3.5", r#""3.5""#),
+            (unscaled, "0.0000001", "1E-7", r#""1E-7""#),
+        ] {
+            assert_eq!(written(precise, kind, text, numeric), Some(Ok(number.into())), "{text}");
+            assert_eq!(written(precise, kind, text, Form::String), Some(Ok(java.into())), "{text}");
+        }
+        let mismatch = "Decimal value has mismatching scale for given Decimal schema. Schema has scale 0, value has scale 3.";
+        assert_eq!(written(precise, unscaled, "12.345", Form::TEXT), Some(Err(mismatch.into())));
+        assert_eq!(written(precise, unscaled, "12.345", Form::Binary), Some(Err(mismatch.into())));
+        assert_eq!(written(precise, unscaled, "12", Form::TEXT), Some(Ok(r#""DA==""#.into())));
+        assert_eq!(written(precise, variable, "3.5", Form::TEXT), Some(Ok(r#""AV4=""#.into())));
+        assert_eq!(written(precise, unscaled, "NaN", Form::String), None);
+        assert!(matches!(Fault::of(unscaled, false, "NaN"), Fault::Convert));
+        let string = "debezium.source.decimal.handling.mode=string";
+        assert_eq!(written(string, variable, "3.5", Form::TEXT), Some(Ok(r#""3.50""#.into())));
+        assert_eq!(written(string, unscaled, "7.000", Form::TEXT), Some(Ok(r#""7.000""#.into())));
+        assert_eq!(written(string, unscaled, "NaN", Form::TEXT), Some(Ok(r#""NAN""#.into())));
+        let double = "debezium.source.decimal.handling.mode=double";
+        assert_eq!(written(double, variable, "1.2345", Form::TEXT), Some(Ok("1.2345".into())));
+        let fixed = Kind::Numeric { precision: 5, scale: Some(2) };
+        assert_eq!(written(precise, fixed, "NaN", Form::String), None);
+        assert_eq!(written(precise, fixed, "NaN", Form::Java), None);
+        assert!(matches!(Fault::of(fixed, false, "NaN"), Fault::Convert));
+    }
+
+    #[test]
+    fn negative_money_fraction_digits_round_half_up_like_set_scale() {
+        let config = sample("debezium.source.money.fraction.digits=-1");
+        let numeric = Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: true });
+        let written = |text, form| {
+            let value = Value::scalar(Kind::Money, text, Setup { config: &config, form })?;
+            serde_json::to_string(&value).ok()
+        };
+        assert_eq!(written("$1,234.56", numeric).as_deref(), Some("1.23E+3"));
+        assert_eq!(written("-$1,235.00", Form::String).as_deref(), Some(r#""-1.24E+3""#));
+        assert_eq!(written("$5.00", Form::TEXT).as_deref(), Some(r#""AQ==""#));
+        assert_eq!(written("$0.50", Form::TEXT).as_deref(), Some(r#""AA==""#));
     }
 
     #[test]

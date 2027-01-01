@@ -313,6 +313,32 @@ mod tests {
     }
 
     #[test]
+    fn decimal_defaults_keep_every_unscaled_byte_like_avro_data() {
+        use base64::Engine;
+        for (bytes, scale, java) in [
+            (&[0x00, 0x96][..], "2", "\u{0}\u{96}"),
+            (&[0xff, 0x6a], "2", "\u{ff}j"),
+            (&[0x00], "2", "\u{0}"),
+            (&[0x7b], "-2", "{"),
+            (
+                &[0x02, 0x1e, 0x19, 0xe0, 0xc9, 0xba, 0xb2, 0x3f, 0xff, 0xff],
+                "2",
+                "\u{2}\u{1e}\u{19}\u{e0}\u{c9}\u{ba}\u{b2}?\u{ff}\u{ff}",
+            ),
+            (&[0x00, 0xff], "0", "\u{0}\u{ff}"),
+        ] {
+            let decimal =
+                Schema::logical(Type::Bytes, rivule_core::DECIMAL).parameter("scale", scale);
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let text = converted(with_default(decimal, &serde_json::json!(encoded)));
+            let avro: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let field = &avro["fields"][0];
+            assert_eq!(field["default"], serde_json::json!(java), "{text}");
+            assert_eq!(field["type"]["connect.default"], serde_json::json!(java), "{text}");
+        }
+    }
+
+    #[test]
     fn negative_decimal_scales_are_written_like_avro_data() {
         let decimal = Schema::logical(Type::Bytes, rivule_core::DECIMAL)
             .parameter("scale", "-2")

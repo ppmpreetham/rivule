@@ -208,6 +208,7 @@ impl Field {
         self.convert(datum, site.setup).unwrap_or_else(|fault| {
             match self.settle(fault, site.setup.config, false) {
                 Settled::Null => Value::Null,
+                Settled::Default if site.setup.form == Form::String => Value::Null,
                 Settled::Default => self.absent(site.setup),
                 Settled::Stop(fault) => Value::Failed(Failed { field: self, site, fault }),
             }

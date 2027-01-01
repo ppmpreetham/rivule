@@ -260,7 +260,7 @@ pub struct Config {
     #[serde(rename = "include.schema.comments", default, deserialize_with = "flag")]
     pub comments: bool,
     #[serde(rename = "money.fraction.digits", default = "default::money_fraction_digits")]
-    pub money_fraction_digits: usize,
+    money_fraction_digits: i64,
     #[serde(rename = "unavailable.value.placeholder", default = "default::placeholder")]
     pub placeholder: String,
     #[serde(rename = "schema.include.list")]
@@ -370,7 +370,7 @@ mod default {
         true
     }
 
-    pub const fn money_fraction_digits() -> usize {
+    pub const fn money_fraction_digits() -> i64 {
         2
     }
 
@@ -753,6 +753,11 @@ impl Config {
                 POSITIVE_INT,
             ),
             (POLL_INTERVAL, self.poll_millis().is_none(), POSITIVE_INT),
+            (
+                "money.fraction.digits",
+                i16::try_from(self.money_fraction_digits).is_err(),
+                "A short value is expected",
+            ),
         ];
         for (field, _, problem) in ranges.into_iter().filter(|(_, wrong, _)| *wrong) {
             problems.invalid(field, problem);
@@ -818,6 +823,11 @@ impl Config {
             ),
         };
         Policy { reads, streams, recovers }
+    }
+
+    #[must_use]
+    pub fn money_scale(&self) -> i32 {
+        i16::try_from(self.money_fraction_digits).map_or(2, i32::from)
     }
 
     fn poll_millis(&self) -> Option<u32> {
@@ -1401,6 +1411,14 @@ mod tests {
         };
         let integer = "Connector configuration is not valid. The 'errors.max.retries' value is invalid: An integer is expected";
         assert_eq!(refused("errors.max.retries=2147483648").as_deref(), Some(integer));
+        let short = "Connector configuration is not valid. The 'money.fraction.digits' value is invalid: A short value is expected";
+        assert_eq!(refused("money.fraction.digits=32768").as_deref(), Some(short));
+        let digits = |options: &str| {
+            parse(&format!("{REQUIRED}{options}")).map(|config| config.money_scale()).ok()
+        };
+        assert_eq!(digits("money.fraction.digits=-32768"), Some(-32768));
+        assert_eq!(digits("money.fraction.digits=-1"), Some(-1));
+        assert_eq!(digits(""), Some(2));
     }
 
     #[test]

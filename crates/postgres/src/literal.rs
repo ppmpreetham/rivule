@@ -49,7 +49,7 @@ impl Serialize for Unescaped<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct Money<'a> {
     pub text: &'a str,
-    pub scale: Option<usize>,
+    pub scale: Option<i32>,
 }
 
 struct Amount<'a>(&'a str);
@@ -81,25 +81,29 @@ impl Display for Money<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let amount = self.amount().ok_or(std::fmt::Error)?;
         match self.scale {
-            Some(scale) => {
-                let scale = i32::try_from(scale).map_err(|_| std::fmt::Error)?;
-                JavaDecimal { text: &amount, scale }.fmt(f)
-            }
+            Some(scale) => JavaDecimal { text: &amount, scale }.fmt(f),
             None => f.write_str(&amount),
         }
     }
 }
 
-fn rounded(amount: &str, scale: usize) -> Option<ArrayString<48>> {
+fn rounded(amount: &str, scale: i32) -> Option<ArrayString<48>> {
     let (sign, number) = amount.strip_prefix('-').map_or(("", amount), |rest| ("-", rest));
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    let kept = fraction.get(..scale).unwrap_or(fraction);
-    let up = fraction.as_bytes().get(scale).is_some_and(|&digit| digit >= b'5');
+    let (whole, kept, next, shift) = if let Ok(scale) = usize::try_from(scale) {
+        (whole, fraction.get(..scale).unwrap_or(fraction), fraction.as_bytes().get(scale), 0)
+    } else {
+        let shift = usize::try_from(scale.unsigned_abs()).ok()?;
+        match whole.len().checked_sub(shift) {
+            Some(cut) => (&whole[..cut], "", whole.as_bytes().get(cut), shift),
+            None => ("", "", None, shift),
+        }
+    };
     let mut digits = ArrayVec::<u8, 48>::new();
     digits.try_extend_from_slice(whole.as_bytes()).ok()?;
     digits.try_extend_from_slice(kept.as_bytes()).ok()?;
     let nines = digits.iter().rev().take_while(|&&digit| digit == b'9').count();
-    if up {
+    if next.is_some_and(|&digit| digit >= b'5') {
         let at = digits.len() - nines;
         digits[at..].fill(b'0');
         match at.checked_sub(1) {
@@ -110,8 +114,19 @@ fn rounded(amount: &str, scale: usize) -> Option<ArrayString<48>> {
     let point = digits.len() - kept.len();
     let (whole, fraction) = digits.split_at(point);
     let mut text = ArrayString::new();
-    if digits.iter().any(|&digit| digit != b'0') {
+    let zero = digits.iter().all(|&digit| digit == b'0');
+    if !zero {
         text.try_push_str(sign).ok()?;
+    }
+    if shift > 0 {
+        if zero {
+            return ArrayString::from("0").ok();
+        }
+        text.try_push_str(str::from_utf8(whole).ok()?).ok()?;
+        for _ in 0..shift {
+            text.try_push('0').ok()?;
+        }
+        return Some(text);
     }
     text.try_push_str(if whole.is_empty() { "0" } else { str::from_utf8(whole).ok()? }).ok()?;
     if !fraction.is_empty() {
@@ -456,6 +471,16 @@ mod tests {
             ("$1,000.00", 2, "1000.00"),
             ("-$0.00", 3, "0.000"),
             ("$12", 2, "12.00"),
+            ("$1,234.56", -1, "1.23E+3"),
+            ("-$1,235.00", -1, "-1.24E+3"),
+            ("$5.00", -1, "1E+1"),
+            ("$0.50", -1, "0E+1"),
+            ("-$4.99", -1, "0E+1"),
+            ("$950.00", -3, "1E+3"),
+            ("$949.99", -3, "1E+3"),
+            ("$449.99", -3, "0E+3"),
+            ("$99,999.00", -2, "1.000E+5"),
+            ("$12.00", -40, "0E+40"),
         ] {
             assert_eq!(money(text, Some(scale)), java, "{text} {scale}");
         }
