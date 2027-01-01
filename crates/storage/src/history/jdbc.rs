@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Config, Error as Failure};
 use uuid::Uuid;
 
-use super::{Error, Record, Store};
+use super::{Error, Record, Store, jackson_text};
 use crate::jdbc::{connect, numbered, postgres, statement};
 
 const CHUNK: usize = 65_000;
@@ -98,23 +99,33 @@ fn table_name(name: &str) -> &str {
     }
 }
 
-fn chunks(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
+fn chunks(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let (mut rest, mut halved) = (text, false);
     std::iter::from_fn(move || {
-        if rest.is_empty() {
+        let lead = std::mem::take(&mut halved);
+        if rest.is_empty() && !lead {
             return None;
         }
-        let mut units = 0;
-        let end = rest
-            .char_indices()
-            .find(|(_, char)| {
-                units += char.len_utf16();
-                units > CHUNK
-            })
-            .map_or(rest.len(), |(at, _)| at);
-        let (chunk, tail) = rest.split_at(end);
-        rest = tail;
-        Some(chunk)
+        let mut units = usize::from(lead);
+        let (mut end, mut resume) = (rest.len(), rest.len());
+        for (at, char) in rest.char_indices() {
+            if units + char.len_utf16() > CHUNK {
+                halved = units < CHUNK;
+                (end, resume) = (at, if halved { at + char.len_utf8() } else { at });
+                break;
+            }
+            units += char.len_utf16();
+        }
+        let body = &rest[..end];
+        rest = &rest[resume..];
+        Some(match (lead, halved) {
+            (false, false) => Cow::Borrowed(body),
+            (lead, halved) => Cow::Owned(format!(
+                "{}{body}{}",
+                if lead { "?" } else { "" },
+                if halved { "?" } else { "" }
+            )),
+        })
     })
 }
 
@@ -230,6 +241,7 @@ impl Store for Jdbc {
                 let transaction = client.transaction().await?;
                 let insert = transaction.prepare_typed(insert, &TYPES).await?;
                 for (part, chunk) in (0_i32..).zip(chunks(line)) {
+                    let chunk = &*chunk;
                     transaction
                         .execute(&insert, &[&id, &chunk, &part, &written, &sequence])
                         .await?;
@@ -249,18 +261,20 @@ impl Store for Jdbc {
         }
         let (select, pending) = (&*self.select, &mut self.pending);
         let mut current = String::new();
+        let mut known = false;
         let mut outcome = Ok(());
         self.link
             .run("recover history records", async |client| {
                 pending.clear();
                 current.clear();
+                known = false;
                 outcome = Ok(());
                 let mut rows = pin!(client.query_raw(select, std::iter::empty::<&str>()).await?);
                 while let Some(row) = rows.try_next().await? {
                     let (id, data) =
-                        (row.try_get::<_, &str>(0)?, row.try_get::<_, Option<&str>>(1)?);
-                    if !current.is_empty() && current != id && !pending.is_empty() {
-                        outcome = deliver(pending, &current, each);
+                        (row.try_get::<_, Option<&str>>(0)?, row.try_get::<_, Option<&str>>(1)?);
+                    if known && Some(&*current) != id && !pending.is_empty() {
+                        outcome = deliver(pending, known.then_some(&*current), each);
                         if outcome.is_err() {
                             return Ok(());
                         }
@@ -268,10 +282,11 @@ impl Store for Jdbc {
                     }
                     pending.push_str(data.unwrap_or("null"));
                     current.clear();
-                    current.push_str(id);
+                    current.push_str(id.unwrap_or_default());
+                    known = id.is_some();
                 }
                 if !pending.is_empty() {
-                    outcome = deliver(pending, &current, each);
+                    outcome = deliver(pending, known.then_some(&*current), each);
                 }
                 Ok(())
             })
@@ -313,11 +328,14 @@ impl Store for Jdbc {
 
 fn deliver<E: From<Error>>(
     text: &str,
-    id: &str,
+    id: Option<&str>,
     each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let record = Record::parse(text.as_bytes())
-        .map_err(|_| Error::Store(format!("cannot read schema history record {id}").into()))?;
+    let text = jackson_text(text.as_bytes());
+    let record = Record::parse(&text).map_err(|_| {
+        let id = id.unwrap_or("null");
+        Error::Store(format!("cannot read schema history record {id}").into())
+    })?;
     each(record)
 }
 
@@ -349,13 +367,17 @@ mod tests {
     }
 
     #[test]
-    fn long_records_are_split_by_utf16_units_without_breaking_characters() {
+    fn long_records_are_split_by_utf16_units_like_java() {
         let text = format!("{}😀{}", "a".repeat(CHUNK - 1), "b".repeat(CHUNK));
         let parts = chunks(&text).collect::<Vec<_>>();
-        assert_eq!(
-            parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
-            [CHUNK - 1, 4 + CHUNK - 2, 2]
-        );
-        assert_eq!(parts.concat(), text);
+        assert_eq!(parts.iter().map(|part| part.len()).collect::<Vec<_>>(), [CHUNK, CHUNK, 1]);
+        assert_eq!(parts.concat(), format!("{}??{}", "a".repeat(CHUNK - 1), "b".repeat(CHUNK)));
+        let whole = format!("{}😀", "a".repeat(CHUNK - 2));
+        assert_eq!(chunks(&whole).collect::<Vec<_>>(), [whole.as_str()]);
+        let last = format!("{}😀", "a".repeat(CHUNK - 1));
+        assert_eq!(chunks(&last).map(|part| part.len()).collect::<Vec<_>>(), [CHUNK, 1]);
+        let next = format!("{}😀", "a".repeat(CHUNK));
+        assert_eq!(chunks(&next).collect::<Vec<_>>(), ["a".repeat(CHUNK).as_str(), "😀"]);
+        assert_eq!(chunks("").count(), 0);
     }
 }

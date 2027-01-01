@@ -1,4 +1,5 @@
 use std::fs::read;
+use std::io::Read;
 
 use jks::{KeyStore, KeyStoreError as JksError};
 use p12_keystore::{KeyStore as Pkcs12, KeyStoreEntry, Pkcs12ImportPolicy};
@@ -256,6 +257,13 @@ fn unprotected(bytes: &[u8], trusted: &mut Vec<Vec<u8>>) -> Result<(), KeystoreE
     Ok(())
 }
 
+fn unchecked(store: &mut KeyStore, bytes: &[u8]) -> Result<(), KeystoreError> {
+    match store.load(bytes.chain(&[0; 20][..]), &[]) {
+        Ok(()) | Err(JksError::InvalidDigest) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl Keystore {
     pub fn read(path: &str, password: &str, key_password: &str) -> Result<Self, KeystoreError> {
         Self::parse(&read(path)?, Some(password), key_password)
@@ -273,9 +281,9 @@ impl Keystore {
         let mut found = Found::default();
         if bytes.starts_with(&JKS) {
             let mut store = KeyStore::new();
-            match store.load(bytes, password.unwrap_or_default().as_bytes()) {
-                Err(JksError::InvalidDigest) if password.is_none() => {}
-                loaded => loaded?,
+            match password {
+                Some(password) => store.load(bytes, password.as_bytes())?,
+                None => unchecked(&mut store, bytes)?,
             }
             for alias in store.aliases() {
                 if store.is_trusted_certificate_entry(&alias) {
@@ -409,6 +417,11 @@ mod tests {
         assert_eq!(unchecked.key, "");
         assert!(Keystore::parse(&bytes, Some(""), "").is_err());
         assert_ne!(Keystore::parse(&bytes, Some("secret"), "secret")?.key, "");
+        let entries = &bytes[..bytes.len() - 20];
+        let digestless = Keystore::parse(entries, None, "")?;
+        assert_eq!(digestless.trusted.matches("-----BEGIN CERTIFICATE-----").count(), 2);
+        assert!(Keystore::parse(entries, Some("secret"), "secret").is_err());
+        assert!(Keystore::parse(&bytes[..bytes.len() - 21], None, "").is_err());
         Ok(())
     }
 

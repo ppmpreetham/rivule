@@ -15,7 +15,7 @@ use serde::Deserialize;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
-use super::{Error, Record, Store};
+use super::{Error, Record, Store, jackson_text};
 use crate::nats::Connection;
 
 const BATCH: usize = 100;
@@ -270,9 +270,10 @@ impl Store for Nats {
                     .await
                     .map_err(failed)?;
                 while let Some(message) = batch.try_next().await.map_err(failed)? {
-                    let text = message.payload.trim_ascii();
-                    if !text.is_empty() {
-                        match Record::parse(&message.payload) {
+                    if message.payload.iter().any(|&byte| byte > b' ') {
+                        let text = String::from_utf8_lossy(&message.payload);
+                        let text = jackson_text(text.as_bytes());
+                        match Record::parse(&text) {
                             Ok(record) if record.is_valid() => each(record)?,
                             Ok(_) => {
                                 tracing::warn!(subject, "skipping an invalid schema history record");

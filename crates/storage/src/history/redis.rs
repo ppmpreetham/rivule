@@ -6,7 +6,7 @@ use rivule_client::{RedisClient, RedisSettings};
 use rivule_config::Properties;
 use serde::Deserialize;
 
-use super::{Error, Record, Store};
+use super::{Error, Record, Store, jackson_text};
 
 const PAGE: usize = 1000;
 
@@ -152,7 +152,9 @@ impl Store for Redis {
                     )
                     .into());
                 };
-                match Record::parse(line) {
+                let line = String::from_utf8_lossy(line);
+                let line = jackson_text(line.as_bytes());
+                match Record::parse(&line) {
                     Ok(record) => each(record)?,
                     Err(error) => {
                         tracing::error!(%error, "cannot read a schema history record from Redis, it is skipped");

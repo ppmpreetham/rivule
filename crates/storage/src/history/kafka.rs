@@ -14,7 +14,7 @@ use serde::Deserialize;
 use tokio::task::{JoinHandle, block_in_place, spawn, yield_now};
 use uuid::Uuid;
 
-use super::{Error, PREFIX, Record, Store};
+use super::{Error, PREFIX, Record, Store, jackson_text};
 
 const SERIALIZER: &str = "org.apache.kafka.common.serialization.StringSerializer";
 const DESERIALIZER: &str = "org.apache.kafka.common.serialization.StringDeserializer";
@@ -364,7 +364,9 @@ impl Store for Kafka {
                 if offset <= last {
                     continue;
                 }
-                match message.payload().map(Record::parse) {
+                let text = message.payload().map(String::from_utf8_lossy);
+                let text = text.as_deref().map(|text| jackson_text(text.as_bytes()));
+                match text.as_deref().map(Record::parse) {
                     Some(Err(error)) => {
                         tracing::error!(%error, topic, offset, "Error while deserializing history record");
                         continue;

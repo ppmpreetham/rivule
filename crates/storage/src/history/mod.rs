@@ -16,6 +16,7 @@ use std::path::Path;
 use rivule_config::{Properties, any_case, flag, split_patterns};
 use serde::Deserialize;
 
+use record::jackson_text;
 pub use record::{Document, Record};
 
 use blob::Blob;
@@ -227,9 +228,10 @@ fn each_line<E: From<Error>>(
     text: &[u8],
     each: &mut impl FnMut(Record<'_>) -> Result<(), E>,
 ) -> Result<(), E> {
-    lines(text)
-        .map(String::from_utf8_lossy)
-        .try_for_each(|line| each(Record::parse(line.as_bytes()).map_err(Error::from)?))
+    lines(text).map(String::from_utf8_lossy).try_for_each(|line| {
+        let line = jackson_text(line.as_bytes());
+        each(Record::parse(&line).map_err(Error::from)?)
+    })
 }
 
 impl Configured {

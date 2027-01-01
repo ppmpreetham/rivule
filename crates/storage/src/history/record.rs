@@ -180,6 +180,101 @@ fn text<'a>(raw: &'a RawValue) -> Option<Cow<'a, str>> {
     serde_json::from_str::<Text<'a>>(raw.get()).ok().map(|Text(text)| text)
 }
 
+struct Edits<'a> {
+    bytes: &'a [u8],
+    out: Vec<u8>,
+    kept: usize,
+}
+
+impl<'a> Edits<'a> {
+    fn replace(&mut self, from: usize, to: usize, with: &[u8]) {
+        self.out.extend_from_slice(&self.bytes[self.kept..from]);
+        self.out.extend_from_slice(with);
+        self.kept = to;
+    }
+
+    fn finish(mut self, end: usize) -> Cow<'a, [u8]> {
+        if self.out.is_empty() {
+            return Cow::Borrowed(&self.bytes[..end]);
+        }
+        self.out.extend_from_slice(&self.bytes[self.kept..end]);
+        Cow::Owned(self.out)
+    }
+}
+
+const fn allowed(byte: u8) -> bool {
+    byte >= 0x20 || byte == b'\t'
+}
+
+fn comment_end(bytes: &[u8], at: usize) -> Option<usize> {
+    match bytes.get(at) {
+        Some(b'*') => {
+            let rest = bytes.get(at + 1..)?;
+            let found = rest.windows(2).position(|pair| pair == b"*/")?;
+            rest[..found].iter().all(|&byte| allowed(byte)).then_some(at + found + 3)
+        }
+        Some(b'/') => {
+            let rest = &bytes[at + 1..];
+            let found = rest.iter().position(|&byte| matches!(byte, b'\n' | b'\r'));
+            let end = found.map_or(bytes.len(), |found| at + 1 + found);
+            bytes[at + 1..end].iter().all(|&byte| allowed(byte)).then_some(end)
+        }
+        _ => None,
+    }
+}
+
+pub fn jackson_text(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut edits = Edits { bytes, out: Vec::new(), kept: 0 };
+    let (mut depth, mut quoted, mut escaped) = (0_usize, false, false);
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        at += 1;
+        if quoted {
+            match byte {
+                b'"' if !escaped => quoted = false,
+                b'\\' => {
+                    escaped = !escaped;
+                    continue;
+                }
+                0..0x20 if !escaped => {
+                    let escape = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[usize::from(byte >> 4)],
+                        HEX[usize::from(byte & 15)],
+                    ];
+                    edits.replace(at - 1, at, &escape);
+                }
+                _ => {}
+            }
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'"' => quoted = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return edits.finish(at);
+                }
+            }
+            b'/' => match comment_end(bytes, at) {
+                Some(end) => {
+                    edits.replace(at - 1, end, b" ");
+                    at = end;
+                }
+                None => break,
+            },
+            _ => {}
+        }
+    }
+    edits.finish(bytes.len())
+}
+
 impl<'a> Record<'a> {
     pub fn parse(bytes: &'a [u8]) -> serde_json::Result<Self> {
         let stored = serde_json::from_slice::<&'a RawValue>(bytes)?;
@@ -314,7 +409,9 @@ fn pretty(json: &[u8], out: &mut Vec<u8>) {
 mod tests {
     use serde_json::value::RawValue;
 
-    use super::{Document, Record, pretty};
+    use std::borrow::Cow;
+
+    use super::{Document, Record, jackson_text, pretty};
 
     fn raw(text: &str) -> &RawValue {
         serde_json::from_str(text).expect("valid JSON")
@@ -408,6 +505,32 @@ mod tests {
             "{\"source\":{\"s\":\"/\u{e9}\\u001F\u{1f600}\"},\"position\":{}}"
         );
         assert!(Record::parse(b"[{}]").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn records_are_read_like_debezium_jackson_reader() -> serde_json::Result<()> {
+        let stored =
+            b"/* c */ {\"source\":{\"a\\\"\":\"x\ty\nz\"}, // n\n \"position\":{/**/}} tail {";
+        let text = jackson_text(stored);
+        let record = Record::parse(&text)?;
+        assert!(record.is_valid());
+        let mut out = Vec::new();
+        record.compact(&mut out);
+        assert_eq!(String::from_utf8_lossy(&out), r#"{"source":{"a\"":"x\ty\nz"},"position":{}}"#);
+        assert!(matches!(jackson_text(br#"{"a":"}"} x"#), Cow::Borrowed(br#"{"a":"}"}"#)));
+        assert!(matches!(jackson_text(b"{\"a\":1}\n"), Cow::Borrowed(b"{\"a\":1}")));
+        for refused in [
+            &b"{\"a\":\"\\\n\"}"[..],
+            b"{/* open",
+            b"{\"a\":1 / 2}",
+            b"{/*\x00*/}",
+            b"{// \x0c\n}",
+            b"# c\n{}",
+            b"[{}]",
+        ] {
+            assert!(Record::parse(&jackson_text(refused)).is_err());
+        }
         Ok(())
     }
 }

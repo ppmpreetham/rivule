@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use super::{Error, Record, Store};
+use super::{Error, Record, Store, jackson_text};
 
 const DEFAULT_TOPIC: &str = "TBW102";
 const QUEUE: i64 = 0;
@@ -494,7 +494,8 @@ impl Store for RocketMq {
                     }
                     payload => payload,
                 };
-                match payload.map(Record::parse) {
+                let text = payload.map(jackson_text);
+                match text.as_deref().map(Record::parse) {
                     None => tracing::warn!(
                         topic,
                         "Skipping null database history record. This is often not an issue, but if it happens repeatedly please check the topic."
