@@ -34,6 +34,7 @@ use super::timescale;
 
 type Received = Result<Bytes, Failure>;
 
+const STARTED: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(5);
 const BACKLOG: u64 = 10_000;
 const PROBE: &str = "SELECT 1";
@@ -299,6 +300,8 @@ impl Connector<'_, Positioned<'_>> {
             );
             sleep(delay).await;
         }
+        sleep(STARTED).await;
+        link.report(true).await?;
         self.engine.restart();
         Ok(start)
     }

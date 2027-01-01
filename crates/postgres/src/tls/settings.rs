@@ -14,7 +14,7 @@ const DIRECT: &str = "direct";
 const PEM: &str = ".pem";
 
 const PREFIXES: [&str; 2] = ["database.", "driver."];
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "ssl",
     "sslmode",
     "sslcert",
@@ -27,6 +27,7 @@ const NAMES: [&str; 12] = [
     "sslhostnameverifier",
     "sslpasswordcallback",
     "pemKeyAlgorithm",
+    "sslResponseTimeout",
 ];
 
 pub fn keys() -> impl Iterator<Item = String> {
@@ -47,6 +48,7 @@ pub struct Raw {
     sslhostnameverifier: Option<String>,
     sslpasswordcallback: Option<String>,
     pemkeyalgorithm: Option<String>,
+    sslresponsetimeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +106,7 @@ pub struct Settings {
     pub(super) mode: TlsMode,
     pub(super) direct: bool,
     pub(super) factory: Factory,
+    pub(super) response: Option<String>,
 }
 
 #[derive(Debug)]
@@ -151,7 +154,7 @@ pub(super) enum Source {
 impl TryFrom<Raw> for Settings {
     type Error = Error;
 
-    fn try_from(raw: Raw) -> Result<Self, Error> {
+    fn try_from(mut raw: Raw) -> Result<Self, Error> {
         let mode = TlsMode::new(raw.sslmode.as_deref(), raw.ssl.as_deref())?;
         let direct = raw.sslnegotiation.as_deref() == Some(DIRECT);
         if mode == TlsMode::VerifyFull
@@ -160,8 +163,9 @@ impl TryFrom<Raw> for Settings {
         {
             return Err(Error::HostnameVerifier(name.into()));
         }
+        let response = raw.sslresponsetimeout.take();
         let factory = if mode == TlsMode::Disable { Factory::default() } else { factory(raw)? };
-        Ok(Self { mode, direct, factory })
+        Ok(Self { mode, direct, factory, response })
     }
 }
 

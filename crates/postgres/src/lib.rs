@@ -29,6 +29,7 @@ mod validation;
 mod value;
 mod vector;
 mod verify;
+mod wire;
 
 pub use config::Config;
 pub use error::Error;

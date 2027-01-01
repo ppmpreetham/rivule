@@ -33,6 +33,7 @@ use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table, check};
 use super::timescale;
 use super::validation::validate;
+use super::wire;
 
 const PAUSE: Duration = Duration::from_secs(5);
 const PROGRESS: Duration = Duration::from_secs(10);
@@ -218,11 +219,7 @@ fn locking<'t>(timeout: i64, tables: impl Iterator<Item = &'t String>) -> String
 }
 
 async fn cancel(client: &Client, config: &Config) {
-    let sent = client.cancel_token().cancel_query(config.tls.load().connector()).await;
-    if let Err(error) = sent {
-        let cause: &dyn std::error::Error = &error;
-        tracing::warn!(error = cause, "the timed out snapshot query could not be cancelled");
-    }
+    wire::cancel(client, &config.host, config.port).await;
 }
 
 async fn pause(delay: u64) {

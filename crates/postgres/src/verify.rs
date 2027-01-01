@@ -1,6 +1,6 @@
 use std::error::Error as _;
 use std::fmt::{self, Display, Formatter};
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::iter::successors;
 use std::time::Duration;
 
@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use super::catalog::{self, Usage};
 use super::config::Config;
 use super::error::{Error, Pgjdbc};
+use super::replication::Failure as Connecting;
 use super::tls::{Error as TlsError, Failure as TlsFailure};
 
 const HOST: &str = "database.hostname";
@@ -27,7 +28,6 @@ const ROLES: &str = "SELECT r.rolcanlogin AS rolcanlogin, r.rolreplication AS ro
     FROM pg_roles r WHERE r.rolname = current_user";
 
 const REFUSED: &str = "Check that the hostname and port are correct and that the postmaster is accepting TCP/IP connections.";
-const NO_TLS: &str = "server does not support TLS";
 
 enum Failure {
     Sql { error: Error, opening: bool },
@@ -62,6 +62,7 @@ enum Opening<'e> {
     Failed,
     Protocol,
     NoTls,
+    Setup,
     Handshake(&'e TlsFailure),
     Pkix,
     Alert(&'static str),
@@ -115,39 +116,51 @@ const fn jsse(alert: AlertDescription) -> Option<&'static str> {
 }
 
 impl<'e> Opening<'e> {
-    fn of(error: &'e tokio_postgres::Error) -> Option<Self> {
+    fn of(error: &'e Error) -> Option<Self> {
+        match error {
+            Error::Query(error) => Self::query(error),
+            Error::Replication(failure) => Self::failure(failure),
+            _ => None,
+        }
+    }
+
+    fn query(error: &'e tokio_postgres::Error) -> Option<Self> {
         let text = error.to_string();
         match text.as_str() {
             "connection closed" => return Some(Self::Failed),
             "unexpected message from server" => return Some(Self::Protocol),
             _ => {}
         }
-        let source = error.source()?;
-        let io = source.downcast_ref::<io::Error>();
-        let opening = match text.as_str() {
-            "error connecting to server"
-                if io.is_some_and(|io| io.kind() == ErrorKind::ConnectionRefused) =>
-            {
-                Self::Refused
-            }
-            "error connecting to server" | "error communicating with the server" => Self::Failed,
-            "error performing TLS handshake" => match source.downcast_ref::<TlsFailure>() {
-                Some(failure @ TlsFailure::Handshake(_)) => match rustls_error(failure) {
-                    Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
-                        Self::Pkix
-                    }
-                    Some(rustls::Error::AlertReceived(alert)) if let Some(name) = jsse(*alert) => {
-                        Self::Alert(name)
-                    }
-                    _ => Self::Tls(source),
-                },
-                Some(failure) => Self::Handshake(failure),
-                None if source.to_string() == NO_TLS => Self::NoTls,
-                None => Self::Tls(source),
-            },
+        error.source()?;
+        (text == "error communicating with the server").then_some(Self::Failed)
+    }
+
+    fn failure(failure: &'e Connecting) -> Option<Self> {
+        let opening = match failure {
+            Connecting::Io(io) if io.kind() == ErrorKind::ConnectionRefused => Self::Refused,
+            Connecting::Io(_) => Self::Failed,
+            Connecting::NoTls => Self::NoTls,
+            Connecting::Protocol => Self::Protocol,
+            Connecting::SslSetup => Self::Setup,
+            Connecting::Tls(failure) => Self::tls(failure),
             _ => return None,
         };
         Some(opening)
+    }
+
+    fn tls(failure: &'e TlsFailure) -> Self {
+        match failure {
+            TlsFailure::Handshake(_) => match rustls_error(failure) {
+                Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
+                    Self::Pkix
+                }
+                Some(rustls::Error::AlertReceived(alert)) if let Some(name) = jsse(*alert) => {
+                    Self::Alert(name)
+                }
+                _ => Self::Tls(failure),
+            },
+            failure => Self::Handshake(failure),
+        }
     }
 }
 
@@ -171,7 +184,7 @@ impl Display for Cause<'_> {
             Error::Query(error) if error.as_db_error().is_some() => {
                 return Pgjdbc(self.error).fmt(formatter);
             }
-            Error::Query(error)
+            error
                 if self.opening
                     && let Some(opening) = Opening::of(error) =>
             {
@@ -188,6 +201,7 @@ impl Display for Cause<'_> {
                         write!(formatter, "SSL error: Received fatal alert: {alert}")
                     }
                     Opening::NoTls => formatter.write_str("The server does not support SSL."),
+                    Opening::Setup => write!(formatter, "{}", Connecting::SslSetup),
                     Opening::Handshake(failure) => handshake(formatter, failure),
                     Opening::Tls(cause) => write!(formatter, "SSL error: {cause}"),
                 };
