@@ -32,7 +32,7 @@ pub use event::{
 pub use geometry::{Circle, Ewkb, GEOMETRY, Geometry, Line, Point, Reshaped, Shape};
 pub use java::{
     JavaBuffer, JavaBytes, JavaDate, JavaDecimal, JavaFloat, JavaOrder, JavaReal, JavaText,
-    JsonNumber, java_compare, java_hash, java_utf8, java_utf8_in_place,
+    JsonNumber, java_calendar, java_compare, java_hash, java_utf8, java_utf8_in_place,
 };
 pub use moment::{Civil, Iso, IsoDate, Span, Stamp, parse_date, parse_time, parse_timestamp};
 pub use names::{Adjuster, Adjustment, Conflict, FieldNamers, Kind as NameKind, Namer};

@@ -468,6 +468,13 @@ impl<'a> Value<'a> {
             }
             (Kind::Timestamp(_) | Kind::TimestampTz { .. }, Some(_)) => None,
             (Kind::Time(clock), _) if text == END_OF_DAY => Self::time(LAST_NANOS, clock, form),
+            (Kind::Bytes, _)
+                if text == "\\x"
+                    && form == Form::String
+                    && setup.config.binary == BinaryMode::Bytes =>
+            {
+                Some(Self::Blob(Blob { bytes: SmallVec::new(), form }))
+            }
             _ => Self::new(kind, array, text, setup),
         }
     }
@@ -1143,6 +1150,21 @@ mod tests {
         let stamp = Type::TIMESTAMP.oid();
         assert_eq!(converted("nanoseconds", stamp, -1, "1677-09-21 00:12:44", Form::TEXT), None);
         assert_eq!(converted("nanoseconds", stamp, -1, "2262-04-12 00:00:00", Form::TEXT), None);
+    }
+
+    #[test]
+    fn a_missing_required_bytea_is_a_byte_array_like_javas_fallback() {
+        let config = sample("");
+        let (kind, text) = Kind::Bytes.zero();
+        let zero = |form| {
+            Value::declared(kind, false, text, Setup { config: &config, form })
+                .and_then(|value| to_value(value).ok())
+        };
+        assert_eq!(zero(Form::String), Some(json!([])));
+        assert_eq!(zero(Form::TEXT), Some(json!("")));
+        let value = Value::new(kind, false, text, Setup { config: &config, form: Form::String });
+        let buffer = value.and_then(|value| to_value(value).ok());
+        assert_eq!(buffer, Some(json!("java.nio.HeapByteBuffer[pos=0 lim=0 cap=0]")));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::slice::Iter;
 
-use rivule_core::SCALED;
+use rivule_core::{SCALED, java_calendar};
 use serde::ser::{
     self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
     SerializeTupleStruct,
@@ -9,7 +9,7 @@ use serde::ser::{
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
-use super::proto::{Kind, Message, Root, Slot};
+use super::proto::{Kind, Message, Moment, Root, Slot};
 
 const TEXT: usize = 1024;
 const VARINT: u32 = 0;
@@ -17,6 +17,9 @@ const FIXED64: u32 = 1;
 const DELIMITED: u32 = 2;
 const FIXED32: u32 = 5;
 const BILLION: u64 = 1_000_000_000;
+const DAY_MILLIS: i64 = 86_400_000;
+const SECONDS: std::ops::RangeInclusive<i64> = -62_135_596_800..=253_402_300_799;
+const TIME: &str = "Time values must use number of millis greater than 0 and less than 86400000";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,6 +42,7 @@ pub fn encode(root: &Root, value: &impl Serialize, out: &mut Vec<u8>) -> Result<
     let target = match root {
         Root::Record(message) => Target::Root(message),
         Root::Wrapper(Slot { kind: Kind::Decimal { scale, .. }, .. }) => Target::Decimal(*scale),
+        Root::Wrapper(Slot { kind: Kind::Moment(moment), .. }) => Target::Moment(*moment),
         Root::Wrapper(slot) => Target::Field(slot),
     };
     value.serialize(Encoder { out, target })
@@ -55,6 +59,7 @@ enum Target<'m> {
     Element(&'m Slot),
     Packed(&'m Slot),
     Decimal(i32),
+    Moment(Moment),
     Unscaled,
     Scale,
     Text(u32),
@@ -163,6 +168,41 @@ fn decimal(out: &mut Vec<u8>, bytes: &[u8], places: i32) {
     scale(out, places.into());
 }
 
+fn moment(out: &mut Vec<u8>, moment: Moment, value: i64) -> Result<(), Error> {
+    let fields = match moment {
+        Moment::Date => {
+            let (year, month, day) = java_calendar(value);
+            [year, month, day, 0]
+        }
+        Moment::TimeOfDay => {
+            if !(0..=DAY_MILLIS).contains(&value) {
+                return Err(Error::Custom(TIME.into()));
+            }
+            let millis = value % DAY_MILLIS;
+            [
+                millis / 3_600_000,
+                millis / 60_000 % 60,
+                millis / 1000 % 60,
+                millis % 1000 * 1_000_000,
+            ]
+        }
+        Moment::Timestamp => {
+            let (seconds, nanos) = (value.div_euclid(1000), value.rem_euclid(1000) * 1_000_000);
+            if !SECONDS.contains(&seconds) {
+                return Err(Error::Custom(format!("Timestamp is not valid. See proto definition for valid values. Seconds ({seconds}) must be in range [-62,135,596,800, +253,402,300,799]. Nanos ({nanos}) must be in range [0, +999,999,999].").into()));
+            }
+            [seconds, nanos, 0, 0]
+        }
+    };
+    for (tag, field) in (1..).zip(fields) {
+        if field != 0 {
+            key(out, tag, VARINT);
+            varint(out, field.cast_unsigned());
+        }
+    }
+    Ok(())
+}
+
 impl<'m, 'o> Encoder<'m, 'o> {
     fn scalar<const N: usize>(self, wire: u32, bytes: [u8; N], varied: Option<u64>) {
         let empty = varied.map_or(bytes == [0; N], |value| value == 0);
@@ -172,6 +212,7 @@ impl<'m, 'o> Encoder<'m, 'o> {
             Target::Packed(_)
             | Target::Root(_)
             | Target::Decimal(_)
+            | Target::Moment(_)
             | Target::Unscaled
             | Target::Scale
             | Target::Text(_)
@@ -184,13 +225,21 @@ impl<'m, 'o> Encoder<'m, 'o> {
         }
     }
 
-    fn integer(self, value: i64) {
+    fn integer(self, value: i64) -> Result<(), Error> {
         match self.target {
-            Target::Byte => return self.out.push(value.to_le_bytes()[0]),
-            Target::Scale => return scale(self.out, value),
-            _ => {}
+            Target::Byte => self.out.push(value.to_le_bytes()[0]),
+            Target::Scale => scale(self.out, value),
+            Target::Moment(kind) => moment(self.out, kind, value)?,
+            Target::Field(Slot { kind: Kind::Moment(kind), tag, .. })
+            | Target::Element(Slot { kind: Kind::Moment(kind), tag, .. }) => {
+                key(self.out, *tag, DELIMITED);
+                let start = self.out.len();
+                moment(self.out, *kind, value)?;
+                close(self.out, start);
+            }
+            _ => self.scalar(VARINT, [], Some(value.cast_unsigned())),
         }
-        self.scalar(VARINT, [], Some(value.cast_unsigned()));
+        Ok(())
     }
 
     const fn slot(&self) -> Result<&'m Slot, Error> {
@@ -198,6 +247,7 @@ impl<'m, 'o> Encoder<'m, 'o> {
             Target::Field(slot) | Target::Element(slot) | Target::Packed(slot) => Ok(slot),
             Target::Root(_)
             | Target::Decimal(_)
+            | Target::Moment(_)
             | Target::Unscaled
             | Target::Scale
             | Target::Text(_)
@@ -266,8 +316,7 @@ impl<'m, 'o> Encoder<'m, 'o> {
 macro_rules! integers {
     ($($method:ident: $type:ty),+) => {
         $(fn $method(self, value: $type) -> Result<(), Error> {
-            self.integer(i64::try_from(value).map_err(|_| Error::Mismatch("an integer is too big"))?);
-            Ok(())
+            self.integer(i64::try_from(value).map_err(|_| Error::Mismatch("an integer is too big"))?)
         })+
     };
 }
@@ -289,8 +338,7 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
     );
 
     fn serialize_bool(self, value: bool) -> Result<(), Error> {
-        self.integer(value.into());
-        Ok(())
+        self.integer(value.into())
     }
 
     fn serialize_f32(self, value: f32) -> Result<(), Error> {
@@ -341,6 +389,7 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
             Target::Root(_)
             | Target::Field(_)
             | Target::Decimal(_)
+            | Target::Moment(_)
             | Target::Unscaled
             | Target::Scale
             | Target::Byte
@@ -387,6 +436,9 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
         let slot = self.slot()?;
         let repeated = slot.repeated && matches!(self.target, Target::Field(_));
         let (shape, start) = match slot.kind {
+            _ if length == Some(0) && matches!(self.target, Target::Field(_)) => {
+                (Shape::Elements(Target::Byte), None)
+            }
             _ if !repeated => {
                 key(self.out, slot.tag, DELIMITED);
                 let length = length.ok_or(Error::Mismatch("the length of bytes is unknown"))?;
@@ -396,6 +448,7 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
             Kind::String
             | Kind::Bytes
             | Kind::Decimal { .. }
+            | Kind::Moment(_)
             | Kind::Entry(_)
             | Kind::Message(_) => (Shape::Elements(Target::Element(slot)), None),
             _ if length == Some(0) => (Shape::Elements(Target::Packed(slot)), None),

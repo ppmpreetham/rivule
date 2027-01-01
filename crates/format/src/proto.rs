@@ -2,15 +2,13 @@ use std::fmt::{Display, Formatter, Result as Formatted};
 use std::str::FromStr;
 
 use rivule_core::{Field, Schema, Type, deep};
+use smallvec::SmallVec;
 
 use super::{DECIMAL, Error};
 
 const WRAPPERS: &str = include_str!("wrappers.proto");
-const CONNECT_TEMPORAL: [&str; 3] = [
-    "org.apache.kafka.connect.data.Date",
-    "org.apache.kafka.connect.data.Time",
-    "org.apache.kafka.connect.data.Timestamp",
-];
+
+type Imports = SmallVec<[&'static str; 4]>;
 
 #[derive(Debug)]
 pub struct Message {
@@ -39,8 +37,35 @@ pub enum Kind {
     String,
     Bytes,
     Decimal { precision: u32, scale: i32 },
+    Moment(Moment),
     Entry(Box<str>),
     Message(Message),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moment {
+    Date,
+    TimeOfDay,
+    Timestamp,
+}
+
+impl Moment {
+    fn new(name: Option<&str>) -> Option<Self> {
+        match name? {
+            "org.apache.kafka.connect.data.Date" => Some(Self::Date),
+            "org.apache.kafka.connect.data.Time" => Some(Self::TimeOfDay),
+            "org.apache.kafka.connect.data.Timestamp" => Some(Self::Timestamp),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Date => "google.type.Date",
+            Self::TimeOfDay => "google.type.TimeOfDay",
+            Self::Timestamp => "google.protobuf.Timestamp",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -78,7 +103,7 @@ impl Root {
         match self {
             Self::Record(_) => &[0],
             Self::Wrapper(slot) => match slot.kind {
-                Kind::Double | Kind::Decimal { .. } => &[0],
+                Kind::Double | Kind::Decimal { .. } | Kind::Moment(_) => &[0],
                 Kind::Float => &[2, 2],
                 Kind::Int64 => &[2, 4],
                 Kind::Int8 | Kind::Int16 | Kind::Int32 => &[2, 8],
@@ -132,8 +157,8 @@ fn parameter<T: FromStr>(schema: &Schema<'_>, key: &str) -> Option<T> {
 
 impl Kind {
     fn new(schema: &Schema<'_>, names: &mut Names) -> Result<Self, Error> {
-        if schema.name.as_deref().is_some_and(|name| CONNECT_TEMPORAL.contains(&name)) {
-            return Err(Error::ProtobufSchema("a Kafka Connect date, time or timestamp"));
+        if let Some(moment) = Moment::new(schema.name.as_deref()) {
+            return Ok(Self::Moment(moment));
         }
         Ok(match schema.r#type {
             Type::Boolean => Self::Bool,
@@ -185,23 +210,30 @@ impl Kind {
             Self::String => "string",
             Self::Bytes => "bytes",
             Self::Decimal { .. } => "confluent.type.Decimal",
+            Self::Moment(moment) => moment.name(),
             Self::Entry(name) => name,
             Self::Message(message) => &message.name,
         }
     }
 
-    fn has_decimal(&self) -> bool {
-        match self {
-            Self::Decimal { .. } => true,
-            Self::Message(message) => deep(|| message.has_decimal()),
-            _ => false,
+    fn imports(&self, found: &mut Imports) {
+        let import = match self {
+            Self::Decimal { .. } => "confluent/type/decimal.proto",
+            Self::Moment(Moment::Date) => "google/type/date.proto",
+            Self::Moment(Moment::TimeOfDay) => "google/type/timeofday.proto",
+            Self::Moment(Moment::Timestamp) => "google/protobuf/timestamp.proto",
+            Self::Message(message) => return deep(|| message.imports(found)),
+            _ => return,
+        };
+        if !found.contains(&import) {
+            found.push(import);
         }
     }
 }
 
 impl Message {
-    fn has_decimal(&self) -> bool {
-        self.fields.iter().any(|field| field.kind.has_decimal())
+    fn imports(&self, found: &mut Imports) {
+        self.fields.iter().for_each(|field| field.kind.imports(found));
     }
 
     fn write(&self, f: &mut Formatter<'_>, depth: usize) -> Formatted {
@@ -259,8 +291,13 @@ impl Display for Root {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
         let Self::Record(message) = self else { return f.write_str(WRAPPERS) };
         writeln!(f, "syntax = \"proto3\";\npackage {};\n", message.package)?;
-        if message.has_decimal() {
-            writeln!(f, "import \"confluent/type/decimal.proto\";\n")?;
+        let mut imports = Imports::new();
+        message.imports(&mut imports);
+        for import in &imports {
+            writeln!(f, "import \"{import}\";")?;
+        }
+        if !imports.is_empty() {
+            writeln!(f)?;
         }
         message.write(f, 0)
     }

@@ -26,6 +26,7 @@ regex.workspace = true
 allocation-counter = "0.8"
 num-bigint.workspace = true
 chrono.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true
