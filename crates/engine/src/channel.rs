@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
-use super::edit::{Edit, Edits, Texted, UNLOOKED};
+use super::edit::{Edit, Edits, STRINGIFIED, UNLOOKED};
 use super::enforce::{Claimable, Enforce, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
@@ -24,7 +24,7 @@ use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
 use super::partition::Router;
 use super::route::{Destination, KeyField, adjusted, identity};
 use super::span::{Tracer, context};
-use super::stringify::Targets;
+use super::stringify::{Targets, Whole};
 use super::transform::{Deletes, Input, Names, Place, Plan, Reference, Start, Transforms, Unwrap};
 use super::tree::{Question, Tree};
 use super::view::{Event, Extra, Keyed, View, bit};
@@ -74,7 +74,7 @@ pub struct Probed {
 
 #[derive(Clone, Copy)]
 enum RouteBy {
-    Column(usize, bool, [bool; 2]),
+    Column(usize, bool, [Option<(usize, usize)>; 2]),
     Deleted,
 }
 
@@ -525,7 +525,7 @@ impl Layout {
         else {
             return Ok(Probed::default());
         };
-        let edits = self.edits::<S>(plan, &channel.row, channel.table.as_deref())?;
+        let edits = self.edits::<S>(plan, &channel.row, channel.table.as_deref(), None)?;
         Ok(Probed { edits, names: plan.names })
     }
 
@@ -537,14 +537,16 @@ impl Layout {
         let key = key.as_ref();
         let route = plan.reroute.and_then(|at| self.transforms.unwrap(Some(at)));
         if let Some(name) = route.and_then(|unwrap| unwrap.route.as_deref()) {
-            let edits = self.edits::<S>(plan, row, channel.table.as_deref())?;
+            let edits = self.edits::<S>(plan, row, channel.table.as_deref(), None)?;
             let step = plan.reroute.unwrap_or_default();
-            let whole =
-                ["before", "after"].map(|place| edits.texted(&format!("{place}.{name}"), step));
+            let whole = ["before", "after"].map(|place| {
+                let texted = edits.texted(&format!("{place}.{name}"), step);
+                texted.then(|| edits.paths().locate(&[place, name])).flatten()
+            });
             let text = |(at, field): (usize, &rivule_core::Field<'_>)| {
                 let raw = field.schema.as_ref().r#type == Type::String;
                 let retyped = |side| edits.edited(side, at, step).is_some_and(|(_, text)| text);
-                let any = raw || retyped(0) || retyped(1) || whole.contains(&true);
+                let any = raw || retyped(0) || retyped(1) || whole.iter().any(Option::is_some);
                 (field.name == name && any).then_some((at, raw))
             };
             let deleted = name == "__deleted" && route.is_some_and(Unwrap::rewrites);
@@ -571,7 +573,10 @@ impl Layout {
         if let Some((step, settings)) = plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
             let name = &plan.place.value_name;
             let lists = self.empty_lists(&plan.changed).await?;
-            let outbox = Outbox::plan(settings, (step, lists), name, row, self).await?;
+            let edits = self.edits::<S>(plan, row, channel.table.as_deref(), None)?;
+            let edited = edits.schema(renamed(row, name));
+            let outbox =
+                Outbox::plan(settings, (step, lists), name, (&edited, edits), self).await?;
             return Ok(Path::Outbox(outbox, Routes::new()));
         }
         let table = self.table::<S>(plan, channel).await?;
@@ -606,22 +611,23 @@ impl Layout {
                 let step = base.reroute.unwrap_or_default();
                 let edited = edits.edited(side, column, step);
                 let retyped = edited.is_some_and(|(_, retyped)| retyped);
-                match (row.as_ref(), edited) {
-                    (None, _) => {}
-                    (Some(_), _) if !raw && !retyped && !whole[side] => return Err(failed()),
-                    (Some(row), _) if whole[side] => {
-                        if let Some(value) = row.value(column, Form::Java) {
-                            write_java(&Texted(&value, Form::Java), &mut text)
-                                .map_err(|_| failed())?;
+                match (row.as_ref(), edited, whole[side]) {
+                    (None, ..) => {}
+                    (Some(_), _, None) if !raw && !retyped => return Err(failed()),
+                    (Some(row), _, Some(knot)) => {
+                        if let Some(value) = row.value(column, STRINGIFIED) {
+                            let paths = edits.paths();
+                            let whole = Whole { value: &value, paths, knot, form: Form::Java };
+                            write_java(&whole, &mut text).map_err(|_| failed())?;
                         }
                     }
-                    (Some(row), Some((len, _))) => {
+                    (Some(row), Some((len, _)), None) => {
                         if row.value(column, Form::Java).is_some() {
                             let value = edits.column(row, (side, column, len), Form::Java);
                             write_java(&value, &mut text).map_err(|_| failed())?;
                         }
                     }
-                    (Some(row), None) => {
+                    (Some(row), None, None) => {
                         if let Some(value) = row.value(column, Form::Java) {
                             write_java(&value, &mut text).map_err(|_| failed())?;
                         }
@@ -791,13 +797,12 @@ impl Layout {
         let key = channel.key.as_ref();
         let row = &channel.row;
         let table = channel.table.as_deref();
-        let database = channel.database.as_deref();
-        let chunk = channel.chunk.as_ref();
+        let (database, chunk) = (channel.database.as_deref(), channel.chunk.as_ref());
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
         let dropping = self.dropping::<S>(plan, key, row)?;
-        let edits = self.edits::<S>(plan, row, table)?;
-        let original = row;
+        let raised = self.raised::<S>(plan, channel);
+        let mut edits = self.edits::<S>(plan, row, table, raised.as_ref().ok())?;
         let row = edits.schema(renamed(row, &place.value_name));
         let traces = self.traces(plan, &row)?;
         let (mut references, mut null) = (Vec::new(), None);
@@ -821,7 +826,7 @@ impl Layout {
             }
             None => {
                 let schema = envelope_schema::<S>(&place.envelope_name, &row);
-                lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
+                lifts = raised?;
                 if lifts.fields.iter().any(Lift::describes) {
                     let schema = envelope_schema::<S>(&place.envelope_name, &row);
                     let schema = lifted::<S>(schema, &lifts, (true, usize::MAX));
@@ -841,18 +846,19 @@ impl Layout {
                     });
                 }
                 if unwrap.deletes == Deletes::Tombstone && self.value.writes_null() {
-                    null = Some(self.value.codec(&place.topic, Role::Value, &row).await?);
+                    let nulled = retyped(&edits, &row);
+                    null = Some(self.value.codec(&place.topic, Role::Value, &nulled).await?);
                 }
                 let flat = Schema { optional: false, ..renamed(&row, &place.value_name) };
                 let schema = flat_schema::<S>(unwrap, flat);
-                lifts = self.lifts::<S>(plan, &schema, original, table, chunk)?;
+                lifts = raised?;
                 lifted::<S>(schema, &lifts, (false, usize::MAX))
             }
         };
         let enforce = self.enforcing::<S>(plan, (key, chunk), (&row, &lifts));
         let schema = edits.value_schema(schema);
         let shapes = (&schema, bare.is_some());
-        let cloud = self.cloud::<S>(plan, (&cud, &dropping, &edits), shapes, database).await?;
+        let cloud = self.cloud::<S>(plan, (&cud, &dropping, &mut edits), shapes, database).await?;
         let value = self.value.codec(&place.topic, Role::Value, &schema).await?;
         let mut lists = Vec::new();
         for (step, names) in
@@ -891,7 +897,7 @@ impl Layout {
     async fn cloud<S: Source>(
         &self,
         plan: &Plan,
-        (cud, dropping, edits): (&Option<Box<CudTable>>, &Option<Box<Dropping>>, &Edits),
+        (cud, dropping, edits): (&Option<Box<CudTable>>, &Option<Box<Dropping>>, &mut Edits),
         (value, bare): (&Schema<'_>, bool),
         database: Option<&str>,
     ) -> Result<Option<Box<Clouded>>, Error> {
@@ -931,7 +937,11 @@ impl Layout {
                     .into(),
             )));
         }
-        Ok(Some(Box::new(Clouded::new::<S>(codec, cloud.extensions, cloud.names_events()))))
+        let clouded = Clouded::new::<S>(codec, cloud.extensions, cloud.names_events());
+        if let Some(failure) = clouded.unread(edits) {
+            edits.fail(failure.into(), false);
+        }
+        Ok(Some(Box::new(clouded)))
     }
 
     fn traces(&self, plan: &Plan, row: &Schema<'_>) -> Result<Box<[Trace]>, Error> {
@@ -947,6 +957,16 @@ impl Layout {
             })
         });
         traces.collect()
+    }
+
+    fn raised<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Lifts, Error> {
+        let (row, table, chunk) = (&channel.row, channel.table.as_deref(), channel.chunk.as_ref());
+        let named = renamed(row, &plan.place.value_name);
+        let schema = match self.transforms.unwrap(plan.unwrap) {
+            None => envelope_schema::<S>(&plan.place.envelope_name, &named),
+            Some(unwrap) => flat_schema::<S>(unwrap, Schema { optional: false, ..named }),
+        };
+        self.lifts::<S>(plan, &schema, row, table, chunk)
     }
 
     fn lifts<S: Source>(
@@ -1016,6 +1036,7 @@ impl Layout {
         plan: &Plan,
         row: &Schema<'_>,
         table: Option<&str>,
+        lifts: Option<&Lifts>,
     ) -> Result<Edits, Error> {
         if plan.edits.is_empty() {
             return Ok(Edits::default());
@@ -1057,6 +1078,10 @@ impl Layout {
             let stage = match unwrap.filter(|_| *flat) {
                 Some(unwrap) => flat_schema::<S>(unwrap, Schema { optional: false, ..named }),
                 None => envelope_schema::<S>(&plan.place.envelope_name, &named),
+            };
+            let stage = match lifts {
+                Some(lifts) => lifted::<S>(stage, lifts, (false, *at)),
+                None => stage,
             };
             let stage = paths(&targets).schema(stage);
             let leaves = match stringify.retype(&stage) {
@@ -1205,6 +1230,10 @@ fn lifted<'a, S: Source>(
         Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
         None => schema,
     })
+}
+
+fn retyped<'a>(edits: &Edits, row: &'a Schema<'a>) -> Schema<'a> {
+    edits.value_schema(renamed(row, row.name.as_deref().unwrap_or_default()))
 }
 
 fn renamed<'a>(schema: &'a Schema<'_>, name: &'a str) -> Schema<'a> {

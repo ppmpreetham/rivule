@@ -1,4 +1,5 @@
 use bumpalo::Bump;
+use std::fmt::{Display, Write as _};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
 use hashlink::LruCache;
@@ -10,11 +11,13 @@ use rivule_format::Codec;
 use rivule_sink::Draft;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
+use serde_serializer_quick_unsupported::serializer_unsupported;
 
 use super::Error;
 use super::channel::{Layout, late};
 use super::context::Stamp;
 use super::document::{Document, EmptyArrays, Expansion, Nulls};
+use super::edit::{Edited, Edits, UNSOURCED, Unnamed};
 use super::header::{Constant, write_constants};
 use super::span::{Carried, Encoding, Tracer, context};
 use super::transform::Plan;
@@ -22,6 +25,7 @@ use super::tree::Tree;
 
 const PAYLOAD: &str = "payload";
 const CONNECT_TIMESTAMP: &str = "org.apache.kafka.connect.data.Timestamp";
+const UNREAD: &str = "Field 'after' is not of type STRUCT";
 const DATE_CAST: &str = "class java.util.Date cannot be cast to class java.lang.Long (java.util.Date and java.lang.Long are in module java.base of loader 'bootstrap')";
 const TIMES: [&str; 3] = [
     "io.debezium.time.Timestamp",
@@ -142,13 +146,23 @@ impl Invalid {
 
 pub struct Planned {
     invalid: Invalid,
+    earlier: Option<Box<str>>,
+    unread: Option<&'static str>,
     stamp: Option<(usize, Box<str>)>,
     outbox: Result<Box<Outbox>, Box<str>>,
     trace: Trace,
 }
 
 impl Planned {
+    pub fn earlier(&self) -> Result<(), Error> {
+        match &self.earlier {
+            Some(failure) => Err(Error::Stringify(Box::from(&**failure))),
+            None => Ok(()),
+        }
+    }
+
     pub fn refuse(&self) -> Result<(), Error> {
+        self.earlier()?;
         self.invalid.refuse()
     }
 
@@ -171,6 +185,7 @@ impl Planned {
         tracer: Option<&Tracer>,
         stamp: &Stamp<S>,
     ) -> Result<(), Error> {
+        self.earlier()?;
         if let Some(tracer) = tracer {
             self.trace::<R, S>(tracer, None, stamp)?;
         }
@@ -178,6 +193,10 @@ impl Planned {
     }
 
     pub fn ready<R: Row>(&self, row: &R) -> Result<&Outbox, Error> {
+        self.earlier()?;
+        if let Some(failure) = self.unread {
+            return Err(Error::Stringify(failure.into()));
+        }
         match (&self.stamp, &self.outbox) {
             (Some((at, unsupported)), _) if row.scalar(*at) != Scalar::Null => {
                 Err(Error::OutboxColumn(Box::from(&**unsupported)))
@@ -201,6 +220,7 @@ pub struct Outbox {
     headers: Box<[(Field, Codec)]>,
     expansion: Option<(Expansion, Adjustment)>,
     tombstones: bool,
+    edits: Edits,
 }
 
 struct Trace {
@@ -249,7 +269,7 @@ fn names(mode: Option<&str>) -> Result<Adjustment, Error> {
 }
 
 pub struct Event<'a, R> {
-    row: &'a R,
+    row: Edited<'a, R>,
     pub route: &'a str,
     pub version: Option<i32>,
     partition: Option<i32>,
@@ -463,11 +483,11 @@ fn column<'s, 'a>(row: &'s Schema<'a>, at: usize) -> &'s Column<'a> {
 }
 
 impl Outbox {
-    pub async fn new(
+    async fn new(
         settings: &Settings,
         (step, lists): (usize, Box<[Constant]>),
         name: &str,
-        row: &Schema<'static>,
+        (row, edits): (&Schema<'_>, Edits),
         layout: &Layout,
     ) -> Result<Self, Error> {
         let schema = |at| column(row, at).schema.as_ref();
@@ -545,6 +565,7 @@ impl Outbox {
                 None
             },
             tombstones: settings.tombstones,
+            edits,
         })
     }
 
@@ -552,11 +573,20 @@ impl Outbox {
         settings: &Settings,
         step: (usize, Box<[Constant]>),
         name: &str,
-        row: &Schema<'static>,
+        (row, edits): (&Schema<'_>, Edits),
         layout: &Layout,
     ) -> Result<Planned, Error> {
         let invalid = settings.invalid;
-        let outbox = match Self::new(settings, step, name, row, layout).await {
+        let earlier = edits.failure(false).map(Box::from);
+        let texted = |path| edits.texted(path, usize::MAX);
+        let unread = if texted("after") {
+            Some(UNREAD)
+        } else if texted("source") {
+            Some(UNSOURCED)
+        } else {
+            None
+        };
+        let outbox = match Self::new(settings, step, name, (row, edits), layout).await {
             Ok(outbox) => Ok(Box::new(outbox)),
             Err(Error::OutboxColumn(column)) => Err(column),
             Err(error) => return Err(error),
@@ -572,23 +602,30 @@ impl Outbox {
             operation: settings.trace_operation.as_str().into(),
             required: settings.trace_required,
         };
-        Ok(Planned { invalid, stamp, outbox, trace })
+        Ok(Planned { invalid, earlier, unread, stamp, outbox, trace })
     }
 
-    pub fn read<'a, R: Row>(&self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
-        let text = |scalar| match scalar {
+    fn schema<'s>(&self, row: &'s Schema<'s>, at: usize) -> Node<'s> {
+        self.edits.node(row, at)
+    }
+
+    pub fn read<'a, R: Row>(&'a self, row: &'a R, arena: &'a Bump) -> Result<Event<'a, R>, Error> {
+        let edited = Edited { row: *row, edits: &self.edits, raw: false, side: 1, cuts: &[] };
+        let edited_at = |at| self.edits.edited(1, at, usize::MAX).is_some();
+        let text = |at| match row.scalar(at) {
+            Scalar::Null => None,
+            _ if edited_at(at) => edited.value(at, Form::Java)?.serialize(Capture(arena)).ok(),
             Scalar::Text(text) => Some(text),
             Scalar::Hashed(hex) => Some(&*arena.alloc_str(&hex)),
-            _ => None,
+            Scalar::Int(_) | Scalar::Other => None,
         };
-        let route = text(row.scalar(self.route)).ok_or(Error::OutboxRoute)?;
+        let route = text(self.route).ok_or(Error::OutboxRoute)?;
         let number = |at: Option<usize>| match row.scalar(at?) {
             Scalar::Int(value) => value.try_into().ok(),
             _ => None,
         };
-        let payload = row.scalar(self.payload);
-        let null = payload == Scalar::Null;
-        let payload = text(payload);
+        let null = row.scalar(self.payload) == Scalar::Null;
+        let payload = text(self.payload);
         let blank = null || payload.is_some_and(|text| text.bytes().all(|byte| byte <= b' '));
         let document = self.expansion.and_then(|(expansion, names)| match payload {
             Some(text) => expansion
@@ -602,7 +639,7 @@ impl Outbox {
             }
         });
         Ok(Event {
-            row,
+            row: edited,
             route,
             version: number(self.version),
             partition: number(self.partition),
@@ -629,15 +666,15 @@ impl Outbox {
             classes.extend_from_slice(b"?STRUCT:x");
             classes.extend_from_slice(scratch);
         } else {
-            let payload = column(row, self.payload).schema.as_ref();
-            serde_json::to_writer(&mut *scratch, payload)?;
-            class(payload, classes)?;
+            let payload = self.schema(row, self.payload);
+            serde_json::to_writer(&mut *scratch, payload.as_ref())?;
+            class(payload.as_ref(), classes)?;
         }
         for Field { name, at } in fields {
             classes.push(END);
             classes.extend_from_slice(name.as_bytes());
             classes.push(0);
-            class(column(row, *at).schema.as_ref(), classes)?;
+            class(self.schema(row, *at).as_ref(), classes)?;
         }
         let envelope = match self.version {
             None => cached(schemas.entry(self.step).or_insert_with(segments), scratch, || {
@@ -661,7 +698,8 @@ impl Outbox {
         if event.row.scalar(self.key) == Scalar::Null {
             return Ok(true);
         }
-        let schema = column(row, self.key).schema.as_ref();
+        let schema = self.schema(row, self.key);
+        let schema = schema.as_ref();
         Err(Error::OutboxCombined(match (schema.r#type, schema.name.as_deref()) {
             (_, Some(DECIMAL)) => "java.math.BigDecimal",
             (_, Some(name)) if DATES.contains(&name) => "java.util.Date",
@@ -694,9 +732,9 @@ impl Outbox {
         (event, keyed): (&Event<'_, R>, bool),
         layout: &Layout,
     ) -> Result<Outlet, Error> {
-        let schema = |at| column(row, at).schema.as_ref();
+        let schema = |at| self.schema(row, at);
         let payload = event.document.map_or_else(
-            || Node::from(schema(self.payload)),
+            || schema(self.payload),
             |document| document.shape.schema(Some(&column(row, self.payload).name)).into(),
         );
         let whole = if let Some(fields) = &self.fields {
@@ -708,8 +746,8 @@ impl Outbox {
                 Schema { name: Some(name.into()), version: event.version, ..Type::Struct.into() };
             fields
                 .iter()
-                .fold(envelope.field(PAYLOAD, payload), |schema, Field { name, at }| {
-                    schema.field(&**name, column(row, *at).schema.as_ref())
+                .fold(envelope.field(PAYLOAD, payload), |envelope, Field { name, at }| {
+                    envelope.field(&**name, schema(*at))
                 })
                 .into()
         } else {
@@ -718,7 +756,7 @@ impl Outbox {
         Ok(Outlet {
             topic: topic.into(),
             headers,
-            key: layout.key_codec(topic, schema(self.key)).await?,
+            key: layout.key_codec(topic, schema(self.key).as_ref()).await?,
             keyed,
             value: layout.payload_codec(topic, whole.as_ref()).await?,
         })
@@ -775,6 +813,42 @@ impl<R: Row> Serialize for Value<'_, R> {
             map.serialize_entry(name, &self.event.row.value(*at, self.form))?;
         }
         map.end()
+    }
+}
+
+struct Capture<'a>(&'a Bump);
+
+impl<'a> Serializer for Capture<'a> {
+    type Ok = &'a str;
+    type Error = Unnamed;
+
+    serializer_unsupported! {
+        err = (Unnamed);
+        bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char bytes none unit unit_struct
+        unit_variant newtype_variant seq tuple tuple_struct tuple_variant map struct
+        struct_variant i128 u128
+    }
+
+    fn serialize_str(self, text: &str) -> Result<&'a str, Unnamed> {
+        Ok(self.0.alloc_str(text))
+    }
+
+    fn collect_str<T: Display + ?Sized>(self, value: &T) -> Result<&'a str, Unnamed> {
+        let mut text = bumpalo::collections::String::new_in(self.0);
+        write!(text, "{value}").map_err(|_| Unnamed)?;
+        Ok(text.into_bump_str())
+    }
+
+    fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<&'a str, Unnamed> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_struct<T: Serialize + ?Sized>(
+        self,
+        _: &'static str,
+        value: &T,
+    ) -> Result<&'a str, Unnamed> {
+        value.serialize(self)
     }
 }
 
