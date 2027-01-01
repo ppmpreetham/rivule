@@ -24,6 +24,7 @@ use super::commands::create;
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
+use super::identity;
 use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{Current, JavaContext, Kept, Offset, Saved, Spot, Stored};
 use super::pgoutput::Tuple;
@@ -598,15 +599,17 @@ impl Catalog<'_, '_> {
     ) -> Result<Option<i64>, Error> {
         let requested = scope.patterns()?;
         self.client.batch_execute(begin).await?;
-        let offset = &Offset { micros: transaction_micros(self.client).await?, ..*offset };
+        let mut offset = Offset { micros: transaction_micros(self.client).await?, ..*offset };
         let mut tables = captured_tables(self.client, self.filters).await?;
-        tables.retain(|row| {
-            let (schema, table) = (row.get(1), row.get(2));
-            requested.as_ref().map_or_else(
-                || self.filters.snapshots(schema, table),
-                |requested| selects(requested, schema, table),
-            )
-        });
+        let others = tables
+            .extract_if(.., |row| {
+                let (schema, table) = (row.get(1), row.get(2));
+                !requested.as_ref().map_or_else(
+                    || self.filters.snapshots(schema, table),
+                    |requested| selects(requested, schema, table),
+                )
+            })
+            .collect::<Vec<_>>();
         let notifies = self.engine.notifies();
         let snapshot = &self.engine.meters().snapshot;
         let named = |tables: &[Found]| tables.iter().map(table_name).collect::<Vec<_>>();
@@ -617,11 +620,18 @@ impl Catalog<'_, '_> {
             names.sort_unstable_by(|left, right| java_compare(left, right));
             let resolved = listed(&names);
             let data = [(Key::DataCollections, Value::Text(&resolved))];
-            let carried = scope.started(offset);
+            let carried = scope.started(&offset);
             initial(self.engine, Status::DataCollectionsResolved, &data, carried).await?;
         }
         self.lock(&tables).await?;
         *locked = true;
+        let positioned = Utc::now().timestamp_micros();
+        let toasted = self.toasted(scope, tables.iter().chain(&others)).await?;
+        if toasted {
+            offset.micros = transaction_micros(self.client).await?;
+        }
+        drop(others);
+        let offset = &offset;
         tables.retain(|row| {
             let signal = self.filters.is_signal(row.get(1), row.get(2));
             let skipped = !signal && unselected(scope.select(&table_name(row)), row);
@@ -636,7 +646,7 @@ impl Catalog<'_, '_> {
         let mut filled = Vec::with_capacity(tables.len());
         for row in &tables {
             let custom = matches!(scope.select(&table_name(row)), Select::Statement(_));
-            let unchecked = custom || !scope.is_consistent();
+            let unchecked = custom || toasted || !scope.is_consistent();
             filled.push(unchecked || has_rows(self.client, row.get(1), row.get(2)).await?);
         }
         let last = filled.iter().rposition(|&rows| rows);
@@ -675,7 +685,11 @@ impl Catalog<'_, '_> {
             ];
             initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset)).await?;
         }
-        let micros = held.is_some().then_some(offset.micros);
+        let micros = match scope {
+            _ if held.is_some() => Some(offset.micros),
+            Scope::Captured(..) => Some(positioned),
+            Scope::Requested(..) => None,
+        };
         let held = held.map(|held| Held { snapshot: SnapshotRecord::Last, ..held });
         release(self.engine, self.config, offset, held).await?;
         self.engine.flush().await?;
@@ -692,6 +706,27 @@ impl Catalog<'_, '_> {
         let seconds = timeout.div_euclid(1000);
         tracing::info!("Waiting a maximum of '{seconds}' seconds for each table lock");
         Ok(self.client.batch_execute(&statements).await?)
+    }
+
+    async fn toasted(
+        &self,
+        scope: Scope<'_>,
+        tables: impl Iterator<Item = &Found>,
+    ) -> Result<bool, Error> {
+        if !self.config.reads_toastable() {
+            return Ok(false);
+        }
+        let all = tables.map(|row| (row.get(1), row.get(2))).collect::<Vec<_>>();
+        if all.is_empty() {
+            return Ok(false);
+        }
+        identity::toastable(self.client, &all).await?;
+        let again = match scope {
+            Scope::Captured(..) => Cow::Borrowed("COMMIT; BEGIN"),
+            Scope::Requested(..) => Cow::Owned(format!("COMMIT; BEGIN; {UNLIMITED}")),
+        };
+        self.client.batch_execute(&again).await?;
+        Ok(true)
     }
 
     async fn ordered(&self, tables: Vec<Found>) -> Result<Vec<Found>, Error> {

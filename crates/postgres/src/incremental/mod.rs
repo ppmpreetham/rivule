@@ -30,6 +30,7 @@ use super::changes::Relations;
 use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
+use super::identity;
 use super::notice::{Completion, listed, table_ids};
 use super::offset::{Offset, Spot};
 use super::pgoutput::{Datum, Tuple};
@@ -319,9 +320,15 @@ async fn read_first(
     let Queue { tables, position, resumed, changed, .. } = queue;
     let Some(request) = tables.front() else { return Ok(None) };
     let (schema, name) = request.names().ok_or(Error::NoTable)?;
-    let place = match relations.find(schema, name).filter(|_| position.is_some()) {
-        Some(place) => place,
-        None => relations.put(catalog.current(schema, name).await?),
+    let found = relations.find(schema, name).filter(|_| position.is_some());
+    let place = if let Some(place) = found {
+        place
+    } else {
+        let table = catalog.current(schema, name).await?;
+        if position.is_none() {
+            identity::toastable(catalog.client, &[(schema, name)]).await?;
+        }
+        relations.put(table)
     };
     let table = relations.at(place);
     let chunk = Chunk::describe(catalog.client, request, table)?;
