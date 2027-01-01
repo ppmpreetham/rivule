@@ -232,6 +232,19 @@ impl Signal {
         self.id.as_deref()
     }
 
+    #[must_use]
+    pub fn known(kind: &str) -> bool {
+        const KINDS: [&str; 6] = [
+            "execute-snapshot",
+            "stop-snapshot",
+            "pause-snapshot",
+            "resume-snapshot",
+            "log",
+            "schema-changes",
+        ];
+        KINDS.contains(&kind) || kind == Mark::Open.name() || kind == Mark::Close.name()
+    }
+
     pub fn action(&self) -> Result<Action, Error> {
         let data = self.data.get();
         let request = || serde_json::from_str::<Request>(data);

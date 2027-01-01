@@ -197,6 +197,7 @@ pub struct Chunked {
 pub struct Trace {
     pub column: Option<usize>,
     pub step: usize,
+    pub text: bool,
 }
 
 pub struct Dropping {
@@ -842,8 +843,8 @@ impl Layout {
         let dropping = self.dropping::<S>(plan, key, row)?;
         let raised = self.raised::<S>(plan, channel);
         let mut edits = self.edits::<S>(plan, row, table, raised.as_ref().ok())?;
+        let traces = self.traces(plan, row, &edits);
         let row = edits.schema(renamed(row, &place.value_name));
-        let traces = self.traces(plan, &row)?;
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
@@ -983,17 +984,16 @@ impl Layout {
         Ok(Some(Box::new(clouded)))
     }
 
-    fn traces(&self, plan: &Plan, row: &Schema<'_>) -> Result<Box<[Trace]>, Error> {
+    fn traces(&self, plan: &Plan, row: &Schema<'_>, edits: &Edits) -> Box<[Trace]> {
         let fields = row.fields.as_deref().unwrap_or_default();
         let traces = plan.traces.iter().filter_map(|&step| {
             let settings = self.transforms.activate(step)?;
             let column = fields.iter().position(|field| field.name == settings.field);
-            let text = column.is_none_or(|at| fields[at].schema.as_ref().r#type == Type::String);
-            Some(if text {
-                Ok(Trace { column, step })
-            } else {
-                Err(Error::TraceField(settings.field.as_str().into()))
-            })
+            let text = column.is_none_or(|at| {
+                let retyped = edits.edited(1, at, step).is_some_and(|(_, retyped)| retyped);
+                retyped || fields[at].schema.as_ref().r#type == Type::String
+            });
+            Some(Trace { column, step, text })
         });
         traces.collect()
     }
@@ -1065,7 +1065,7 @@ impl Layout {
             let context = context.chain(chunked.map(|(_, header)| header)).collect::<Vec<_>>();
             let available = Available { context: &context, references: &references, lists: &lists };
             let value = (stage == flat).then_some(value);
-            lift.lift(&available, value, &mut fields, &mut moved, (at, stage))?;
+            lift.lift::<S>(&available, value, &mut fields, &mut moved, (at, stage))?;
         }
         Ok(Lifts { fields: fields.into(), moved: moved.into() })
     }
@@ -1258,17 +1258,8 @@ impl Layout {
     }
 }
 
-fn lifted<'a, S: Source>(
-    schema: Schema<'a>,
-    lifts: &Lifts,
-    (bare, until): (bool, usize),
-) -> Schema<'a> {
-    let lifts =
-        lifts.fields.iter().filter(|lift| lift.step < until && (!bare || !lift.describes()));
-    lifts.fold(schema, |schema, lift| match lift.schema::<S>() {
-        Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
-        None => schema,
-    })
+fn lifted<'a, S: Source>(schema: Schema<'a>, lifts: &Lifts, at: (bool, usize)) -> Schema<'a> {
+    lifts.schema::<S>(schema, at)
 }
 
 fn retyped<'a>(edits: &Edits, row: &'a Schema<'a>) -> Schema<'a> {
