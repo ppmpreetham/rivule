@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::TryStreamExt;
-use pg_walstream::{Lsn, PgReplicationConnection, ReplicationSlotOptions};
+use pg_walstream::{Lsn, PgReplicationConnection};
 use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
@@ -17,7 +17,7 @@ use tokio_postgres::{Client, Row as Found, SimpleColumn, SimpleQueryMessage, Sim
 
 use super::catalog::{
     Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
-    transaction_micros, wal_end,
+    transaction_micros,
 };
 use super::commands::create;
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
@@ -26,7 +26,7 @@ use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{Kept, Offset, Saved, Stored};
 use super::pgoutput::Tuple;
-use super::slot::{self, Positions, Resumed, allows_failover};
+use super::slot::{self, Plan};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table, check};
@@ -353,6 +353,9 @@ impl<'c> Connector<'c, Connected> {
             Some(state) => Some(Error::SlotAhead { slot: state.restart, offset: offset.processed }),
             None => Some(Error::NoSlot(self.config.slot.as_str().into())),
         });
+        if lost.is_some() {
+            tracing::warn!("Last recorded offset is no longer available on the server.");
+        }
         let lost = match lost {
             Some(error) if !recovers => return Err(error),
             lost => lost,
@@ -395,21 +398,16 @@ impl<'c> Connector<'c, Connected> {
                 self.first_offset(&Slot { start, exported: None, fresh: false }, first).await?
             }
         };
-        let wal = wal_end(&mut replication).await?;
-        let existed = found.map(|state| state.confirmed);
-        let default =
-            created.and_then(|slot| slot.start).or_else(|| existed.map(|lsn| lsn.min(wal)));
-        let positions = Positions { existed, default: default.unwrap_or(wal), wal };
+        let plan = Plan {
+            created: created.and_then(|slot| slot.start),
+            stored: saved.is_some() || reads != Reads::Never,
+            fresh: saved.is_none() || offset.commit.is_none() && offset.events == 0,
+        };
         let Self { config, filters, client, engine, hypertables, state: Connected(shutdown) } =
             self;
-        let stored = (saved.is_some() || reads != Reads::Never).then_some(&offset);
-        let mut start = positions.start(&config.slot, stored, config.mismatch, config.flush);
-        if saved.is_none() || offset.commit.is_none() && offset.events == 0 {
-            start.resumed = Resumed::Fresh;
-        }
         let saved = last.insert(Saved { offset, queue, transaction });
-        let link = Link::new(replication, config.flush, start.from);
-        let state = Positioned::new(saved, link, (existed.is_none(), start), shutdown);
+        let link = Link::new(replication, config.flush);
+        let state = Positioned::new(saved, link, (found.is_none(), plan), shutdown);
         Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
     }
 
@@ -450,10 +448,8 @@ impl<'c> Connector<'c, Connected> {
     }
 
     async fn create_slot(&self, replication: &mut PgReplicationConnection) -> Result<Slot, Error> {
-        let failover = self.config.failover && allows_failover(&self.client).await?;
-        let snapshot = Some("export".into());
-        let options = ReplicationSlotOptions { snapshot, failover, ..Default::default() };
-        let (start, exported) = create(&self.client, replication, self.config, &options).await?;
+        let created = create(&self.client, replication, self.config).await;
+        let (start, exported) = created.map_err(Error::slot_failed)?;
         Ok(Slot { start: Some(start.parse()?), exported, fresh: true })
     }
 

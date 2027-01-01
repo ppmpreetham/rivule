@@ -9,21 +9,28 @@ use tokio_postgres::error::SqlState;
 use super::catalog::{self, Usage};
 use super::config::Config;
 use super::error::Error;
+use super::slot::allows_failover;
 
 pub async fn create(
     client: &Client,
     replication: &mut PgReplicationConnection,
     config: &Config,
-    options: &ReplicationSlotOptions,
 ) -> Result<(String, Option<String>), Error> {
-    let limit = config.slot_command_timeout().map_err(Error::slot_failed)?;
+    let failover = config.failover && allows_failover(client).await?;
+    let snapshot = Some("export".into());
+    let options = ReplicationSlotOptions { snapshot, failover, ..Default::default() };
+    let limit = config.slot_command_timeout()?;
+    tracing::info!(
+        "Creating replication slot with command CREATE_REPLICATION_SLOT \"{}\"  LOGICAL pgoutput {}",
+        config.slot,
+        if failover { "( FAILOVER )" } else { "" }
+    );
     let delay = Duration::from_millis(config.slot_delay);
     let mut tries = 0;
     loop {
         tries += 1;
-        let error = match create_once(client, replication, (config, limit), options).await {
+        let error = match create_once(client, replication, (config, limit), &options).await {
             Err(error) if error.timed_out() => error,
-            Err(error) => return Err(error.slot_failed()),
             created => return created,
         };
         if tries > config.slot_retries {

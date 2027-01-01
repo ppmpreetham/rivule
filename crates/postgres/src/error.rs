@@ -170,6 +170,10 @@ pub enum Error {
         "The connector previously stopped while taking a snapshot, but now the connector is configured to never allow snapshots. Reconfigure the connector to use snapshots initially or when needed."
     )]
     StoppedSnapshot,
+    #[error("{}", Pgjdbc(.0))]
+    Jdbc(#[source] Box<Self>),
+    #[error(transparent)]
+    Chained(Box<Self>),
     #[error("Unable to refresh toastable columns mapping")]
     Toastable(#[source] Box<Self>),
 }
@@ -264,6 +268,16 @@ impl Error {
         Self::SlotFailed(exists, Box::new(self))
     }
 
+    pub(super) fn jdbc(self) -> Self {
+        match self {
+            Self::Query(_) | Self::Replication(_) | Self::QueryTimeout => {
+                Self::Jdbc(Box::new(self))
+            }
+            Self::SlotTimeout(_) => Self::Chained(Box::new(self)),
+            error => error,
+        }
+    }
+
     pub(super) fn timed_out(&self) -> bool {
         self.code().is_some_and(|code| {
             code == SqlState::QUERY_CANCELED || code == SqlState::LOCK_NOT_AVAILABLE
@@ -310,6 +324,15 @@ impl Error {
             | Self::PublicationTimeout(error)
             | Self::Toastable(error) => {
                 return error.is_retriable();
+            }
+            Self::Jdbc(error) => {
+                return matches!(**error, Self::QueryTimeout) || error.is_retriable();
+            }
+            Self::Chained(error) => {
+                return match &**error {
+                    Self::SlotTimeout(cause) => cause.is_retriable(),
+                    error => error.is_retriable(),
+                };
             }
             _ => false,
         };
@@ -447,6 +470,27 @@ mod tests {
         let created = timeout().setup(false);
         assert!(matches!(created, Error::PublicationTimeout(_)) && !created.is_retriable());
         assert!(timeout().setup(true).is_retriable());
+    }
+
+    #[test]
+    fn a_failed_slot_setup_at_stream_start_is_wrapped_like_jdbc_connection_exception() {
+        let lost = server("08006", "lost").jdbc();
+        assert_eq!(lost.to_string(), "ERROR: lost\n  Detail: the slot was invalidated");
+        assert!(matches!(lost, Error::Jdbc(_)) && lost.is_retriable());
+        let denied = server("42501", "permission denied to create replication slot").jdbc();
+        assert!(matches!(denied, Error::Jdbc(_)) && denied.is_retriable());
+        let refused = server("28000", "no pg_hba.conf entry").jdbc();
+        assert!(!refused.is_retriable());
+        let timeout = Error::SlotTimeout(Box::new(server("57014", "canceled")));
+        assert!(!timeout.is_retriable());
+        let timeout = timeout.jdbc();
+        assert!(timeout.is_retriable());
+        assert!(timeout.to_string().starts_with("Creation of replication slot failed; query"));
+        assert!(matches!(Error::NoValidSlot.jdbc(), Error::NoValidSlot));
+        assert!(!Error::Malformed.jdbc().is_retriable());
+        let negative = Error::QueryTimeout.jdbc();
+        assert!(matches!(negative, Error::Jdbc(_)) && negative.is_retriable());
+        assert_eq!(negative.to_string(), Error::QueryTimeout.to_string());
     }
 
     #[test]

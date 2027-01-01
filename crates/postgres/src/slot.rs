@@ -1,3 +1,4 @@
+use std::fmt::{self, Display, Formatter};
 use std::time::Duration;
 
 use pg_walstream::Lsn;
@@ -114,12 +115,45 @@ impl Mismatch {
 pub struct State {
     pub confirmed: Lsn,
     pub restart: Lsn,
+    pub xmin: u32,
+}
+
+struct JavaLsn(Option<Lsn>);
+
+impl Display for JavaLsn {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(lsn) => write!(f, "LSN{{{lsn}}}"),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+struct Obtained(Option<(bool, State)>);
+
+impl Display for Obtained {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let (active, confirmed, xmin) = match self.0 {
+            Some((active, state)) => (active, Some(state.confirmed), Some(state.xmin)),
+            None => (false, None, None),
+        };
+        write!(
+            f,
+            "ReplicationSlot [active={active}, latestFlushedLsn={}, catalogXmin=",
+            JavaLsn(confirmed)
+        )?;
+        match xmin {
+            Some(xmin) => write!(f, "{xmin}]"),
+            None => f.write_str("null]"),
+        }
+    }
 }
 
 pub async fn state(client: &Client, slot: &str) -> Result<Option<State>, Error> {
     for attempt in 1..=SLOT_ATTEMPTS {
         if let Some(found) = read_state(client, slot).await? {
-            return Ok(found);
+            tracing::info!("Obtained valid replication slot {}", Obtained(found));
+            return Ok(found.map(|(_, state)| state));
         }
         tracing::warn!(
             "Cannot obtain valid replication slot '{slot}' for plugin 'pgoutput' and database [during attempt {attempt} out of {SLOT_ATTEMPTS}, concurrent tx probably blocks taking snapshot."
@@ -129,10 +163,12 @@ pub async fn state(client: &Client, slot: &str) -> Result<Option<State>, Error> 
     Err(Error::NoValidSlot)
 }
 
-async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<State>>, Error> {
+async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<(bool, State)>>, Error> {
     let query = "SELECT confirmed_flush_lsn::text, restart_lsn::text, \
-        to_jsonb(s) ->> 'wal_status' = 'lost' OR to_jsonb(s) ->> 'invalidation_reason' IS NOT NULL \
-        FROM pg_replication_slots s WHERE slot_name = $1 AND database = current_database()";
+        to_jsonb(s) ->> 'wal_status' = 'lost' OR to_jsonb(s) ->> 'invalidation_reason' IS NOT NULL, \
+        active, catalog_xmin::text \
+        FROM pg_replication_slots s \
+        WHERE slot_name = $1 AND database = current_database() AND plugin = 'pgoutput'";
     let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(Some(None)) };
     if row.get::<_, Option<bool>>(2).unwrap_or_default() {
         return Err(Error::Invalidated(slot.into()));
@@ -144,7 +180,12 @@ async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<State>>
     } else {
         fallback(client, restart).await?
     };
-    Ok(confirmed.zip(restart).map(|(confirmed, restart)| Some(State { confirmed, restart })))
+    let xmin = row.get::<_, Option<&str>>(4).map(str::parse).transpose();
+    let xmin = xmin.map_err(|_| Error::Malformed)?.unwrap_or_default();
+    let active = row.get::<_, Option<bool>>(3).unwrap_or_default();
+    let found =
+        confirmed.zip(restart).map(|(confirmed, restart)| State { confirmed, restart, xmin });
+    Ok(found.map(|state| Some((active, state))))
 }
 
 async fn fallback(client: &Client, restart: Option<Lsn>) -> Result<Option<Lsn>, Error> {
@@ -163,11 +204,7 @@ const SLOT_ATTEMPTS: u32 = 900;
 const SLOT_PAUSE: Duration = Duration::from_secs(2);
 
 pub async fn catalog_xmin(client: &Client, slot: &str) -> Result<Option<u32>, Error> {
-    let query = "SELECT catalog_xmin::text FROM pg_replication_slots \
-        WHERE slot_name = $1 AND database = current_database()";
-    let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(None) };
-    let xmin = row.get::<_, Option<&str>>(0).map(str::parse).transpose();
-    Ok(Some(xmin.map_err(|_| Error::Malformed)?.unwrap_or_default()))
+    Ok(state(client, slot).await?.map(|state| state.xmin))
 }
 
 pub async fn allows_failover(client: &Client) -> Result<bool, Error> {
@@ -246,6 +283,36 @@ pub struct Start {
     pub from: Lsn,
     pub seek: Option<Lsn>,
     pub resumed: Resumed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub created: Option<Lsn>,
+    pub stored: bool,
+    pub fresh: bool,
+}
+
+impl Plan {
+    pub fn positions(self, found: Option<State>, created: Option<Lsn>, wal: Lsn) -> Positions {
+        let created = created.or(self.created);
+        let existed = found.filter(|_| created.is_none()).map(|state| state.confirmed);
+        let default = created.or_else(|| existed.map(|lsn| lsn.min(wal))).unwrap_or(wal);
+        Positions { existed, default, wal }
+    }
+
+    pub fn start(
+        self,
+        positions: &Positions,
+        slot: &str,
+        offset: &Offset,
+        (mismatch, flush): (Mismatch, Flush),
+    ) -> Start {
+        let mut start = positions.start(slot, self.stored.then_some(offset), mismatch, flush);
+        if self.fresh {
+            start.resumed = Resumed::Fresh;
+        }
+        start
+    }
 }
 
 pub struct Positions {
@@ -377,7 +444,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Error, Feedback, Flush, FlushTimeout, Mismatch, Positions, Resumed, Schedule, Start,
+        Error, Feedback, Flush, FlushTimeout, Mismatch, Obtained, Plan, Positions, Resumed,
+        Schedule, Start, State,
     };
     use crate::offset::Offset;
 
@@ -425,6 +493,49 @@ mod tests {
         let found = Positions { existed: None, default: Lsn(400), wal: Lsn(450) };
         let start = found.start("s", Some(&STORED), Mismatch::NoValidation, Flush::Connector);
         assert_eq!(start.resumed, Resumed::Mismatched);
+    }
+
+    #[test]
+    fn the_slot_read_is_logged_like_java_also_when_it_is_missing() {
+        let state = State { confirmed: Lsn(0x1C7_D888), restart: Lsn(0x1C7_D850), xmin: 754 };
+        assert_eq!(
+            Obtained(Some((false, state))).to_string(),
+            "ReplicationSlot [active=false, latestFlushedLsn=LSN{0/1C7D888}, catalogXmin=754]"
+        );
+        assert_eq!(
+            Obtained(None).to_string(),
+            "ReplicationSlot [active=false, latestFlushedLsn=null, catalogXmin=null]"
+        );
+    }
+
+    #[test]
+    fn the_stream_start_trusts_the_slot_read_again_unless_one_was_created() {
+        let found = Some(State { confirmed: Lsn(700), restart: Lsn(650), xmin: 1 });
+        let plan = Plan { created: None, stored: true, fresh: false };
+        let read = plan.positions(found, None, Lsn(900));
+        assert_eq!((read.existed, read.default, read.wal), (Some(Lsn(700)), Lsn(700), Lsn(900)));
+        let behind = plan.positions(found, None, Lsn(600));
+        assert_eq!((behind.existed, behind.default), (Some(Lsn(700)), Lsn(600)));
+        let started = Plan { created: Some(Lsn(400)), ..plan };
+        let kept = started.positions(found, None, Lsn(900));
+        assert_eq!((kept.existed, kept.default), (None, Lsn(400)));
+        let again = started.positions(None, Some(Lsn(800)), Lsn(900));
+        assert_eq!((again.existed, again.default), (None, Lsn(800)));
+        let gone = plan.positions(None, Some(Lsn(800)), Lsn(900));
+        assert_eq!((gone.existed, gone.default), (None, Lsn(800)));
+    }
+
+    #[test]
+    fn a_plan_resumes_only_a_streamed_offset() {
+        let positions = Positions { existed: Some(Lsn(700)), default: Lsn(700), wal: Lsn(900) };
+        let modes = (Mismatch::NoValidation, Flush::Connector);
+        let plan = Plan { created: None, stored: true, fresh: false };
+        assert_eq!(plan.start(&positions, "s", &STORED, modes).resumed, Resumed::Mismatched);
+        let fresh = Plan { fresh: true, ..plan };
+        let start = fresh.start(&positions, "s", &STORED, modes);
+        assert_eq!((start.from, start.resumed), (Lsn(500), Resumed::Fresh));
+        let unstored = Plan { stored: false, ..fresh };
+        assert_eq!(unstored.start(&positions, "s", &STORED, modes).from, Lsn(700));
     }
 
     #[test]

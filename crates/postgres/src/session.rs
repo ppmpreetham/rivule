@@ -156,9 +156,6 @@ pub async fn run(
     let result = retry(config, &mut engine, &mut kept, stop).await;
     config.signals.close();
     engine.close().await;
-    if config.drop_slot && kept.replicated {
-        remove(config).await;
-    }
     result
 }
 
@@ -271,6 +268,9 @@ async fn attempt(
     let result = Box::pin(work(config, engine, kept, stop)).await;
     let running = meters.is_registered();
     meters.unregister();
+    if config.drop_slot && replace(&mut kept.replicated, false) {
+        remove(config).await;
+    }
     (result, running)
 }
 

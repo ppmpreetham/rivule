@@ -104,6 +104,7 @@ pub const STREAMING: &str = "Debezium Streaming";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Usage {
     General,
+    SlotInfo,
     DropSlot,
     Timescale,
     Validate,
@@ -123,6 +124,7 @@ impl Usage {
     const fn application(self) -> &'static str {
         match self {
             Self::General => GENERAL,
+            Self::SlotInfo => "Debezium Slot Info",
             Self::DropSlot => "Debezium Drop Slot",
             Self::Timescale => "Debezium TimescaleDB metadata",
             Self::Validate => "Debezium Validate Connection",
@@ -131,7 +133,9 @@ impl Usage {
 
     const fn stopped(self) -> &'static str {
         match self {
-            Self::General | Self::DropSlot | Self::Validate => "the catalog connection stopped",
+            Self::General | Self::SlotInfo | Self::DropSlot | Self::Validate => {
+                "the catalog connection stopped"
+            }
             Self::Timescale => "the TimescaleDB metadata connection stopped",
         }
     }

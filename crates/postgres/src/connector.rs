@@ -7,7 +7,7 @@ use super::catalog::{self, Catalog, STREAMING, Shutdown, Usage};
 use super::config::{Config, Filters, session_options};
 use super::error::Error;
 use super::offset::{Offset, Saved};
-use super::slot::{Feedback, Flush, Start};
+use super::slot::{Feedback, Flush, Plan};
 use super::timescale::Hypertables;
 use super::tls::Files;
 
@@ -29,8 +29,8 @@ pub struct Link {
 }
 
 impl Link {
-    pub(super) fn new(connection: PgReplicationConnection, flush: Flush, start: Lsn) -> Self {
-        Self { connection, reported: Instant::now(), feedback: Feedback::new(flush, start) }
+    pub(super) fn new(connection: PgReplicationConnection, flush: Flush) -> Self {
+        Self { connection, reported: Instant::now(), feedback: Feedback::new(flush, Lsn::ZERO) }
     }
 
     pub async fn report(&mut self) -> Result<(), Error> {
@@ -47,7 +47,7 @@ pub struct Positioned<'c> {
     pub(super) saved: &'c mut Saved,
     pub(super) link: Link,
     pub(super) isolated: bool,
-    pub(super) start: Start,
+    pub(super) plan: Plan,
     pub(super) shutdown: Shutdown,
 }
 
@@ -55,13 +55,13 @@ impl<'c> Positioned<'c> {
     pub(super) fn new(
         saved: &'c mut Saved,
         link: Link,
-        (isolated, start): (bool, Start),
+        (isolated, plan): (bool, Plan),
         shutdown: Shutdown,
     ) -> Self {
         let mut transaction = Transaction::default();
         transaction.assign(&saved.transaction);
         let offset = saved.offset;
-        Self { offset, held: None, transaction, saved, link, isolated, start, shutdown }
+        Self { offset, held: None, transaction, saved, link, isolated, plan, shutdown }
     }
 }
 

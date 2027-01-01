@@ -12,9 +12,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_postgres::Error as PgError;
 use tokio_postgres::error::SqlState;
 
-use super::catalog::{Catalog, captured_tables, has_messages, limit};
+use super::catalog::{self, Catalog, Usage, captured_tables, has_messages, limit, wal_end};
 use super::changes::Relations;
-use super::commands::stream_options;
+use super::commands::{create, stream_options};
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
@@ -24,7 +24,7 @@ use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
 use super::search::Search;
-use super::slot::{Resumed, Schedule, advance, catalog_xmin};
+use super::slot::{self, Feedback, Resumed, Schedule, Start, advance, catalog_xmin};
 use super::source::Source;
 use super::table::{Row, check, unchanged};
 use super::timescale;
@@ -230,7 +230,26 @@ impl Connector<'_, Positioned<'_>> {
         (offset, transaction, Attendance::new(config, link, stop))
     }
 
-    async fn begin(&mut self) -> Result<(), Error> {
+    async fn slot(&mut self) -> Result<Start, Error> {
+        let config = self.config;
+        let (info, _) = catalog::connect(config, Usage::SlotInfo).await?;
+        let found = slot::state(&info, &config.slot).await?;
+        drop(info);
+        let Positioned { link, plan, offset, .. } = &mut self.state;
+        let created = if found.is_some() {
+            None
+        } else {
+            let created = create(&self.client, &mut link.connection, config).await;
+            Some(created.map_err(Error::jdbc)?.0.parse::<Lsn>()?)
+        };
+        let wal = wal_end(&mut link.connection).await.map_err(Error::jdbc)?;
+        let positions = plan.positions(found, created, wal);
+        let start = plan.start(&positions, &config.slot, offset, (config.mismatch, config.flush));
+        link.feedback = Feedback::new(config.flush, start.from);
+        Ok(start)
+    }
+
+    async fn begin(&mut self) -> Result<Start, Error> {
         self.engine.commit(&*self.state.saved).await?;
         let captured = captured_tables(&self.client, &self.filters).await?;
         let known = known(&captured);
@@ -249,7 +268,8 @@ impl Connector<'_, Positioned<'_>> {
         if let Some(identities) = &self.config.identities {
             identities.apply(&self.client, &captured).await;
         }
-        let Self { config, client, state: Positioned { link, start, .. }, .. } = self;
+        let start = self.slot().await?;
+        let Self { config, client, state: Positioned { link, .. }, .. } = self;
         let delay = Duration::from_millis(config.slot_delay);
         for tries in 1.. {
             let started = async {
@@ -276,17 +296,17 @@ impl Connector<'_, Positioned<'_>> {
             sleep(delay).await;
         }
         self.engine.restart();
-        Ok(())
+        Ok(start)
     }
 
     async fn run(&mut self, stop: &CancellationToken) -> Result<(), Error> {
-        tokio::select! {
+        let start = tokio::select! {
             begun = self.begin() => begun?,
             () = stop.cancelled() => {
                 let saved = timeout(GRACE, self.engine.commit(&*self.state.saved)).await;
                 return Ok(saved.unwrap_or(Ok(()))?);
             }
-        }
+        };
         let mut progress = Progress {
             stop,
             origin: Origin::default(),
@@ -302,8 +322,8 @@ impl Connector<'_, Positioned<'_>> {
             pause: Schedule::new(self.config.poll_interval()),
             probe: Schedule::new(Duration::from_millis(self.config.status_interval)),
             drain: None,
-            search: (self.state.start.resumed != Resumed::Fresh).then(|| {
-                let mismatched = self.state.start.resumed == Resumed::Mismatched;
+            search: (start.resumed != Resumed::Fresh).then(|| {
+                let mismatched = start.resumed == Resumed::Mismatched;
                 let every = self.config.search_warning_interval();
                 Search::new(every, self.state.offset.processed, mismatched)
             }),
