@@ -10,11 +10,12 @@ use rdkafka::producer::BaseRecord;
 use rdkafka::{Message, Offset, TopicPartitionList};
 use rivule_client::{KafkaOptions, KafkaProducer};
 use rivule_config::{Masked, Properties, java_int};
+use rivule_core::{JavaOrder, java_compare, java_concurrent_put_all_order, java_hash};
 use serde::Deserialize;
 use tokio::task::{JoinHandle, block_in_place, spawn, yield_now};
 use uuid::Uuid;
 
-use super::{Error, PREFIX, Record, Store, jackson_text};
+use super::{Error, JAVA_PREFIX, PREFIX, Record, Store, jackson_text};
 
 const SERIALIZER: &str = "org.apache.kafka.common.serialization.StringSerializer";
 const DESERIALIZER: &str = "org.apache.kafka.common.serialization.StringDeserializer";
@@ -106,6 +107,45 @@ fn config<'a>(
     kept.copied().chain(own.iter().map(|(key, value)| (&**key, &**value)))
 }
 
+type Pair<'a> = (&'a str, &'a str);
+
+fn own_hash(key: &str) -> i32 {
+    java_hash(key).unwrap_or_default()
+}
+
+fn hash_map<'a>(pairs: &[Pair<'a>], hash: impl Fn(&str) -> i32) -> Vec<Pair<'a>> {
+    let mut order = JavaOrder::default();
+    let hashes = pairs.iter().map(|(key, _)| hash(key));
+    order.sort_by(16, hashes, |left, right| java_compare(pairs[left].0, pairs[right].0));
+    order.order().map(|at| pairs[at]).collect()
+}
+
+fn properties<'a>(pairs: &[Pair<'a>], hash: impl Fn(&str) -> i32) -> Vec<Pair<'a>> {
+    copied(0, pairs, hash)
+}
+
+fn copied<'a>(size: usize, pairs: &[Pair<'a>], hash: impl Fn(&str) -> i32) -> Vec<Pair<'a>> {
+    let hashes = pairs.iter().map(|(key, _)| hash(key)).collect::<Vec<_>>();
+    let order = java_concurrent_put_all_order(size, &hashes);
+    order.into_iter().map(|at| pairs[at]).collect()
+}
+
+fn logged<'a>(
+    section: &str,
+    defaults: &[Pair<'a>],
+    own: &'a [(Box<str>, Box<str>)],
+) -> Vec<Pair<'a>> {
+    let given = own.iter().map(|(key, value)| (&**key, &**value)).collect::<Vec<_>>();
+    let full =
+        |key: &str| java_hash(format_args!("{JAVA_PREFIX}{section}{key}")).unwrap_or_default();
+    let subset = hash_map(&hash_map(&properties(&given, full), full), own_hash);
+    let mut built = properties(&subset, own_hash);
+    let missing = defaults.iter().filter(|(key, _)| given.iter().all(|(set, _)| set != key));
+    built.extend(missing.copied());
+    let built = hash_map(&copied(given.len(), &built, own_hash), own_hash);
+    properties(&hash_map(&properties(&built, own_hash), own_hash), own_hash)
+}
+
 fn owned((key, value): (&str, &str)) -> (String, String) {
     (key.into(), value.into())
 }
@@ -140,8 +180,10 @@ impl Kafka {
             ("value.deserializer", DESERIALIZER),
         ];
         if tracing::enabled!(tracing::Level::INFO) {
-            let consumed = Masked::new(|| config(&consume, &consumer))?;
-            let produced = Masked::new(|| config(&produce, &producer))?;
+            let consumed = logged("consumer.", &consume, &consumer);
+            let produced = logged("producer.", &produce, &producer);
+            let consumed = Masked::new(|| consumed.iter().copied())?;
+            let produced = Masked::new(|| produced.iter().copied())?;
             tracing::info!("KafkaSchemaHistory Consumer config: {consumed}");
             tracing::info!("KafkaSchemaHistory Producer config: {produced}");
         }
@@ -467,7 +509,10 @@ mod tests {
     use rdkafka::mocking::MockCluster;
     use rdkafka::producer::{BaseProducer, Producer};
 
-    use super::{BaseRecord, Checking, ClientConfig, Duration, Kafka, Plan, Properties, Store};
+    use super::{
+        BaseRecord, Checking, ClientConfig, Duration, Kafka, Masked, Plan, Properties, Store,
+        logged,
+    };
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unreadable_record_is_not_passed_over_like_java() -> Result<(), Box<dyn StdError>> {
@@ -542,6 +587,91 @@ mod tests {
                 (records, recovered, usize::from(recovered))
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn logged_configs_follow_javas_properties_order() -> Result<(), Box<dyn StdError>> {
+        let prefix = "debezium.source.schema.history.internal.";
+        let text = format!(
+            "{prefix}kafka.topic=t\n{prefix}kafka.bootstrap.servers=localhost:1\n\
+             {prefix}consumer.max.poll.records=5\n{prefix}consumer.security.protocol=SASL_PLAINTEXT\n\
+             {prefix}consumer.sasl.jaas.config=secret\n{prefix}producer.linger.ms=7\n\
+             {prefix}producer.acks=all\n{prefix}producer.compression.type=lz4\n{prefix}producer.retries=9\n"
+        );
+        let Plan { settings, name, producer, consumer } =
+            Plan::new(&Properties::parse(&text)?, Some("n"))?;
+        let servers = &*settings.servers;
+        let consume = [
+            ("bootstrap.servers", servers),
+            ("client.id", &*name),
+            ("group.id", &*name),
+            ("fetch.min.bytes", "1"),
+            ("enable.auto.commit", "false"),
+            ("session.timeout.ms", "10000"),
+            ("auto.offset.reset", "earliest"),
+            ("key.deserializer", super::DESERIALIZER),
+            ("value.deserializer", super::DESERIALIZER),
+        ];
+        let produce = [
+            ("bootstrap.servers", servers),
+            ("client.id", &*name),
+            ("max.in.flight.requests.per.connection", "1"),
+            ("enable.idempotence", "false"),
+            ("batch.size", "32768"),
+            ("buffer.memory", "1048576"),
+            ("key.serializer", super::SERIALIZER),
+            ("value.serializer", super::SERIALIZER),
+        ];
+        let consumed = logged("consumer.", &consume, &consumer);
+        let text = Masked::new(|| consumed.iter().copied())?.to_string();
+        assert_eq!(
+            text,
+            "{key.deserializer=org.apache.kafka.common.serialization.StringDeserializer, \
+             value.deserializer=org.apache.kafka.common.serialization.StringDeserializer, \
+             max.poll.records=5, group.id=n, bootstrap.servers=localhost:1, \
+             security.protocol=SASL_PLAINTEXT, enable.auto.commit=false, sasl.jaas.config=********, \
+             fetch.min.bytes=1, session.timeout.ms=10000, auto.offset.reset=earliest, client.id=n}"
+        );
+        let produced = logged("producer.", &produce, &producer);
+        let text = Masked::new(|| produced.iter().copied())?.to_string();
+        assert_eq!(
+            text,
+            "{compression.type=lz4, enable.idempotence=false, acks=all, batch.size=32768, \
+             bootstrap.servers=localhost:1, buffer.memory=1048576, \
+             key.serializer=org.apache.kafka.common.serialization.StringSerializer, retries=9, \
+             value.serializer=org.apache.kafka.common.serialization.StringSerializer, \
+             max.in.flight.requests.per.connection=1, linger.ms=7, client.id=n}"
+        );
+        let seven = [
+            ("bootstrap.servers", "b:1"),
+            ("group.id", "g"),
+            ("client.id", "c"),
+            ("auto.offset.reset", "latest"),
+            ("security.protocol", "SASL_PLAINTEXT"),
+            ("sasl.mechanism", "PLAIN"),
+            ("max.poll.records", "3"),
+        ];
+        let seven = seven.map(|(key, value)| (key.into(), value.into()));
+        let consumed = logged("consumer.", &consume, &seven);
+        let keys = consumed.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(
+            keys.join(" "),
+            "key.deserializer value.deserializer max.poll.records group.id bootstrap.servers \
+             security.protocol enable.auto.commit sasl.mechanism fetch.min.bytes \
+             session.timeout.ms auto.offset.reset client.id"
+        );
+        let names = "a b c d e f g h i j k l m n o p q r s t u v w x y z aa bb cc dd";
+        let many = names.split(' ').map(|name| (format!("{name}.x").into(), name.into()));
+        let many = many.collect::<Vec<_>>();
+        let produced = logged("producer.", &produce, &many);
+        let keys = produced.iter().map(|(key, _)| key.trim_end_matches(".x")).collect::<Vec<_>>();
+        assert_eq!(
+            keys.join(" "),
+            "w v y x enable.idempotence cc z aa bootstrap.servers buffer.memory key.serializer \
+             max.in.flight.requests.per.connection client.id dd bb batch.size a c b e d g f i h \
+             value.serializer k j m l o n q p s r u t"
+        );
         Ok(())
     }
 

@@ -54,8 +54,19 @@ impl Table<'_> {
 
 #[must_use]
 pub fn java_concurrent_order(hashes: &[i32]) -> Vec<usize> {
+    ordered(START, hashes)
+}
+
+#[must_use]
+pub fn java_concurrent_put_all_order(copied: usize, hashes: &[i32]) -> Vec<usize> {
+    let wanted = (copied + (copied >> 1) + 1).next_power_of_two();
+    let start = START.max(wanted);
+    ordered(if wanted > control(start) { start << 1 } else { start }, hashes)
+}
+
+fn ordered(start: usize, hashes: &[i32]) -> Vec<usize> {
     let spreads: Vec<u32> = hashes.iter().copied().map(spread).collect();
-    let mut table = Table { spreads: &spreads, bins: (0..START).map(|_| Bin::default()).collect() };
+    let mut table = Table { spreads: &spreads, bins: (0..start).map(|_| Bin::default()).collect() };
     for (node, &hash) in spreads.iter().enumerate() {
         let buckets = table.bins.len();
         let bin = &mut table.bins[hash as usize & (buckets - 1)];
@@ -83,7 +94,7 @@ pub fn java_concurrent_order(hashes: &[i32]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::java_concurrent_order;
+    use super::{java_concurrent_order, java_concurrent_put_all_order};
 
     #[test]
     fn keys_come_in_bucket_order_like_a_concurrent_hash_map() {
@@ -97,6 +108,17 @@ mod tests {
         let mut grown: Vec<i32> = hashes.to_vec();
         grown.push(8);
         assert_eq!(java_concurrent_order(&grown), [2, 0, 4, 5, 6, 7, 8, 9, 10, 11, 1, 3]);
+    }
+
+    #[test]
+    fn put_all_presizes_the_table_like_java() {
+        let hashes = [0, 16];
+        assert_eq!(java_concurrent_put_all_order(5, &hashes), [0, 1]);
+        assert_eq!(java_concurrent_put_all_order(6, &hashes), [0, 1]);
+        assert_eq!(java_concurrent_put_all_order(6, &[16, 0]), [1, 0]);
+        assert_eq!(java_concurrent_order(&[16, 0]), [0, 1]);
+        assert_eq!(java_concurrent_put_all_order(11, &[32, 0]), [1, 0]);
+        assert_eq!(java_concurrent_put_all_order(10, &[32, 0]), [0, 1]);
     }
 
     #[test]

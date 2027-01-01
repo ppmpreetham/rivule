@@ -9,7 +9,7 @@ use lapin::types::{AMQPValue, FieldTable};
 use lapin::uri::{AMQPScheme, AMQPUri};
 use lapin::{BasicProperties, Channel, Confirmation, Connection, ConnectionProperties};
 use rivule_client::{Keystore, Names, Roots, java_protocols};
-use rivule_config::{Properties, flag};
+use rivule_config::{Properties, flag, java_trim};
 use rustls::{DEFAULT_VERSIONS, SupportedProtocolVersion};
 use serde::Deserialize;
 use tokio::net::lookup_host;
@@ -157,6 +157,13 @@ const IDLE: [&str; 23] = [
 const CLIENT: &str = "client.properties.";
 const DEFAULTS: [&str; 6] =
     ["product", "version", "platform", "copyright", "information", "capabilities"];
+const FORCED: [&str; 2] = ["product", "version"];
+const JAVA_CLIENT: [(&str, &str); 4] = [
+    ("product", "RabbitMQ"),
+    ("version", "5.34.0"),
+    ("copyright", "Copyright (c) 2007-2024 Broadcom Inc. and/or its subsidiaries."),
+    ("information", "Licensed under the MPL. See https://www.rabbitmq.com/"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Security {
@@ -298,16 +305,36 @@ impl Login {
         uri
     }
 
-    fn options(properties: &Properties, prefix: &str) -> ConnectionProperties {
-        let mut options = ConnectionProperties::default();
-        for (name, value) in properties.pairs(&format!("{prefix}{CLIENT}")) {
-            if value.is_empty() && DEFAULTS.contains(&name) {
-                tracing::warn!("{prefix}{CLIENT}{name} is empty, the client property is kept");
-            } else {
-                options = options.with_client_property(name.into(), value.into());
+    fn client_properties<'p>(
+        properties: &'p Properties,
+        prefix: &'p str,
+    ) -> impl Iterator<Item = (&'p str, &'p str)> {
+        let emptied = move |name: &str| {
+            let value = properties.get(&format!("{prefix}{CLIENT}{name}"));
+            DEFAULTS.contains(&name) && value.is_some_and(|value| java_trim(value).is_empty())
+        };
+        let given = properties.pairs(prefix).filter_map(move |(key, value)| {
+            let name = key.strip_prefix(CLIENT)?;
+            if !emptied(name) {
+                return Some((name, value));
             }
-        }
-        options
+            let sent = JAVA_CLIENT.iter().any(|(default, _)| *default == name);
+            if FORCED.contains(&name) || !sent {
+                tracing::warn!("{prefix}{CLIENT}{name} is empty, the client property is kept");
+            }
+            None
+        });
+        JAVA_CLIENT
+            .into_iter()
+            .filter(move |(name, _)| FORCED.contains(name) || !emptied(name))
+            .chain(given)
+    }
+
+    fn options(properties: &Properties, prefix: &str) -> ConnectionProperties {
+        Self::client_properties(properties, prefix)
+            .fold(ConnectionProperties::default(), |options, (name, value)| {
+                options.with_client_property(name.into(), value.into())
+            })
     }
 
     async fn connect(self, properties: &Properties, prefix: &str) -> Result<Connection, Error> {
@@ -495,6 +522,25 @@ mod tests {
         assert_eq!(protocols("TLSv1.2")?, Some(1));
         assert!(protocols("TLSv1.1").is_err());
         assert!(login("ssl.algorithm=nothing")?.security(&AMQPScheme::AMQP)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn client_properties_start_from_javas_defaults() -> Result<(), Box<dyn StdError>> {
+        let text = "p.client.properties.product=\np.client.properties.version=9\n\
+                    p.client.properties.copyright= \np.client.properties.x=y";
+        let properties = Properties::parse(text)?;
+        let sent = Login::client_properties(&properties, "p.").collect::<Vec<_>>();
+        assert_eq!(
+            sent,
+            [
+                ("product", "RabbitMQ"),
+                ("version", "5.34.0"),
+                ("information", "Licensed under the MPL. See https://www.rabbitmq.com/"),
+                ("version", "9"),
+                ("x", "y"),
+            ]
+        );
         Ok(())
     }
 

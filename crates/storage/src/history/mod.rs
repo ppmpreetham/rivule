@@ -29,6 +29,7 @@ use redis::Redis;
 
 pub const CLASS: &str = "debezium.source.schema.history.internal";
 pub(crate) const PREFIX: &str = "debezium.source.schema.history.internal.";
+pub(crate) const JAVA_PREFIX: &str = "schema.history.internal.";
 const DDL_FILTER_KEY: &str = "debezium.source.internal.schema.history.internal.ddl.filter";
 const KAFKA: &str = "io.debezium.storage.kafka.history.KafkaSchemaHistory";
 const STORES: [&str; 10] = [
