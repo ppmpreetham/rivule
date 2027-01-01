@@ -1,11 +1,12 @@
 use std::num::NonZeroU32;
 
 use postgres_protocol::escape::{escape_identifier, escape_literal};
-use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
+use tokio_postgres::{Client, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
 use super::key::Class;
 use super::queue::{Edge, Request};
 use crate::error::Error;
+use crate::snapshot::short;
 use crate::table::{Column, Table};
 
 const ESTIMATE: &str = "SELECT c.reltuples::bigint FROM pg_class c \
@@ -23,11 +24,13 @@ pub struct Chunk<'q, S> {
     request: &'q Request,
     table: &'q Table,
     keys: Box<[usize]>,
+    filtered: bool,
     state: S,
 }
 
 pub struct Filled {
     pub rows: Vec<SimpleQueryRow>,
+    pub picks: Box<[Option<usize>]>,
     pub end: Edge,
 }
 
@@ -36,6 +39,7 @@ impl<'q> Chunk<'q, Described> {
         client: &'q Client,
         request: &'q Request,
         table: &'q Table,
+        filtered: bool,
     ) -> Result<Self, Error> {
         let keys = match &request.surrogate {
             Some(key) => {
@@ -46,7 +50,7 @@ impl<'q> Chunk<'q, Described> {
         if keys.is_empty() {
             return Err(Error::NoKey);
         }
-        Ok(Self { client, request, table, keys, state: Described })
+        Ok(Self { client, request, table, keys, filtered, state: Described })
     }
 
     pub async fn last_edge(&self) -> Result<Option<Edge>, Error> {
@@ -121,8 +125,8 @@ impl<'q> Chunk<'q, Described> {
     }
 
     pub fn between(self, last: Option<&'q Edge>, end: &'q Edge) -> Chunk<'q, Bounded<'q>> {
-        let Self { client, request, table, keys, state: Described } = self;
-        Chunk { client, request, table, keys, state: Bounded { last, end } }
+        let Self { client, request, table, keys, filtered, state: Described } = self;
+        Chunk { client, request, table, keys, filtered, state: Bounded { last, end } }
     }
 }
 
@@ -134,13 +138,33 @@ impl Chunk<'_, Bounded<'_>> {
             until: bound(self.columns(), "<=", end),
             order: list(self.columns().map(|column| escape_identifier(&column.name))),
         };
-        let query =
-            chunk_query(&self.table.select(), &window, self.request.condition.as_deref(), size);
-        let rows = rows(self.client, &query).await?;
-        let Some(end) = rows.last().map(|row| edge(row, self.keys.iter().copied())) else {
+        let columns = projection(&self.table.columns, &self.table.keys, self.filtered);
+        let select = format!("SELECT {columns} FROM {}", self.table.qualified());
+        let query = chunk_query(&select, &window, self.request.condition.as_deref(), size);
+        let mut picks = None;
+        let mut rows = Vec::new();
+        for message in self.client.simple_query(&query).await? {
+            match message {
+                SimpleQueryMessage::RowDescription(columns) => {
+                    let names = columns.iter().map(SimpleColumn::name).collect::<Vec<_>>();
+                    let picked = self.table.pick(&names);
+                    picks = Some(picked.map_err(|name| self.table.no_column(name, &names))?);
+                }
+                SimpleQueryMessage::Row(row) => rows.push(row),
+                _ => {}
+            }
+        }
+        let picks = picks.unwrap_or_else(|| (0..self.table.columns.len()).map(Some).collect());
+        let columns = &self.table.columns;
+        let cut = |keys: &[usize]| short(columns, keys, &picks);
+        if !rows.is_empty() && (cut(&self.table.keys) || cut(&self.keys)) {
+            return Err(Error::RowSize);
+        }
+        let keys = self.keys.iter().map(|&at| picks[at]);
+        let Some(end) = rows.last().map(|row| picked(row, keys)) else {
             return Ok(None);
         };
-        Ok(Some(Filled { rows, end }))
+        Ok(Some(Filled { rows, picks, end }))
     }
 }
 
@@ -148,6 +172,15 @@ impl<S> Chunk<'_, S> {
     fn columns(&self) -> impl Iterator<Item = &Column> {
         self.keys.iter().map(|&at| &self.table.columns[at])
     }
+}
+
+fn projection(columns: &[Column], keys: &[usize], filtered: bool) -> String {
+    if !filtered {
+        return "*".into();
+    }
+    let columns = columns.iter().enumerate();
+    let columns = columns.filter(|(at, column)| keys.contains(at) || column.visible);
+    list(columns.map(|(_, column)| escape_identifier(&column.name)))
 }
 
 fn fits(keys: usize, edge: &Edge) -> Result<(), Error> {
@@ -189,7 +222,11 @@ fn count_query(table: &str, until: &str, condition: Option<&str>) -> String {
 }
 
 fn edge(row: &SimpleQueryRow, columns: impl Iterator<Item = usize>) -> Edge {
-    columns.map(|at| row.get(at).map(Into::into)).collect()
+    picked(row, columns.map(Some))
+}
+
+fn picked(row: &SimpleQueryRow, columns: impl Iterator<Item = Option<usize>>) -> Edge {
+    columns.map(|at| at.and_then(|at| row.get(at)).map(Into::into)).collect()
 }
 
 fn list(items: impl Iterator<Item = String>) -> String {
@@ -211,7 +248,7 @@ fn bound<'c>(columns: impl Iterator<Item = &'c Column>, operator: &str, edge: &E
 mod tests {
     use std::num::NonZeroU32;
 
-    use super::{Column, Edge, Window, bound, chunk_query, count_query, fits};
+    use super::{Column, Edge, Window, bound, chunk_query, count_query, fits, projection};
     use crate::error::Error;
 
     #[test]
@@ -247,15 +284,22 @@ mod tests {
         assert_eq!(count_query("t", "x", None), "SELECT COUNT(1) FROM t WHERE x");
     }
 
+    fn column(name: &str) -> Column {
+        Column { name: name.into(), label: None, visible: true, field: None, mapping: None }
+    }
+
+    #[test]
+    fn chunks_select_every_column_unless_columns_are_filtered_like_java() {
+        let mut columns = [column("id"), column("a b"), column("hidden")];
+        assert_eq!(projection(&columns, &[0], false), "*");
+        columns[0].visible = false;
+        columns[2].visible = false;
+        assert_eq!(projection(&columns, &[0], true), r#""id", "a b""#);
+        assert_eq!(projection(&columns, &[2], true), r#""a b", "hidden""#);
+    }
+
     #[test]
     fn nulls_come_after_every_value() {
-        let column = |name: &str| Column {
-            name: name.into(),
-            label: None,
-            visible: true,
-            field: None,
-            mapping: None,
-        };
         let columns = [column("a"), column("b")];
         let edge: Edge = [None, Some("it's".into())].into();
         assert_eq!(
