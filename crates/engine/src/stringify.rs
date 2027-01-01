@@ -96,6 +96,18 @@ struct PickMap<'p, S: Serializer, U: ?Sized> {
     done: Option<S::Ok>,
 }
 
+pub struct Whole<'t, T: ?Sized> {
+    pub value: &'t T,
+    pub paths: &'t Targets,
+    pub knot: (usize, usize),
+    pub form: Form,
+}
+
+struct Rooted<'t, T: ?Sized> {
+    names: &'t [&'t str],
+    value: &'t T,
+}
+
 struct Json<'a, T: ?Sized>(&'a T, Form);
 
 pub struct IsNull;
@@ -254,6 +266,14 @@ impl Targets {
         self.knots.is_empty()
     }
 
+    pub fn locate(&self, path: &[&str]) -> Option<(usize, usize)> {
+        let find = |path: &[&str]| {
+            let found = path.iter().try_fold(None, |at, name| self.child(at, name).map(Some));
+            found.flatten().filter(|&at| self.target(at))
+        };
+        find(path).map(|at| (at, 2)).or_else(|| Some((find(path.get(1..)?)?, 1)))
+    }
+
     fn target(&self, at: usize) -> bool {
         self.knots.get(at).is_some_and(|knot| knot.target)
     }
@@ -343,6 +363,28 @@ impl<T: Serialize + ?Sized, U: Serialize + ?Sized> Serialize for Retype<'_, T, U
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let context = Context { reference: self.reference, paths: self.paths, form: self.form };
         self.value.serialize(Inside { inner: serializer, context, at: None })
+    }
+}
+
+impl<T: Serialize + ?Sized> Serialize for Whole<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (knot, depth) = self.knot;
+        let path = self.paths.path(knot);
+        let Some(names) = path.get(..depth) else { return serializer.serialize_none() };
+        let reference = &Rooted { names, value: self.value };
+        let context = Context { reference, paths: self.paths, form: self.form };
+        reference.serialize(Pick { path: &path, out: serializer, context, knot })
+    }
+}
+
+impl<T: Serialize + ?Sized> Serialize for Rooted<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some((name, names)) = self.names.split_first() else {
+            return self.value.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(name, &Rooted { names, value: self.value })?;
+        map.end()
     }
 }
 
@@ -770,7 +812,7 @@ mod tests {
     use rivule_core::{Form, Schema, Type};
     use serde_json::json;
 
-    use super::{Retype, Stringify, StringifySettings, Targets};
+    use super::{Retype, Stringify, StringifySettings, Targets, Whole};
 
     fn paths(fields: &str) -> Result<Stringify, String> {
         let settings = StringifySettings { _type: String::new(), fields: fields.into() };
@@ -936,5 +978,28 @@ mod tests {
             "source": "{\"lsn\":\"7\"}"
         });
         assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_whole_column_is_text_with_its_retyped_fields_without_the_heap() {
+        let value = json!({"wkb": "AAE=", "srid": 4326});
+        let mut paths = Targets::default();
+        paths.insert(&["after", "g", "srid"]);
+        paths.insert(&["after", "g"]);
+        let knot = paths.locate(&["after", "g"]).unwrap_or_default();
+        assert_eq!(knot.1, 2);
+        let whole = Whole { value: &value, paths: &paths, knot, form: Form::TEXT };
+        let written = serde_json::to_value(&whole).unwrap_or_default();
+        assert_eq!(written, json!("{\"wkb\":\"AAE=\",\"srid\":\"4326\"}"));
+        let mut out = Vec::with_capacity(4096);
+        let heap = measure(|| {
+            let _ = serde_json::to_writer(&mut out, &whole);
+        });
+        assert_eq!(heap.count_total, 0);
+        let mut flat = Targets::default();
+        flat.insert(&["g", "srid"]);
+        flat.insert(&["g"]);
+        assert_eq!(flat.locate(&["before", "g"]).map(|(_, depth)| depth), Some(1));
+        assert_eq!(flat.locate(&["before", "h"]), None);
     }
 }

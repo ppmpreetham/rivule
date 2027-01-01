@@ -22,7 +22,7 @@ use serde_json::error::Category;
 use serde_json::value::RawValue;
 
 use super::context::Stamp;
-use super::edit::{Edited, Edits, STRINGIFIED};
+use super::edit::{Edited, Edits, STRINGIFIED, UNSOURCED};
 use super::header::Plain;
 use super::stringify::Retype;
 use super::transaction::FIELDS;
@@ -30,6 +30,8 @@ use super::transform::Unwrap;
 use super::view::{Event as Record, Extra, View};
 
 const SOURCE_FIELDS: usize = 64;
+const UNTRANSACTED: &str = "Field 'transaction' is not of type STRUCT";
+const UNTIMED: &str = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
 
 pub struct Extension {
     field: Box<str>,
@@ -82,6 +84,19 @@ impl Clouded {
 
     const fn whole(&self) -> bool {
         matches!(self.codec.metadata.global, CloudOrigin::Header)
+    }
+
+    pub fn unread(&self, edits: &Edits) -> Option<&'static str> {
+        let texted = |path| !self.whole() && edits.texted(path, usize::MAX);
+        if texted("source") {
+            Some(UNSOURCED)
+        } else if texted("transaction") {
+            Some(UNTRANSACTED)
+        } else if texted("source.ts_ms") {
+            Some(UNTIMED)
+        } else {
+            None
+        }
     }
 
     #[must_use]

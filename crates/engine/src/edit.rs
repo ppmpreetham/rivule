@@ -4,8 +4,8 @@ use std::io::Write;
 use arrayvec::ArrayVec;
 use rivule_config::java_trim;
 use rivule_core::{
-    DOUBLE_VECTOR, Decimals, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, JsonOptions, Reshape, Row,
-    SPARSE_VECTOR, Scalar, Schema, Source, Spatial, Type, serialize_buffered,
+    DOUBLE_VECTOR, Decimals, FLOAT_VECTOR, Fields, Form, GEOMETRY, JSON, JsonOptions, Node,
+    Reshape, Row, SPARSE_VECTOR, Scalar, Schema, Source, Spatial, Type, serialize_buffered,
 };
 use rivule_format::{JavaSink, write_java, write_json};
 use serde::ser::SerializeMap;
@@ -23,6 +23,7 @@ const EDITED: usize = 1024;
 const UNSTRUCTURED: &str =
     "Only Struct objects supported for [source field insertion], found: java.lang.String";
 pub const UNLOOKED: &str = "Cannot look up fields on non-struct type";
+pub const UNSOURCED: &str = "Field 'source' is not of type STRUCT";
 pub const STRINGIFIED: Form =
     Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: false });
 
@@ -372,6 +373,14 @@ impl Edits {
         self.paths.schema(value)
     }
 
+    pub fn node<'s>(&self, row: &'s Schema<'s>, at: usize) -> Node<'s> {
+        let field = &row.fields.as_deref().unwrap_or_default()[at];
+        let chain = self.sides[1].get(at).map_or(&[][..], |chain| chain.as_slice());
+        chain.iter().fold(Node::Shared(field.schema.as_ref()), |node, edit| {
+            edit.schema(node.as_ref()).map_or(node, Node::Owned)
+        })
+    }
+
     pub fn schema<'a>(&self, row: Schema<'a>) -> Schema<'a> {
         if self.is_empty() {
             return row;
@@ -525,7 +534,11 @@ impl<R: Row> Row for Edited<'_, R> {
     }
 
     fn scalar(&self, at: usize) -> Scalar<'_> {
-        if self.chain(at).is_empty() { self.row.scalar(at) } else { Scalar::Other }
+        match self.row.scalar(at) {
+            Scalar::Null => Scalar::Null,
+            scalar if self.chain(at).is_empty() => scalar,
+            _ => Scalar::Other,
+        }
     }
 
     fn reshaped(&self, at: usize, form: Form, reshape: Reshape<'_>) -> Option<impl Serialize> {

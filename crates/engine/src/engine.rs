@@ -678,7 +678,7 @@ impl Engine {
                 (Operation::Read | Operation::Create, Some(row)) => (outbox, routes, row),
                 (Operation::Update, _) => return outbox.refuse(),
                 (Operation::Truncate, _) => return outbox.truncate::<R, S>(tracer.as_ref(), stamp),
-                _ => return Ok(()),
+                _ => return outbox.earlier(),
             },
             _ => return Ok(()),
         };
@@ -1890,6 +1890,193 @@ mod tests {
         }
         let text = Some((java_hash("4326")? & i32::MAX) % 1000);
         assert_eq!(found, [Some(326), text, None, None]);
+        Ok(())
+    }
+
+    async fn whole_text(last: &str) -> Result<(Option<i32>, String, Value), Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=a,b,l\n\
+            debezium.transforms.a.type=io.debezium.transforms.StringifyFields\n\
+            debezium.transforms.a.fields=after.g.srid,before.g.srid\n\
+            debezium.transforms.b.type=io.debezium.transforms.StringifyFields\n\
+            debezium.transforms.b.fields=after.g,before.g\n\
+            {last}"
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let row = Schema::from(Type::Struct).field("g", Geometry::schema());
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let change = Change::Update(Some(Pointed), Pointed);
+        engine.emit(&channel, change, Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        let message = engine.batch.messages().next().ok_or("no message")?;
+        let value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+        Ok((message.partition, message.topic.to_owned(), value))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_texted_whole_keeps_its_retyped_fields_when_hashed_or_routed()
+    -> Result<(), Box<dyn StdError>> {
+        let partition = "debezium.transforms.l.type=io.debezium.transforms.partitions.PartitionRouting\n\
+            debezium.transforms.l.partition.payload.fields=after.g\n\
+            debezium.transforms.l.partition.topic.num=1000\n";
+        let (found, _, value) = whole_text(partition).await?;
+        let text = value["payload"]["after"]["g"].as_str().unwrap_or_default().to_owned();
+        assert!(text.contains(r#""srid":"4326""#), "{text}");
+        assert_eq!(found, Some((java_hash(text.as_str())? & i32::MAX) % 1000));
+        let route = "debezium.transforms.l.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.l.route.by.field=g\n";
+        let (_, topic, value) = whole_text(route).await?;
+        assert_eq!(Some(topic.as_str()), value["payload"]["g"].as_str());
+        assert!(topic.contains(r#""srid":"4326""#), "{topic}");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fields_added_by_an_earlier_header_to_value_are_stringified()
+    -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        for order in ["c,h,s", "c,s,h"] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms={order}\n\
+                debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+                debezium.transforms.c.header.unchanged.name=c\n\
+                debezium.transforms.h.type=io.debezium.transforms.HeaderToValue\n\
+                debezium.transforms.h.headers=c\n\
+                debezium.transforms.h.fields=f\n\
+                debezium.transforms.h.operation=copy\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields=f\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let change = Change::Update(Some(Counted), Counted);
+            engine.emit(&channel, change, Origin { name: "n" }, None).await?;
+            engine.batch.seal();
+            let message = engine.batch.messages().last().ok_or("no message")?;
+            let mut value = serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?;
+            let fields = value["schema"]["fields"].as_array_mut();
+            let field =
+                fields.and_then(|fields| fields.iter_mut().find(|field| field["field"] == "f"));
+            let kind = field.map(|field| field["type"].take());
+            found.push((value["payload"]["f"].take(), kind));
+        }
+        assert_eq!(
+            found,
+            [(json!(r#"["n"]"#), Some(json!("string"))), (json!(["n"]), Some(json!("array")))]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cloudevents_read_the_source_a_stringify_left() -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        for fields in ["source", "source.ts_ms", "source.name", "transaction,source.ts_ms"] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.format.value=cloudevents\n\
+                debezium.transforms=s\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={fields}\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema().optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+            let emitted = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
+            found.push(emitted.err().map(|error| error.to_string()));
+        }
+        let cast = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
+        let expected = [
+            Some("Field 'source' is not of type STRUCT".into()),
+            Some(cast.into()),
+            None,
+            Some("Field 'transaction' is not of type STRUCT".into()),
+        ];
+        assert_eq!(found, expected);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn outbox_routes_read_the_text_an_earlier_stringify_made() -> Result<(), Box<dyn StdError>>
+    {
+        let mut found = Vec::new();
+        for fields in ["after.n,before.n", "ts_ms", "after", "source"] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms=s,o\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={fields}\n\
+                debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+                debezium.transforms.o.table.field.event.id=n\n\
+                debezium.transforms.o.table.field.event.key=n\n\
+                debezium.transforms.o.table.field.event.payload=n\n\
+                debezium.transforms.o.route.by.field=n\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let origin = Origin { name: "n" };
+            let emitted = engine.emit(&channel, Change::Create(Counted), origin, None).await;
+            engine.batch.seal();
+            let message = engine.batch.messages().next();
+            let routed = message.map(|message| {
+                let value = message.value.and_then(|value| serde_json::from_slice(value).ok());
+                (message.topic.to_owned(), value.unwrap_or(Value::Null))
+            });
+            found.push((emitted.err().map(|error| error.to_string()), routed));
+        }
+        let unread = "Field 'after' is not of type STRUCT";
+        let expected = [
+            (
+                None,
+                Some((
+                    "outbox.event.7".into(),
+                    json!({"schema": {"type": "string", "optional": false}, "payload": "7"}),
+                )),
+            ),
+            (Some("Field 'n' is not of type STRING".into()), None),
+            (Some(unread.into()), None),
+            (Some("Field 'source' is not of type STRUCT".into()), None),
+        ];
+        assert_eq!(found, expected);
         Ok(())
     }
 

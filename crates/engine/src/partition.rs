@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::context::{Stamp, reference_schema};
 use super::edit::{Edits, STRINGIFIED, Texted};
+use super::stringify::Whole;
 use super::transform::Reference;
 use super::view::{Event, Single};
 
@@ -95,7 +96,8 @@ enum Resolved {
 #[derive(Debug, Clone, Copy)]
 enum Way {
     Skip,
-    Raw(Kind, bool),
+    Raw(Kind),
+    Whole(usize, usize),
     Chain(usize, Kind),
 }
 
@@ -162,22 +164,25 @@ impl Partitioning {
                         *side == Side::Change || usize::from(*side == Side::After) == index;
                     let mut full = String::from(PLACES[index]);
                     let mut blocked = !wanted;
+                    let mut parts = SmallVec::<[&str; 8]>::from_slice(&[PLACES[index]]);
                     for part in std::iter::once(name).chain(path) {
                         blocked |= edits.texted(&full, step);
                         full.push('.');
                         full.push_str(part);
+                        parts.push(&**part);
                     }
                     match (blocked, edits.edited(index, at, step), &nested) {
+                        (false, None, _) if edits.texted(&full, step) => edits
+                            .paths()
+                            .locate(&parts)
+                            .map_or(Way::Skip, |(knot, depth)| Way::Whole(knot, depth)),
                         (true, ..) | (false, None, None) => Way::Skip,
                         (false, Some(_), _) if !path.is_empty() => Way::Skip,
                         (false, Some((len, true)), _) => Way::Chain(len, Kind::One(Leaf::Text)),
                         (false, Some((len, false)), _) => {
                             Kind::of(schema).map_or(Way::Skip, |kind| Way::Chain(len, kind))
                         }
-                        (false, None, Some(_)) if edits.texted(&full, step) => {
-                            Way::Raw(Kind::One(Leaf::Text), true)
-                        }
-                        (false, None, Some((_, kind))) => Way::Raw(*kind, false),
+                        (false, None, Some((_, kind))) => Way::Raw(*kind),
                     }
                 });
                 if ways.iter().all(|way| matches!(way, Way::Skip)) {
@@ -312,9 +317,12 @@ impl Router {
                     });
                     match ways[index] {
                         Way::Skip => None,
-                        Way::Raw(kind, text) => {
-                            let hasher = Hasher { kind, murmur: self.murmur, text };
-                            descend(picks, hasher, &row.value(at, Form::Java)?).ok().flatten()
+                        Way::Raw(kind) => self.pick(kind, picks, row.value(at, Form::Java)?),
+                        Way::Whole(knot, depth) => {
+                            let value = &row.value(at, STRINGIFIED)?;
+                            let (paths, knot) = (edits.paths(), (knot, depth));
+                            let whole = Whole { value, paths, knot, form: Form::Java };
+                            self.hash(Kind::One(Leaf::Text), whole)
                         }
                         Way::Chain(len, kind) => {
                             self.hash(kind, edits.column(row, (index, at, len), Form::Java))
@@ -338,11 +346,11 @@ impl Router {
     }
 
     fn hash(&self, kind: Kind, value: impl Serialize) -> Option<i32> {
-        value.serialize(Hasher { kind, murmur: self.murmur, text: false }).ok().flatten()
+        value.serialize(Hasher { kind, murmur: self.murmur }).ok().flatten()
     }
 
     fn pick(&self, kind: Kind, picks: &[usize], value: impl Serialize) -> Option<i32> {
-        descend(picks, Hasher { kind, murmur: self.murmur, text: false }, &value).ok().flatten()
+        descend(picks, Hasher { kind, murmur: self.murmur }, &value).ok().flatten()
     }
 }
 
@@ -350,7 +358,6 @@ impl Router {
 struct Hasher {
     kind: Kind,
     murmur: bool,
-    text: bool,
 }
 
 type Found = Result<Option<i32>, Failed>;
@@ -437,9 +444,7 @@ impl Hasher {
     }
 
     fn java(leaf: Leaf, value: &(impl Serialize + ?Sized)) -> Result<i32, Failed> {
-        Ok(value
-            .serialize(Self { kind: Kind::One(leaf), murmur: false, text: false })?
-            .unwrap_or_default())
+        Ok(value.serialize(Self { kind: Kind::One(leaf), murmur: false })?.unwrap_or_default())
     }
 }
 
@@ -609,11 +614,7 @@ struct Pick<'p> {
 }
 
 fn descend(picks: &[usize], hasher: Hasher, value: &(impl Serialize + ?Sized)) -> Found {
-    match (picks.is_empty(), hasher.text) {
-        (true, true) => Texted(value, Form::Java).serialize(Hasher { text: false, ..hasher }),
-        (true, false) => value.serialize(hasher),
-        (false, _) => value.serialize(Pick { picks, hasher }),
-    }
+    if picks.is_empty() { value.serialize(hasher) } else { value.serialize(Pick { picks, hasher }) }
 }
 
 impl<'p> Serializer for Pick<'p> {
@@ -731,7 +732,7 @@ impl SerializeSeq for Sequence {
                 *power = power.wrapping_mul(31);
             }
             Self::List { leaf, hash, .. } => {
-                let element = Hasher { kind: Kind::One(*leaf), murmur: false, text: false };
+                let element = Hasher { kind: Kind::One(*leaf), murmur: false };
                 let code = value.serialize(element)?.unwrap_or_default();
                 *hash = hash.wrapping_mul(31).wrapping_add(code);
             }
@@ -875,11 +876,11 @@ mod tests {
 
     #[test]
     fn maps_and_nested_fields_hash_like_java() {
-        let map = |murmur| Hasher { kind: Kind::Map(Leaf::Text, Leaf::Text), murmur, text: false };
+        let map = |murmur| Hasher { kind: Kind::Map(Leaf::Text, Leaf::Text), murmur };
         assert_eq!(Pairs.serialize(map(false)).ok().flatten(), Some(112_494_636));
         let murmur = Murmur::of(&112_494_636_i32.to_le_bytes());
         assert_eq!(Pairs.serialize(map(true)).ok().flatten(), Some(murmur));
-        let int = Hasher { kind: Kind::One(Leaf::Int), murmur: false, text: false };
+        let int = Hasher { kind: Kind::One(Leaf::Int), murmur: false };
         let point = Some(Point { x: 1.5, inner: Inner { scale: 7 } });
         assert_eq!(descend(&[1, 0], int, &point).ok().flatten(), Some(7));
         assert_eq!(descend(&[1, 0], int, &None::<Point>).ok().flatten(), None);
@@ -910,11 +911,8 @@ mod tests {
         assert_eq!(decimal("-0.0000001"), Some(-24));
         assert_eq!(decimal("1E-7"), Some(38));
         assert_eq!(decimal("-123456789012345678901234567890123456789012.5"), Some(-353_812_690));
-        let buffer = [0_u8, 0xff, 0x10][..].serialize(Hasher {
-            kind: Kind::One(Leaf::Bytes),
-            murmur: false,
-            text: false,
-        });
+        let buffer = [0_u8, 0xff, 0x10][..]
+            .serialize(Hasher { kind: Kind::One(Leaf::Bytes), murmur: false });
         assert_eq!(buffer.ok().flatten(), Some(45_136));
     }
 
