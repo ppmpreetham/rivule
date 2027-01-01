@@ -1,13 +1,16 @@
 use std::fmt::{Display, Formatter, Result as Formatted};
 
 use arrayvec::ArrayString;
+use chrono::DateTime;
 use pg_walstream::Lsn;
+use rivule_core::{Civil, Iso};
 use rivule_engine::{Collection, Part, Position, Transaction};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::incremental::Queue;
+use super::slot::JavaLsn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offset {
@@ -80,6 +83,53 @@ impl<'de> Deserialize<'de> for Stored {
 pub struct Kept {
     pub saved: Option<Saved>,
     pub replicated: bool,
+}
+
+pub struct JavaContext<'a> {
+    pub saved: &'a Saved,
+    pub server: &'a str,
+    pub database: &'a str,
+}
+
+struct JavaInstant(i64);
+
+impl Display for JavaInstant {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        let Some(at) = DateTime::from_timestamp_micros(self.0) else {
+            return write!(f, "{}", self.0);
+        };
+        let fraction = self.0.rem_euclid(1_000_000);
+        let width = match fraction {
+            0 => None,
+            _ if fraction % 1000 == 0 => Some(3),
+            _ => Some(6),
+        };
+        let at = at.naive_utc();
+        write!(f, "{}", Iso { date: Some(Civil::from(at.date())), time: at.time(), width })
+    }
+}
+
+impl Display for JavaContext<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
+        let Self { saved, server, database } = self;
+        let Offset { lsn, processed, commit, xid, micros, .. } = saved.offset;
+        let (lsn, processed) = (JavaLsn(Some(lsn)), JavaLsn(Some(processed)));
+        let commit = JavaLsn(Some(commit.unwrap_or(saved.offset.processed)));
+        write!(
+            f,
+            "PostgresOffsetContext [sourceInfoSchema=Schema{{io.debezium.connector.postgresql.Source:STRUCT}}, sourceInfo=source_info[server='{server}'db='{database}', lsn={lsn}"
+        )?;
+        if let Some(xid) = xid {
+            write!(f, ", txId={xid}")?;
+        }
+        write!(
+            f,
+            ", lastCommitLsn={commit}, timestamp={}, snapshot=FALSE, schema=, table=], lastSnapshotRecord=false, lastCompletelyProcessedLsn={processed}, lastCommitLsn={commit}, streamingStoppingLsn=null, transactionContext={}, incrementalSnapshotContext={}]",
+            JavaInstant(micros),
+            saved.transaction.java_context(),
+            saved.queue.java_context(),
+        )
+    }
 }
 
 impl Saved {
@@ -190,7 +240,7 @@ impl Resume {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lsn, Mark, Offset, Resume, Saved, Stored};
+    use super::{JavaContext, Lsn, Mark, Offset, Resume, Saved, Stored};
 
     const OFFSET: Offset = Offset {
         lsn: Lsn(50),
@@ -263,6 +313,39 @@ mod tests {
         let older = r#"{"lsn_proc":9,"lsn":9,"txId":0,"ts_usec":0}"#;
         assert_eq!(serde_json::from_str::<Offset>(older)?.xid, None);
         assert_eq!(Mark::new(&offset, Lsn(9)).id(), "");
+        Ok(())
+    }
+
+    fn java_text(stored: &str) -> Result<String, serde_json::Error> {
+        let saved = serde_json::from_str::<Saved>(stored)?;
+        Ok(JavaContext { saved: &saved, server: "srv", database: "cdc" }.to_string())
+    }
+
+    #[test]
+    fn the_unavailable_offset_is_shown_as_java_to_string() -> Result<(), serde_json::Error> {
+        let stored = r#"{"lsn_proc":29873104,"lsn_events_processed":1,"lsn":29873104,"txId":756,"ts_usec":1798783673832706}"#;
+        assert_eq!(
+            java_text(stored)?,
+            "PostgresOffsetContext [sourceInfoSchema=Schema{io.debezium.connector.postgresql.Source:STRUCT}, sourceInfo=source_info[server='srv'db='cdc', lsn=LSN{0/1C7D3D0}, txId=756, lastCommitLsn=LSN{0/1C7D3D0}, timestamp=2027-01-01T06:07:53.832706Z, snapshot=FALSE, schema=, table=], lastSnapshotRecord=false, lastCompletelyProcessedLsn=LSN{0/1C7D3D0}, lastCommitLsn=LSN{0/1C7D3D0}, streamingStoppingLsn=null, transactionContext=TransactionContext [currentTransactionId=null, perTableEventCount={}, totalEventCount=0], incrementalSnapshotContext=IncrementalSnapshotContext [windowOpened=false, chunkEndPosition=null, dataCollectionsToSnapshot=[], lastEventKeySent=null, maximumKey=null]]"
+        );
+        let stored = r#"{"lsn":80,"lsn_proc":64,"lsn_commit":48,"ts_usec":1500000,"transaction_id":"9","transaction_data_collection_order_s.a":1,"transaction_data_collection_order_s.b":2}"#;
+        let text = java_text(stored)?;
+        assert!(text.contains(
+            "lsn=LSN{0/50}, lastCommitLsn=LSN{0/30}, timestamp=1970-01-01T00:00:01.500Z,"
+        ));
+        assert!(text.contains("lastCompletelyProcessedLsn=LSN{0/40}, lastCommitLsn=LSN{0/30},"));
+        let context = text.split_once("transactionContext=").map(|(_, rest)| rest);
+        let context = context.and_then(|rest| rest.split_once(", incrementalSnapshotContext"));
+        assert_eq!(
+            context.map(|(context, _)| context),
+            Some(
+                "TransactionContext [currentTransactionId=9, perTableEventCount={s.b=2, s.a=1}, totalEventCount=3]"
+            )
+        );
+        let zero = java_text(r#"{"lsn":1,"lsn_proc":1,"ts_usec":0}"#)?;
+        assert!(
+            zero.contains("lsn=LSN{0/1}, lastCommitLsn=LSN{0/1}, timestamp=1970-01-01T00:00:00Z,")
+        );
         Ok(())
     }
 

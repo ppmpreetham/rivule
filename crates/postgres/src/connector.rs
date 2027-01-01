@@ -83,8 +83,6 @@ impl<'c> Connector<'c, Connected> {
                 "Connector has enabled automated replication slot removal upon restart (slot.drop.on.stop = true). This setting is not recommended for production environments, as a new replication slot will be created after a connector restart, resulting in missed data change events."
             );
         }
-        let prepared = catalog::ensure_publication(&self.client, self.config, &self.filters);
-        prepared.await.map_err(|error| error.setup(existing))?;
         let files = self.config.tls.load().files()?;
         let connection =
             PgReplicationConnection::connect_async(&conninfo(self.config, &files)).await;

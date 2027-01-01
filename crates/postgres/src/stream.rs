@@ -12,7 +12,9 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_postgres::Error as PgError;
 use tokio_postgres::error::SqlState;
 
-use super::catalog::{self, Catalog, Usage, captured_tables, has_messages, limit, wal_end};
+use super::catalog::{
+    self, Catalog, Usage, captured_tables, ensure_publication, has_messages, limit, wal_end,
+};
 use super::changes::Relations;
 use super::commands::{create, stream_options};
 use super::config::Config;
@@ -233,12 +235,13 @@ impl Connector<'_, Positioned<'_>> {
     async fn slot(&mut self) -> Result<Start, Error> {
         let config = self.config;
         let (info, _) = catalog::connect(config, Usage::SlotInfo).await?;
-        let found = slot::state(&info, &config.slot).await?;
+        let found = slot::state(&info, config).await?;
         drop(info);
         let Positioned { link, plan, offset, .. } = &mut self.state;
         let created = if found.is_some() {
             None
         } else {
+            ensure_publication(&self.client, config, &self.filters).await.map_err(Error::jdbc)?;
             let created = create(&self.client, &mut link.connection, config).await;
             Some(created.map_err(Error::jdbc)?.0.parse::<Lsn>()?)
         };
@@ -265,6 +268,7 @@ impl Connector<'_, Positioned<'_>> {
         let fixed = &fixed[..if has_messages(&self.client).await? { 3 } else { 2 }];
         let options = stream_options(&self.config.stream_params, fixed);
         limit(&self.client, self.config).await?;
+        ensure_publication(&self.client, self.config, &self.filters).await.map_err(Error::jdbc)?;
         if let Some(identities) = &self.config.identities {
             identities.apply(&self.client, &captured).await;
         }
@@ -589,7 +593,7 @@ impl Connector<'_, Positioned<'_>> {
     async fn fetch_xmin(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         let Some(schedule) = &mut progress.xmin else { return Ok(()) };
         if schedule.elapsed() || self.state.offset.xmin.is_none() {
-            self.state.offset.xmin = catalog_xmin(&self.client, &self.config.slot).await?;
+            self.state.offset.xmin = catalog_xmin(&self.client, self.config).await?;
         }
         Ok(())
     }

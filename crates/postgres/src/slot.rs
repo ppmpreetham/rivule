@@ -8,6 +8,7 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use super::catalog::GENERAL;
+use super::config::Config;
 use super::error::Error;
 use super::offset::Offset;
 
@@ -118,7 +119,7 @@ pub struct State {
     pub xmin: u32,
 }
 
-struct JavaLsn(Option<Lsn>);
+pub struct JavaLsn(pub Option<Lsn>);
 
 impl Display for JavaLsn {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -149,27 +150,34 @@ impl Display for Obtained {
     }
 }
 
-pub async fn state(client: &Client, slot: &str) -> Result<Option<State>, Error> {
+pub async fn state(client: &Client, config: &Config) -> Result<Option<State>, Error> {
+    let (slot, database) = (config.slot.as_str(), config.database.as_str());
     for attempt in 1..=SLOT_ATTEMPTS {
-        if let Some(found) = read_state(client, slot).await? {
+        if let Some(found) = read_state(client, slot, database).await? {
             tracing::info!("Obtained valid replication slot {}", Obtained(found));
             return Ok(found.map(|(_, state)| state));
         }
         tracing::warn!(
-            "Cannot obtain valid replication slot '{slot}' for plugin 'pgoutput' and database [during attempt {attempt} out of {SLOT_ATTEMPTS}, concurrent tx probably blocks taking snapshot."
+            "Cannot obtain valid replication slot '{slot}' for plugin 'pgoutput' and database '{database}' [during attempt {attempt} out of {SLOT_ATTEMPTS}, concurrent tx probably blocks taking snapshot."
         );
         sleep(SLOT_PAUSE).await;
     }
     Err(Error::NoValidSlot)
 }
 
-async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<(bool, State)>>, Error> {
+async fn read_state(
+    client: &Client,
+    slot: &str,
+    database: &str,
+) -> Result<Option<Option<(bool, State)>>, Error> {
     let query = "SELECT confirmed_flush_lsn::text, restart_lsn::text, \
         to_jsonb(s) ->> 'wal_status' = 'lost' OR to_jsonb(s) ->> 'invalidation_reason' IS NOT NULL, \
         active, catalog_xmin::text \
         FROM pg_replication_slots s \
-        WHERE slot_name = $1 AND database = current_database() AND plugin = 'pgoutput'";
-    let Some(row) = client.query_opt(query, &[&slot]).await? else { return Ok(Some(None)) };
+        WHERE slot_name = $1 AND database = $2 AND plugin = 'pgoutput'";
+    let Some(row) = client.query_opt(query, &[&slot, &database]).await? else {
+        return Ok(Some(None));
+    };
     if row.get::<_, Option<bool>>(2).unwrap_or_default() {
         return Err(Error::Invalidated(slot.into()));
     }
@@ -178,7 +186,7 @@ async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<(bool, 
     let confirmed = if let Some(confirmed) = lsn(0)? {
         Some(confirmed)
     } else {
-        fallback(client, restart).await?
+        fallback(client, restart).await
     };
     let xmin = row.get::<_, Option<&str>>(4).map(str::parse).transpose();
     let xmin = xmin.map_err(|_| Error::Malformed)?.unwrap_or_default();
@@ -188,23 +196,23 @@ async fn read_state(client: &Client, slot: &str) -> Result<Option<Option<(bool, 
     Ok(found.map(|state| Some((active, state))))
 }
 
-async fn fallback(client: &Client, restart: Option<Lsn>) -> Result<Option<Lsn>, Error> {
+async fn fallback(client: &Client, restart: Option<Lsn>) -> Option<Lsn> {
     tracing::info!("Failed to obtain valid replication slot, confirmed flush lsn is null");
     let idle = "SELECT EXISTS (SELECT FROM pg_stat_activity \
         WHERE state LIKE 'idle in transaction' AND application_name <> $1 \
         AND pid <> pg_backend_pid())";
-    if client.query_one(idle, &[&GENERAL]).await?.get::<_, bool>(0) {
-        return Ok(None);
+    if client.query_one(idle, &[&GENERAL]).await.is_ok_and(|row| row.get::<_, bool>(0)) {
+        return None;
     }
     tracing::info!("Unable to find confirmed_flushed_lsn, falling back to restart_lsn");
-    Ok(restart)
+    restart
 }
 
 const SLOT_ATTEMPTS: u32 = 900;
 const SLOT_PAUSE: Duration = Duration::from_secs(2);
 
-pub async fn catalog_xmin(client: &Client, slot: &str) -> Result<Option<u32>, Error> {
-    Ok(state(client, slot).await?.map(|state| state.xmin))
+pub async fn catalog_xmin(client: &Client, config: &Config) -> Result<Option<u32>, Error> {
+    Ok(state(client, config).await?.map(|state| state.xmin))
 }
 
 pub async fn allows_failover(client: &Client) -> Result<bool, Error> {

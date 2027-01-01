@@ -322,11 +322,19 @@ pub async fn ensure_publication(
     config: &Config,
     filters: &Filters<'_>,
 ) -> Result<(), Error> {
+    tracing::info!("Initializing PgOutput logical decoder publication");
     let name = config.publication.as_str();
     let publication = escape_identifier(name);
-    let query = "SELECT FROM pg_publication WHERE pubname = $1";
-    let exists = client.query_opt(query, &[&name]).await?.is_some();
+    let query = "SELECT puballtables FROM pg_publication WHERE pubname = $1";
+    let all = client.query_opt(query, &[&name]).await?.map(|row| row.get::<_, bool>(0));
+    let exists = all.is_some();
+    if !exists {
+        tracing::info!("Creating new publication '{name}' for plugin 'PGOUTPUT'");
+    }
     let published = match (config.autocreate, exists) {
+        (Autocreate::Filtered, _) if all == Some(true) => {
+            return Err(Error::AllTables(name.into(), config.database.as_str().into()));
+        }
         (Autocreate::Filtered, _) => {
             let tables = captured_tables(client, filters).await?;
             if exists && tables.is_empty() {
@@ -371,7 +379,7 @@ pub async fn ensure_publication(
         (_, true) => return Ok(()),
         (Autocreate::AllTables, _) => Published::All,
         (Autocreate::NoTables, _) => Published::Empty,
-        (Autocreate::Disabled, _) => return Err(Error::NoPublication(name.into())),
+        (Autocreate::Disabled, _) => return Err(Error::NoPublication),
     };
     let options = options(config, !matches!(published, Published::Altered(_)));
     let (action, statement) = published.statement(&publication, &options);

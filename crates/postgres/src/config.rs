@@ -444,6 +444,20 @@ pub enum SnapshotMode {
     ConfigurationBased,
 }
 
+impl SnapshotMode {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Initial => "initial",
+            Self::InitialOnly => "initial_only",
+            Self::NoData => "no_data",
+            Self::WhenNeeded => "when_needed",
+            Self::ConfigurationBased => "configuration_based",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Isolation {
@@ -806,6 +820,11 @@ impl Config {
             tls: &self.tls,
             usage,
         }
+    }
+
+    #[must_use]
+    pub const fn snapshot_name(&self) -> &'static str {
+        self.snapshot.name()
     }
 
     #[must_use]
