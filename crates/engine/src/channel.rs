@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
-use super::edit::{Edit, Edits, Shaping};
+use super::edit::{Edit, Edits, Texted};
 use super::enforce::{Claimable, Enforce, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
@@ -72,13 +72,14 @@ pub struct Probed {
 
 #[derive(Clone, Copy)]
 enum RouteBy {
-    Column(usize),
+    Column(usize, bool, [bool; 2]),
     Deleted,
 }
 
 pub struct Rerouted {
     base: Plan,
     column: Option<RouteBy>,
+    edits: Edits,
     name: Box<str>,
     legs: Legs,
 }
@@ -95,6 +96,17 @@ pub enum Path {
     Outbox(Planned, Routes),
     Tombstone(Tombstone),
     Notice(Announcement),
+    Gone(Names),
+}
+
+impl Path {
+    pub const fn names(&self) -> Option<Names> {
+        match self {
+            Self::Table(table) => Some(table.names),
+            Self::Gone(names) => Some(*names),
+            Self::Routed(_) | Self::Outbox(..) | Self::Tombstone(_) | Self::Notice(_) => None,
+        }
+    }
 }
 
 pub struct Table {
@@ -105,7 +117,7 @@ pub struct Table {
     pub unwrap: Option<usize>,
     pub shared: usize,
     pub lists: Box<[List]>,
-    pub reference_headers: Box<[Option<Codec>]>,
+    pub reference_headers: Box<[Option<(Codec, bool)>]>,
     pub echoes: Box<[Constant]>,
     pub dropping: Option<Box<Dropping>>,
     pub partition: Box<[Router]>,
@@ -507,30 +519,43 @@ impl Layout {
         plan: Option<&Option<Plan>>,
         channel: &Channel,
     ) -> Result<Probed, Error> {
-        let Some(Some(plan)) = plan else { return Ok(Probed::default()) };
+        let Some(Some(plan)) = plan.filter(|plan| plan.as_ref().is_some_and(|plan| !plan.gone))
+        else {
+            return Ok(Probed::default());
+        };
         let edits = self.edits::<S>(plan, &channel.row, channel.table.as_deref())?;
         Ok(Probed { edits, names: plan.names })
     }
 
     async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
+        if plan.gone {
+            return Ok(Path::Gone(plan.names));
+        }
         let Channel { key, row, .. } = channel;
         let key = key.as_ref();
         let route = plan.reroute.and_then(|at| self.transforms.unwrap(Some(at)));
         if let Some(name) = route.and_then(|unwrap| unwrap.route.as_deref()) {
-            let mut fields = row.fields.iter().flatten();
-            let text = |field: &rivule_core::Field<'_>| {
-                field.name == name && field.schema.as_ref().r#type == Type::String
+            let edits = self.edits::<S>(plan, row, channel.table.as_deref())?;
+            let step = plan.reroute.unwrap_or_default();
+            let whole =
+                ["before", "after"].map(|place| edits.texted(&format!("{place}.{name}"), step));
+            let text = |(at, field): (usize, &rivule_core::Field<'_>)| {
+                let raw = field.schema.as_ref().r#type == Type::String;
+                let retyped = |side| edits.edited(side, at, step).is_some_and(|(_, text)| text);
+                let any = raw || retyped(0) || retyped(1) || whole.contains(&true);
+                (field.name == name && any).then_some((at, raw))
             };
             let deleted = name == "__deleted" && route.is_some_and(Unwrap::rewrites);
-            let column = fields
-                .position(text)
-                .map(RouteBy::Column)
+            let column = row.fields.iter().flatten().enumerate().find_map(text);
+            let column = column
+                .map(|(at, raw)| RouteBy::Column(at, raw, whole))
                 .or_else(|| deleted.then_some(RouteBy::Deleted));
             let base = plan.retopic(&plan.place.topic);
             let name = name.into();
             return Ok(Path::Routed(Box::new(Rerouted {
                 base,
                 column,
+                edits,
                 name,
                 legs: Legs::new(LEGS),
             })));
@@ -538,7 +563,7 @@ impl Layout {
         if plan.dead {
             let address = self.address(&plan.place, key).await?;
             let headers = self.echoes::<S>(&plan.echoes).await?;
-            let partition = self.router::<S>(plan, channel);
+            let partition = self.router::<S>(plan, channel, &Edits::default());
             return Ok(Path::Tombstone(Tombstone { address, headers, partition }));
         }
         if let Some((step, settings)) = plan.outbox.zip(self.transforms.outbox(plan.outbox)) {
@@ -547,8 +572,9 @@ impl Layout {
             let outbox = Outbox::plan(settings, (step, lists), name, row, self).await?;
             return Ok(Path::Outbox(outbox, Routes::new()));
         }
-        let partition = self.router::<S>(plan, channel);
-        Ok(Path::Table(Box::new(Table { partition, ..self.table::<S>(plan, channel).await? })))
+        let table = self.table::<S>(plan, channel).await?;
+        let partition = self.router::<S>(plan, channel, &table.edits);
+        Ok(Path::Table(Box::new(Table { partition, ..table })))
     }
 
     pub async fn reroute<'t, R: Row, S: Source>(
@@ -559,7 +585,7 @@ impl Layout {
         event: &Event<R>,
         ask: impl FnMut(Question, &Probed) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Path>, Error> {
-        let Rerouted { base, column, name, legs } = routed;
+        let Rerouted { base, column, edits, name, legs } = routed;
         if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
             return Ok(None);
         }
@@ -567,10 +593,31 @@ impl Layout {
         let deleted = event.op == Operation::Delete;
         let mut text = ArrayVec::<u8, ROUTE>::new();
         match (column.ok_or_else(failed)?, deleted) {
-            (RouteBy::Column(column), _) => {
-                let row = if deleted { event.before } else { event.after };
-                if let Some(value) = row.as_ref().and_then(|row| row.value(column, Form::Java)) {
-                    write_java(&value, &mut text).map_err(|_| failed())?;
+            (RouteBy::Column(column, raw, whole), _) => {
+                let (row, side) = if deleted { (event.before, 0) } else { (event.after, 1) };
+                let step = base.reroute.unwrap_or_default();
+                let edited = edits.edited(side, column, step);
+                let retyped = edited.is_some_and(|(_, retyped)| retyped);
+                match (row.as_ref(), edited) {
+                    (None, _) => {}
+                    (Some(_), _) if !raw && !retyped && !whole[side] => return Err(failed()),
+                    (Some(row), _) if whole[side] => {
+                        if let Some(value) = row.value(column, Form::Java) {
+                            write_java(&Texted(&value, Form::Java), &mut text)
+                                .map_err(|_| failed())?;
+                        }
+                    }
+                    (Some(row), Some((len, _))) => {
+                        if row.value(column, Form::Java).is_some() {
+                            let value = edits.column(row, (side, column, len), Form::Java);
+                            write_java(&value, &mut text).map_err(|_| failed())?;
+                        }
+                    }
+                    (Some(row), None) => {
+                        if let Some(value) = row.value(column, Form::Java) {
+                            write_java(&value, &mut text).map_err(|_| failed())?;
+                        }
+                    }
                 }
             }
             (RouteBy::Deleted, false) => text.extend(*b"false"),
@@ -777,8 +824,11 @@ impl Layout {
             }
             Some(unwrap) => {
                 for header in &unwrap.headers {
+                    let texted = edits.texted(&header.path(), unwrap_at.unwrap_or_default());
+                    let text = Schema::from(Type::String).optional();
                     references.push(match reference_schema::<S>(header) {
-                        Some(schema) => Some(self.header_codec(&schema).await?),
+                        Some(_) if texted => Some((self.header_codec(&text).await?, true)),
+                        Some(schema) => Some((self.header_codec(&schema).await?, false)),
                         None => None,
                     });
                 }
@@ -966,6 +1016,7 @@ impl Layout {
         let unwrap = self.transforms.unwrap(plan.unwrap);
         let (mut targets, mut flattened) = (Vec::new(), false);
         for (at, flat, topic) in &plan.edits {
+            edits.at(*at);
             let edited = edits.schema(renamed(row, ""));
             if let Some(converter) = self.transforms.timezone(*at) {
                 let shifts = converter.shifts(topic, table, &edited, &S::schema());
@@ -1016,7 +1067,14 @@ impl Layout {
                     (false, ["after", name]) => column(name).map(|at| (at, [1].as_slice())),
                     _ => None,
                 };
+                let under = |target: &[Box<str>]| {
+                    target.len() > leaf.len() && leaf.iter().zip(target).all(|(a, b)| *a == &**b)
+                };
+                let found = found.filter(|_| !targets.iter().any(|target| under(target)));
                 let Some((column, sides)) = found else {
+                    if !*flat {
+                        edits.text(leaf.join(".").into());
+                    }
                     targets.push(leaf.iter().map(|part| (*part).into()).collect());
                     continue;
                 };
@@ -1033,18 +1091,10 @@ impl Layout {
         Ok(edits)
     }
 
-    fn router<S: Source>(&self, plan: &Plan, channel: &Channel) -> Box<[Router]> {
-        let columns = channel.row.fields.as_deref().unwrap_or_default();
+    fn router<S: Source>(&self, plan: &Plan, channel: &Channel, edits: &Edits) -> Box<[Router]> {
         let steps = plan.partitions.iter().filter_map(|&(at, keys)| {
             let partitioning = self.transforms.partitioning(at)?;
-            let json = |column: usize| {
-                let vector = |step: usize| {
-                    matches!(self.transforms.shaping(step), Some(shaping @ Shaping::Vector)
-                        if columns.get(column).is_some_and(|field| shaping.targets(field.schema.as_ref())))
-                };
-                plan.edits.iter().any(|&(step, ..)| step < at && vector(step))
-            };
-            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, (at, keys), json))
+            Some(partitioning.resolve::<S>(channel.key.as_ref(), &channel.row, (at, keys), edits))
         });
         steps.collect()
     }
@@ -1193,7 +1243,10 @@ fn flatten(
         let read = extras.iter().filter(|extra| extra.place == place);
         match field {
             [] => {
-                if read.into_iter().next().is_some() {
+                let headers = unwrap.into_iter().flat_map(|unwrap| &unwrap.headers);
+                let headed =
+                    place != Place::Envelope && headers.into_iter().any(|of| of.place == place);
+                if headed || read.into_iter().next().is_some() {
                     edits.fail("Cannot look up fields on non-struct type".into(), false);
                 }
             }
