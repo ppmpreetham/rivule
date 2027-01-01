@@ -1,0 +1,2490 @@
+{
+ "locals": {
+  "same": {
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e0204616280f882ad160100000000000004400401020402040002026b0a001200050000c03f"
+  },
+  "n_same": {
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "string"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": [
+            "null",
+            "int"
+           ]
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "bytes": "06021071225c09e280a87806018041060462620202770261000e7a220a2f01c3a902027600000000000000f87ff9021550000402780279000202040000021071225c09e280a87806018041060462620202770261000e7a220a2f01c3a902027600000000000000f87ff90215500004027802790002020400000a04797904066f6e65060278020674776f060a74687265650a00"
+  },
+  "p": {
+   "schema": "int",
+   "bytes": "0e"
+  }
+ },
+ "cases": [
+  {
+   "name": "same",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e0204616280f882ad160100000000000004400401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "l2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "int"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e02046162ff87fdd2090100000000000004400401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "i2float",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "float"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0000e0400204616280f882ad160100000000000004400401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "d2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "int"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e0204616280f882ad1601040401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "swap",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e02046162ff87fdd2090100000000000004400401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "fewer",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     }
+    ]
+   },
+   "bytes": "0e0204616280f882ad16",
+   "local": "same"
+  },
+  {
+   "name": "n2null",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": "null"
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0e0204616280f882ad160100000000000004400401020402040002026b0a0012050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "i2null",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "null"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "bytes": "0204616280f882ad160100000000000004400401020402040002026b0a001200050000c03f",
+   "local": "same"
+  },
+  {
+   "name": "i2string",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "string"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value 7 (a java.lang.Integer) cannot be cast to expected type string at V.i",
+   "local": "same"
+  },
+  {
+   "name": "s2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": "int"
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value ab (a java.lang.String) cannot be cast to expected type int at V.s",
+   "local": "same"
+  },
+  {
+   "name": "b2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "int"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value true (a java.lang.Boolean) cannot be cast to expected type int at V.b",
+   "local": "same"
+  },
+  {
+   "name": "n2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": "int"
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.NullPointerException: null value for (non-nullable) int at V.n",
+   "local": "same"
+  },
+  {
+   "name": "r2other",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": [
+       "null",
+       {
+        "type": "record",
+        "name": "Other",
+        "fields": [
+         {
+          "name": "x",
+          "type": "int"
+         }
+        ]
+       }
+      ]
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "org.apache.avro.UnresolvedUnionException: Not in union [\"null\",{\"type\":\"record\",\"name\":\"Other\",\"namespace\":\"x\",\"fields\":[{\"name\":\"x\",\"type\":\"int\"}]}]: {\"x\": 9} (field=r)",
+   "local": "same"
+  },
+  {
+   "name": "i2union",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": [
+       "null",
+       "long"
+      ]
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "org.apache.avro.UnresolvedUnionException: Not in union [\"null\",\"long\"]: 7 (field=i)",
+   "local": "same"
+  },
+  {
+   "name": "i2enum",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": {
+       "type": "enum",
+       "name": "E",
+       "symbols": [
+        "A"
+       ]
+      }
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "org.apache.avro.AvroTypeException: value 7 (a java.lang.Integer) is not a E at V.i",
+   "local": "same"
+  },
+  {
+   "name": "by2fixed",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": {
+       "type": "fixed",
+       "name": "F",
+       "size": 2
+      }
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value java.nio.HeapByteBuffer[pos=0 lim=2 cap=2] (a java.nio.HeapByteBuffer) cannot be cast to expected type F at V.by",
+   "local": "same"
+  },
+  {
+   "name": "m2arr",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value {k=5} (a java.util.HashMap) cannot be cast to expected type List<int> at V.m",
+   "local": "same"
+  },
+  {
+   "name": "arr2map",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value [1, 2] (a java.util.ArrayList) cannot be cast to expected type Map<String, int> at V.arr",
+   "local": "same"
+  },
+  {
+   "name": "r2nested",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In2",
+       "fields": [
+        {
+         "name": "x",
+         "type": "string"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value 9 (a java.lang.Integer) cannot be cast to expected type string at V.r.x",
+   "local": "same"
+  },
+  {
+   "name": "s2bytes",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "bytes"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     }
+    ]
+   },
+   "error": "org.apache.avro.UnresolvedUnionException: Not in union [\"null\",\"bytes\"]: ab (field=s)",
+   "local": "same"
+  },
+  {
+   "name": "more",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "i",
+      "type": "int"
+     },
+     {
+      "name": "s",
+      "type": [
+       "null",
+       "string"
+      ]
+     },
+     {
+      "name": "l",
+      "type": "long"
+     },
+     {
+      "name": "b",
+      "type": "boolean"
+     },
+     {
+      "name": "d",
+      "type": "double"
+     },
+     {
+      "name": "by",
+      "type": "bytes"
+     },
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     },
+     {
+      "name": "r",
+      "type": {
+       "type": "record",
+       "name": "In",
+       "namespace": "srv",
+       "fields": [
+        {
+         "name": "x",
+         "type": "int"
+        }
+       ]
+      }
+     },
+     {
+      "name": "n",
+      "type": [
+       "null",
+       "int"
+      ]
+     },
+     {
+      "name": "t",
+      "type": "int"
+     },
+     {
+      "name": "f",
+      "type": "float"
+     },
+     {
+      "name": "z",
+      "type": "int"
+     }
+    ]
+   },
+   "error": "java.lang.ArrayIndexOutOfBoundsException: Index 12 out of bounds for length 12",
+   "local": "same"
+  },
+  {
+   "name": "n_same",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "string"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": [
+            "null",
+            "int"
+           ]
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "bytes": "06021071225c09e280a87806018041060462620202770261000e7a220a2f01c3a902027600000000000000f87ff9021550000402780279000202040000021071225c09e280a87806018041060462620202770261000e7a220a2f01c3a902027600000000000000f87ff90215500004027802790002020400000a04797904066f6e65060278020674776f060a74687265650a00",
+   "local": "n_same"
+  },
+  {
+   "name": "n_deep",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "int"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": [
+            "null",
+            "int"
+           ]
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value q\"\\\t x (a java.lang.String) cannot be cast to expected type int at V.arr[0][In].s",
+   "local": "n_same"
+  },
+  {
+   "name": "n_rec2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": "int"
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value {\"s\": \"q\\\"\\\\\\t\\u2028x\", \"by\": \"\\u0001\\u0080A\", \"m\": {\"bb\": \"w\", \"a\": null, \"z\\\"\\n/\\u0001é\": \"v\"}, \"d\": \"NaN\", \"f\": 1.0E10, \"n\": null, \"l\": [\"x\", \"y\"], \"mi\": [{\"key\": 1, \"value\": 2}]} (a org.apache.avro.generic.GenericData$Record) cannot be cast to expected type int at V.arr[0]",
+   "local": "n_same"
+  },
+  {
+   "name": "n_nullrec",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": {
+        "type": "record",
+        "name": "In",
+        "namespace": "srv",
+        "fields": [
+         {
+          "name": "s",
+          "type": "string"
+         },
+         {
+          "name": "by",
+          "type": "bytes"
+         },
+         {
+          "name": "m",
+          "type": {
+           "type": "map",
+           "values": [
+            "null",
+            "string"
+           ]
+          }
+         },
+         {
+          "name": "d",
+          "type": "double"
+         },
+         {
+          "name": "f",
+          "type": "float"
+         },
+         {
+          "name": "n",
+          "type": [
+           "null",
+           "int"
+          ]
+         },
+         {
+          "name": "l",
+          "type": {
+           "type": "array",
+           "items": "string"
+          }
+         },
+         {
+          "name": "mi",
+          "type": {
+           "type": "array",
+           "items": {
+            "type": "record",
+            "name": "E",
+            "fields": [
+             {
+              "name": "key",
+              "type": "int"
+             },
+             {
+              "name": "value",
+              "type": "int"
+             }
+            ]
+           }
+          }
+         }
+        ]
+       }
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "error": "java.lang.NullPointerException: null value for (non-nullable) In at V.arr[1]",
+   "local": "n_same"
+  },
+  {
+   "name": "n_mapval",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "string"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": [
+            "null",
+            "int"
+           ]
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "string"
+      }
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value 2 (a java.lang.Integer) cannot be cast to expected type string at V.m[\"yy\"]",
+   "local": "n_same"
+  },
+  {
+   "name": "n_map2int",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "string"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": [
+            "null",
+            "int"
+           ]
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": "int"
+     }
+    ]
+   },
+   "error": "java.lang.ClassCastException: value {yy=2, one=3, x=1, two=3, three=5} (a java.util.HashMap) cannot be cast to expected type int at V.m",
+   "local": "n_same"
+  },
+  {
+   "name": "n_uue",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        "int"
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "error": "org.apache.avro.UnresolvedUnionException: Not in union {\"type\":\"array\",\"items\":[\"null\",\"int\"]}: [{\"s\": \"q\\\"\\\\\\t\\u2028x\", \"by\": \"\\u0001\\u0080A\", \"m\": {\"bb\": \"w\", \"a\": null, \"z\\\"\\n/\\u0001é\": \"v\"}, \"d\": \"NaN\", \"f\": 1.0E10, \"n\": null, \"l\": [\"x\", \"y\"], \"mi\": [{\"key\": 1, \"value\": 2}]}, null, {\"s\": \"q\\\"\\\\\\t\\u2028x\", \"by\": \"\\u0001\\u0080A\", \"m\": {\"bb\": \"w\", \"a\": null, \"z\\\"\\n/\\u0001é\": \"v\"}, \"d\": \"NaN\", \"f\": 1.0E10, \"n\": null, \"l\": [\"x\", \"y\"], \"mi\": [{\"key\": 1, \"value\": 2}]}] (field=arr)",
+   "local": "n_same"
+  },
+  {
+   "name": "n_deepnpe",
+   "schema": {
+    "type": "record",
+    "name": "V",
+    "namespace": "x",
+    "fields": [
+     {
+      "name": "arr",
+      "type": {
+       "type": "array",
+       "items": [
+        "null",
+        {
+         "type": "record",
+         "name": "In",
+         "namespace": "srv",
+         "fields": [
+          {
+           "name": "s",
+           "type": "string"
+          },
+          {
+           "name": "by",
+           "type": "bytes"
+          },
+          {
+           "name": "m",
+           "type": {
+            "type": "map",
+            "values": [
+             "null",
+             "string"
+            ]
+           }
+          },
+          {
+           "name": "d",
+           "type": "double"
+          },
+          {
+           "name": "f",
+           "type": "float"
+          },
+          {
+           "name": "n",
+           "type": "int"
+          },
+          {
+           "name": "l",
+           "type": {
+            "type": "array",
+            "items": "string"
+           }
+          },
+          {
+           "name": "mi",
+           "type": {
+            "type": "array",
+            "items": {
+             "type": "record",
+             "name": "E",
+             "fields": [
+              {
+               "name": "key",
+               "type": "int"
+              },
+              {
+               "name": "value",
+               "type": "int"
+              }
+             ]
+            }
+           }
+          }
+         ]
+        }
+       ]
+      }
+     },
+     {
+      "name": "m",
+      "type": {
+       "type": "map",
+       "values": "int"
+      }
+     }
+    ]
+   },
+   "error": "java.lang.NullPointerException: null value for (non-nullable) int at V.arr[0][In].n",
+   "local": "n_same"
+  },
+  {
+   "name": "p_str",
+   "schema": "string",
+   "error": "java.lang.ClassCastException: value 7 (a java.lang.Integer) cannot be cast to expected type string",
+   "local": "p"
+  },
+  {
+   "name": "p_union",
+   "schema": [
+    "null",
+    "long"
+   ],
+   "error": "org.apache.avro.UnresolvedUnionException: Not in union [\"null\",\"long\"]: 7",
+   "local": "p"
+  }
+ ]
+}

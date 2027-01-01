@@ -5,6 +5,7 @@ mod proto;
 mod protobuf;
 mod registry;
 mod text;
+mod written;
 
 pub use cloud::{
     Cloud, CloudCodec, Data as CloudData, Metadata as CloudMetadata, Origin as CloudOrigin,
@@ -50,4 +51,6 @@ pub enum Error {
     Token(Box<str>),
     #[error("{0}")]
     Converter(Box<str>),
+    #[error("{0}")]
+    Written(Box<str>),
 }

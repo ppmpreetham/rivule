@@ -173,7 +173,14 @@ pub struct Apicurio {
     pub auth: Option<Auth>,
     pub headers: Option<[Box<str>; 2]>,
     pub header_bytes: bool,
-    pub known: Mutex<HashMap<Box<str>, (u32, Instant)>>,
+    pub known: Mutex<HashMap<Box<str>, Known>>,
+}
+
+#[derive(Debug)]
+pub struct Known {
+    id: u32,
+    at: Instant,
+    written: Option<Box<str>>,
 }
 
 #[derive(Debug)]
@@ -305,25 +312,37 @@ impl Registry {
         kind: &str,
         schema: &str,
     ) -> Result<u32, Error> {
+        Ok(self.lookup(topic, role, kind, schema).await?.0)
+    }
+
+    pub async fn lookup(
+        &self,
+        topic: &str,
+        role: Role,
+        kind: &str,
+        schema: &str,
+    ) -> Result<(u32, Option<Box<str>>), Error> {
         if let Some(apicurio) = &self.apicurio {
             let artifact = match &apicurio.artifact {
                 Some(artifact) => Cow::Borrowed(&**artifact),
                 None => Cow::Owned(format!("{topic}-{}", role.suffix())),
             };
             let cached = if apicurio.latest() { &*artifact } else { schema };
-            let fresh = |&(id, at): &(u32, Instant)| {
-                (!apicurio.latest() || at.elapsed() <= CHECK_PERIOD).then_some(id)
+            let fresh = |known: &Known| {
+                (!apicurio.latest() || known.at.elapsed() <= CHECK_PERIOD)
+                    .then(|| (known.id, known.written.as_deref().map(Box::from)))
             };
             let known =
                 apicurio.known.lock().ok().and_then(|known| known.get(cached).and_then(fresh));
-            if let Some(id) = known {
-                return Ok(id);
+            if let Some(found) = known {
+                return Ok(found);
             }
-            let id = self.artifacts(apicurio, &artifact, kind, schema).await?;
+            let (id, written) = self.artifacts(apicurio, &artifact, kind, schema).await?;
             if let Ok(mut known) = apicurio.known.lock() {
-                known.insert(cached.into(), (id, Instant::now()));
+                let copy = written.as_deref().map(Box::from);
+                known.insert(cached.into(), Known { id, at: Instant::now(), written: copy });
             }
-            return Ok(id);
+            return Ok((id, written));
         }
         let Registered { id } = self
             .client
@@ -335,7 +354,7 @@ impl Registry {
             .error_for_status()?
             .json()
             .await?;
-        Ok(id)
+        Ok((id, None))
     }
 
     async fn artifacts(
@@ -344,16 +363,17 @@ impl Registry {
         artifact: &str,
         kind: &str,
         schema: &str,
-    ) -> Result<u32, Error> {
+    ) -> Result<(u32, Option<Box<str>>), Error> {
         if kind != "AVRO" {
             let version = self.artifact(apicurio, artifact, kind, schema, (&[], &[])).await?;
-            return Ok(version.content_id);
+            return Ok((version.content_id, None));
         }
         if apicurio.latest() {
-            return Ok(self
-                .artifact(apicurio, artifact, kind, schema, (&[], &[]))
-                .await?
-                .id(apicurio));
+            let version = self.artifact(apicurio, artifact, kind, schema, (&[], &[])).await?;
+            let url = format!("{}/ids/globalIds/{}", self.url, version.global_id);
+            let content = self.send(self.client.get(url)).await?.send().await?;
+            let text = content.error_for_status()?.text().await?;
+            return Ok((version.id(apicurio), Some(text.into())));
         }
         let mut root: Value = serde_json::from_str(schema)?;
         let namespace =
@@ -370,7 +390,7 @@ impl Registry {
         }
         let text = root.to_string();
         let version = self.artifact(apicurio, artifact, kind, &text, (&known, &references));
-        Ok(version.await?.id(apicurio))
+        Ok((version.await?.id(apicurio), None))
     }
 
     async fn split(
@@ -583,7 +603,9 @@ pub mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         let version = r#"{"globalId":7,"contentId":3}"#;
-        let replies = [r#"{"access_token" : "t1","expires_in":"300"}"#, version, version];
+        let text = r#""string""#;
+        let replies =
+            [r#"{"access_token" : "t1","expires_in":"300"}"#, version, text, version, text];
         let server = thread::spawn(move || serve(&listener, &replies));
         let token = Token::new(&format!("{url}/token"), "my id", "s&p", Some("a b"));
         let apicurio = Apicurio {
@@ -592,8 +614,10 @@ pub mod tests {
             ..Apicurio::default()
         };
         let registry = Registry::apicurio(&url, apicurio);
-        assert_eq!(registry.register("t", Role::Value, "AVRO", r#""string""#).await?, 3);
-        assert_eq!(registry.register("t", Role::Value, "AVRO", r#""int""#).await?, 3);
+        let (id, written) = registry.lookup("t", Role::Value, "AVRO", r#""long""#).await?;
+        assert_eq!((id, written.as_deref()), (3, Some(text)));
+        let (id, written) = registry.lookup("t", Role::Value, "AVRO", r#""int""#).await?;
+        assert_eq!((id, written.as_deref()), (3, Some(text)));
         assert_eq!(registry.register("u", Role::Value, "AVRO", r#""string""#).await?, 3);
         let seen = server.join().map_err(|_| "server panicked")??;
         assert!(seen[0].starts_with("POST /token "), "{}", seen[0]);
@@ -604,6 +628,8 @@ pub mod tests {
             "{}",
             seen[0]
         );
+        assert!(seen[1].starts_with("GET /groups/default/artifacts/t-value/versions/"));
+        assert!(seen[2].starts_with("GET /ids/globalIds/7 "), "{}", seen[2]);
         for request in &seen[1..] {
             assert!(request.contains("authorization: Bearer t1"), "{request}");
         }
