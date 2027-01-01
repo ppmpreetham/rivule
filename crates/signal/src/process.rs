@@ -5,12 +5,19 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use super::{Error, Signal};
 
 #[derive(Debug, Clone)]
-pub struct Signaler(UnboundedSender<Signal>);
+pub struct Signaler(UnboundedSender<Sent>);
+
+#[derive(Debug)]
+struct Sent {
+    id: Box<str>,
+    kind: Box<str>,
+    data: Box<str>,
+}
 
 #[derive(Debug)]
 pub struct InProcess {
     signaler: Signaler,
-    signals: Mutex<UnboundedReceiver<Signal>>,
+    signals: Mutex<UnboundedReceiver<Sent>>,
 }
 
 impl InProcess {
@@ -27,7 +34,24 @@ impl InProcess {
     }
 
     pub(super) fn read(&self) -> Option<Signal> {
-        self.signals.lock().ok()?.try_recv().ok()
+        let Sent { id, kind, data } = self.signals.lock().ok()?.try_recv().ok()?;
+        match Signal::new(&*id, &kind, &data) {
+            Ok(signal) => Some(signal),
+            Err(_) if !Signal::known(&kind) => {
+                tracing::warn!(
+                    "Signal '{id}' has been received but the type '{kind}' is not recognized"
+                );
+                None
+            }
+            Err(error) => {
+                let cause: &dyn std::error::Error = &error;
+                tracing::warn!(
+                    error = cause,
+                    "Signal '{id}' has been received but the data '{data}' cannot be parsed"
+                );
+                None
+            }
+        }
     }
 
     pub(super) fn close(&self) {
@@ -46,20 +70,8 @@ impl Default for InProcess {
 
 impl Signaler {
     pub fn signal(&self, id: &str, kind: &str, data: &str) -> Result<(), Error> {
-        if self.0.is_closed() {
-            return Err(Error::Closed);
-        }
-        match Signal::new(id, kind, data) {
-            Ok(signal) => self.0.send(signal).map_err(|_| Error::Closed),
-            Err(error) => {
-                let cause: &dyn std::error::Error = &error;
-                tracing::warn!(
-                    error = cause,
-                    "Signal '{id}' has been received but the data '{data}' cannot be parsed"
-                );
-                Ok(())
-            }
-        }
+        let sent = Sent { id: id.into(), kind: kind.into(), data: data.into() };
+        self.0.send(sent).map_err(|_| Error::Closed)
     }
 }
 
@@ -96,9 +108,16 @@ mod tests {
     }
 
     #[test]
-    fn data_that_cannot_be_parsed_is_not_queued() {
+    fn data_is_parsed_when_read_after_the_type_is_checked() {
         let channel = InProcess::new(true);
         channel.signaler().signal("1", "log", "{").expect("accepted");
+        channel.signaler().signal("2", "custom", "{").expect("accepted");
+        channel.signaler().signal("3", "custom", "{}").expect("accepted");
+        channel.signaler().signal("4", "log", r#"{"message":"a"}"#).expect("accepted");
+        assert!(channel.read().is_none());
+        assert!(channel.read().is_none());
+        assert_eq!(channel.read().expect("unknown types pass").kind, "custom");
+        assert_eq!(channel.read().expect("parsed").id(), "4");
         assert!(channel.read().is_none());
     }
 }

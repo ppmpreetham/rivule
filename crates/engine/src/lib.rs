@@ -121,9 +121,11 @@ pub enum Error {
     ShapeAfterEdit,
     #[error("TimezoneConverter needs a valid {0}")]
     Timezone(&'static str),
-    #[error("HeaderToValue cannot add the field {0}: nested or already there")]
+    #[error("HeaderToValue cannot add the field {0}: nested in a struct or already there")]
     LiftField(Box<str>),
-    #[error("the tracing span context column {0} is not text")]
+    #[error("Field '{0}' is a primitive type, not a struct. Cannot add nested field '{1}'.")]
+    Primitive(Box<str>, Box<str>),
+    #[error("Field '{0}' is not of type STRING")]
     TraceField(Box<str>),
     #[error(
         "ExtractSchemaToNewRecord needs column.propagate.source.type or datatype.propagate.source.type set to .*"

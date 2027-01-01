@@ -1147,10 +1147,15 @@ fn trace<R: Row, S: Source>(
 ) -> Result<(), Error> {
     traced.clear();
     let table = stamps.table;
+    let untyped = table.traces.iter().find(|trace| !trace.text && trace.column.is_some());
+    if let Some(trace) = untyped.filter(|_| event.after.is_some()) {
+        let field = layout.transforms.activate(trace.step).map(|settings| settings.field.as_str());
+        return Err(Error::TraceField(field.unwrap_or_default().into()));
+    }
     for trace in
         tracer.into_iter().flat_map(|tracer| table.traces.iter().map(move |of| (tracer, of)))
     {
-        let (tracer, Trace { step, column }) = trace;
+        let (tracer, Trace { step, column, .. }) = trace;
         let Some(settings) = layout.transforms.activate(*step) else { continue };
         let scalar = event.after.as_ref().zip(*column).map(|(row, at)| row.scalar(at));
         let text = context(scalar.as_ref());
@@ -1998,6 +2003,119 @@ mod tests {
             found,
             [(json!(r#"["n"]"#), Some(json!("string"))), (json!(["n"]), Some(json!("array")))]
         );
+        Ok(())
+    }
+
+    async fn lifted_value(fields: &str) -> Result<Result<Value, String>, Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=c,h,i\n\
+            debezium.transforms.c.type=io.debezium.transforms.ExtractChangedRecordState\n\
+            debezium.transforms.c.header.changed.name=c\n\
+            debezium.transforms.c.header.unchanged.name=u\n\
+            debezium.transforms.h.type=io.debezium.transforms.HeaderToValue\n\
+            debezium.transforms.h.headers=c,u\n\
+            debezium.transforms.h.fields={fields}\n\
+            debezium.transforms.h.operation=copy\n\
+            debezium.transforms.i.type=io.debezium.transforms.HeaderToValue\n\
+            debezium.transforms.i.headers=u\n\
+            debezium.transforms.i.fields=m.v\n\
+            debezium.transforms.i.operation=copy\n"
+        );
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+        let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let emitted = match engine.define(description).await {
+            Ok(channel) => {
+                let change = Change::Update(Some(Counted), Counted);
+                engine.emit(&channel, change, Origin { name: "n" }, None).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = emitted {
+            return Ok(Err(error.to_string()));
+        }
+        engine.batch.seal();
+        let message = engine.batch.messages().last().ok_or("no message")?;
+        Ok(Ok(serde_json::from_slice::<Value>(message.value.ok_or("no value")?)?))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn header_to_value_nests_and_keeps_the_last_value_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        let value = lifted_value("m.c,m.u").await??;
+        let fields = value["schema"]["fields"].as_array().ok_or("no fields")?;
+        let names = fields.iter().map(|field| field["field"].as_str()).collect::<Vec<_>>();
+        assert_eq!(names.last(), Some(&Some("m")));
+        let nested = fields.last().ok_or("no field")?;
+        assert_eq!(nested["type"], "struct");
+        assert_eq!(nested["optional"], false);
+        assert_eq!(nested.get("name"), None);
+        let inner = nested["fields"].as_array().ok_or("no nested fields")?;
+        let inner = inner.iter().map(|field| field["field"].as_str()).collect::<Vec<_>>();
+        assert_eq!(inner, [Some("c"), Some("u"), Some("v")]);
+        assert_eq!(value["payload"]["m"], json!({"c": [], "u": ["n"], "v": ["n"]}));
+
+        let value = lifted_value("f,f").await??;
+        let fields = value["schema"]["fields"].as_array().ok_or("no fields")?;
+        let lifted = fields.iter().filter(|field| field["field"] == "f").collect::<Vec<_>>();
+        assert_eq!(lifted.len(), 1);
+        assert_eq!(lifted[0]["name"], "c");
+        assert_eq!(value["payload"]["f"], json!(["n"]));
+
+        let value = lifted_value("g.,y").await??;
+        assert_eq!(value["payload"]["g"], json!([]));
+        let fields = value["schema"]["fields"].as_array().ok_or("no fields")?;
+        assert_eq!(fields.last().map(|field| &field["optional"]), Some(&json!(true)));
+        assert_eq!(value["payload"]["m"], json!({"v": ["n"]}));
+
+        let refused = lifted_value("op.x,m.u").await?.err();
+        let primitive =
+            "Field 'op' is a primitive type, not a struct. Cannot add nested field 'op.x'.";
+        assert_eq!(refused.as_deref(), Some(primitive));
+        for fields in ["after.x,y", "m.c,m.c", "m,m.u", "op,y", ".m,y", "m..c,y"] {
+            let refused = lifted_value(fields).await?.err().unwrap_or_default();
+            assert!(
+                refused.starts_with("HeaderToValue cannot add the field"),
+                "{fields}: {refused}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_span_context_column_that_is_not_text_fails_each_event_with_an_after()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=a\n\
+            debezium.transforms.a.type=io.debezium.transforms.tracing.ActivateTracingSpan\n\
+            debezium.transforms.a.tracing.span.context.field=n\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row: row.optional(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let origin = Origin { name: "n" };
+        let deleted = engine.emit(&channel, Change::Delete(Counted), origin, None).await;
+        assert!(deleted.is_ok(), "{deleted:?}");
+        let created = engine.emit(&channel, Change::Create(Counted), origin, None).await;
+        let failed = created.err().map(|error| error.to_string());
+        assert_eq!(failed.as_deref(), Some("Field 'n' is not of type STRING"));
         Ok(())
     }
 

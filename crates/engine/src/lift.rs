@@ -1,3 +1,5 @@
+use std::mem::take;
+
 use rivule_config::{java_split, java_trim};
 use rivule_core::Adjustment;
 use rivule_core::{Form, Row, Schema, Source, Type};
@@ -124,6 +126,7 @@ impl Serialize for Table<'_> {
 #[derive(Debug)]
 pub struct Lift {
     pub field: Box<str>,
+    pub parent: Option<Box<str>>,
     pub origin: Origin,
     pub step: usize,
 }
@@ -189,7 +192,7 @@ impl Lift {
             return Err(Error::LiftField("sourceSchema".into()));
         }
         let origin = Origin::Schema(Box::new(SourceSchema::new(id, row)?));
-        Ok(Self { field: "sourceSchema".into(), origin, step })
+        Ok(Self { field: "sourceSchema".into(), parent: None, origin, step })
     }
 }
 
@@ -216,7 +219,7 @@ impl HeaderToValue {
         Ok(Self { pairs: pairs.collect(), moves })
     }
 
-    pub fn lift(
+    pub fn lift<S: Source>(
         &self,
         available: &Available<'_>,
         value: Option<&Schema<'_>>,
@@ -224,50 +227,146 @@ impl HeaderToValue {
         moved: &mut Vec<Moved>,
         (step, flat): (usize, bool),
     ) -> Result<(), Error> {
-        for (header, field) in &self.pairs {
-            let mut named = available.context.iter().filter(|(name, _)| *name == &**header);
-            if named.nth(1).is_some() {
-                return Err(Error::LiftField(field.as_ref().into()));
+        for nested in [false, true] {
+            for (header, field) in &self.pairs {
+                let mut parts = java_split(field, '.');
+                let (first, second) = (parts.next(), parts.next());
+                if second.is_some() != nested {
+                    continue;
+                }
+                let repeated = available.context.iter().filter(|(name, _)| *name == &**header);
+                let shape = Shape { repeated: repeated.count() > 1, deep: parts.next().is_some() };
+                let Some(origin) = available.origin(header) else { continue };
+                if self.moves
+                    && !moved.iter().any(|done| done.step == step && *done.name == **header)
+                {
+                    moved.push(Moved { name: header.as_ref().into(), step, flat });
+                }
+                let Some(value) = value else { continue };
+                let (parent, name) = match (first, second) {
+                    (Some(name), None) if !name.is_empty() => (None, name),
+                    (Some(parent), Some(name)) if !parent.is_empty() && !name.is_empty() => {
+                        (Some(parent), name)
+                    }
+                    _ => return Err(Error::LiftField(field.as_ref().into())),
+                };
+                let lift =
+                    Lift { field: name.into(), parent: parent.map(Into::into), origin, step };
+                lift.place::<S>(value, lifts, (field, shape))?;
             }
-            let origin = if let Some((_, text)) =
-                available.context.iter().find(|(name, _)| *name == &**header)
-            {
-                Origin::Text((*text).into())
-            } else if let Some(of) = available.references.iter().find(|of| *of.name == **header) {
-                Origin::Reference(of.copy())
-            } else if let Some(&(_, changed)) =
-                available.lists.iter().find(|(name, _)| *name == &**header)
-            {
-                Origin::List(changed, header.as_ref().into())
-            } else {
-                continue;
-            };
-            if self.moves && !moved.iter().any(|done| done.step == step && *done.name == **header) {
-                moved.push(Moved { name: header.as_ref().into(), step, flat });
-            }
-            let Some(value) = value else { continue };
-            let taken = value.fields.iter().flatten().any(|existing| existing.name == **field)
-                || lifts.iter().any(|lift| lift.field == *field);
-            if field.contains('.') || taken {
-                return Err(Error::LiftField(field.as_ref().into()));
-            }
-            lifts.push(Lift { field: field.as_ref().into(), origin, step });
         }
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
+struct Shape {
+    repeated: bool,
+    deep: bool,
+}
+
+impl Available<'_> {
+    fn origin(&self, header: &str) -> Option<Origin> {
+        if let Some((_, text)) = self.context.iter().rev().find(|(name, _)| *name == header) {
+            Some(Origin::Text((*text).into()))
+        } else if let Some(of) = self.references.iter().find(|of| *of.name == *header) {
+            Some(Origin::Reference(of.copy()))
+        } else {
+            let listed = self.lists.iter().find(|(name, _)| *name == header);
+            listed.map(|&(_, changed)| Origin::List(changed, header.into()))
+        }
+    }
+}
+
+const fn primitive(kind: Type) -> bool {
+    !matches!(kind, Type::Array | Type::Map | Type::Struct)
+}
+
 impl Lift {
-    pub fn schema<S: Source>(&self) -> Option<Schema<'static>> {
-        match &self.origin {
-            Origin::Text(_) => Some(Schema::from(Type::String)),
-            Origin::Reference(of) => reference_schema::<S>(of),
-            Origin::Schema(_) => Some(SourceSchema::schema()),
-            Origin::List(_, name) => {
+    fn place<S: Source>(
+        self,
+        value: &Schema<'_>,
+        lifts: &mut Vec<Self>,
+        (field, shape): (&str, Shape),
+    ) -> Result<(), Error> {
+        let refused = || Error::LiftField(field.into());
+        let had = |name: &str| value.fields.iter().flatten().find(|known| known.name == name);
+        let top = |name: &str, lift: &Self| lift.parent.is_none() && *lift.field == *name;
+        let grown =
+            |parent: &str| lifts.iter().any(|lift| lift.under(parent) && lift.step < self.step);
+        match self.parent.as_deref() {
+            None => {
+                let parent = lifts.iter().any(|lift| lift.parent.as_deref() == Some(&*self.field));
+                if had(&self.field).is_some() || parent {
+                    return Err(refused());
+                }
+            }
+            Some(parent) => {
+                let earlier = lifts.iter().filter(|lift| top(parent, lift));
+                let mut earlier = earlier.map(|lift| (lift.step, lift.schema::<S>()));
+                let kind = match had(parent) {
+                    Some(known) => Some(Some(known.schema.as_ref().r#type)),
+                    None => earlier.next_back().map(|(step, schema)| {
+                        schema.filter(|_| step != self.step).map(|schema| schema.r#type)
+                    }),
+                };
+                match kind {
+                    Some(Some(kind)) if primitive(kind) => {
+                        return Err(Error::Primitive(parent.into(), field.into()));
+                    }
+                    Some(_) => return Err(refused()),
+                    None => {}
+                }
+                if grown(parent) && shape.deep || !grown(parent) && shape.repeated {
+                    return Err(refused());
+                }
+            }
+        }
+        let merges = self.parent.as_deref().is_none_or(grown);
+        let same =
+            lifts.iter_mut().find(|lift| lift.parent == self.parent && lift.field == self.field);
+        match same {
+            None => lifts.push(self),
+            Some(known) if merges => {
+                let origin = match (&mut known.origin, self.origin) {
+                    (Origin::List(_, name), Origin::List(changed, _)) => {
+                        Origin::List(changed, take(name))
+                    }
+                    (known, origin) if known.fits::<S>(&origin) => origin,
+                    _ => return Err(refused()),
+                };
+                known.origin = origin;
+            }
+            Some(_) => return Err(refused()),
+        }
+        Ok(())
+    }
+}
+
+impl Origin {
+    fn fits<S: Source>(&self, later: &Self) -> bool {
+        let shown = |origin: &Self| {
+            origin.schema::<S>().and_then(|schema| serde_json::to_value(schema).ok())
+        };
+        shown(self).is_some_and(|known| Some(known) == shown(later))
+    }
+
+    fn schema<S: Source>(&self) -> Option<Schema<'static>> {
+        match self {
+            Self::Text(_) => Some(Schema::from(Type::String)),
+            Self::Reference(of) => reference_schema::<S>(of),
+            Self::Schema(_) => Some(SourceSchema::schema()),
+            Self::List(_, name) => {
                 let list = Schema::array(Schema::from(Type::String).optional()).optional();
                 Some(Schema { name: Some(name.as_ref().to_owned().into()), ..list })
             }
         }
+    }
+}
+
+impl Lift {
+    pub fn schema<S: Source>(&self) -> Option<Schema<'static>> {
+        self.origin.schema::<S>()
     }
 }
 
@@ -289,6 +388,35 @@ impl Lifts {
         })
     }
 
+    pub fn schema<'a, S: Source>(
+        &self,
+        schema: Schema<'a>,
+        (bare, until): (bool, usize),
+    ) -> Schema<'a> {
+        let kept = |lift: &&Lift| lift.step < until && (!bare || !lift.describes());
+        let lifts = self.fields.iter().filter(kept);
+        lifts.enumerate().fold(schema, |schema, (at, lift)| {
+            let Some(parent) = lift.parent.as_deref() else {
+                return match lift.schema::<S>() {
+                    Some(field) => schema.field(lift.field.as_ref().to_owned(), field),
+                    None => schema,
+                };
+            };
+            if self.fields.iter().filter(kept).take(at).any(|lift| lift.under(parent)) {
+                return schema;
+            }
+            let mut nested = self.fields.iter().filter(kept).filter(|lift| lift.under(parent));
+            let optional = nested.all(|later| later.step == lift.step);
+            let group = Schema { optional, ..Type::Struct.into() };
+            let nested = self.fields.iter().filter(kept).filter(|lift| lift.under(parent));
+            let group = nested.fold(group, |group, lift| match lift.schema::<S>() {
+                Some(field) => group.field(lift.field.as_ref().to_owned(), field),
+                None => group,
+            });
+            schema.field(parent.to_owned(), group)
+        })
+    }
+
     pub fn write<M: SerializeMap, R: Row, S: Source>(
         &self,
         rows: Option<(R, R)>,
@@ -297,19 +425,59 @@ impl Lifts {
         map: &mut M,
         bare: bool,
     ) -> Result<(), M::Error> {
-        for lift in self.fields.iter().filter(|lift| !bare || !lift.describes()) {
-            match &lift.origin {
-                Origin::Text(text) => map.serialize_entry(&lift.field, text)?,
-                Origin::Reference(of) => {
-                    map.serialize_entry(&lift.field, &Single { of, stamp, form })?;
-                }
-                Origin::Schema(schema) => map.serialize_entry(&lift.field, schema)?,
-                Origin::List(changed, _) => {
-                    map.serialize_entry(&lift.field, &Changes { rows, changed: *changed })?;
-                }
+        let kept = |lift: &&Lift| !bare || !lift.describes();
+        for (at, lift) in self.fields.iter().filter(kept).enumerate() {
+            let Some(parent) = lift.parent.as_deref() else {
+                lift.write(rows, stamp, form, map)?;
+                continue;
+            };
+            if !self.fields.iter().filter(kept).take(at).any(|lift| lift.under(parent)) {
+                map.serialize_entry(parent, &Nested { lifts: self, parent, rows, stamp, form })?;
             }
         }
         Ok(())
+    }
+}
+
+impl Lift {
+    fn under(&self, parent: &str) -> bool {
+        self.parent.as_deref() == Some(parent)
+    }
+
+    fn write<M: SerializeMap, R: Row, S: Source>(
+        &self,
+        rows: Option<(R, R)>,
+        stamp: &Stamp<S>,
+        form: Form,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        match &self.origin {
+            Origin::Text(text) => map.serialize_entry(&self.field, text),
+            Origin::Reference(of) => map.serialize_entry(&self.field, &Single { of, stamp, form }),
+            Origin::Schema(schema) => map.serialize_entry(&self.field, schema),
+            Origin::List(changed, _) => {
+                map.serialize_entry(&self.field, &Changes { rows, changed: *changed })
+            }
+        }
+    }
+}
+
+struct Nested<'a, R, S> {
+    lifts: &'a Lifts,
+    parent: &'a str,
+    rows: Option<(R, R)>,
+    stamp: &'a Stamp<S>,
+    form: Form,
+}
+
+impl<R: Row, S: Source> Serialize for Nested<'_, R, S> {
+    fn serialize<Z: Serializer>(&self, serializer: Z) -> Result<Z::Ok, Z::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        let nested = self.lifts.fields.iter().filter(|lift| lift.under(self.parent));
+        for lift in nested {
+            lift.write(self.rows, self.stamp, self.form, &mut map)?;
+        }
+        map.end()
     }
 }
 
