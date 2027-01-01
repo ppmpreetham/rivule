@@ -24,9 +24,9 @@ use super::channel::{
 };
 use super::claim::{Claimed, Oversized, Request};
 use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
-use super::context::{Retabled, Stamp};
+use super::context::{Retabled, Stamp, envelope_schema};
 use super::edit::{Edited, Edits, STRINGIFIED, Texted};
-use super::enforce::{Cut, Cuts, Enforcing};
+use super::enforce::{Cut, Cuts, Enforcing, Sizes};
 use super::header::{NEW_KEY, OLD_KEY, Plain, write_constants, write_moved};
 use super::heartbeat::Heartbeat;
 use super::lift::Lifts;
@@ -88,6 +88,9 @@ pub struct Engine {
     topics: HashMap<Box<str>, usize>,
     slots: Vec<Slot>,
     tombstones: bool,
+    buries: bool,
+    enqueued: usize,
+    offsets: usize,
     heartbeat: Option<Heartbeat>,
     transactions: Option<Channel>,
     notifier: Option<Notifier>,
@@ -106,27 +109,63 @@ pub struct Engine {
 struct Slot {
     shape: u64,
     paths: Paths,
+    measured: Option<Measured>,
+}
+
+struct Measured {
+    sizes: Sizes,
+    edits: Edits,
+    lifts: Lifts,
 }
 
 impl Slot {
     fn paths<'s>(slots: &'s mut [Self], channel: &Channel) -> &'s mut Paths {
         let slot = &mut slots[channel.slot];
         if slot.shape != channel.shape {
-            *slot = Self { shape: channel.shape, paths: Paths::default() };
+            *slot = Self { shape: channel.shape, ..Self::default() };
         }
         &mut slot.paths
     }
+
+    fn measured<'s>(
+        slots: &'s mut [Self],
+        channel: &Channel,
+        sizes: impl FnOnce() -> Sizes,
+    ) -> &'s Measured {
+        Self::paths(slots, channel);
+        slots[channel.slot].measured.get_or_insert_with(|| Measured {
+            sizes: sizes(),
+            edits: Edits::default(),
+            lifts: Lifts::default(),
+        })
+    }
+}
+
+struct Queue<'a> {
+    meters: &'static Meters,
+    count: &'a mut usize,
+    headers: usize,
+}
+
+const fn fixed(topic: &str, headers: usize) -> u64 {
+    108 + topic.len() as u64 + 100 * headers as u64
 }
 
 async fn announce(
     layout: &Layout,
     slots: &mut [Slot],
     batch: &mut Batch,
-    channel: &Channel,
-    partition: Option<i32>,
-    key: &impl Fields,
-    value: &impl Fields,
+    queue: Queue<'_>,
+    (channel, partition): (&Channel, Option<i32>),
+    (key, value): (&impl Fields, &impl Fields),
 ) -> Result<(), Error> {
+    *queue.count += 1;
+    queue.meters.enqueued(|| {
+        let sizes = || Sizes::new(&channel.row, channel.key.as_ref());
+        let measured = Slot::measured(slots, channel, sizes);
+        let (key, value) = (Plain(key, Form::Java), Plain(value, Form::Java));
+        measured.sizes.size(fixed(&channel.topic, queue.headers), Some(&key), Some(&value))
+    });
     let path = layout.announcement(Slot::paths(slots, channel), channel, value).await?;
     let Some(Path::Notice(Announcement { address, value: codec })) = path else { return Ok(()) };
     let mut draft = batch.draft(&address.topic);
@@ -249,6 +288,9 @@ impl Engine {
             batch: Batch::new(demands.raw_headers.then_some(NULL_HEADER)),
             limit: settings.batch.get(),
             tombstones: settings.tombstones && demands.tombstones,
+            buries: settings.tombstones,
+            enqueued: 0,
+            offsets: 0,
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
             committed: false,
@@ -312,8 +354,9 @@ impl Engine {
     pub async fn beat(&mut self) -> Result<(), Error> {
         let Some(heartbeat) = &mut self.heartbeat else { return Ok(()) };
         let (channel, server, beat) = heartbeat.beat();
-        let Self { layout, slots, batch, .. } = self;
-        announce(layout, slots, batch, channel, Some(0), &server, &beat).await?;
+        let Self { layout, slots, batch, meters, enqueued, offsets, .. } = self;
+        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        announce(layout, slots, batch, queue, (channel, Some(0)), (&server, &beat)).await?;
         self.flush().await
     }
 
@@ -323,8 +366,9 @@ impl Engine {
         key: &impl Fields,
         value: &impl Fields,
     ) -> Result<bool, Error> {
-        let Self { layout, slots, batch, .. } = self;
-        announce(layout, slots, batch, channel, None, key, value).await?;
+        let Self { layout, slots, batch, meters, enqueued, offsets, .. } = self;
+        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        announce(layout, slots, batch, queue, (channel, None), (key, value)).await?;
         self.flush_full().await
     }
 
@@ -338,13 +382,24 @@ impl Engine {
         notice: Notice<'_>,
         offset: Option<&'static str>,
     ) -> Result<(), Error> {
-        let Self { layout, slots, batch, pending, notifier: Some(notifier), .. } = &mut *self
+        let Self {
+            layout,
+            slots,
+            batch,
+            pending,
+            meters,
+            enqueued,
+            offsets,
+            notifier: Some(notifier),
+            ..
+        } = &mut *self
         else {
             return Ok(());
         };
         let note = notifier.note(&notice);
         if let Some(channel) = &notifier.sink {
-            announce(layout, slots, batch, channel, None, &note.key(), &note).await?;
+            let queue = Queue { meters, count: enqueued, headers: *offsets };
+            announce(layout, slots, batch, queue, (channel, None), (&note.key(), &note)).await?;
             if let Some(offset) = offset {
                 *pending = Some(offset);
             }
@@ -375,18 +430,22 @@ impl Engine {
     }
 
     async fn flush_full(&mut self) -> Result<bool, Error> {
-        let full = self.batch.len() >= self.limit;
+        let full = self.batch.len() >= self.limit || self.enqueued >= self.limit;
         if full {
             self.flush().await?;
         }
-        self.meters.queued(self.batch.len());
         Ok(full)
+    }
+
+    fn drained(&mut self) {
+        self.enqueued = 0;
+        self.meters.drained();
     }
 
     pub fn restart(&mut self) {
         self.batch.clear();
         self.pending = None;
-        self.meters.queued(0);
+        self.drained();
         self.rest();
     }
 
@@ -395,10 +454,10 @@ impl Engine {
     }
 
     pub async fn flush(&mut self) -> Result<(), Error> {
+        self.drained();
         if !self.batch.is_empty() {
             Box::pin(self.sink.write(&mut self.batch)).await?;
             self.batch.clear();
-            self.meters.queued(0);
         }
         if (!self.committed || self.saved.elapsed() >= self.interval)
             && let Some(offset) = self.pending.take()
@@ -466,11 +525,22 @@ impl Engine {
     }
 
     async fn mark(&mut self, position: &mut Position<'_>, status: Status) -> Result<(), Error> {
-        let Self { layout, slots, batch, transactions: Some(channel), .. } = self else {
+        let Self {
+            layout,
+            slots,
+            batch,
+            meters,
+            enqueued,
+            offsets,
+            transactions: Some(channel),
+            ..
+        } = self
+        else {
             return Ok(());
         };
         let record = position.record(status)?;
-        announce(layout, slots, batch, channel, None, &record.key(), &record).await
+        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        announce(layout, slots, batch, queue, (channel, None), (&record.key(), &record)).await
     }
 
     pub async fn emit<R: Row, S: Source>(
@@ -537,6 +607,7 @@ impl Engine {
         if let Some(table) = table {
             self.meters.changed(event.op, table);
         }
+        self.enqueue(channel, event, stamp, true);
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self {
             layout,
@@ -623,17 +694,48 @@ impl Engine {
         outbox.write(routed, outlet, draft)
     }
 
+    fn enqueue<R: Row, S: Source>(
+        &mut self,
+        channel: &Channel,
+        event: &Event<R>,
+        stamp: &Stamp<S>,
+        valued: bool,
+    ) {
+        let (offsets, unset) = stamp.source.sizing();
+        self.offsets = offsets;
+        self.enqueued += 1;
+        let Self { layout, slots, meters, .. } = self;
+        meters.enqueued(|| {
+            let headers = usize::from(event.moved.is_some()) + offsets;
+            let fixed = fixed(&channel.topic, headers + layout.context_text().count());
+            let sizes =
+                || Sizes::new(&envelope_schema::<S>("", &channel.row), channel.key.as_ref());
+            let measured = Slot::measured(slots, channel, sizes);
+            let key =
+                event.key.map(|key| Keyed { key, identity: None, form: Form::Java, skip: &[] });
+            let (edits, lifts) = (&measured.edits, &measured.lifts);
+            let extra = Extra { skip: &[], edits, lifts, cuts: &[], stored: true };
+            let value = valued.then(|| View::new(event, None, stamp, Form::Java, extra)).flatten();
+            let unset = if value.is_some() { unset } else { 0 };
+            measured.sizes.size(fixed, key.as_ref(), value.as_ref()).saturating_sub(unset)
+        });
+    }
+
     async fn bury<R: Row, S: Source>(
         &mut self,
         channel: &Channel,
         event: &Event<R>,
         source: S,
     ) -> Result<(), Error> {
+        if !self.buries {
+            return Ok(());
+        }
+        let stamp = &Stamp::now(source, event.op);
+        self.enqueue(channel, event, stamp, false);
         if !self.tombstones {
             return Ok(());
         }
         let Self { layout, slots, batch, tracer, rechunked, traced, .. } = self;
-        let stamp = &Stamp::now(source, event.op);
         let known = Known::new(channel, tracer.as_ref(), *rechunked);
         let ask = |question, probed: &_| layout.answer((question, probed), event, stamp, known);
         let paths = Slot::paths(slots, channel);
@@ -1148,7 +1250,7 @@ mod tests {
 
     use super::{Change, Channel, Description, Engine, Properties};
     use crate::lift::{Lifts, Moved};
-    use crate::metrics::leaked;
+    use crate::metrics::{leaked, measuring};
     use crate::span::{Carried, Tracer};
     use crate::{Collection, Error, Part, Position, Transaction};
 
@@ -1282,6 +1384,65 @@ mod tests {
         assert_eq!(written(&rewrite, "false").await?, "Struct{id=1,c=-3,__deleted=false}");
         let raw = format!("{rewrite}debezium.transforms.u.replace.null.with.default=false\n");
         assert_eq!(written(&raw, "false").await?, "Struct{id=1,__deleted=false}");
+        Ok(())
+    }
+
+    async fn queued(
+        extra: &str,
+        change: Change<Defaulted>,
+    ) -> Result<(bool, usize, &'static crate::metrics::Meters), Box<dyn StdError>> {
+        let text = format!(
+            "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            {extra}"
+        );
+        let meters = measuring(1_000_000);
+        meters.register();
+        let mut engine = Engine::open(&Properties::parse(&text)?, "test", meters).await?;
+        let row = Schema::logical(Type::Struct, "t.Defaulted")
+            .field("id", Schema::from(Type::Int32))
+            .field("c", Schema::from(Type::Int32).optional());
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: None,
+            row,
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let source = Streamed { name: "n", snapshot: "true" };
+        let full = engine.emit(&channel, change, source, None).await?;
+        Ok((full, engine.batch.len(), meters))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queued_records_are_sized_like_java_approximate_struct_size()
+    -> Result<(), Box<dyn StdError>> {
+        let (full, written, meters) = queued("", Change::Create(Defaulted)).await?;
+        assert_eq!(
+            (full, written, meters.remaining(), meters.queued_bytes()),
+            (false, 1, 8191, 1069)
+        );
+        let headless = "debezium.source.extended.headers.enabled=false\n";
+        let (_, _, meters) = queued(headless, Change::Create(Defaulted)).await?;
+        assert_eq!(meters.queued_bytes(), 669);
+        let (_, written, meters) = queued(headless, Change::Delete(Defaulted)).await?;
+        assert_eq!((written, meters.remaining(), meters.queued_bytes()), (2, 8190, 669 + 111));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_poll_ends_after_max_batch_size_queued_records_even_if_transforms_drop_some()
+    -> Result<(), Box<dyn StdError>> {
+        let unwrap = "debezium.source.max.batch.size=2\n\
+            debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n";
+        let (full, written, meters) = queued(unwrap, Change::Delete(Defaulted)).await?;
+        assert_eq!((full, written, meters.remaining(), meters.queued_bytes()), (true, 0, 8192, 0));
+        let (full, written, _) =
+            queued("debezium.source.max.batch.size=2\n", Change::Create(Defaulted)).await?;
+        assert_eq!((full, written), (false, 1));
         Ok(())
     }
 

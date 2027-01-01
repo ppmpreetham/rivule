@@ -148,8 +148,8 @@ pub enum Error {
     Refused(Box<dyn std::error::Error + Send + Sync>),
     #[error("the transaction id {0} is longer than 64 bytes")]
     TransactionId(Box<str>),
-    #[error("{0} is not supported")]
-    Metrics(&'static str),
+    #[error("the lag publisher thread cannot start")]
+    Publisher(#[source] std::io::Error),
     #[error(
         "The 'custom.metric.tags' value is invalid: The custom metric tag key '{0}' is not a valid JMX ObjectName property key"
     )]

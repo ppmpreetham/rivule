@@ -1,6 +1,8 @@
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use indexmap::IndexMap;
@@ -19,6 +21,8 @@ const QUEUE: i32 = 8192;
 const RETRIES: u32 = 12;
 const RETRY: Duration = Duration::from_secs(5);
 const NO_TRANSACTION: u64 = u64::MAX;
+const SAMPLES: usize = 1000;
+const PUBLISH: Duration = Duration::from_millis(100);
 const QUEUE_SIZE: &str = "max.queue.size";
 const QUEUE_BYTES: &str = "max.queue.size.in.bytes";
 
@@ -261,6 +265,9 @@ impl Snapshot {
 
 pub struct Lag {
     statistics: bool,
+    samples: SyncSender<(u32, i64)>,
+    published: Mutex<Receiver<(u32, i64)>>,
+    generation: AtomicU32,
     sketch: Sketch,
     last: AtomicI64,
     count: AtomicU64,
@@ -271,8 +278,12 @@ pub struct Lag {
 
 impl Lag {
     fn new(statistics: bool) -> Self {
+        let (samples, published) = sync_channel(SAMPLES);
         Self {
             statistics,
+            samples,
+            published: Mutex::new(published),
+            generation: AtomicU32::new(0),
             sketch: Sketch::new(),
             last: AtomicI64::new(0),
             count: AtomicU64::new(0),
@@ -282,12 +293,48 @@ impl Lag {
         }
     }
 
+    fn clear(&self) {
+        self.generation.fetch_add(1, Relaxed);
+    }
+
     fn reset(&self) {
+        self.clear();
         [(&self.last, 0), (&self.sum, 0), (&self.min, i64::MAX), (&self.max, i64::MIN)]
             .iter()
             .for_each(|(value, fresh)| value.store(*fresh, Relaxed));
         self.count.store(0, Relaxed);
         self.sketch.reset();
+    }
+
+    fn offer(&self, lag: i64) {
+        if let Err(TrySendError::Full(_)) =
+            self.samples.try_send((self.generation.load(Relaxed), lag))
+        {
+            tracing::warn!("Failed to add measurement event to queue, queue is full");
+        }
+    }
+
+    fn publish(&self, wait: Duration) -> bool {
+        let sample = self.published.lock().recv_timeout(wait);
+        match sample {
+            Ok((generation, lag)) => {
+                if generation == self.generation.load(Relaxed) {
+                    self.accept(lag);
+                }
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn settle(&self) {
+        while let Ok((generation, lag)) = self.published.lock().try_recv() {
+            if generation == self.generation.load(Relaxed) {
+                self.accept(lag);
+            }
+        }
     }
 
     fn accept(&self, lag: i64) {
@@ -409,7 +456,7 @@ impl Streaming {
         self.common.seen(operation, now);
         self.counted(operation);
         if let Some(millis) = metadata.millis {
-            self.lag.accept(now - millis);
+            self.lag.offer(now - millis);
         }
         if let Some(transaction) = metadata.transaction
             && self.transaction.load(Relaxed) != transaction
@@ -462,9 +509,11 @@ pub struct Meters {
     pub plugin: &'static str,
     pub tags: Tags,
     pub capacity: i32,
+    pub max_bytes: i64,
     registered: AtomicBool,
     clashed: AtomicBool,
     queued: AtomicUsize,
+    bytes: AtomicI64,
     pub snapshot: Snapshot,
     pub streaming: Streaming,
 }
@@ -479,9 +528,6 @@ impl Meters {
         let capacity = queue_size(settings.queue.as_deref(), settings.batch);
         let capacity = problems.check(QUEUE_SIZE, capacity).unwrap_or(QUEUE);
         let bytes = problems.check(QUEUE_BYTES, queue_bytes(settings.bytes.as_deref()));
-        if bytes.unwrap_or(0) > 0 {
-            problems.refuse(Error::Metrics(QUEUE_BYTES));
-        }
         let tags = match Tags::new(plugin, &settings.prefix, settings.tags.as_deref()) {
             Err(name @ Error::MetricName(_)) => {
                 problems.refuse(name);
@@ -491,17 +537,30 @@ impl Meters {
         };
         let tags = tags.map_or_else(|| Tags::new(plugin, &settings.prefix, None), Ok)?;
         let streaming = Streaming::new(settings.statistics, settings.advanced, settings.unchanged);
-        Ok(Box::leak(Box::new(Self::new(plugin, tags, capacity, streaming))))
+        let queue = (capacity, bytes.unwrap_or(0));
+        let meters: &'static Self = Box::leak(Box::new(Self::new(plugin, tags, queue, streaming)));
+        thread::Builder::new()
+            .name("rivule-lag-publisher".into())
+            .spawn(move || while meters.streaming.lag.publish(PUBLISH) {})
+            .map_err(Error::Publisher)?;
+        Ok(meters)
     }
 
-    fn new(plugin: &'static str, tags: Tags, capacity: i32, streaming: Streaming) -> Self {
+    fn new(
+        plugin: &'static str,
+        tags: Tags,
+        (capacity, max_bytes): (i32, i64),
+        streaming: Streaming,
+    ) -> Self {
         Self {
             plugin,
             tags,
             capacity,
+            max_bytes,
             registered: AtomicBool::new(false),
             clashed: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
+            bytes: AtomicI64::new(0),
             snapshot: Snapshot::new(),
             streaming,
         }
@@ -510,7 +569,7 @@ impl Meters {
     pub fn register(&self) {
         self.snapshot.reset();
         self.streaming.reset();
-        self.queued.store(0, Relaxed);
+        self.drained();
         self.registered.store(true, Relaxed);
     }
 
@@ -529,6 +588,7 @@ impl Meters {
 
     pub fn unregister(&self) {
         self.registered.store(false, Relaxed);
+        self.streaming.lag.clear();
         if let Some(clash) = self.tags.clash().filter(|_| self.clashed.swap(false, Relaxed)) {
             tracing::info!(
                 "Unable to unregister metrics MBean '{}' as it was not found",
@@ -562,12 +622,34 @@ impl Meters {
         self.streaming.counted(operation);
     }
 
-    pub fn queued(&self, records: usize) {
-        self.queued.store(records, Relaxed);
+    pub const fn measures_bytes(&self) -> bool {
+        self.max_bytes > 0
+    }
+
+    pub fn enqueued(&self, size: impl FnOnce() -> u64) {
+        self.queued.fetch_add(1, Relaxed);
+        if !self.measures_bytes() {
+            return;
+        }
+        let bytes = self.bytes.load(Relaxed).saturating_add_unsigned(size());
+        if bytes >= self.max_bytes {
+            self.drained();
+        } else {
+            self.bytes.store(bytes, Relaxed);
+        }
+    }
+
+    pub fn drained(&self) {
+        self.queued.store(0, Relaxed);
+        self.bytes.store(0, Relaxed);
     }
 
     pub fn remaining(&self) -> i64 {
         i64::from(self.capacity) - self.queued.load(Relaxed) as i64
+    }
+
+    pub fn queued_bytes(&self) -> i64 {
+        self.bytes.load(Relaxed)
     }
 }
 
@@ -579,13 +661,20 @@ pub fn leaked() -> &'static Meters {
 #[cfg(test)]
 pub fn tagged(tags: Option<&str>) -> &'static Meters {
     let tags = Tags::new("test", "srv", tags).expect("valid tags");
-    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, false, false))))
+    Box::leak(Box::new(Meters::new("test", tags, (QUEUE, 0), Streaming::new(true, false, false))))
+}
+
+#[cfg(test)]
+pub fn measuring(max_bytes: i64) -> &'static Meters {
+    let tags = Tags::new("test", "srv", None).expect("valid tags");
+    let streaming = Streaming::new(true, false, false);
+    Box::leak(Box::new(Meters::new("test", tags, (QUEUE, max_bytes), streaming)))
 }
 
 #[cfg(test)]
 pub fn advanced() -> &'static Meters {
     let tags = Tags::new("test", "srv", None).expect("valid tags");
-    Box::leak(Box::new(Meters::new("test", tags, QUEUE, Streaming::new(true, true, false))))
+    Box::leak(Box::new(Meters::new("test", tags, (QUEUE, 0), Streaming::new(true, true, false))))
 }
 
 #[cfg(test)]
@@ -607,6 +696,7 @@ mod tests {
         meters.event(Operation::Message, Metadata { transaction: Some(8), ..metadata }, at);
         meters.event(Operation::Truncate, Metadata::default(), at);
         meters.filtered(Operation::Delete);
+        meters.streaming.lag.settle();
         let (snapshot, streaming) = (&meters.snapshot.common, &meters.streaming.common);
         assert_eq!([Count::Total, Count::Read].map(|count| snapshot.count(count)), [1, 1]);
         let counts = [Count::Total, Count::Create, Count::Update, Count::Delete, Count::Filtered];
@@ -617,6 +707,42 @@ mod tests {
         assert_eq!(snapshot.since(at + 5), 5);
         meters.event(Operation::Read, Metadata { incremental: true, ..metadata }, at);
         assert_eq!([snapshot, streaming].map(|common| common.count(Count::Read)), [2, 1]);
+    }
+
+    #[test]
+    fn the_queue_drains_when_its_bytes_reach_the_limit_like_java() {
+        let tags = super::Tags::new("test", "srv", None).expect("valid tags");
+        let streaming = super::Streaming::new(true, false, false);
+        let meters = Meters::new("test", tags, (100, 250), streaming);
+        meters.enqueued(|| 120);
+        assert_eq!((meters.remaining(), meters.queued_bytes()), (99, 120));
+        meters.enqueued(|| 120);
+        assert_eq!((meters.remaining(), meters.queued_bytes()), (98, 240));
+        meters.enqueued(|| 10);
+        assert_eq!((meters.remaining(), meters.queued_bytes()), (100, 0));
+        meters.enqueued(|| 5);
+        meters.drained();
+        assert_eq!((meters.remaining(), meters.queued_bytes()), (100, 0));
+        let unmeasured = leaked();
+        unmeasured.enqueued(|| unreachable!());
+        assert_eq!((unmeasured.remaining(), unmeasured.queued_bytes()), (8191, 0));
+    }
+
+    #[test]
+    fn lag_samples_pass_a_queue_of_1000_that_drops_when_full_like_java() {
+        let lag = super::Lag::new(true);
+        (0..1001).for_each(|lag_ms| lag.offer(lag_ms));
+        lag.settle();
+        assert_eq!((lag.min(), lag.max(), lag.last()), (Some(0), Some(999), Some(999)));
+        lag.offer(5000);
+        lag.reset();
+        lag.offer(7);
+        lag.settle();
+        assert_eq!((lag.min(), lag.max(), lag.average()), (Some(7), Some(7), Some(7.0)));
+        lag.offer(9);
+        lag.clear();
+        lag.settle();
+        assert_eq!(lag.last(), Some(7));
     }
 
     #[test]
@@ -679,10 +805,11 @@ mod tests {
             let meters = Meters::open(&properties, "postgres", &mut problems);
             let meters = meters.map_err(|e| e.to_string())?;
             problems.finish().map_err(|e| e.to_string())?;
-            Ok::<_, String>(meters.capacity)
+            Ok::<_, String>((meters.capacity, meters.max_bytes))
         };
-        assert_eq!(open(""), Ok(8192));
-        assert_eq!(open("debezium.source.max.queue.size=3000"), Ok(3000));
+        assert_eq!(open(""), Ok((8192, 0)));
+        assert_eq!(open("debezium.source.max.queue.size=3000"), Ok((3000, 0)));
+        assert_eq!(open("debezium.source.max.queue.size.in.bytes=10"), Ok((8192, 10)));
         assert_eq!(
             open("debezium.source.max.queue.size=2048\ndebezium.source.custom.metric.tags=k"),
             Err("Connector configuration is not valid. \
@@ -693,7 +820,7 @@ mod tests {
         assert!(open("debezium.source.max.queue.size=0").is_err());
         assert!(open("debezium.source.statistics.metrics.enabled=false").is_ok());
         assert!(open("debezium.source.advanced.metrics.enable=true").is_ok());
-        assert!(open("debezium.source.max.queue.size.in.bytes=10").is_err());
+        assert!(open("debezium.source.max.queue.size.in.bytes=-1").is_err());
         assert!(open("debezium.source.custom.metric.tags=type=v").is_err());
         assert!(open("debezium.source.custom.metric.tags=context=v").is_ok());
         assert_eq!(

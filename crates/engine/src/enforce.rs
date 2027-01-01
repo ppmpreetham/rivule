@@ -128,10 +128,15 @@ pub enum Shape {
 }
 
 #[derive(Debug)]
-pub struct Enforcing {
-    settings: Enforce,
+pub struct Sizes {
     value: Shape,
     key: Option<Shape>,
+}
+
+#[derive(Debug)]
+pub struct Enforcing {
+    settings: Enforce,
+    sizes: Sizes,
     fixed: u64,
     pub step: usize,
     pub topic: Box<str>,
@@ -301,6 +306,22 @@ impl Shape {
     }
 }
 
+impl Sizes {
+    pub fn new(value: &Schema<'_>, key: Option<&Schema<'_>>) -> Self {
+        Self { value: Shape::of(value), key: key.map(Shape::of) }
+    }
+
+    pub fn size(
+        &self,
+        fixed: u64,
+        key: Option<&(impl Serialize + ?Sized)>,
+        value: Option<&(impl Serialize + ?Sized)>,
+    ) -> u64 {
+        let key = self.key.as_ref().zip(key).map_or(0, |(shape, key)| shape.size(key));
+        fixed + key + value.map_or(0, |value| self.value.size(value))
+    }
+}
+
 impl Enforcing {
     pub fn new(
         settings: Enforce,
@@ -309,8 +330,8 @@ impl Enforcing {
         fixed: u64,
         (step, topic, claimable, identity): (usize, Box<str>, Box<[Claimable]>, Option<KeyField>),
     ) -> Self {
-        let (value, key) = (Shape::of(envelope), key.map(Shape::of));
-        Self { settings, value, key, fixed, step, topic, claimable, identity }
+        let sizes = Sizes::new(envelope, key);
+        Self { settings, sizes, fixed, step, topic, claimable, identity }
     }
 
     pub const fn max(&self) -> i64 {
@@ -328,8 +349,9 @@ impl Enforcing {
         key: Option<&(impl Serialize + ?Sized)>,
         value: &(impl Serialize + ?Sized),
     ) -> i64 {
-        let key = self.key.as_ref().zip(key).map_or(0, |(shape, key)| shape.size(key));
-        let size = (self.fixed + headers as u64 * 100 + key + self.value.size(value))
+        let size = self
+            .sizes
+            .size(self.fixed + headers as u64 * 100, key, Some(value))
             .saturating_sub(unset);
         (size as f64 * self.settings.ratio).ceil() as i64 - self.settings.max
     }
@@ -347,7 +369,7 @@ impl Enforcing {
         if excess <= 0 {
             return Ok(cuts);
         }
-        let fields = self.value.fields();
+        let fields = self.sizes.value.fields();
         let row =
             |name: &str| fields.iter().find(|(field, _)| **field == *name).map(|(_, shape)| shape);
         for (side, row_of) in rows.iter().enumerate() {

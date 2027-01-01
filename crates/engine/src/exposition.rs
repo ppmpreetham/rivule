@@ -62,7 +62,8 @@ enum Reading {
     SinceLast,
     QueueTotal,
     QueueRemaining,
-    Zero,
+    QueueBytesMax,
+    QueueBytes,
     Tables,
     Remaining,
     Phase(Phase),
@@ -91,8 +92,8 @@ const COMMON: [(&str, Reading); 12] = [
     ("NumberOfErroneousEvents", Reading::Count(Count::Erroneous)),
     ("QueueTotalCapacity", Reading::QueueTotal),
     ("QueueRemainingCapacity", Reading::QueueRemaining),
-    ("MaxQueueSizeInBytes", Reading::Zero),
-    ("CurrentQueueSizeInBytes", Reading::Zero),
+    ("MaxQueueSizeInBytes", Reading::QueueBytesMax),
+    ("CurrentQueueSizeInBytes", Reading::QueueBytes),
 ];
 
 const SNAPSHOT: [(&str, Reading); 9] = [
@@ -197,7 +198,8 @@ fn read(reading: Reading, meters: &Meters, bean: Bean, now: i64) -> Option<Value
         Reading::SinceLast => Value::Whole(bean.common(meters).since(now)),
         Reading::QueueTotal => Value::Whole(i64::from(meters.capacity)),
         Reading::QueueRemaining => Value::Whole(meters.remaining()),
-        Reading::Zero => Value::Whole(0),
+        Reading::QueueBytesMax => Value::Whole(meters.max_bytes),
+        Reading::QueueBytes => Value::Whole(meters.queued_bytes()),
         Reading::Tables => Value::whole(tables(|table| table.captured) as u64),
         Reading::Remaining => Value::whole(tables(|table| table.remaining) as u64),
         Reading::Phase(phase) => Value::Flag(snapshot.is(phase)),
@@ -559,6 +561,7 @@ mod tests {
             Metadata { millis: Some(at - 5), transaction: Some(9), incremental: false },
             at,
         );
+        meters.streaming.lag.settle();
         let text = Exposition::new()?.scrape(meters, |_| true).text();
         let rows = "# HELP debezium_metrics_RowsScanned java.util.Map<java.lang.String, java.lang.Long> \
             (debezium.test<type=connector-metrics, context=snapshot, server=srv, key=s1.b><>RowsScanned)\n\
