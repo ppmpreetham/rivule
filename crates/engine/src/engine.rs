@@ -910,6 +910,7 @@ fn write_cloud<R: Row, S: Source>(
     };
     let data = body.encode_data(cloud, named, scratch)?;
     let meta = &found.meta(scratch, cloud, named)?;
+    body.unordered(cloud, meta)?;
     let encoded = &scratch[data];
     let event = |form| Cloud { cloud, body, form, encoded, meta };
     draft.value(|out| {
@@ -2038,6 +2039,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cloudevents_cast_a_stringified_transaction_order() -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        let orders = ["transaction.total_order", "transaction.data_collection_order"];
+        for (fields, extensions) in [(orders[0], true), (orders[1], true), (orders[0], false)] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.provide.transaction.metadata=true\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.format.value=cloudevents\n\
+                debezium.format.value.extension.attributes.enable={extensions}\n\
+                debezium.transforms=s\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={fields}\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema().optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let source = Clouded { connector: "test", name: "n", ts_ms: 1 };
+            let change = Change::Create(Line("x"));
+            let bare = engine.emit(&channel, change, source, None).await;
+            found.push(bare.err().map(|error| error.to_string()));
+            let mut context = Transaction::default();
+            let position = Position { context: &mut context, suffix: &":1", ts_ms: 2, entries: 0 };
+            engine.started(position, "7").await?;
+            let part = Some(part(&mut context, Some("7")));
+            let carried = engine.emit(&channel, change, source, part).await;
+            found.push(carried.err().map(|error| error.to_string()));
+        }
+        let cast = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
+        let expected = [None, Some(cast.into()), None, Some(cast.into()), None, None];
+        assert_eq!(found, expected);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn outbox_routes_read_the_text_an_earlier_stringify_made() -> Result<(), Box<dyn StdError>>
     {
         let mut found = Vec::new();
@@ -2135,7 +2178,7 @@ mod tests {
         let routed = "Only Struct objects supported for [Read record to set topic routing for CREATE / UPDATE], found: java.lang.String";
         let before = "Field 'before' is not of type STRUCT";
         let unlooked = "Cannot look up fields on non-struct type";
-        let untexted = "route.by.field names no text column n";
+        let untexted = "Field 'n' is not of type STRING";
         let cases = [
             ("before", "delete.tombstone.handling.mode=tombstone", (None, None)),
             ("before", "delete.tombstone.handling.mode=rewrite", (None, Some(unstructured))),
@@ -3145,7 +3188,59 @@ mod tests {
         engine.batch.seal();
         assert_eq!(engine.batch.messages().next().ok_or("no message")?.topic, "false");
         let deleted = engine.emit(&channel, Change::Delete(row), Origin { name: "n" }, None).await;
-        assert!(matches!(deleted, Err(Error::RouteField(name)) if &*name == "__deleted"));
+        let unknown = "__deleted is not a valid field name";
+        assert!(matches!(deleted, Err(Error::RouteField(text)) if &*text == unknown));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_by_a_missing_field_fails_as_java() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.route.by.field=__deleted\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let row = Line("route");
+        let (origin, unknown) = (Origin { name: "n" }, "__deleted is not a valid field name");
+        for change in [Change::Update(Some(row), row), Change::Delete(row)] {
+            let routed = engine.emit(&channel, change, origin, None).await;
+            assert!(matches!(routed, Err(Error::RouteField(text)) if &*text == unknown));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_by_a_long_text_keeps_it_whole() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=u\n\
+            debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+            debezium.transforms.u.route.by.field=text\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let description = Description {
+            topic: "t.a",
+            database: None,
+            table: Some("a"),
+            key: Some(schema()),
+            row: schema(),
+            chunk: None,
+        };
+        let channel = engine.define(description).await?;
+        let long: &'static str = "r".repeat(1500).leak();
+        let row = Line(long);
+        engine.emit(&channel, Change::Update(Some(row), row), Origin { name: "n" }, None).await?;
+        engine.batch.seal();
+        assert_eq!(engine.batch.messages().next().ok_or("no message")?.topic, long);
         Ok(())
     }
 

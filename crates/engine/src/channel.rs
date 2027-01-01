@@ -1,4 +1,5 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{self, Write};
 
 use arrayvec::ArrayVec;
 use hashlink::LruCache;
@@ -8,7 +9,7 @@ use rivule_core::{
     Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
 };
 use rivule_format::{
-    CloudData, CloudShape, Codec, Format, Plain, ROLES, Role, Settings, write_java,
+    CloudData, CloudShape, Codec, Format, JavaSink, Plain, ROLES, Role, Settings, write_java,
 };
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
@@ -74,15 +75,48 @@ pub struct Probed {
     names: Names,
 }
 
+#[derive(Default)]
+struct Spill {
+    held: ArrayVec<u8, ROUTE>,
+    spilled: Vec<u8>,
+}
+
+impl Spill {
+    fn bytes(&self) -> &[u8] {
+        if self.spilled.is_empty() { &self.held } else { &self.spilled }
+    }
+}
+
+impl Write for Spill {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.spilled.is_empty() && self.held.try_extend_from_slice(bytes).is_ok() {
+            return Ok(bytes.len());
+        }
+        if self.spilled.is_empty() {
+            self.spilled.extend_from_slice(&self.held);
+        }
+        self.spilled.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl JavaSink for Spill {}
+
 #[derive(Clone, Copy)]
 enum RouteBy {
     Column(usize, bool, [Option<(usize, usize)>; 2]),
     Deleted,
+    Untyped,
+    Unknown,
 }
 
 pub struct Rerouted {
     base: Plan,
-    column: Option<RouteBy>,
+    column: RouteBy,
     edits: Edits,
     name: Box<str>,
     legs: Legs,
@@ -548,13 +582,15 @@ impl Layout {
                 let raw = field.schema.as_ref().r#type == Type::String;
                 let retyped = |side| edits.edited(side, at, step).is_some_and(|(_, text)| text);
                 let any = raw || retyped(0) || retyped(1) || whole.iter().any(Option::is_some);
-                (field.name == name && any).then_some((at, raw))
+                if any { RouteBy::Column(at, raw, whole) } else { RouteBy::Untyped }
             };
             let deleted = name == "__deleted" && route.is_some_and(Unwrap::rewrites);
-            let column = row.fields.iter().flatten().enumerate().find_map(text);
-            let column = column
-                .map(|(at, raw)| RouteBy::Column(at, raw, whole))
-                .or_else(|| deleted.then_some(RouteBy::Deleted));
+            let mut fields = row.fields.iter().flatten().enumerate();
+            let column = match fields.find(|(_, field)| field.name == name) {
+                Some(found) => text(found),
+                None if deleted => RouteBy::Deleted,
+                None => RouteBy::Unknown,
+            };
             let base = plan.retopic(&plan.place.topic);
             let name = name.into();
             return Ok(Path::Routed(Box::new(Rerouted {
@@ -600,13 +636,16 @@ impl Layout {
         if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
             return Ok(None);
         }
-        let failed = || Error::RouteField(name.as_ref().into());
+        let unknown = || Error::RouteField(format!("{name} is not a valid field name").into());
+        let untyped = || Error::RouteField(format!("Field '{name}' is not of type STRING").into());
         let deleted = event.op == Operation::Delete;
         if edits.unstructured(!deleted) {
             return Err(Error::Stringify(if deleted { BEFORE } else { ROUTED }.into()));
         }
-        let mut text = ArrayVec::<u8, ROUTE>::new();
-        match (column.ok_or_else(failed)?, deleted) {
+        let mut text = Spill::default();
+        match (*column, deleted) {
+            (RouteBy::Unknown, _) | (RouteBy::Deleted, true) => return Err(unknown()),
+            (RouteBy::Untyped, _) => return Err(untyped()),
             (RouteBy::Column(column, raw, whole), _) => {
                 let (row, side) = if deleted { (event.before, 0) } else { (event.after, 1) };
                 let step = base.reroute.unwrap_or_default();
@@ -614,31 +653,30 @@ impl Layout {
                 let retyped = edited.is_some_and(|(_, retyped)| retyped);
                 match (row.as_ref(), edited, whole[side]) {
                     (None, ..) => {}
-                    (Some(_), _, None) if !raw && !retyped => return Err(failed()),
+                    (Some(_), _, None) if !raw && !retyped => return Err(untyped()),
                     (Some(row), _, Some(knot)) => {
                         if let Some(value) = row.value(column, STRINGIFIED) {
                             let paths = edits.paths();
                             let whole = Whole { value: &value, paths, knot, form: Form::Java };
-                            write_java(&whole, &mut text).map_err(|_| failed())?;
+                            write_java(&whole, &mut text)?;
                         }
                     }
                     (Some(row), Some((len, _)), None) => {
                         if row.value(column, Form::Java).is_some() {
                             let value = edits.column(row, (side, column, len), Form::Java);
-                            write_java(&value, &mut text).map_err(|_| failed())?;
+                            write_java(&value, &mut text)?;
                         }
                     }
                     (Some(row), None, None) => {
                         if let Some(value) = row.value(column, Form::Java) {
-                            write_java(&value, &mut text).map_err(|_| failed())?;
+                            write_java(&value, &mut text)?;
                         }
                     }
                 }
             }
-            (RouteBy::Deleted, false) => text.extend(*b"false"),
-            (RouteBy::Deleted, true) => return Err(failed()),
+            (RouteBy::Deleted, false) => text.held.extend(*b"false"),
         }
-        let text = str::from_utf8(&text).unwrap_or_default();
+        let text = str::from_utf8(text.bytes()).unwrap_or_default();
         let topic = if text.trim_matches(|char| char <= ' ').is_empty() {
             base.place.topic.as_str()
         } else {

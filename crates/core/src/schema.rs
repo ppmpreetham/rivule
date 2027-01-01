@@ -33,6 +33,19 @@ pub enum Type {
     Struct,
 }
 
+const KINDS: [Type; 10] = [
+    Type::Int8,
+    Type::Int16,
+    Type::Int32,
+    Type::Int64,
+    Type::Boolean,
+    Type::String,
+    Type::Bytes,
+    Type::Array,
+    Type::Map,
+    Type::Struct,
+];
+
 impl Type {
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -49,6 +62,15 @@ impl Type {
             Self::Array => "ARRAY",
             Self::Map => "MAP",
             Self::Struct => "STRUCT",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "float" => Some(Self::Float),
+            "double" => Some(Self::Double),
+            _ => KINDS.into_iter().find(|kind| kind.name().eq_ignore_ascii_case(name)),
         }
     }
 }

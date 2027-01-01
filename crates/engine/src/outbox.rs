@@ -233,11 +233,47 @@ struct Trace {
 const SEGMENTS: usize = 16;
 const ENVELOPES: usize = 10_000 / SEGMENTS;
 const END: u8 = 0xff;
-const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
+pub const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const DATES: [&str; 3] =
     ["org.apache.kafka.connect.data.Date", "org.apache.kafka.connect.data.Time", CONNECT_TIMESTAMP];
 
 type Segments = Box<[LruCache<Box<[u8]>, Envelope>; SEGMENTS]>;
+
+pub fn java_class(kind: Type, name: Option<&str>) -> &'static str {
+    match (kind, name) {
+        (_, Some(DECIMAL)) => "java.math.BigDecimal",
+        (_, Some(name)) if DATES.contains(&name) => "java.util.Date",
+        (Type::Int8, _) => "java.lang.Byte",
+        (Type::Int16, _) => "java.lang.Short",
+        (Type::Int32, _) => "java.lang.Integer",
+        (Type::Int64, _) => "java.lang.Long",
+        (Type::Float, _) => "java.lang.Float",
+        (Type::Double, _) => "java.lang.Double",
+        (Type::Boolean, _) => "java.lang.Boolean",
+        (Type::String, _) => "java.lang.String",
+        (Type::Bytes, _) => "java.nio.HeapByteBuffer",
+        (Type::Array, _) => "java.util.ArrayList",
+        (Type::Map, _) => "java.util.HashMap",
+        (Type::Struct, _) => "org.apache.kafka.connect.data.Struct",
+    }
+}
+
+pub fn cast(class: &str, to: &str) -> String {
+    let place = |class: &str| {
+        if class.starts_with("java.") || class.starts_with('[') {
+            "module java.base of loader 'bootstrap'"
+        } else {
+            "unnamed module of loader 'app'"
+        }
+    };
+    let (from, into) = (place(class), place(to));
+    let head = format!("class {class} cannot be cast to class {to}");
+    if from == into {
+        format!("{head} ({class} and {to} are in {from})")
+    } else {
+        format!("{head} ({class} is in {from}; {to} is in {into})")
+    }
+}
 
 #[derive(Default)]
 pub struct Envelopes {
@@ -700,22 +736,7 @@ impl Outbox {
         }
         let schema = self.schema(row, self.key);
         let schema = schema.as_ref();
-        Err(Error::OutboxCombined(match (schema.r#type, schema.name.as_deref()) {
-            (_, Some(DECIMAL)) => "java.math.BigDecimal",
-            (_, Some(name)) if DATES.contains(&name) => "java.util.Date",
-            (Type::Int8, _) => "java.lang.Byte",
-            (Type::Int16, _) => "java.lang.Short",
-            (Type::Int32, _) => "java.lang.Integer",
-            (Type::Int64, _) => "java.lang.Long",
-            (Type::Float, _) => "java.lang.Float",
-            (Type::Double, _) => "java.lang.Double",
-            (Type::Boolean, _) => "java.lang.Boolean",
-            (Type::String, _) => "java.lang.String",
-            (Type::Bytes, _) => "java.nio.HeapByteBuffer",
-            (Type::Array, _) => "java.util.ArrayList",
-            (Type::Map, _) => "java.util.HashMap",
-            (Type::Struct, _) => "org.apache.kafka.connect.data.Struct",
-        }))
+        Err(Error::OutboxCombined(java_class(schema.r#type, schema.name.as_deref())))
     }
 
     pub fn headers(&self) -> impl Iterator<Item = &str> {

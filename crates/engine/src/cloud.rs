@@ -1,4 +1,4 @@
-use std::fmt::{self, Display, Formatter};
+use std::fmt::{self, Display, Formatter, Write as _};
 use std::io;
 use std::ops::Range;
 
@@ -24,12 +24,15 @@ use serde_json::value::RawValue;
 use super::context::Stamp;
 use super::edit::{Edited, Edits, STRINGIFIED, UNSOURCED};
 use super::header::Plain;
+use super::outbox::{DECIMAL, cast, java_class};
 use super::stringify::Retype;
 use super::transaction::FIELDS;
 use super::transform::Unwrap;
 use super::view::{Event as Record, Extra, View};
 
 const SOURCE_FIELDS: usize = 64;
+const LONG: &str = "java.lang.Long";
+const ORDERS: [&str; 2] = ["transaction.total_order", "transaction.data_collection_order"];
 const UNTRANSACTED: &str = "Field 'transaction' is not of type STRUCT";
 const UNTIMED: &str = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
 
@@ -255,7 +258,58 @@ impl Display for Unescaped<'_> {
 struct Entry<'a> {
     name: &'a str,
     kind: &'a str,
+    logical: Option<&'a str>,
     value: Scalar<'a>,
+}
+
+impl Entry<'_> {
+    fn checked(
+        &self,
+        long: bool,
+        schema: &str,
+        label: &dyn Display,
+    ) -> Result<(), rivule_format::Error> {
+        if matches!(self.value, Scalar::Null) {
+            return Ok(());
+        }
+        let class = match Type::from_name(self.kind) {
+            Some(Type::Bytes) if self.logical != Some(DECIMAL) => "[B",
+            Some(kind) => java_class(kind, self.logical),
+            None => self.kind,
+        };
+        if long && class != LONG {
+            return Err(failed(cast(class, LONG)));
+        }
+        let wanted = match schema {
+            "BOOLEAN" => "java.lang.Boolean",
+            "INT32" => "java.lang.Integer",
+            _ => "java.lang.String",
+        };
+        if long || class == wanted {
+            return Ok(());
+        }
+        let invalid = format!(
+            "Invalid Java object for schema with type {schema}: class {class} for field: \"{label}\""
+        );
+        Err(failed(invalid))
+    }
+
+    fn extended(&self) -> Result<(), rivule_format::Error> {
+        let schema = match self.kind {
+            "boolean" => "BOOLEAN",
+            "int8" | "int16" | "int32" => "INT32",
+            _ => "STRING",
+        };
+        self.checked(self.kind == "int64", schema, &Label(self.name))
+    }
+}
+
+struct Label<'a>(&'a str);
+
+impl Display for Label<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        extension_name(self.0).try_for_each(|letter| f.write_char(letter))
+    }
 }
 
 pub struct Carried<'a>(ArrayVec<Entry<'a>, SOURCE_FIELDS>);
@@ -263,6 +317,17 @@ pub struct Carried<'a>(ArrayVec<Entry<'a>, SOURCE_FIELDS>);
 impl Carried<'_> {
     fn get(&self, field: &str) -> Option<&Scalar<'_>> {
         self.0.iter().find(|entry| entry.name == field).map(|entry| &entry.value)
+    }
+
+    fn ordered(&self, label: &str) -> Result<(), rivule_format::Error> {
+        for at in 0..3 {
+            let Some(entry) = self.0.get(at) else {
+                let bounds = format!("Index {at} out of bounds for length {}", self.0.len());
+                return Err(failed(bounds));
+            };
+            entry.checked(at > 0, "STRING", &label)?;
+        }
+        Ok(())
     }
 
     fn put<M: SerializeMap>(&self, field: &str, name: &str, map: &mut M) -> Result<(), M::Error> {
@@ -475,6 +540,8 @@ struct Typed<'a> {
     field: &'a str,
     #[serde(rename = "type", default, borrow)]
     kind: &'a str,
+    #[serde(default, borrow)]
+    name: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -633,7 +700,7 @@ fn carried<'h>(
     for field in &fields.0 {
         let raw = entries.0.iter().find(|(name, _)| *name == field.field).map(|(_, raw)| *raw);
         let value = raw.map(Scalar::parse).transpose()?.unwrap_or(Scalar::Null);
-        let entry = Entry { name: field.field, kind: field.kind, value };
+        let entry = Entry { name: field.field, kind: field.kind, logical: field.name, value };
         carried.0.try_push(entry).map_err(|_| failed("the header struct has too many fields"))?;
     }
     Ok(carried)
@@ -911,6 +978,23 @@ impl<'a, R: Row, S: Source> Body<'a, R, S> {
         self.payload(cloud.whole(), Form::Java).is_none()
     }
 
+    pub fn unordered(&self, cloud: &Clouded, meta: &Meta<'_>) -> Result<(), rivule_format::Error> {
+        if cloud.extensions.is_none() {
+            return Ok(());
+        }
+        if let Some(header) = &meta.header {
+            header.source.0.iter().try_for_each(Entry::extended)?;
+            let carried = header.transaction.as_ref();
+            return carried.map_or(Ok(()), |carried| carried.ordered(&cloud.transaction[0]));
+        }
+        let edits = self.extra.edits;
+        let texted = || ORDERS.iter().any(|path| edits.texted(path, usize::MAX));
+        if self.stamp.transaction.is_some() && texted() {
+            return Err(failed(UNTIMED));
+        }
+        Ok(())
+    }
+
     pub fn encode_data(
         &self,
         cloud: &Clouded,
@@ -982,7 +1066,7 @@ impl<R: Row, S: Source> Event<'_, R, S> {
             );
         };
         map.serialize_entry("iodebeziumop", &header.op)?;
-        for Entry { name, kind, value } in &header.source.0 {
+        for Entry { name, kind, value, .. } in &header.source.0 {
             let mut label = ArrayString::<256>::new();
             for letter in extension_name(name) {
                 label.try_push(letter).map_err(M::Error::custom)?;
@@ -990,12 +1074,10 @@ impl<R: Row, S: Source> Event<'_, R, S> {
             map.serialize_entry(label.as_str(), &Attribute { kind, value })?;
         }
         let carried = header.transaction.as_ref();
-        for (label, field, kind) in [
-            (id, "id", "string"),
-            (total, "total_order", "int64"),
-            (order, "data_collection_order", "int64"),
-        ] {
-            let value = carried.and_then(|carried| carried.get(field)).unwrap_or(&Scalar::Null);
+        let labels = [(id, "string"), (total, "int64"), (order, "int64")];
+        for (at, (label, kind)) in labels.into_iter().enumerate() {
+            let entry = carried.and_then(|carried| carried.0.get(at));
+            let value = entry.map_or(&Scalar::Null, |entry| &entry.value);
             map.serialize_entry(&**label, &Attribute { kind, value })?;
         }
         Ok(())
@@ -1288,6 +1370,58 @@ mod tests {
         let expected =
             "Source field of type ARRAY cannot be converted into CloudEvents extension attribute.";
         assert_eq!(failure(nested, OP).err().as_deref(), Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn header_transactions_are_read_by_position_and_cast() -> Result<(), Box<dyn StdError>> {
+        let headed = codec(HEADED)?;
+        let cloud = Clouded { id: &["name"], ..clouded(codec(HEADED)?, true) };
+        let ordered = |transaction: &'static [u8]| {
+            let headers = [("source", SOURCE), ("op", OP), ("transaction", transaction)];
+            let (out, found) = found(&headed, &headers)?;
+            let meta = meta(&cloud, &out, &found)?;
+            let carried = meta.header.and_then(|header| header.transaction).ok_or("none")?;
+            let label = &cloud.transaction[0];
+            carried.ordered(label).map_err(|error| error.to_string())
+        };
+        assert_eq!(ordered(TRANSACTION), Ok(()));
+        let renamed = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"a"},{"type":"int64","field":"b"},{"type":"int64","field":"c"}]},"payload":{"a":"x","b":2,"c":null}}"#;
+        assert_eq!(ordered(renamed), Ok(()));
+        let short = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"id"}]},"payload":{"id":"x"}}"#;
+        assert_eq!(ordered(short), Err("Index 1 out of bounds for length 1".into()));
+        let numbered = br#"{"schema":{"type":"struct","fields":[{"type":"int64","field":"id"},{"type":"int64","field":"b"},{"type":"int64","field":"c"}]},"payload":{"id":7,"b":2,"c":1}}"#;
+        let invalid = "Invalid Java object for schema with type STRING: class java.lang.Long for field: \"iodebeziumtxid\"";
+        assert_eq!(ordered(numbered), Err(invalid.into()));
+        let texted = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"id"},{"type":"string","field":"b"},{"type":"int64","field":"c"}]},"payload":{"id":"x","b":"2","c":1}}"#;
+        let cast = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
+        assert_eq!(ordered(texted), Err(cast.into()));
+        let timed = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"id"},{"type":"int64","field":"b"},{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp","field":"c"}]},"payload":{"id":"x","b":2,"c":1}}"#;
+        let cast = "class java.util.Date cannot be cast to class java.lang.Long (java.util.Date and java.lang.Long are in module java.base of loader 'bootstrap')";
+        assert_eq!(ordered(timed), Err(cast.into()));
+        let bytes = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"id"},{"type":"bytes","field":"b"},{"type":"int64","field":"c"}]},"payload":{"id":"x","b":"AA==","c":1}}"#;
+        let cast = "class [B cannot be cast to class java.lang.Long ([B and java.lang.Long are in module java.base of loader 'bootstrap')";
+        assert_eq!(ordered(bytes), Err(cast.into()));
+        Ok(())
+    }
+
+    #[test]
+    fn header_source_attributes_fail_like_java() -> Result<(), Box<dyn StdError>> {
+        let headed = codec(HEADED)?;
+        let cloud = Clouded { id: &["name"], ..clouded(codec(HEADED)?, true) };
+        let checked = |source: &'static [u8]| {
+            let (out, found) = found(&headed, &[("source", source), ("op", OP)])?;
+            let meta = meta(&cloud, &out, &found)?;
+            let header = meta.header.ok_or("none")?;
+            header.source.0.iter().try_for_each(super::Entry::extended).map_err(|e| e.to_string())
+        };
+        assert_eq!(checked(SOURCE), Ok(()));
+        let short = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"string","field":"name"},{"type":"string","field":"db"},{"type":"int64","field":"ts_ms"},{"type":"int16","field":"x_y"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":1,"x_y":3}}"#;
+        let invalid = "Invalid Java object for schema with type INT32: class java.lang.Short for field: \"iodebeziumxy\"";
+        assert_eq!(checked(short), Err(invalid.into()));
+        let timed = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"string","field":"name"},{"type":"string","field":"db"},{"type":"int64","field":"ts_ms"},{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp","field":"t"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":1,"t":5}}"#;
+        let cast = "class java.util.Date cannot be cast to class java.lang.Long (java.util.Date and java.lang.Long are in module java.base of loader 'bootstrap')";
+        assert_eq!(checked(timed), Err(cast.into()));
         Ok(())
     }
 }

@@ -103,7 +103,7 @@ pub enum Error {
     OutboxRoute,
     #[error("the header {0} of drop.fields.header.name holds no list of fields")]
     DropHeader(Box<str>),
-    #[error("route.by.field names no text column {0}")]
+    #[error("{0}")]
     RouteField(Box<str>),
     #[error("PartitionRouting needs a valid {0}")]
     Partition(&'static str),
