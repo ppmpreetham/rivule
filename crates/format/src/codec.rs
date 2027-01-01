@@ -197,15 +197,15 @@ impl Settings {
     }
 }
 
-fn schema_content(text: Option<&str>) -> Result<(), Error> {
+fn schema_content(text: Option<&str>, replaces_null: bool) -> Result<(), Error> {
     let Some(text) = text.filter(|text| !text.is_empty()) else { return Ok(()) };
     let node = serde_json::Deserializer::from_str(text).into_iter::<Value>().next().transpose();
     let node = node.map_err(|_| Error::Converter(SCHEMA_CONTENT.into()))?;
-    let checked = node.as_ref().map_or(Ok(()), connect_schema);
+    let checked = node.as_ref().map_or(Ok(()), |node| connect_schema(node, replaces_null));
     checked.map_err(|text| Error::Converter(text.into()))
 }
 
-fn connect_schema(node: &Value) -> Result<(), Cow<'static, str>> {
+fn connect_schema(node: &Value, replaces_null: bool) -> Result<(), Cow<'static, str>> {
     if node.is_null() {
         return Ok(());
     }
@@ -219,13 +219,13 @@ fn connect_schema(node: &Value) -> Result<(), Cow<'static, str>> {
             None | Some(Value::Null) => {
                 return Err("Array schema did not specify the element type".into());
             }
-            Some(items) => connect_schema(items)?,
+            Some(items) => connect_schema(items, replaces_null)?,
         },
         Some("map") => {
             let keys = node.get("keys").ok_or("Map schema did not specify the key type")?;
             let values = node.get("values").ok_or("Map schema did not specify the value type")?;
-            connect_schema(keys)?;
-            connect_schema(values)?;
+            connect_schema(keys, replaces_null)?;
+            connect_schema(values, replaces_null)?;
             if keys.is_null() {
                 return Err("keySchema cannot be null.".into());
             }
@@ -240,7 +240,7 @@ fn connect_schema(node: &Value) -> Result<(), Cow<'static, str>> {
             for field in fields {
                 let name = field.get("field").and_then(Value::as_str);
                 let name = name.ok_or("Struct schema's field name not specified properly")?;
-                connect_schema(field)?;
+                connect_schema(field, replaces_null)?;
                 if name.is_empty() {
                     return Err("fieldName cannot be null.".into());
                 }
@@ -257,7 +257,7 @@ fn connect_schema(node: &Value) -> Result<(), Cow<'static, str>> {
     if parameters.is_some_and(|parameters| parameters.values().any(|value| !value.is_string())) {
         return Err("Schema parameters must have string values.".into());
     }
-    Ok(())
+    super::content::check_default(node, replaces_null)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,25 +479,6 @@ impl Settings {
     }
 
     fn cloud_apicurio(&self) -> Result<Option<Registry>, Error> {
-        let named = [
-            &self.ce_key_global,
-            &self.ce_value_global,
-            &self.ce_key_content,
-            &self.ce_value_content,
-        ];
-        if self
-            .ce_headers
-            .as_deref()
-            .is_some_and(|value| java_trim(value).eq_ignore_ascii_case("true"))
-            || named.iter().any(|name| name.is_some())
-        {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    "avro.apicurio.registry.headers.* has no effect on CloudEvents, as in Debezium"
-                );
-            });
-        }
         ApicurioText {
             url: self.ce_apicurio.as_deref(),
             auto_register: self.ce_auto_register.as_deref(),
@@ -515,10 +496,21 @@ impl Settings {
                 self.ce_secret.as_ref().map(Secret::expose),
                 self.ce_scope.as_deref(),
             ],
-            headers: None,
-            names: [None; 4],
+            headers: self.ce_headers.as_deref(),
+            names: [
+                self.ce_key_global.as_deref(),
+                self.ce_value_global.as_deref(),
+                self.ce_key_content.as_deref(),
+                self.ce_value_content.as_deref(),
+            ],
         }
         .registry()
+        .map(|registry| {
+            registry.map(|mut registry| {
+                registry.drop_id_headers();
+                registry
+            })
+        })
     }
 
     fn cloud(&self) -> CloudSettings {
@@ -548,7 +540,7 @@ impl Settings {
                     self.delegate_decimals.as_deref(),
                     self.delegate_replaces_null.as_deref(),
                 )?;
-                schema_content(self.delegate_schema_content.as_deref())?;
+                schema_content(self.delegate_schema_content.as_deref(), options.replaces_null)?;
                 Some(Plain::Json { schemas: self.delegate_schemas, options })
             }
             Some("org.apache.kafka.connect.storage.StringConverter") => Some(Plain::Text),
@@ -598,7 +590,7 @@ impl TryFrom<Settings> for Format {
                 Self::Registered(registry("json")?)
             }
             Encoding::Json | Encoding::JsonByteArray => {
-                schema_content(settings.schema_content.as_deref())?;
+                schema_content(settings.schema_content.as_deref(), options.replaces_null)?;
                 Self::Plain(Plain::Json { schemas: settings.schemas, options })
             }
             Encoding::SimpleString => Self::Plain(Plain::Text),
@@ -616,7 +608,8 @@ impl TryFrom<Settings> for Format {
                 }
                 if settings.ce_serializer.unwrap_or(CloudSerializer::Json) == CloudSerializer::Json
                 {
-                    schema_content(settings.ce_schema_content.as_deref())?;
+                    let options = json_options(None, settings.ce_replaces_null.as_deref())?;
+                    schema_content(settings.ce_schema_content.as_deref(), options.replaces_null)?;
                 }
                 let cloud = Cloud::new(settings.cloud(), settings.cloud_apicurio()?)?;
                 Self::CloudEvents(Box::new(cloud))
@@ -920,6 +913,20 @@ mod tests {
             bare.layered("debezium.format", "debezium.format.value", &super::ROLES)?;
         assert_eq!(value.encoding, super::Encoding::Json);
         Ok(())
+    }
+
+    #[test]
+    fn schema_content_defaults_are_checked_like_kafkas_json_converter() {
+        for line in include_str!("../data/defaults.tsv").lines() {
+            let (content, java) = line.split_once('\t').unwrap_or((line, ""));
+            let expected = java.split_once(": ").map(|(_, message)| message);
+            let checked =
+                super::schema_content(Some(content), true).err().map(|error| error.to_string());
+            assert_eq!(checked.as_deref(), expected, "{content}");
+        }
+        let kept = r#"{"type":"array","items":{"type":"int32","default":7},"default":[null]}"#;
+        let checked = super::schema_content(Some(kept), false).err().map(|error| error.to_string());
+        assert_eq!(checked.as_deref(), Some("Invalid null value for required INT32 field"));
     }
 
     #[test]
@@ -1247,8 +1254,120 @@ mod tests {
         assert_eq!(out, b"\0\0\0\0\x05\x02\x0e\x0a\x02k1");
         let nested = Schema::array(Schema::array(Type::Int32.into()));
         assert!(Root::try_from(&Schema::from(Type::Struct).field("a", nested)).is_err());
-        let date = Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
-        assert!(Root::try_from(&Schema::from(Type::Struct).field("d", date)).is_err());
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Hexed {
+        id: i32,
+        data: rivule_core::HexText<'static>,
+    }
+
+    #[test]
+    fn protobuf_leaves_out_empty_hex_bytes_like_proto3() -> Result<(), Box<dyn StdError>> {
+        let schema = Schema::logical(Type::Struct, "t.Value")
+            .field("id", Schema::from(Type::Int32))
+            .field("data", Schema::from(Type::Bytes));
+        let codec = Codec::Protobuf { id: 5, root: Root::try_from(&schema)? };
+        let (empty, full) = (b"\0\0\0\0\x05\0\x08\x02", b"\0\0\0\0\x05\0\x08\x02\x12\x01\xff");
+        for (text, java) in [("", &empty[..]), ("ff", &full[..])] {
+            let mut out = Vec::new();
+            codec.encode(
+                |form| Hexed { id: 2, data: rivule_core::HexText { text, form } },
+                &mut out,
+            )?;
+            assert_eq!(out, java);
+        }
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Timed {
+        id: i32,
+        d: Option<i64>,
+        t: i64,
+        ts: Option<i64>,
+        ds: [i64; 1],
+        ts2: Option<i64>,
+    }
+
+    fn timed(day: i64, t: i64, ts: Option<i64>) -> Timed {
+        Timed { id: 1, d: Some(day), t, ts, ds: [day], ts2: ts.map(|_| -1500) }
+    }
+
+    #[test]
+    fn protobuf_writes_connect_temporals_as_google_messages() -> Result<(), Box<dyn StdError>> {
+        let date = || Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Date");
+        let time = || Schema::logical(Type::Int32, "org.apache.kafka.connect.data.Time");
+        let stamp = || Schema::logical(Type::Int64, "org.apache.kafka.connect.data.Timestamp");
+        let schema = Schema::logical(Type::Struct, "srv.public.t.Value")
+            .field("id", Schema::from(Type::Int32))
+            .field("d", date().optional())
+            .field("t", time())
+            .field("ts", stamp().optional())
+            .field("ds", Schema::array(date()).optional())
+            .field("ts2", stamp().optional());
+        let root = Root::try_from(&schema)?;
+        let text = root.to_string();
+        let head = "syntax = \"proto3\";\npackage srv.public.t;\n\nimport \"google/type/date.proto\";\nimport \"google/type/timeofday.proto\";\nimport \"google/protobuf/timestamp.proto\";\n\nmessage Value {\n  int32 id = 1;\n  google.type.Date d = 2;\n  google.type.TimeOfDay t = 3;\n  google.protobuf.Timestamp ts = 4;\n  repeated google.type.Date ds = 5;\n  google.protobuf.Timestamp ts2 = 6;\n}\n";
+        assert_eq!(text, head);
+        let codec = Codec::Protobuf { id: 5, root };
+        let cases = [
+            (
+                timed(0, 0, Some(1234)),
+                "0801120708b20f100118011a002207080110809dca6f2a0708b20f1001180132 1108feffffffffffffffff011080cab5ee01",
+            ),
+            (
+                timed(19000, 45_296_789, None),
+                "0801120708e60f100118081a0c080c1022183820c0de9cf8022a0708e60f10011808",
+            ),
+            (
+                timed(-1, 45_296_789, Some(-86_400_001)),
+                "0801120708b10f100c181f1a0c080c1022183820c0de9cf802221108ffdcfaffffffffffff0110c08faedc032a0708b10f100c181f32 1108feffffffffffffffff011080cab5ee01",
+            ),
+            (
+                timed(-719_162, 45_296_789, Some(-719_162 * 86_400_000 + 1234)),
+                "080112060801100118031a0c080c1022183820c0de9cf8022210088192b8c398feffffff0110809dca6f2a06080110011803321108feffffffffffffffff011080cab5ee01",
+            ),
+            (
+                timed(-141_427, 45_296_789, None),
+                "0801120708ae0c100a180f1a0c080c1022183820c0de9cf8022a0708ae0c100a180f",
+            ),
+            (
+                timed(-719_893, 45_296_789, None),
+                "080112060802100118031a0c080c1022183820c0de9cf8022a06080210011803",
+            ),
+            (timed(2_932_896, 86_400_000, None), "08011207088f4e100c181f1a002a07088f4e100c181f"),
+        ];
+        for (event, java) in cases {
+            let mut out = Vec::new();
+            codec.encode(|_| &event, &mut out)?;
+            let java = hex::decode(format!("000000000500{}", java.replace(' ', "")))?;
+            assert_eq!(out, java);
+        }
+        let mut out = Vec::new();
+        let early =
+            codec.encode(|_| timed(-719_528, 0, Some(-719_528 * 86_400_000 + 1234)), &mut out);
+        assert_eq!(
+            early.map_err(|error| error.to_string()),
+            Err("cannot write Protobuf: Timestamp is not valid. See proto definition for valid values. Seconds (-62167219199) must be in range [-62,135,596,800, +253,402,300,799]. Nanos (234000000) must be in range [0, +999,999,999].".into())
+        );
+        let late = codec.encode(|_| timed(0, 86_400_001, None), &mut out);
+        assert_eq!(
+            late.map_err(|error| error.to_string()),
+            Err("cannot write Protobuf: Time values must use number of millis greater than 0 and less than 86400000".into())
+        );
+        let pair = Schema::logical(Type::Struct, "a.b.C").field("t", time()).field("x", date());
+        let text = Root::try_from(&pair)?.to_string();
+        assert!(text.contains("import \"google/type/timeofday.proto\";\nimport \"google/type/date.proto\";\n\nmessage C {"), "{text}");
+        for (schema, value, java) in
+            [(stamp().optional(), 1234, "00080110809dca6f"), (date(), 1, "0008b20f10011802")]
+        {
+            let codec = Codec::Protobuf { id: 5, root: Root::try_from(&schema)? };
+            let mut out = Vec::new();
+            codec.encode(|_| value, &mut out)?;
+            assert_eq!(out, hex::decode(format!("0000000005{java}"))?);
+        }
         Ok(())
     }
 
@@ -1424,6 +1543,27 @@ mod tests {
         assert!(shown.contains("Token(") && !shown.contains("Basic("), "{shown}");
         let exists = ApicurioText { if_exists: Some("SKIP"), ..text(None, None) };
         assert!(matches!(exists.registry(), Err(Error::Apicurio("auto-register.if-exists"))));
+        Ok(())
+    }
+
+    #[test]
+    fn cloudevents_check_apicurio_headers_enabled_but_write_no_id_headers()
+    -> Result<(), Box<dyn StdError>> {
+        let cloud = |enabled| {
+            settings(&[
+                ("", "cloudevents"),
+                (".avro.apicurio.registry.url", "http://registry"),
+                (".avro.apicurio.registry.headers.enabled", enabled),
+                (".avro.apicurio.registry.headers.value.contentid.name", "own"),
+            ])
+        };
+        let registry = cloud("true")?.cloud_apicurio()?.ok_or("no registry")?;
+        assert_eq!((registry.id_header(Role::Key), registry.id_header(Role::Value)), (None, None));
+        let invalid = "Invalid configuration property value for 'apicurio.registry.headers.enabled'. Expected a boolean-like value, but got a ' yes'.";
+        assert!(matches!(
+            cloud(" yes")?.cloud_apicurio(),
+            Err(Error::ApicurioOption(message)) if &*message == invalid
+        ));
         Ok(())
     }
 

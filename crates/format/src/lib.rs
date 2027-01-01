@@ -1,6 +1,7 @@
 mod avro;
 mod cloud;
 mod codec;
+mod content;
 mod proto;
 mod protobuf;
 mod registry;

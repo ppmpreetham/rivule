@@ -283,6 +283,12 @@ impl Registry {
         }
     }
 
+    pub fn drop_id_headers(&mut self) {
+        if let Some(apicurio) = &mut self.apicurio {
+            apicurio.headers = None;
+        }
+    }
+
     #[must_use]
     pub fn id_header(&self, role: Role) -> Option<&str> {
         let [key, value] = self.apicurio.as_ref()?.headers.as_ref()?;

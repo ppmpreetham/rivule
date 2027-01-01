@@ -5,13 +5,12 @@ use std::ops::Range;
 use arrayvec::{ArrayString, ArrayVec};
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Datelike, Timelike};
 use hifijson::escape::{Error as Escape, Lex as _};
 use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
 use hifijson::token::Lex as _;
 use hifijson::{Read as _, SliceLexer};
-use rivule_core::{Form, Row, Schema, Source, Type, serialize_text};
+use rivule_core::{Form, Row, Schema, Source, Type, java_calendar, serialize_text};
 use rivule_format::{
     CloudCodec, CloudData, CloudOrigin, Codec, JavaSink, extension_name, write_java, write_json,
 };
@@ -379,18 +378,22 @@ impl<S: Source> Display for Time<'_, S> {
         let mut digits = arrayvec::ArrayString::<24>::new();
         fmt::write(&mut digits, format_args!("{}", Field(self.0, "ts_ms")))?;
         let millis = digits.parse::<i64>().map_err(|_| fmt::Error)?;
-        let time = DateTime::from_timestamp_millis(millis).ok_or(fmt::Error)?;
-        let (date, clock) = (time.date_naive(), time.time());
+        Rfc3339(millis).fmt(f)
+    }
+}
+
+struct Rfc3339(i64);
+
+impl Display for Rfc3339 {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        const DAY: i64 = 86_400_000;
+        let (day, millis) = (self.0.div_euclid(DAY), self.0.rem_euclid(DAY));
+        let (year, month, date) = java_calendar(day);
+        let (hours, minutes) = (millis / 3_600_000, millis / 60_000 % 60);
+        let (seconds, millis) = (millis / 1000 % 60, millis % 1000);
         write!(
             f,
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            date.year(),
-            date.month(),
-            date.day(),
-            clock.hour(),
-            clock.minute(),
-            clock.second(),
-            time.timestamp_subsec_millis()
+            "{year:04}-{month:02}-{date:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}Z"
         )
     }
 }
@@ -1133,8 +1136,30 @@ mod tests {
     use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin, Codec};
     use serde_json::value::RawValue;
 
-    use super::{Clouded, Found, Meta, Scalar, label};
+    use super::{Clouded, Found, Meta, Rfc3339, Scalar, label};
     use crate::transaction::FIELDS;
+
+    #[test]
+    fn times_print_like_simple_date_format_in_utc() {
+        for (millis, java) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (1_234_567_890_123, "2009-02-13T23:31:30.123Z"),
+            (-12_219_292_800_000, "1582-10-15T00:00:00.000Z"),
+            (-12_219_292_800_001, "1582-10-04T23:59:59.999Z"),
+            (-62_135_596_800_000, "0001-01-03T00:00:00.000Z"),
+            (-62_198_755_200_000, "0002-01-03T00:00:00.000Z"),
+            (-62_198_755_200_001, "0002-01-02T23:59:59.999Z"),
+            (253_402_300_800_000, "10000-01-01T00:00:00.000Z"),
+            (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+            (-100_000_000_000_000, "1200-02-26T14:13:20.000Z"),
+            (i64::MAX, "292278994-08-17T07:12:55.807Z"),
+            (i64::MIN, "292269055-12-02T16:47:04.192Z"),
+            (8_640_000_000_000_000, "275760-09-13T00:00:00.000Z"),
+        ] {
+            assert_eq!(Rfc3339(millis).to_string(), java, "{millis}");
+        }
+    }
 
     const SCHEMA: &str = r#"{"type":"struct","fields":[],"optional":false,"name":"io.debezium.connector.test.Data"}"#;
     const TRACE: &[u8] = br#"{"schema":{"type":"string","optional":false},"payload":"00-a-b-01"}"#;

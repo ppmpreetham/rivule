@@ -1,9 +1,10 @@
 use std::cmp::Ordering;
-use std::fmt::{Debug, Display, Formatter, Result, UpperExp, Write};
+use std::fmt::{Debug, Display, Error, Formatter, LowerExp, Result, Write};
 use std::iter::repeat_n;
 use std::ops::Range;
+use std::str::FromStr;
 
-use arrayvec::ArrayString;
+use arrayvec::{ArrayString, ArrayVec};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -56,7 +57,7 @@ impl Display for JavaBytes {
 #[derive(Debug, Clone, Copy)]
 pub struct JavaReal<T>(pub T);
 
-impl<T: Copy + Debug + UpperExp + Into<f64>> Display for JavaReal<T> {
+impl<T: Copy + LowerExp + Into<f64> + FromStr> Display for JavaReal<T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         let (value, wide) = (self.0, self.0.into());
         if !wide.is_finite() {
@@ -67,24 +68,96 @@ impl<T: Copy + Debug + UpperExp + Into<f64>> Display for JavaReal<T> {
             };
             return f.write_str(text);
         }
-        if wide == 0.0 || PLAIN_REALS.contains(&wide.abs()) {
-            return write!(f, "{value:?}");
+        if wide == 0.0 {
+            return f.write_str(if wide.is_sign_negative() { "-0.0" } else { "0.0" });
         }
         let mut text = ArrayString::<32>::new();
-        write!(text, "{value:E}")?;
-        let (digits, power) = text.split_at(text.find('E').unwrap_or(text.len()));
-        f.write_str(digits)?;
-        if !digits.contains('.') {
-            f.write_str(".0")?;
+        write!(text, "{value:e}")?;
+        let (mantissa, power) = text.split_once('e').ok_or(Error)?;
+        let mut power = power.parse::<i32>().map_err(|_| Error)?;
+        let mut digits = mantissa.bytes().filter(u8::is_ascii_digit).collect::<Digits>();
+        let exact = |digits: &[u8], power| {
+            decimal::<T>(digits, power)
+                .is_some_and(|parsed| parsed.into().to_bits() == wide.abs().to_bits())
+        };
+        if let Some(even) = even_tie(wide.abs(), &digits, power).filter(|even| exact(even, power)) {
+            digits = even;
         }
-        f.write_str(power)
+        if digits.len() == 1
+            && let Some((two, shifted)) =
+                two_digits(wide.abs()).filter(|(two, shifted)| exact(two, *shifted))
+        {
+            (digits, power) = (two, shifted);
+        }
+        if wide.is_sign_negative() {
+            f.write_char('-')?;
+        }
+        let digit = |at: usize| char::from(digits.get(at).copied().unwrap_or(b'0'));
+        if !PLAIN_REALS.contains(&wide.abs()) {
+            f.write_char(digit(0))?;
+            f.write_char('.')?;
+            (1..digits.len().max(2)).try_for_each(|at| f.write_char(digit(at)))?;
+            return write!(f, "E{power}");
+        }
+        let Ok(whole) = usize::try_from(power).map(|power| power + 1) else {
+            f.write_str("0.")?;
+            (0..power.unsigned_abs() - 1).try_for_each(|_| f.write_char('0'))?;
+            return digits.iter().try_for_each(|&at| f.write_char(char::from(at)));
+        };
+        (0..whole).try_for_each(|at| f.write_char(digit(at)))?;
+        f.write_char('.')?;
+        (whole..digits.len().max(whole + 1)).try_for_each(|at| f.write_char(digit(at)))
     }
+}
+
+type Digits = ArrayVec<u8, 24>;
+
+fn decimal<T: FromStr>(digits: &[u8], power: i32) -> Option<T> {
+    let mut text = ArrayString::<40>::new();
+    text.try_push_str(str::from_utf8(digits).ok()?).ok()?;
+    write!(text, "e{}", power + 1 - i32::try_from(digits.len()).ok()?).ok()?;
+    text.parse().ok()
+}
+
+fn two_digits(magnitude: f64) -> Option<(Digits, i32)> {
+    let mut text = ArrayString::<32>::new();
+    write!(text, "{magnitude:.1e}").ok()?;
+    let (mantissa, exponent) = text.split_once('e')?;
+    let two = mantissa.bytes().filter(u8::is_ascii_digit).collect::<Digits>();
+    (two.last() != Some(&b'0')).then_some((two, exponent.parse().ok()?))
+}
+
+fn even_tie(magnitude: f64, digits: &[u8], power: i32) -> Option<Digits> {
+    let kept = digits.len();
+    let mut exact = ArrayString::<96>::new();
+    write!(exact, "{magnitude:.*e}", kept + 40).ok()?;
+    let (mantissa, exponent) = exact.split_once('e')?;
+    if exponent.parse() != Ok(power) {
+        return None;
+    }
+    let mut all = mantissa.bytes().filter(u8::is_ascii_digit);
+    let mut lower = all.by_ref().take(kept).collect::<Digits>();
+    if all.next() != Some(b'5') || all.any(|digit| digit != b'0') {
+        return None;
+    }
+    if lower.last().is_some_and(|last| last % 2 == 0) {
+        return Some(lower);
+    }
+    for digit in lower.iter_mut().rev() {
+        if *digit == b'9' {
+            *digit = b'0';
+        } else {
+            *digit += 1;
+            return Some(lower);
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct JavaFloat<T>(pub T, pub Form);
 
-impl<T: Copy + Debug + UpperExp + Into<f64> + Serialize> Serialize for JavaFloat<T> {
+impl<T: Copy + LowerExp + Into<f64> + FromStr + Serialize> Serialize for JavaFloat<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let Self(value, form) = *self;
         if value.into().is_finite() || form.is_binary() {
@@ -437,7 +510,8 @@ impl JavaDate {
     }
 }
 
-const fn calendar(day: i64) -> (i64, usize, i64) {
+#[must_use]
+pub const fn java_calendar(day: i64) -> (i64, i64, i64) {
     let julian = day + UNIX_JULIAN_DAY;
     let (century, rest) = if day >= GREGORIAN_DAY {
         let shifted = julian + 32_044;
@@ -451,7 +525,8 @@ const fn calendar(day: i64) -> (i64, usize, i64) {
     let month = (5 * days + 2).div_euclid(153);
     let date = days - (153 * month + 2).div_euclid(5) + 1;
     let year = century + years - 4800 + month / 10;
-    (year, (month + 2 - 12 * (month / 10)) as usize, date)
+    let year = if year > 0 { year } else { 1 - year };
+    (year, month + 3 - 12 * (month / 10), date)
 }
 
 struct ZonedDate<'z>(JavaDate, &'z JavaZone);
@@ -470,14 +545,13 @@ impl Display for ZonedDate<'_> {
         let name = zone.name(daylight);
         let millis = millis.saturating_add(shift * 1000);
         let (day, seconds) = (millis.div_euclid(DAY_MILLIS), millis.rem_euclid(DAY_MILLIS) / 1000);
-        let (year, month, date) = calendar(day);
+        let (year, month, date) = java_calendar(day);
         let weekday = WEEKDAYS[(day + 4).rem_euclid(7) as usize];
         let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-        let year = if year > 0 { year } else { 1 - year };
         write!(
             f,
             "{weekday} {} {date:02} {hours:02}:{minutes:02}:{seconds:02} {name} {year}",
-            MONTHS[month]
+            MONTHS[(month - 1) as usize]
         )
     }
 }
@@ -540,6 +614,60 @@ mod tests {
             out.extend_from_slice(b"\xC3\xA9z");
             java_utf8_in_place(&mut out, 1);
             assert_eq!(str::from_utf8(&out), Ok(format!("ab{java}\u{e9}z").as_str()), "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn reals_print_like_java_to_string() {
+        for (value, java) in [
+            (f32::from_bits(1_242_795_585), "2417552.2"),
+            (f32::from_bits(1_218_896_100), "341767.12"),
+            (f32::from_bits(3_370_839_860), "-481145.62"),
+            (f32::from_bits(3_341_989_392), "-45750.062"),
+            (f32::from_bits(1), "1.4E-45"),
+            (f32::from_bits(2), "2.8E-45"),
+            (f32::from_bits(3), "4.2E-45"),
+            (f32::from_bits(7), "9.8E-45"),
+            (f32::from_bits(11), "1.5E-44"),
+            (f32::from_bits(1_000), "1.401E-42"),
+            (f32::from_bits(8_388_608), "1.1754944E-38"),
+            (f32::from_bits(2_139_095_039), "3.4028235E38"),
+            (f32::from_bits(1_050_253_722), "0.3"),
+            (f32::from_bits(1_343_554_297), "1.0E10"),
+            (f32::from_bits(2_137_108_966), "3.0E38"),
+            (f32::from_bits(990_057_071), "0.002"),
+            (f32::from_bits(981_668_463), "0.001"),
+            (f32::from_bits(981_668_462), "9.999999E-4"),
+            (f32::from_bits(1_259_902_591), "9999999.0"),
+            (f32::from_bits(1_259_902_592), "1.0E7"),
+            (f32::from_bits(1_206_984_794), "123456.7"),
+            (f32::from_bits(1_036_831_949), "0.1"),
+            (f32::from_bits(1_120_403_456), "100.0"),
+            (f32::from_bits(1_065_353_216), "1.0"),
+            (f32::from_bits(3_223_322_624), "-2.5"),
+        ] {
+            assert_eq!(JavaReal(value).to_string(), java, "{value:e}");
+        }
+        for (value, java) in [
+            (f64::from_bits(13_722_468_064_597_901_312), "-5.960464477539063E-8"),
+            (f64::from_bits(14_055_057_970_426_710_554), "-1.0413415822666912E15"),
+            (f64::from_bits(14_007_506_890_548_760_832), "-7.099180973985312E11"),
+            (f64::from_bits(1), "4.9E-324"),
+            (f64::from_bits(2), "9.9E-324"),
+            (f64::from_bits(3), "1.5E-323"),
+            (f64::from_bits(5), "2.5E-323"),
+            (f64::from_bits(9_218_868_437_227_405_311), "1.7976931348623157E308"),
+            (f64::from_bits(4_950_912_855_330_343_670), "1.0E23"),
+            (f64::from_bits(4_566_758_108_544_739_836), "0.002"),
+            (f64::from_bits(4_599_075_939_470_750_516), "0.30000000000000004"),
+            (f64::from_bits(4_711_630_319_722_168_320), "1.0E7"),
+            (f64::from_bits(4_711_630_319_722_168_319), "9999999.999999998"),
+            (f64::from_bits(4_616_583_683_022_153_318), "4.35"),
+            (f64::from_bits(4_562_254_508_917_369_340), "0.001"),
+            (f64::from_bits(4_638_355_772_470_722_560), "123.0"),
+            (f64::from_bits(4_503_599_627_370_496), "2.2250738585072014E-308"),
+        ] {
+            assert_eq!(JavaReal(value).to_string(), java, "{value:e}");
         }
     }
 

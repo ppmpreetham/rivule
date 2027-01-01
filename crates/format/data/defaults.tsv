@@ -1,0 +1,89 @@
+{"type":"int32","default":5}	OK
+{"type":"int32","default":"x"}	OK
+{"type":"int32","default":null}	DataException: Invalid null value for required INT32 field
+{"type":"int32","optional":true,"default":null}	OK
+{"type":"int8","default":300}	OK
+{"type":"int8","default":1.5}	OK
+{"type":"boolean","default":"x"}	OK
+{"type":"string","default":5}	SchemaBuilderException: Invalid default value
+{"type":"string","optional":true,"default":5}	OK
+{"type":"string","default":"a"}	OK
+{"type":"bytes","default":"AA=="}	OK
+{"type":"bytes","default":"AA"}	DataException: Invalid bytes field
+{"type":"bytes","default":"A"}	DataException: Invalid bytes field
+{"type":"bytes","default":"AA="}	DataException: Invalid bytes field
+{"type":"bytes","default":" AA=="}	OK
+{"type":"bytes","default":"AA== "}	OK
+{"type":"bytes","default":"A A=="}	DataException: Invalid bytes field
+{"type":"bytes","default":"AA==AA=="}	OK
+{"type":"bytes","default":"a-_b"}	DataException: Invalid bytes field
+{"type":"bytes","default":"AAA="}	OK
+{"type":"bytes","default":""}	OK
+{"type":"bytes","default":"====" }	DataException: Invalid bytes field
+{"type":"bytes","default":"AB=="}	OK
+{"type":"bytes","default":"QUJD\nREVG"}	OK
+{"type":"bytes","default":5}	SchemaBuilderException: Invalid default value
+{"type":"bytes","optional":true,"default":5}	OK
+{"type":"array","items":{"type":"int32"},"default":[1,2]}	OK
+{"type":"array","items":{"type":"int32"},"default":"x"}	OK
+{"type":"array","items":{"type":"int32"},"default":{"a":1}}	OK
+{"type":"array","items":{"type":"int32"},"default":[null]}	DataException: Invalid null value for required INT32 field
+{"type":"array","items":{"type":"string"},"default":[5]}	SchemaBuilderException: Invalid default value
+{"type":"array","items":{"type":"string","optional":true},"default":[5]}	OK
+{"type":"array","items":{"type":"int32","default":7},"default":[null]}	OK
+{"type":"map","keys":{"type":"string"},"values":{"type":"int32"},"default":{"a":1}}	OK
+{"type":"map","keys":{"type":"string"},"values":{"type":"int32"},"default":[1]}	DataException: Maps with string fields should be encoded as JSON objects, but found ARRAY
+{"type":"map","keys":{"type":"int32"},"values":{"type":"int32"},"default":[[1,2]]}	OK
+{"type":"map","keys":{"type":"int32"},"values":{"type":"int32"},"default":{"a":1}}	DataException: Maps with non-string fields should be encoded as JSON array of tuples, but found OBJECT
+{"type":"map","keys":{"type":"int32"},"values":{"type":"int32"},"default":[1]}	DataException: Found invalid map entry instead of array tuple: NUMBER
+{"type":"map","keys":{"type":"int32"},"values":{"type":"int32"},"default":[[1]]}	DataException: Found invalid map entry, expected length 2 but found :1
+{"type":"map","keys":{"type":"bytes"},"values":{"type":"int32"},"default":[[5,1]]}	SchemaBuilderException: Invalid default value
+{"type":"map","keys":{"type":"string"},"values":{"type":"string"},"default":{"a":5}}	SchemaBuilderException: Invalid default value
+{"type":"struct","fields":[{"field":"a","type":"int32"}],"default":{"a":1}}	SchemaBuilderException: Invalid default value
+{"type":"struct","fields":[{"field":"a","type":"int32"}],"default":5}	DataException: Structs should be encoded as JSON objects, but found NUMBER
+{"type":"struct","fields":[{"field":"a","type":"int32"}],"default":{}}	DataException: Invalid null value for required INT32 field
+{"type":"struct","fields":[{"field":"a","type":"string"}],"default":{"a":5}}	DataException: Invalid value: null used for required field: "a", schema type: STRING
+{"type":"struct","optional":true,"fields":[{"field":"a","type":"int32"}],"default":null}	OK
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"int32"}]},"default":[{"a":1}]}	OK
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"string"}]},"default":[{"a":5}]}	DataException: Invalid value: null used for required field: "a", schema type: STRING
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"string"}]},"default":[{}]}	DataException: Invalid null value for required STRING field
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"int32","default":3}]},"default":[{}]}	OK
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"2"},"default":"AQ=="}	OK
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","default":"AQ=="}	DataException: Invalid bytes for Decimal field
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","default":1.5}	OK
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","default":true}	DataException: Invalid type for Decimal, underlying representation should be numeric or bytes but was BOOLEAN
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"2"},"default":""}	DataException: Invalid bytes for Decimal field
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"x"},"default":"AQ=="}	DataException: Invalid bytes for Decimal field
+{"type":"int32","name":"org.apache.kafka.connect.data.Date","default":5}	OK
+{"type":"int32","name":"org.apache.kafka.connect.data.Date","default":5.0}	DataException: Invalid type for Date, underlying representation should be integer but was NUMBER
+{"type":"int32","name":"org.apache.kafka.connect.data.Date","default":"5"}	DataException: Invalid type for Date, underlying representation should be integer but was STRING
+{"type":"int64","name":"org.apache.kafka.connect.data.Date","default":5000000000}	DataException: Invalid type for Date, underlying representation should be integer but was NUMBER
+{"type":"int32","name":"org.apache.kafka.connect.data.Time","default":86400000}	OK
+{"type":"int32","name":"org.apache.kafka.connect.data.Time","default":86400001}	DataException: Time values must use number of milliseconds greater than 0 and less than 86400000
+{"type":"int32","name":"org.apache.kafka.connect.data.Time","default":-1}	DataException: Time values must use number of milliseconds greater than 0 and less than 86400000
+{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp","default":5000000000}	OK
+{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp","default":5.0}	DataException: Invalid type for Timestamp, underlying representation should be integral but was NUMBER
+{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp","default":"5"}	DataException: Invalid type for Timestamp, underlying representation should be integral but was STRING
+{"type":"string","name":"org.apache.kafka.connect.data.Date","default":5}	OK
+{"type":"int32","name":"org.apache.kafka.connect.data.Date","default":null}	DataException: Invalid null value for required INT32 field
+{"type":"int32","name":"org.apache.kafka.connect.data.Date","optional":true,"default":null}	OK
+{"type":"map","keys":{"type":"string"},"values":{"type":"int32"},"default":{"a":null}}	DataException: Invalid null value for required INT32 field
+{"type":"map","keys":{"type":"string"},"values":{"type":"string"},"default":{"a":null}}	DataException: Invalid null value for required STRING field
+{"type":"map","keys":{"type":"int32"},"values":{"type":"bytes"},"default":[[1,5]]}	SchemaBuilderException: Invalid default value
+{"type":"struct","fields":[{"field":"a","type":"int32","default":"x"}]}	OK
+{"type":"struct","fields":[{"field":"a","type":"string","default":5}]}	SchemaBuilderException: Invalid default value
+{"type":"float","default":"x"}	OK
+{"type":"int64","default":1e30}	OK
+{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"2"},"default":"AA"}	DataException: Invalid bytes for Decimal field
+{"type":"array","items":{"type":"string"},"default":"x"}	OK
+{"type":"array","items":{"type":"string"},"default":{"a":5}}	SchemaBuilderException: Invalid default value
+{"type":"array","items":{"type":"array","items":{"type":"string"}},"default":[5]}	OK
+{"type":"map","keys":{"type":"string"},"values":{"type":"int32"},"default":5}	DataException: Maps with string fields should be encoded as JSON objects, but found NUMBER
+{"type":"struct","fields":[{"field":"a","type":"array","items":{"type":"string"}}],"default":{"a":[5]}}	DataException: Invalid value: null used for required element of array field: "a", schema type: STRING
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"array","items":{"type":"string"}}]},"default":[{"a":[5]}]}	DataException: Invalid value: null used for required element of array field: "a", schema type: STRING
+{"type":"array","items":{"type":"struct","fields":[{"field":"a","type":"string","optional":true}]},"default":[{"a":5}]}	OK
+{"type":"bytes","default":"AA==\n"}	OK
+{"type":"bytes","default":"AA\n=="}	DataException: Invalid bytes field
+{"type":"bytes","default":"\tAA=="}	OK
+{"type":"bytes","default":"AAAA\u0000"}	OK
+{"type":"string","default":"x","parameters":{"p":1}}	DataException: Schema parameters must have string values.

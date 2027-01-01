@@ -126,8 +126,12 @@ impl Serialize for Extensions {
             };
         }
         let mut map = serializer.serialize_map(Some(1 + usize::from(closed.is_some())))?;
+        let hashed = form == Form::Binary;
+        if let Some(closed) = closed.filter(|_| hashed) {
+            map.serialize_entry("closed", closed)?;
+        }
         map.serialize_entry("type", kind)?;
-        if let Some(closed) = closed {
+        if let Some(closed) = closed.filter(|_| !hashed) {
             map.serialize_entry("closed", closed)?;
         }
         map.end()
@@ -238,7 +242,7 @@ impl Serialize for Reshaped<'_, '_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ewkb, Form, Point};
+    use super::{Ewkb, Form, Geometry, Point, Shape};
 
     #[test]
     fn point_carries_its_wkb() {
@@ -269,6 +273,18 @@ mod tests {
         );
         for broken in ["0107000000000000", "01070000000000000Z", "0107000000000000000"] {
             assert!(json(broken, true).is_none(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn avro_path_extensions_follow_the_java_hash_map_order() {
+        for (form, first) in [(Form::Binary, "closed"), (Form::TEXT, "type"), (Form::Proto, "type")]
+        {
+            let path = Geometry::new("path", Some(true), Shape::LineString, &[(1.0, 2.0)], form);
+            let value = serde_json::to_value(&path).expect("json");
+            let keys =
+                value["extensions"].as_object().map(|map| map.keys().next().map(String::as_str));
+            assert_eq!(keys, Some(Some(first)), "{form:?}");
         }
     }
 
