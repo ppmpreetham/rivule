@@ -121,7 +121,56 @@ impl Display for Request {
     }
 }
 
+struct JavaKeys<'a>(Option<&'a Edge>);
+
+impl Display for JavaKeys<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Some(keys) = self.0 else { return f.write_str("null") };
+        f.write_str("[")?;
+        for (at, key) in keys.iter().enumerate() {
+            let separator = if at == 0 { "" } else { ", " };
+            write!(f, "{separator}{}", key.as_deref().unwrap_or("null"))?;
+        }
+        f.write_str("]")
+    }
+}
+
+struct JavaContext<'a>(&'a Queue);
+
+impl Display for JavaContext<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Queue { tables, position, resumed, .. } = self.0;
+        let (last, end) = match (position, resumed) {
+            (Some(position), _) => (position.last.as_ref(), Some(&position.end)),
+            (None, Some(((last, _), _))) => (Some(last), None),
+            (None, None) => (None, None),
+        };
+        let last = JavaKeys(last);
+        write!(
+            f,
+            "IncrementalSnapshotContext [windowOpened=false, chunkEndPosition={last}, dataCollectionsToSnapshot=["
+        )?;
+        for (at, request) in tables.iter().enumerate() {
+            let separator = if at == 0 { "" } else { ", " };
+            let Request { condition, surrogate, signal, .. } = request;
+            let correlation = Some(&**signal).filter(|signal| !signal.is_empty());
+            write!(
+                f,
+                "{separator}CollectionId{{id={request}, additionalCondition={}, surrogateKey={}, correlationId={}}}",
+                condition.as_deref().unwrap_or_default(),
+                surrogate.as_deref().unwrap_or_default(),
+                correlation.unwrap_or("null"),
+            )?;
+        }
+        write!(f, "], lastEventKeySent={last}, maximumKey={}]", JavaKeys(end))
+    }
+}
+
 impl Queue {
+    pub fn java_context(&self) -> impl Display + '_ {
+        JavaContext(self)
+    }
+
     pub fn first(&self) -> Option<&Request> {
         self.tables.front()
     }
@@ -408,6 +457,23 @@ mod tests {
             "incremental_snapshot_total_rows": "7",
             "incremental_snapshot_correlation_id": "sig-1"
         })
+    }
+
+    #[test]
+    fn the_context_is_shown_as_java_to_string() -> Result<(), serde_json::Error> {
+        let queue = serde_json::from_value::<Queue>(java_offset())?;
+        assert_eq!(
+            queue.java_context().to_string(),
+            "IncrementalSnapshotContext [windowOpened=false, chunkEndPosition=null, dataCollectionsToSnapshot=[CollectionId{id=public.a, additionalCondition=(id > 1), surrogateKey=, correlationId=sig-1}, CollectionId{id=public.b, additionalCondition=, surrogateKey=k, correlationId=null}], lastEventKeySent=null, maximumKey=[5]]"
+        );
+        let mut offset = java_offset();
+        offset["incremental_snapshot_primary_key"] = FIVE.into();
+        offset.as_object_mut().map(|map| map.remove("incremental_snapshot_maximum_key"));
+        let queue = serde_json::from_value::<Queue>(offset)?;
+        let text = queue.java_context().to_string();
+        assert!(text.contains("chunkEndPosition=[5], dataCollectionsToSnapshot=[CollectionId{"));
+        assert!(text.ends_with("lastEventKeySent=[5], maximumKey=null]"));
+        Ok(())
     }
 
     #[test]

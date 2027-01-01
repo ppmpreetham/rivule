@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::hash::{Hash, Hasher};
+use std::mem::take;
 
 use arrayvec::ArrayString;
 use indexmap::{Equivalent, IndexMap};
@@ -223,14 +224,28 @@ impl Transaction {
         self.counts.iter().take(self.active).map(|(name, &count)| (name, count))
     }
 
-    fn sort(&mut self) -> u32 {
-        let Self { counts, order, buckets, active, .. } = self;
+    fn arrange(&self, order: &mut JavaOrder, buckets: u32) -> u32 {
+        let Self { counts, active, .. } = self;
         let names = counts.keys().take(*active).map(|name| java_hash(name).unwrap_or_default());
         let name = |at| counts.get_index(at).map(|(name, _)| name);
-        order.sort_by(*buckets, names, |left, right| match (name(left), name(right)) {
+        order.sort_by(buckets, names, |left, right| match (name(left), name(right)) {
             (Some(left), Some(right)) => left.compare(right),
             _ => Ordering::Equal,
         })
+    }
+
+    fn sort(&mut self) -> u32 {
+        let mut order = take(&mut self.order);
+        let buckets = self.arrange(&mut order, self.buckets);
+        self.order = order;
+        buckets
+    }
+
+    #[must_use]
+    pub fn java_context(&self) -> TransactionContext<'_> {
+        let mut order = JavaOrder::default();
+        self.arrange(&mut order, BUCKETS);
+        TransactionContext { transaction: self, order }
     }
 
     fn ordered(&self) -> impl Iterator<Item = (&Name, i64)> {
@@ -304,6 +319,25 @@ impl Transaction {
             let at = self.enlist(name.lookup());
             self.counts[at] = count;
         }
+    }
+}
+
+pub struct TransactionContext<'a> {
+    transaction: &'a Transaction,
+    order: JavaOrder,
+}
+
+impl Display for TransactionContext<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Transaction { id, open, total, counts, .. } = self.transaction;
+        let id = if *open { id.as_str() } else { "null" };
+        write!(f, "TransactionContext [currentTransactionId={id}, perTableEventCount={{")?;
+        let entries = self.order.order().filter_map(|at| counts.get_index(at));
+        for (at, (name, count)) in entries.enumerate() {
+            let separator = if at == 0 { "" } else { ", " };
+            write!(f, "{separator}{name}={count}")?;
+        }
+        write!(f, "}}, totalEventCount={total}]")
     }
 }
 

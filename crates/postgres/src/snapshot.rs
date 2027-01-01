@@ -16,17 +16,17 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
 
 use super::catalog::{
-    Catalog, captured_tables, current_lsn, current_xid, has_rows, qualified, row_count, table_name,
-    transaction_micros,
+    Catalog, captured_tables, current_lsn, current_xid, ensure_publication, has_rows, qualified,
+    row_count, table_name, transaction_micros,
 };
 use super::commands::create;
 use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
-use super::offset::{Kept, Offset, Saved, Stored};
+use super::offset::{JavaContext, Kept, Offset, Saved, Stored};
 use super::pgoutput::Tuple;
-use super::slot::{self, Plan};
+use super::slot::{self, JavaLsn, Plan};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
 use super::table::{Column, Row, Table, check};
@@ -330,13 +330,16 @@ impl<'c> Connector<'c, Connected> {
         let stored = stored.and_then(Stored::saved);
         let reads = if empty && resumes { Reads::Never } else { reads };
         let saved = last.as_ref().or(stored.as_ref()).map(|saved| saved.offset);
+        let checks = !self.config.mismatch.seeks_offset();
+        let available = match saved.filter(|_| checks) {
+            Some(offset) => self.log_position(offset.processed).await?,
+            None => true,
+        };
         if !streams {
             validate(&self.client, self.config, &self.filters).await?;
-            let fresh = if reads != Reads::Never && !(resumes && saved.is_some()) {
-                Some(slot::state(&self.client, &self.config.slot).await?.is_none())
-            } else {
-                None
-            };
+            let found = self.slot_state().await?;
+            let fresh =
+                (reads != Reads::Never && !(resumes && saved.is_some())).then_some(found.is_none());
             self.started().await?;
             if let Some(fresh) = fresh {
                 let start = Start { reads: true, previous: running || saved.is_some() };
@@ -346,29 +349,24 @@ impl<'c> Connector<'c, Connected> {
             }
             return Ok(None);
         }
-        let found = slot::state(&self.client, &self.config.slot).await?;
-        let checks = !self.config.mismatch.seeks_offset();
-        let lost = saved.filter(|_| checks).and_then(|offset| match found {
-            Some(state) if state.restart <= offset.processed => None,
-            Some(state) => Some(Error::SlotAhead { slot: state.restart, offset: offset.processed }),
-            None => Some(Error::NoSlot(self.config.slot.as_str().into())),
-        });
-        if lost.is_some() {
+        let lost = !available;
+        if lost {
             tracing::warn!("Last recorded offset is no longer available on the server.");
-        }
-        let lost = match lost {
-            Some(error) if !recovers => return Err(error),
-            lost => lost,
-        };
-        if let Some(error) = &lost {
-            tracing::warn!(%error, "changes are lost, the tables are read again if configured");
+            if let Some(saved) = last.as_ref().or(stored.as_ref()).filter(|_| !recovers) {
+                let (server, database) = (&self.config.topic_prefix, &self.config.database);
+                let context = JavaContext { saved, server, database };
+                return Err(Error::Unavailable(context.to_string().into()));
+            }
+            tracing::info!(
+                "The last recorded offset is no longer available but we are in {} snapshot mode. Attempting to snapshot data to fill the gap.",
+                self.config.snapshot_name()
+            );
         }
         validate(&self.client, self.config, &self.filters).await?;
-        let first = Start {
-            reads: reads != Reads::Never,
-            previous: lost.is_none() && (running || saved.is_some()),
-        };
-        let saved = if lost.is_some() {
+        let found = self.slot_state().await?;
+        let first =
+            Start { reads: reads != Reads::Never, previous: !lost && (running || saved.is_some()) };
+        let saved = if lost {
             *last = None;
             self.engine.commit(&None::<Offset>).await?;
             None
@@ -411,6 +409,33 @@ impl<'c> Connector<'c, Connected> {
         Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
     }
 
+    async fn log_position(&self, stored: Lsn) -> Result<bool, Error> {
+        let slot = &self.config.slot;
+        match slot::state(&self.client, self.config).await {
+            Ok(Some(state)) => {
+                tracing::info!("Slot '{slot}' has restart LSN '{}'", JavaLsn(Some(state.restart)));
+                Ok(state.restart <= stored)
+            }
+            Ok(None) => Ok(false),
+            Err(error @ Error::Query(_)) => Err(Error::LogPosition(Box::new(error))),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn slot_state(&self) -> Result<Option<slot::State>, Error> {
+        match slot::state(&self.client, self.config).await {
+            Err(error @ Error::Query(_)) => {
+                let cause: &dyn std::error::Error = &error;
+                tracing::warn!(
+                    error = cause,
+                    "unable to load info of replication slot, Debezium will try to create the slot"
+                );
+                Ok(None)
+            }
+            found => found,
+        }
+    }
+
     async fn started(&self) -> Result<(), Error> {
         self.config.backoff.checked()?;
         let meters = self.engine.meters();
@@ -448,6 +473,7 @@ impl<'c> Connector<'c, Connected> {
     }
 
     async fn create_slot(&self, replication: &mut PgReplicationConnection) -> Result<Slot, Error> {
+        ensure_publication(&self.client, self.config, &self.filters).await?;
         let created = create(&self.client, replication, self.config).await;
         let (start, exported) = created.map_err(Error::slot_failed)?;
         Ok(Slot { start: Some(start.parse()?), exported, fresh: true })

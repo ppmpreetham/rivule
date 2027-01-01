@@ -63,13 +63,11 @@ pub enum Error {
     #[error("a filter is not a valid pattern")]
     Filter(#[from] regex::Error),
     #[error(
-        "the slot keeps changes only from {slot}, after the saved offset {offset}: changes between them are lost"
+        "The connector is trying to read change stream starting at {0}, but this is no longer available on the server. Reconfigure the connector to use a snapshot mode when needed."
     )]
-    SlotAhead { slot: Lsn, offset: Lsn },
-    #[error(
-        "the slot {0} does not exist, but an offset was saved: use snapshot.mode=when_needed to read the tables again"
-    )]
-    NoSlot(Box<str>),
+    Unavailable(Box<str>),
+    #[error("Unable to get last available log position")]
+    LogPosition(#[source] Box<Self>),
     #[error("{0}.include.list and {0}.exclude.list cannot be used together")]
     BothLists(&'static str),
     #[error("the publication or the replication slot cannot be prepared")]
@@ -96,8 +94,12 @@ pub enum Error {
     NoColumn(Box<str>, Box<str>),
     #[error("a replication message is malformed")]
     Malformed,
-    #[error("publication {0} does not exist and its automatic creation is disabled")]
-    NoPublication(Box<str>),
+    #[error("Publication autocreation is disabled, please create one and restart the connector.")]
+    NoPublication,
+    #[error(
+        "A logical publication for all tables named '{0}' for plugin 'PGOUTPUT' and database '{1}' is already active on the server and can not be altered. If you need to exclude some tables or include only specific subset, please recreate the publication with necessary configuration or let plugin recreate it by dropping existing publication. Otherwise please change the 'publication.autocreate.mode' property to 'all_tables'."
+    )]
+    AllTables(Box<str>, Box<str>),
     #[error("no table matches the filters for publication {0}")]
     NoTables(Box<str>),
     #[error("unknown option {0}")]
@@ -453,6 +455,19 @@ mod tests {
         assert!(!seek.is_retriable());
         let timeout = Error::PublicationTimeout(Box::new(server("57014", "canceled")));
         assert!(timeout.is_retriable());
+    }
+
+    #[test]
+    fn an_unreadable_or_lost_log_position_stops_the_connector_like_java() {
+        let unread = Error::LogPosition(Box::new(server("08006", "lost")));
+        assert_eq!(unread.to_string(), "Unable to get last available log position");
+        assert!(!unread.is_retriable());
+        let lost = Error::Unavailable("PostgresOffsetContext []".into());
+        assert!(!lost.is_retriable());
+        assert_eq!(
+            lost.to_string(),
+            "The connector is trying to read change stream starting at PostgresOffsetContext [], but this is no longer available on the server. Reconfigure the connector to use a snapshot mode when needed."
+        );
     }
 
     #[test]
