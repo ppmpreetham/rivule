@@ -2,6 +2,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::mem::replace;
 
 use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 use pg_walstream::Lsn;
 use rivule_core::Row as _;
 use tokio_postgres::SimpleQueryRow;
@@ -35,10 +36,15 @@ pub struct Window {
     close: Close,
     opened: bool,
     pub place: usize,
-    rows: Vec<Option<SimpleQueryRow>>,
+    slots: Slots<SimpleQueryRow>,
     pub end: Edge,
-    places: HashTable<usize>,
     hasher: RandomState,
+}
+
+struct Slots<T> {
+    rows: Vec<Option<T>>,
+    places: HashTable<usize>,
+    keyless: Option<usize>,
 }
 
 const fn row<'a>(table: &'a Table, config: &'a Config, row: &'a SimpleQueryRow) -> Row<'a> {
@@ -82,6 +88,54 @@ impl Bounds {
     }
 }
 
+impl<T> Slots<T> {
+    fn with_capacity(capacity: usize) -> Self {
+        let (rows, places) = (Vec::with_capacity(capacity), HashTable::with_capacity(capacity));
+        Self { rows, places, keyless: None }
+    }
+
+    fn put(&mut self, found: T, hash: impl Fn(&T) -> Option<u64>, same: impl Fn(&T, &T) -> bool) {
+        let Self { rows, places, keyless } = self;
+        let next = rows.len();
+        let at = match hash(&found) {
+            None => {
+                let at = *keyless;
+                *keyless = at.or(Some(next));
+                at
+            }
+            Some(code) => {
+                let kept = |at: usize| rows[at].as_ref();
+                let rehash = |at: &usize| kept(*at).and_then(&hash).unwrap_or_default();
+                let equal = |at: &usize| kept(*at).is_some_and(|kept| same(kept, &found));
+                match places.entry(code, equal, rehash) {
+                    Entry::Occupied(entry) => Some(*entry.get()),
+                    Entry::Vacant(entry) => {
+                        entry.insert(next);
+                        None
+                    }
+                }
+            }
+        };
+        match at {
+            Some(at) => rows[at] = Some(found),
+            None => rows.push(Some(found)),
+        }
+    }
+
+    fn forget(&mut self, code: u64, matches: impl Fn(&T) -> bool) {
+        let Self { rows, places, .. } = self;
+        let same = |at: &usize| rows[*at].as_ref().is_some_and(&matches);
+        if let Ok(place) = places.find_entry(code, same) {
+            let (at, _) = place.remove();
+            rows[at] = None;
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.rows.iter().flatten()
+    }
+}
+
 impl Window {
     pub fn new(
         close: Close,
@@ -90,16 +144,47 @@ impl Window {
         config: &Config,
     ) -> Self {
         let Filled { rows, end } = filled;
-        let hasher = RandomState::new();
-        let mut places = HashTable::with_capacity(rows.len());
-        let keys = || rows.iter().map_while(|found| row(table, config, found).key());
-        let hashes = keys().map(|key| hasher.hash_one(key)).collect::<Box<[_]>>();
-        for (at, hash) in hashes.iter().enumerate() {
-            places.insert_unique(*hash, at, |&at| hashes[at]);
-        }
-        let rows = rows.into_iter().map(Some).collect();
         let opened = matches!(close, Close::Position(_));
-        Self { close, opened, place, rows, end, places, hasher }
+        let slots = Slots::with_capacity(rows.len());
+        let mut window = Self { close, opened, place, slots, end, hasher: RandomState::new() };
+        window.fill(rows, table, config);
+        window
+    }
+
+    pub fn merge(
+        &mut self,
+        close: Close,
+        filled: Filled,
+        (place, table): (usize, &Table),
+        config: &Config,
+    ) {
+        let Filled { rows, end } = filled;
+        self.opened |= matches!(close, Close::Position(_));
+        (self.close, self.end) = (close, end);
+        if self.place != place {
+            self.slots.places.clear();
+            self.place = place;
+        }
+        self.fill(rows, table, config);
+    }
+
+    fn fill(&mut self, rows: Vec<SimpleQueryRow>, table: &Table, config: &Config) {
+        let Self { slots, hasher, .. } = self;
+        let hash = |found: &SimpleQueryRow| {
+            row(table, config, found).key().map(|key| hasher.hash_one(key))
+        };
+        let same = |kept: &SimpleQueryRow, found: &SimpleQueryRow| {
+            row(table, config, kept).key() == row(table, config, found).key()
+        };
+        rows.into_iter().for_each(|found| slots.put(found, hash, same));
+    }
+
+    pub fn abandon(&mut self) {
+        (self.close, self.opened) = (Close::Signal, false);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().next().is_none()
     }
 
     pub const fn bounds(&self) -> Option<&Bounds> {
@@ -141,15 +226,9 @@ impl Window {
         }
         let Some(changed) = changed else { return };
         let Some(key) = changed.key() else { return };
-        let Self { rows, places, hasher, .. } = self;
-        let same = |at: &usize| {
-            let found = rows[*at].as_ref().map(|found| row(changed.table, changed.config, found));
-            found.and_then(Row::key) == Some(key)
-        };
-        if let Ok(place) = places.find_entry(hasher.hash_one(key), same) {
-            let (at, _) = place.remove();
-            rows[at] = None;
-        }
+        let (table, config) = (changed.table, changed.config);
+        let matches = |kept: &SimpleQueryRow| row(table, config, kept).key() == Some(key);
+        self.slots.forget(self.hasher.hash_one(key), matches);
     }
 
     pub fn rows<'a>(
@@ -157,13 +236,64 @@ impl Window {
         table: &'a Table,
         config: &'a Config,
     ) -> impl Iterator<Item = Row<'a>> {
-        self.rows.iter().flatten().map(move |found| row(table, config, found))
+        self.slots.iter().map(move |found| row(table, config, found))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Bounds, Snapshot};
+    use std::hash::{BuildHasher, RandomState};
+
+    use super::{Bounds, Slots, Snapshot};
+
+    type Found = (Option<u8>, &'static str);
+
+    fn fill(slots: &mut Slots<Found>, hasher: &RandomState, rows: &[Found]) {
+        let hash = |found: &Found| found.0.map(|key| hasher.hash_one(key));
+        let same = |kept: &Found, found: &Found| kept.0 == found.0;
+        rows.iter().for_each(|&found| slots.put(found, hash, same));
+    }
+
+    fn kept(slots: &Slots<Found>) -> Vec<&'static str> {
+        slots.iter().map(|found| found.1).collect()
+    }
+
+    #[test]
+    fn a_row_read_again_under_a_kept_key_replaces_it_in_its_place_like_a_linked_hash_map() {
+        let (mut slots, hasher) = (Slots::with_capacity(4), RandomState::new());
+        fill(&mut slots, &hasher, &[(Some(1), "a"), (Some(2), "b"), (Some(1), "c")]);
+        assert_eq!(kept(&slots), ["c", "b"]);
+        fill(&mut slots, &hasher, &[(Some(3), "d"), (Some(2), "e")]);
+        assert_eq!(kept(&slots), ["c", "e", "d"]);
+    }
+
+    #[test]
+    fn rows_without_a_key_share_javas_null_key_so_only_the_last_is_kept() {
+        let (mut slots, hasher) = (Slots::with_capacity(3), RandomState::new());
+        fill(&mut slots, &hasher, &[(None, "a"), (None, "b"), (None, "c")]);
+        assert_eq!(kept(&slots), ["c"]);
+        fill(&mut slots, &hasher, &[(None, "d")]);
+        assert_eq!(kept(&slots), ["d"]);
+    }
+
+    #[test]
+    fn a_forgotten_row_read_again_goes_to_the_end() {
+        let (mut slots, hasher) = (Slots::with_capacity(3), RandomState::new());
+        fill(&mut slots, &hasher, &[(Some(1), "a"), (Some(2), "b")]);
+        slots.forget(hasher.hash_one(1_u8), |found| found.0 == Some(1));
+        assert_eq!(kept(&slots), ["b"]);
+        fill(&mut slots, &hasher, &[(Some(1), "c")]);
+        assert_eq!(kept(&slots), ["b", "c"]);
+    }
+
+    #[test]
+    fn keys_of_another_table_are_not_matched_after_the_index_is_cleared() {
+        let (mut slots, hasher) = (Slots::with_capacity(3), RandomState::new());
+        fill(&mut slots, &hasher, &[(Some(1), "a"), (None, "b")]);
+        slots.places.clear();
+        fill(&mut slots, &hasher, &[(Some(1), "c"), (None, "d")]);
+        assert_eq!(kept(&slots), ["a", "d", "c"]);
+    }
 
     fn snapshot(text: &str) -> Snapshot {
         Snapshot::parse(text).expect("a snapshot")

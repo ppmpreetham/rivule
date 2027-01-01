@@ -275,6 +275,14 @@ fn not_completed(requested: bool) {
 
 const NOTIFY: Duration = Duration::from_secs(5);
 
+async fn roll_back(client: &Client) {
+    match tokio::time::timeout(NOTIFY, client.batch_execute("ROLLBACK")).await {
+        Ok(Ok(())) => {}
+        Ok(Err(cause)) => tracing::warn!(%cause, "the snapshot transaction was not rolled back"),
+        Err(_) => tracing::warn!("the snapshot transaction was not rolled back in time"),
+    }
+}
+
 pub(super) async fn interrupted(engine: &mut Engine, requested: bool) {
     tracing::warn!("Snapshot was interrupted before completion");
     tracing::info!("Snapshot - Final stage");
@@ -787,17 +795,21 @@ impl Connector<'_, Positioned<'_>> {
             pause(config.snapshot_delay()).await;
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
-            let running = engine.meters().snapshot.is_running();
             engine.set_blocking(true);
+            let mut began = false;
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-            let read = catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset);
+            let read = async {
+                began = true;
+                catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset).await
+            };
             let attendance = Attendance::new(config, link, progress.stop);
             let read = attendance.unless_stopped(Box::pin(read)).await;
             engine.set_blocking(false);
             match read {
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    if !running && engine.meters().snapshot.is_running() {
+                    if began {
+                        roll_back(client).await;
                         interrupted(engine, true).await;
                     }
                     return Ok(());

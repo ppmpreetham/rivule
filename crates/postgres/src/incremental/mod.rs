@@ -40,6 +40,8 @@ use super::timescale;
 pub use self::queue::Queue;
 
 const STOP: &str = "stop-snapshot";
+const UNREAD: &str = r#"java.lang.NullPointerException: Cannot read the array length because "<parameter1>" is null"#;
+const ABANDONED: &str = r#"java.lang.NullPointerException: Cannot invoke "io.debezium.pipeline.source.snapshot.incremental.DataCollection.getId()" because the return value of "io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext.currentDataCollectionId()" is null"#;
 const NEW_TRANSACTION: &str = "SELECT (CASE pg_is_in_recovery() WHEN 't' THEN NULL::xid8 ELSE pg_current_xact_id() END) AS txid";
 const CURRENT_SNAPSHOT: &str = "SELECT pg_current_snapshot()::text";
 
@@ -48,6 +50,7 @@ pub struct Incremental {
     pub window: Option<Window>,
     chunk: Option<String>,
     paused: bool,
+    rejoin: bool,
     closed: bool,
     scanned: u64,
 }
@@ -62,11 +65,11 @@ struct Watermark {
 
 impl Incremental {
     pub fn is_ready(&self, queue: &Queue) -> bool {
-        self.window.is_none() && !self.paused && !queue.tables.is_empty()
+        (self.window.is_none() || self.rejoin) && !self.paused && !queue.tables.is_empty()
     }
 
     fn expects(&self, id: &str) -> bool {
-        self.window.is_some() && self.chunk.as_deref().is_some_and(|chunk| id.starts_with(chunk))
+        self.chunk.as_deref().is_some_and(|chunk| id.starts_with(chunk))
     }
 
     fn unexpected(&self, mark: &str, id: &str) {
@@ -337,9 +340,10 @@ async fn read_next(
     catalog: &mut Catalog<'_, '_>,
     queue: &mut Queue,
     scanned: &mut u64,
-    relations: &mut Relations,
+    (relations, window): (&mut Relations, &mut Option<Window>),
 ) -> Result<Option<(usize, Filled)>, Error> {
     while let Some(table) = queue.first().map(Request::name) {
+        let merging = window.as_ref().is_some_and(|window| !window.is_empty());
         let completion = match read_first(catalog, queue, relations).await {
             Ok(Some((place, filled))) => {
                 *scanned += filled.rows.len() as u64;
@@ -349,12 +353,24 @@ async fn read_next(
                 return Ok(Some((place, filled)));
             }
             Ok(None) if queue.position.is_none() => Completion::Empty,
+            Ok(None) if merging => {
+                tracing::warn!(
+                    error = UNREAD,
+                    "Error while executing incremental snapshot for table '{table}', skipping and continuing streaming"
+                );
+                *window = None;
+                finish(catalog.engine, queue, scanned, Completion::SqlException).await?;
+                return Ok(None);
+            }
             Ok(None) => Completion::Succeeded,
             Err(Error::NoTable) => {
                 unknown_schema(catalog, queue.first()).await;
                 Completion::UnknownSchema
             }
             Err(error) if error.skips_table() => {
+                if queue.position.is_some() {
+                    *window = None;
+                }
                 skipped(queue.first(), &error);
                 Completion::failed(&error)
             }
@@ -482,7 +498,14 @@ impl Connector<'_, Positioned<'_>> {
         let Self { config, filters, client, engine, hypertables, state } = self;
         let Positioned { link, saved, .. } = state;
         let queue = &mut saved.queue;
-        let (scanned, relations) = (&mut progress.incremental.scanned, &mut progress.tables);
+        let incremental = &mut progress.incremental;
+        incremental.rejoin = false;
+        if let (Some(window), Some(position)) = (&mut incremental.window, &mut queue.position) {
+            position.last = Some(take(&mut window.end));
+            queue.changed = true;
+        }
+        let (scanned, kept) = (&mut incremental.scanned, &mut incremental.window);
+        let relations = &mut progress.tables;
         let Some(request) = queue.first() else { return Ok(()) };
         let id = Uuid::now_v7().to_string();
         let mut watermark = Watermark::new(config, &id, request);
@@ -492,7 +515,7 @@ impl Connector<'_, Positioned<'_>> {
             }
             let low = if config.read_only { Some(current_snapshot(client).await?) } else { None };
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-            let filled = read_next(&mut catalog, queue, scanned, relations).await?;
+            let filled = read_next(&mut catalog, queue, scanned, (relations, kept)).await?;
             let close = match (&mut watermark, low) {
                 (Some(watermark), _) => {
                     emit(client, config, watermark, Mark::Close, &id).await?;
@@ -508,6 +531,7 @@ impl Connector<'_, Positioned<'_>> {
         let attendance = Attendance::new(config, link, progress.stop);
         match attendance.unless_stopped(Box::pin(read)).await {
             Err(error) if error.skips_table() => {
+                progress.incremental.window = None;
                 let queue = &mut saved.queue;
                 skipped(queue.first(), &error);
                 if !queue.tables.is_empty() {
@@ -528,12 +552,13 @@ impl Connector<'_, Positioned<'_>> {
                 }
             }
             read => {
-                let read = read?.flatten();
-                let tables = &progress.tables;
-                let window = read.map(|((place, filled), close)| {
-                    Window::new(close, filled, (place, tables.at(place)), config)
-                });
-                progress.incremental.window = window;
+                if let Some(((place, filled), close)) = read?.flatten() {
+                    let table = (place, progress.tables.at(place));
+                    match &mut progress.incremental.window {
+                        Some(window) => window.merge(close, filled, table, config),
+                        window => *window = Some(Window::new(close, filled, table, config)),
+                    }
+                }
             }
         }
         progress.incremental.chunk = Some(id);
@@ -603,8 +628,21 @@ impl Connector<'_, Positioned<'_>> {
         progress: &mut Progress<'_>,
         offset: &Offset,
     ) -> Result<bool, Error> {
-        let Some(window) = progress.incremental.window.take() else { return Ok(true) };
+        let Some(mut window) = progress.incremental.window.take() else { return Ok(true) };
         progress.incremental.closed = true;
+        if self.state.saved.queue.tables.is_empty() {
+            if !window.is_empty() {
+                let chunk = progress.incremental.chunk.as_deref().unwrap_or("null");
+                tracing::warn!(
+                    error = ABANDONED,
+                    "Action snapshot-window-close failed. The signal {chunk}-close may not have been processed."
+                );
+                window.abandon();
+                progress.incremental.window = Some(window);
+                progress.incremental.rejoin = true;
+            }
+            return Ok(true);
+        }
         let config = self.config;
         let Progress { tables, origin, stop, .. } = progress;
         let table = tables.at_mut(window.place);
@@ -623,7 +661,7 @@ impl Connector<'_, Positioned<'_>> {
         }
         let queue = &mut self.state.saved.queue;
         if let Some(position) = &mut queue.position {
-            position.last = Some(window.end);
+            position.last = Some(window.end).filter(|end| !end.is_empty());
         }
         queue.changed = true;
         Ok(true)
@@ -638,8 +676,12 @@ impl Connector<'_, Positioned<'_>> {
         match signal.action() {
             Ok(Action::Window(Mark::Close)) => {
                 if progress.incremental.expects(signal.id()) {
+                    let ended = self.state.saved.queue.tables.is_empty();
                     let released = self.release(progress, offset).await?;
                     if released {
+                        if ended {
+                            tracing::info!("Skipping read chunk because snapshot is not running");
+                        }
                         self.advance(progress).await?;
                     }
                     return Ok(released);
@@ -680,9 +722,9 @@ impl Connector<'_, Positioned<'_>> {
     pub(super) async fn obey(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         let mut at = 0;
         while let Some(signal) = self.state.saved.queue.signals.get(at) {
-            let Incremental { window, paused, closed, .. } = &progress.incremental;
+            let Incremental { window, paused, rejoin, closed, .. } = &progress.incremental;
             if signal.kind == STOP {
-                if window.is_some() || (*paused && !*closed) {
+                if (window.is_some() && !*rejoin) || (*paused && !*closed) {
                     at += 1;
                     continue;
                 }
@@ -700,15 +742,15 @@ impl Connector<'_, Positioned<'_>> {
             }
             let Self { engine, state, .. } = self;
             let queue = &mut state.saved.queue;
-            let paused = &mut progress.incremental.paused;
+            let Incremental { window, paused, rejoin, .. } = &mut progress.incremental;
             match action {
                 Ok(Action::Pause) if !*paused && !queue.tables.is_empty() => {
-                    *paused = true;
+                    (*paused, *rejoin) = (true, false);
                     engine.meters().snapshot.paused();
                     notify_listed(engine, queue, Status::Paused).await?;
                 }
                 Ok(Action::Resume) if *paused && !queue.tables.is_empty() => {
-                    *paused = false;
+                    (*paused, *rejoin) = (false, window.is_some());
                     engine.meters().snapshot.resumed();
                     notify_listed(engine, queue, Status::Resumed).await?;
                 }
