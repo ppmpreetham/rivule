@@ -104,8 +104,8 @@ pub enum Error {
     NoKey,
     #[error("the stored chunk position has {0} values for {1} key columns")]
     KeyLength(usize, usize),
-    #[error("Column '{0}' not found in result set for table '{1}'")]
-    NoColumn(Box<str>, Box<str>),
+    #[error("Column '{0}' not found in result set '{1}' for table '{2}'")]
+    NoColumn(Box<str>, Box<str>, Box<str>),
     #[error("a replication message is malformed")]
     Malformed,
     #[error("Publication autocreation is disabled, please create one and restart the connector.")]
@@ -332,13 +332,25 @@ impl Error {
         }
     }
 
+    pub(super) const fn ends_read(&self) -> bool {
+        matches!(*self, Self::NoColumn(..) | Self::RowSize)
+            || matches!(*self, Self::KeyLength(found, keys) if found > keys)
+    }
+
     pub(super) fn skips_table(&self) -> bool {
-        matches!(self, Self::NoTable | Self::NoKey | Self::KeyLength(..) | Self::Watermark(..))
-            || matches!(self, Self::Query(_))
-                && self.code().is_some_and(|code| {
-                    let lost = LOST.iter().any(|class| code.code().starts_with(class));
-                    code == SqlState::QUERY_CANCELED || !lost
-                })
+        matches!(
+            self,
+            Self::NoTable
+                | Self::NoKey
+                | Self::KeyLength(..)
+                | Self::Watermark(..)
+                | Self::NoColumn(..)
+                | Self::RowSize
+        ) || matches!(self, Self::Query(_))
+            && self.code().is_some_and(|code| {
+                let lost = LOST.iter().any(|class| code.code().starts_with(class));
+                code == SqlState::QUERY_CANCELED || !lost
+            })
     }
 
     pub(super) fn is_lost(&self) -> bool {
@@ -551,5 +563,15 @@ mod tests {
         assert!(lost.skips_table() && lost.is_lost() && !lost.is_retriable());
         let missing = Error::Watermark(Mark::Close, Box::new(Error::NoTable));
         assert!(missing.skips_table() && !missing.is_lost());
+    }
+
+    #[test]
+    fn errors_java_throws_outside_its_chunk_catch_end_the_read() {
+        let unknown = Error::NoColumn("g".into(), "id, g".into(), "s.t".into());
+        assert!(unknown.skips_table() && unknown.ends_read() && !unknown.is_lost());
+        assert!(Error::KeyLength(3, 2).ends_read() && Error::KeyLength(3, 2).skips_table());
+        assert!(!Error::KeyLength(1, 2).ends_read() && Error::KeyLength(1, 2).skips_table());
+        assert!(Error::RowSize.ends_read() && Error::RowSize.skips_table());
+        assert!(!Error::NoKey.ends_read() && !Error::NoTable.ends_read());
     }
 }

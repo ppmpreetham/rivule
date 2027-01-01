@@ -1380,6 +1380,10 @@ impl<'c> Filters<'c> {
         keys.flat_map(|set| (0..names.len()).filter(move |&at| set.is_match(&names[at]))).collect()
     }
 
+    pub const fn filters_columns(&self) -> bool {
+        self.columns.include.is_some() || self.columns.exclude.is_some()
+    }
+
     pub fn column(&self, schema: &str, table: &str, column: &str) -> bool {
         self.columns.accepts(&format!("{schema}.{table}.{column}"))
     }

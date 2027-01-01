@@ -8,7 +8,7 @@ use chrono::Utc;
 use futures_util::TryStreamExt;
 use pg_walstream::Lsn;
 use regex::RegexSet;
-use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
+use rivule_core::{Change, SnapshotRecord, java_compare};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
 use serde_json::value::RawValue;
@@ -164,19 +164,7 @@ fn tuple<'r>(row: &'r SimpleQueryRow, picks: &'r Picks) -> Tuple<'r> {
     picks.as_deref().map_or(Tuple::Row(row), |at| Tuple::Picked(row, at))
 }
 
-fn pick<'n>(columns: &[Column], names: &[&'n str]) -> Result<Box<[Option<usize>]>, &'n str> {
-    let mut picks = vec![None; columns.len()];
-    for (at, name) in names.iter().enumerate() {
-        let owner =
-            columns.iter().rposition(|column| same_name(&column.name, name)).ok_or(*name)?;
-        if let Some(pick) = picks.get_mut(owner) {
-            *pick = Some(at);
-        }
-    }
-    Ok(picks.into())
-}
-
-fn short(columns: &[Column], keys: &[usize], picks: &[Option<usize>]) -> bool {
+pub(crate) fn short(columns: &[Column], keys: &[usize], picks: &[Option<usize>]) -> bool {
     let width = picks.iter().rposition(Option::is_some).map_or(0, |at| at + 1);
     let mut rest = columns.iter().enumerate().skip(width);
     rest.any(|(at, column)| keys.contains(&at) || column.visible)
@@ -795,10 +783,8 @@ impl Catalog<'_, '_> {
                         if picks.is_none() && matches!(select, Select::Statement(_)) =>
                     {
                         let names = columns.iter().map(SimpleColumn::name).collect::<Vec<_>>();
-                        let picked = pick(&table.columns, &names);
-                        let unknown =
-                            |name: &str| Error::NoColumn(name.into(), (&*table.id).into());
-                        picks = Some(picked.map_err(unknown)?);
+                        picks =
+                            Some(table.pick(&names).map_err(|name| table.no_column(name, &names))?);
                         continue;
                     }
                     SimpleQueryMessage::Row(row) => row,
@@ -909,7 +895,7 @@ mod tests {
 
     use super::{
         Carried, Column, EMPTY, Offset, Place, RUNNING, Scope, cursor, first_rows_limit, locking,
-        marker, pick, short,
+        marker, short,
     };
 
     #[test]
@@ -969,16 +955,6 @@ mod tests {
 
     fn column(name: &str) -> Column {
         Column { name: name.into(), label: None, visible: true, field: None, mapping: None }
-    }
-
-    #[test]
-    fn a_select_statement_is_matched_by_column_name() {
-        let columns = ["id", "v", "w"].map(column);
-        assert_eq!(pick(&columns, &["V", "id", "x"]), Err("x"));
-        let picked = pick(&columns, &["V", "id", "v"]);
-        assert_eq!(picked.as_deref(), Ok(&[Some(1), Some(2), None][..]));
-        let shadowed = pick(&["a", "A"].map(column), &["a"]);
-        assert_eq!(shadowed.as_deref(), Ok(&[None, Some(0)][..]));
     }
 
     #[test]

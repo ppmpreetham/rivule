@@ -2,7 +2,7 @@ use std::hash::{Hash, Hasher};
 use std::iter::repeat;
 
 use postgres_protocol::escape::escape_identifier;
-use rivule_core::{Change, Fields, Form, Reshape, Row as Record, Scalar, Schema};
+use rivule_core::{Change, Fields, Form, Reshape, Row as Record, Scalar, Schema, same_name};
 use rivule_engine::Channel;
 use serde::ser::SerializeMap;
 use serde_json::value::to_raw_value;
@@ -40,6 +40,20 @@ impl Table {
         let columns = self.columns.iter().map(|column| escape_identifier(&column.name));
         let columns = columns.reduce(|list, column| list + ", " + &column).unwrap_or_default();
         format!("SELECT {columns} FROM {}", self.qualified())
+    }
+
+    pub fn no_column(&self, name: &str, found: &[&str]) -> Error {
+        Error::NoColumn(name.into(), found.join(", ").into(), (&*self.id).into())
+    }
+
+    pub fn pick<'n>(&self, names: &[&'n str]) -> Result<Box<[Option<usize>]>, &'n str> {
+        let mut picks = vec![None; self.columns.len()];
+        for (at, name) in names.iter().enumerate() {
+            let mut columns = self.columns.iter();
+            let owner = columns.rposition(|column| same_name(&column.name, name)).ok_or(*name)?;
+            picks[owner] = Some(at);
+        }
+        Ok(picks.into())
     }
 }
 
@@ -480,6 +494,27 @@ mod tests {
             chunk: None,
         };
         Table { id: "s.t".into(), dot: 1, columns, keys: Box::new([]), signals: false, channel }
+    }
+
+    #[test]
+    fn a_result_is_matched_by_column_name_like_javas_column_with_name() {
+        let plain = |name: &str| Column {
+            name: name.into(),
+            label: None,
+            visible: true,
+            field: None,
+            mapping: None,
+        };
+        let columns = table(["id", "v", "w"].map(plain).into());
+        assert_eq!(columns.pick(&["V", "id", "x"]), Err("x"));
+        let picked = columns.pick(&["V", "id", "v"]);
+        assert_eq!(picked.as_deref(), Ok(&[Some(1), Some(2), None][..]));
+        let shadowed = table(["a", "A"].map(plain).into());
+        assert_eq!(shadowed.pick(&["a"]).as_deref(), Ok(&[None, Some(0)][..]));
+        assert_eq!(
+            columns.no_column("x", &["V", "id", "x"]).to_string(),
+            "Column 'x' not found in result set 'V, id, x' for table 's.t'"
+        );
     }
 
     #[test]

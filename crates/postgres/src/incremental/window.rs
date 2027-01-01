@@ -36,9 +36,15 @@ pub struct Window {
     close: Close,
     opened: bool,
     pub place: usize,
-    slots: Slots<SimpleQueryRow>,
+    slots: Slots<Found>,
+    picks: Vec<Box<[Option<usize>]>>,
     pub end: Edge,
     hasher: RandomState,
+}
+
+struct Found {
+    row: SimpleQueryRow,
+    pick: usize,
 }
 
 struct Slots<T> {
@@ -47,8 +53,13 @@ struct Slots<T> {
     keyless: Option<usize>,
 }
 
-const fn row<'a>(table: &'a Table, config: &'a Config, row: &'a SimpleQueryRow) -> Row<'a> {
-    Row { table, config, tuple: Tuple::Row(row), old: None }
+fn row<'a>(
+    table: &'a Table,
+    config: &'a Config,
+    picks: &'a [Box<[Option<usize>]>],
+    found: &'a Found,
+) -> Row<'a> {
+    Row { table, config, tuple: Tuple::Picked(&found.row, &picks[found.pick]), old: None }
 }
 
 impl Snapshot {
@@ -143,11 +154,12 @@ impl Window {
         (place, table): (usize, &Table),
         config: &Config,
     ) -> Self {
-        let Filled { rows, end } = filled;
+        let Filled { rows, picks, end } = filled;
         let opened = matches!(close, Close::Position(_));
         let slots = Slots::with_capacity(rows.len());
-        let mut window = Self { close, opened, place, slots, end, hasher: RandomState::new() };
-        window.fill(rows, table, config);
+        let hasher = RandomState::new();
+        let mut window = Self { close, opened, place, slots, picks: Vec::new(), end, hasher };
+        window.fill(rows, picks, table, config);
         window
     }
 
@@ -158,25 +170,34 @@ impl Window {
         (place, table): (usize, &Table),
         config: &Config,
     ) {
-        let Filled { rows, end } = filled;
+        let Filled { rows, picks, end } = filled;
         self.opened |= matches!(close, Close::Position(_));
         (self.close, self.end) = (close, end);
         if self.place != place {
             self.slots.places.clear();
             self.place = place;
         }
-        self.fill(rows, table, config);
+        self.fill(rows, picks, table, config);
     }
 
-    fn fill(&mut self, rows: Vec<SimpleQueryRow>, table: &Table, config: &Config) {
-        let Self { slots, hasher, .. } = self;
-        let hash = |found: &SimpleQueryRow| {
-            row(table, config, found).key().map(|key| hasher.hash_one(key))
+    fn fill(
+        &mut self,
+        rows: Vec<SimpleQueryRow>,
+        picks: Box<[Option<usize>]>,
+        table: &Table,
+        config: &Config,
+    ) {
+        let Self { slots, picks: kept, hasher, .. } = self;
+        if kept.last() != Some(&picks) {
+            kept.push(picks);
+        }
+        let (kept, pick) = (&**kept, kept.len() - 1);
+        let hash =
+            |found: &Found| row(table, config, kept, found).key().map(|key| hasher.hash_one(key));
+        let same = |old: &Found, found: &Found| {
+            row(table, config, kept, old).key() == row(table, config, kept, found).key()
         };
-        let same = |kept: &SimpleQueryRow, found: &SimpleQueryRow| {
-            row(table, config, kept).key() == row(table, config, found).key()
-        };
-        rows.into_iter().for_each(|found| slots.put(found, hash, same));
+        rows.into_iter().for_each(|row| slots.put(Found { row, pick }, hash, same));
     }
 
     pub fn abandon(&mut self) {
@@ -226,8 +247,8 @@ impl Window {
         }
         let Some(changed) = changed else { return };
         let Some(key) = changed.key() else { return };
-        let (table, config) = (changed.table, changed.config);
-        let matches = |kept: &SimpleQueryRow| row(table, config, kept).key() == Some(key);
+        let (table, config, picks) = (changed.table, changed.config, &*self.picks);
+        let matches = |kept: &Found| row(table, config, picks, kept).key() == Some(key);
         self.slots.forget(self.hasher.hash_one(key), matches);
     }
 
@@ -236,7 +257,7 @@ impl Window {
         table: &'a Table,
         config: &'a Config,
     ) -> impl Iterator<Item = Row<'a>> {
-        self.slots.iter().map(move |found| row(table, config, found))
+        self.slots.iter().map(move |found| row(table, config, &self.picks, found))
     }
 }
 

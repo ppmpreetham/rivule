@@ -53,6 +53,7 @@ pub struct Incremental {
     paused: bool,
     rejoin: bool,
     closed: bool,
+    awaiting: bool,
     scanned: u64,
 }
 
@@ -66,7 +67,10 @@ struct Watermark {
 
 impl Incremental {
     pub fn is_ready(&self, queue: &Queue) -> bool {
-        (self.window.is_none() || self.rejoin) && !self.paused && !queue.tables.is_empty()
+        (self.window.is_none() || self.rejoin)
+            && !self.paused
+            && !self.awaiting
+            && !queue.tables.is_empty()
     }
 
     fn expects(&self, id: &str) -> bool {
@@ -331,7 +335,7 @@ async fn read_first(
         relations.put(table)
     };
     let table = relations.at(place);
-    let chunk = Chunk::describe(catalog.client, request, table)?;
+    let chunk = Chunk::describe(catalog.client, request, table, catalog.filters.filters_columns())?;
     if let Some(current) = position.as_mut() {
         current.classes = chunk.classes(false);
     } else {
@@ -385,6 +389,7 @@ async fn read_next(
                 unknown_schema(catalog, queue.first()).await;
                 Completion::UnknownSchema
             }
+            Err(error) if error.ends_read() => return Err(error),
             Err(error) if error.skips_table() => {
                 if queue.position.is_some() {
                     *window = None;
@@ -490,6 +495,14 @@ fn skipped(request: Option<&Request>, error: &Error) {
         Error::NoKey => tracing::warn!(
             "Incremental snapshot for table '{table}' skipped because the table has no primary keys"
         ),
+        Error::NoColumn(..) => tracing::warn!(
+            error = format!("java.lang.IllegalArgumentException: {error}"),
+            "Error while executing incremental snapshot for table '{table}', skipping and continuing streaming"
+        ),
+        Error::RowSize => tracing::warn!(
+            error = format!("org.apache.kafka.connect.errors.ConnectException: {error}"),
+            "Error while executing incremental snapshot for table '{table}', skipping and continuing streaming"
+        ),
         Error::KeyLength(found, keys) if found > keys => tracing::warn!(
             error = if surrogate {
                 format!("java.lang.IndexOutOfBoundsException: Index: {keys}, Size: {keys}")
@@ -561,13 +574,17 @@ impl Connector<'_, Positioned<'_>> {
                     let cause: &dyn std::error::Error = &error;
                     tracing::warn!(error = cause, "the catalog connection was not opened again");
                 }
-                if let (Error::Watermark(Mark::Close, _), Some(watermark)) =
-                    (&error, &mut watermark)
+                let opened = !matches!(error, Error::Watermark(Mark::Open, _));
+                if let Some(watermark) = watermark.as_mut().filter(|_| opened)
                     && !queue.tables.is_empty()
-                    && let Err(error) = emit(client, config, watermark, Mark::Close, &id).await
                 {
-                    let cause: &dyn std::error::Error = &error;
-                    tracing::error!(error = cause, "the window was not closed after an error");
+                    match emit(client, config, watermark, Mark::Close, &id).await {
+                        Ok(()) => progress.incremental.awaiting = true,
+                        Err(error) => {
+                            let cause: &dyn std::error::Error = &error;
+                            tracing::error!(error = cause, "Failed to close window after error");
+                        }
+                    }
                 }
             }
             read => {
@@ -696,6 +713,7 @@ impl Connector<'_, Positioned<'_>> {
         match signal.action() {
             Ok(Action::Window(Mark::Close)) => {
                 if progress.incremental.expects(signal.id()) {
+                    progress.incremental.awaiting = false;
                     let ended = self.state.saved.queue.tables.is_empty();
                     let released = self.release(progress, offset).await?;
                     if released {
@@ -932,6 +950,8 @@ mod tests {
         });
         assert!(!paused.is_ready(&queue));
         assert!(Incremental::default().is_ready(&queue));
+        let awaiting = Incremental { awaiting: true, ..Incremental::default() };
+        assert!(!awaiting.is_ready(&queue));
     }
 
     #[test]
