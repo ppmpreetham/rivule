@@ -77,7 +77,9 @@ impl Connector<'_, Positioned<'_>> {
         signal: &Signal,
     ) -> Result<(), Error> {
         match self.apply_changes(progress, signal).await {
-            Err(error @ (Error::Query(_) | Error::Engine(_))) => return Err(error),
+            Err(error @ (Error::Query(_) | Error::Engine(_) | Error::Unmatched(_))) => {
+                return Err(error);
+            }
             Err(Error::Signal(SignalError::Missing(field))) => tracing::warn!(
                 "Table changes signal '{}' has arrived but the requested field '{field}' is missing from data",
                 signal.id()
@@ -104,7 +106,7 @@ impl Connector<'_, Positioned<'_>> {
                 signal.id()
             );
             let (Some(table), Some((schema, name))) = (table, id.names()) else { continue };
-            if !self.filters.table(schema, name) {
+            if !self.filters.table(schema, name)? {
                 return Err(Error::NoTable);
             }
             let table = self.catalog().listed(schema, name, table).await?;

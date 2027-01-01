@@ -615,15 +615,15 @@ impl Catalog<'_, '_> {
         self.client.batch_execute(begin).await?;
         let mut offset = Offset { micros: transaction_micros(self.client).await?, ..*offset };
         let mut tables = captured_tables(self.client, self.filters).await?;
-        let others = tables
-            .extract_if(.., |row| {
-                let (schema, table) = (row.get(1), row.get(2));
-                !requested.as_ref().map_or_else(
-                    || self.filters.snapshots(schema, table),
-                    |requested| selects(requested, schema, table),
-                )
-            })
-            .collect::<Vec<_>>();
+        let chosen = tables.iter().map(|row| {
+            let (schema, table) = (row.get(1), row.get(2));
+            requested.as_ref().map_or_else(
+                || self.filters.snapshots(schema, table),
+                |requested| selects(requested, schema, table),
+            )
+        });
+        let mut chosen = chosen.collect::<Result<Vec<_>, _>>()?.into_iter();
+        let others = tables.extract_if(.., |_| !chosen.next().unwrap_or(true)).collect::<Vec<_>>();
         let notifies = self.engine.notifies();
         let snapshot = &self.engine.meters().snapshot;
         let named = |tables: &[Found]| tables.iter().map(table_name).collect::<Vec<_>>();
@@ -908,7 +908,9 @@ impl Connector<'_, Positioned<'_>> {
                     }
                     return Ok(());
                 }
-                Err(error @ (Error::Engine(_) | Error::Stopped)) => return Err(error),
+                Err(error @ (Error::Engine(_) | Error::Stopped | Error::Unmatched(_))) => {
+                    return Err(error);
+                }
                 Err(error) => {
                     let cause: &dyn std::error::Error = &error;
                     tracing::warn!(

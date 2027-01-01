@@ -94,7 +94,13 @@ async fn check(
             None => columns.push((name, size(row))),
         }
     }
-    columns.retain(|(name, _)| filters.column(schema, table, name));
+    let mut kept = Vec::with_capacity(columns.len());
+    for column in columns {
+        if filters.column(schema, table, column.0)? {
+            kept.push(column);
+        }
+    }
+    let columns = kept;
     let columns = match <[_; 3]>::try_from(columns) {
         Ok(columns) => columns,
         Err(columns) => return Ok(Some(counted(raw, columns.len()))),

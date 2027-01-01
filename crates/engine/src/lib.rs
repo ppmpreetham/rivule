@@ -66,6 +66,8 @@ pub enum Error {
     Pattern(#[from] regex::Error),
     #[error("the pattern {0:?} is not valid: {1}")]
     Expression(Box<str>, Box<str>),
+    #[error("the pattern {0:?} could not be matched against {1:?}: {2}")]
+    Unmatched(Box<str>, Box<str>, Box<str>),
     #[error("outbox events of schema version {0:?} carry payloads of different schemas")]
     OutboxVersion(Option<i32>),
     #[error("{0}")]
