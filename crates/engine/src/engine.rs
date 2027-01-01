@@ -655,9 +655,27 @@ impl Engine {
         write_constants(&layout.context, &mut draft)?;
         write_constants(headers, &mut draft)?;
         let delete = layout.path::<S>(paths, channel, Input::Delete, ask).await?;
-        if let Some(Path::Table(table)) = delete {
-            let additions = (None, &traced[..]);
-            write_additions(layout, &mut draft, table, table.shared, (event, stamp), additions)?;
+        match delete {
+            Some(Path::Table(table)) => {
+                let additions = (None, &traced[..]);
+                write_additions(
+                    layout,
+                    &mut draft,
+                    table,
+                    table.shared,
+                    (event, stamp),
+                    additions,
+                )?;
+            }
+            Some(Path::Gone(_, chunks)) => {
+                for (name, value) in chunks.iter().flat_map(|chunk| &chunk.headers) {
+                    draft.header(name, |out| {
+                        out.extend_from_slice(value);
+                        Ok::<_, Error>(())
+                    })?;
+                }
+            }
+            _ => {}
         }
         draft.finish();
         Ok(())
@@ -1023,7 +1041,9 @@ fn write<'c, R: Row, S: Source>(
     if unwrap.is_some_and(|unwrap| unwrap.drops(event.op)) {
         return Ok(None);
     }
-    if let Some(failure) = table.edits.failure(true) {
+    let delete = event.op == Operation::Delete;
+    let unvalued = unwrap.and_then(|unwrap| table.edits.unvalued(delete, unwrap.rewrites()));
+    if let Some(failure) = unvalued.or_else(|| table.edits.failure(true)) {
         return Err(Error::Stringify(failure.into()));
     }
     let edits = &table.edits;
@@ -1687,6 +1707,59 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_whole_stringified_block_fails_only_events_that_read_it()
+    -> Result<(), Box<dyn StdError>> {
+        let unstructured =
+            "Only Struct objects supported for [source field insertion], found: java.lang.String";
+        let routed = "Only Struct objects supported for [Read record to set topic routing for CREATE / UPDATE], found: java.lang.String";
+        let before = "Field 'before' is not of type STRUCT";
+        let unlooked = "Cannot look up fields on non-struct type";
+        let untexted = "route.by.field names no text column n";
+        let cases = [
+            ("before", "delete.tombstone.handling.mode=tombstone", (None, None)),
+            ("before", "delete.tombstone.handling.mode=rewrite", (None, Some(unstructured))),
+            ("before", "delete.tombstone.handling.mode=drop", (None, None)),
+            ("after", "delete.tombstone.handling.mode=tombstone", (Some(unstructured), None)),
+            ("after", "route.by.field=n", (Some(routed), Some(untexted))),
+            ("before", "route.by.field=n", (Some(untexted), Some(before))),
+            ("source", "add.fields=name", (Some(unlooked), None)),
+            ("source", "add.headers=name", (Some(unlooked), Some(unlooked))),
+        ];
+        for (fields, option, expected) in cases {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.transforms=s,u\n\
+                debezium.transforms.s.type=io.debezium.transforms.StringifyFields\n\
+                debezium.transforms.s.fields={fields}\n\
+                debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+                debezium.transforms.u.{option}\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let row = Schema::from(Type::Struct).field("n", Schema::from(Type::Int32));
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: None,
+                row: row.optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let origin = Origin { name: "n" };
+            let mut failed: [Option<String>; 2] = [None, None];
+            let changes = [Change::Create(Counted), Change::Delete(Counted)];
+            for (at, change) in changes.into_iter().enumerate() {
+                let emitted = engine.emit(&channel, change, origin, None).await;
+                failed[at] = emitted.err().map(|error| error.to_string());
+            }
+            let found = (failed[0].as_deref(), failed[1].as_deref());
+            assert_eq!(found, expected, "{fields} {option}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn added_headers_carry_the_text_an_earlier_stringify_made()
     -> Result<(), Box<dyn StdError>> {
         let text = "debezium.source.topic.prefix=t\n\
@@ -1997,6 +2070,35 @@ mod tests {
         assert_eq!(topics, ["ts.public.metrics", "ts.public.metrics", CHUNK_TOPIC, CHUNK_TOPIC]);
         let (_, created, _) = &lines[3];
         assert_eq!(created["payload"]["source"], json!({"schema": "public", "table": "metrics"}));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tombstone_keeps_the_chunk_headers_of_a_delete_a_later_step_drops()
+    -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.source.topic.prefix=t\n\
+            debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+            debezium.transforms=h,o\n\
+            debezium.transforms.h.type=io.debezium.connector.postgresql.transforms.timescaledb.TimescaleDb\n\
+            debezium.transforms.h.target.topic.prefix=ts\n\
+            debezium.transforms.o.type=io.debezium.transforms.outbox.EventRouter\n\
+            debezium.transforms.o.predicate=k\n\
+            debezium.predicates=k\n\
+            debezium.predicates.k.type=org.apache.kafka.connect.transforms.predicates.TopicNameMatches\n\
+            debezium.predicates.k.pattern=ts\\..*\n";
+        let mut engine = Engine::open(&Properties::parse(text)?, "test", leaked()).await?;
+        let links = [Link { transform: 0, from: None, parent: Some(metrics()) }];
+        let channel = engine.define(chunk_table(links.into())).await?;
+        let source = Located { schema: "_timescaledb_internal", table: "_hyper_1_2_chunk" };
+        engine.emit(&channel, Change::Delete(Line("b")), source, None).await?;
+        engine.batch.seal();
+        let messages = engine.batch.messages().collect::<Vec<_>>();
+        let [tombstone] = &messages[..] else { return Err("not one message".into()) };
+        assert_eq!((tombstone.topic, tombstone.value), (CHUNK_TOPIC, None));
+        let names = tombstone.headers().map(|(name, _)| name);
+        let names = names.filter(|name| !name.starts_with("__debezium.")).collect::<Vec<_>>();
+        let chunk = ["__debezium_timescaledb_chunk_table", "__debezium_timescaledb_chunk_schema"];
+        assert_eq!(names, chunk);
         Ok(())
     }
 

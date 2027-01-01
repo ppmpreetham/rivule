@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::Error;
 use super::cloud::{Clouded, connector};
 use super::context::{Stamp, envelope_schema, reference_schema, transaction_schema};
-use super::edit::{Edit, Edits, Texted};
+use super::edit::{Edit, Edits, Texted, UNLOOKED};
 use super::enforce::{Claimable, Enforce, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
@@ -34,6 +34,8 @@ const HEADER: Format = Format::Plain(Plain::Header);
 const LEGS: usize = 10_000;
 const ROUTE: usize = 1024;
 const VARIANTS: usize = 1024;
+const BEFORE: &str = "Field 'before' is not of type STRUCT";
+const ROUTED: &str = "Only Struct objects supported for [Read record to set topic routing for CREATE / UPDATE], found: java.lang.String";
 
 pub struct Layout {
     pub names: Option<Namer>,
@@ -96,14 +98,14 @@ pub enum Path {
     Outbox(Planned, Routes),
     Tombstone(Tombstone),
     Notice(Announcement),
-    Gone(Names),
+    Gone(Names, Box<[Chunked]>),
 }
 
 impl Path {
     pub const fn names(&self) -> Option<Names> {
         match self {
             Self::Table(table) => Some(table.names),
-            Self::Gone(names) => Some(*names),
+            Self::Gone(names, _) => Some(*names),
             Self::Routed(_) | Self::Outbox(..) | Self::Tombstone(_) | Self::Notice(_) => None,
         }
     }
@@ -529,7 +531,7 @@ impl Layout {
 
     async fn build<S: Source>(&self, plan: &Plan, channel: &Channel) -> Result<Path, Error> {
         if plan.gone {
-            return Ok(Path::Gone(plan.names));
+            return Ok(Path::Gone(plan.names, self.chunked(plan, channel.chunk.as_ref())?));
         }
         let Channel { key, row, .. } = channel;
         let key = key.as_ref();
@@ -586,11 +588,17 @@ impl Layout {
         ask: impl FnMut(Question, &Probed) -> Result<bool, Error>,
     ) -> Result<Option<&'t mut Path>, Error> {
         let Rerouted { base, column, edits, name, legs } = routed;
+        if let Some(failure) = edits.failure(false) {
+            return Err(Error::Stringify(failure.into()));
+        }
         if self.transforms.unwrap(base.unwrap).is_some_and(|unwrap| unwrap.drops(event.op)) {
             return Ok(None);
         }
         let failed = || Error::RouteField(name.as_ref().into());
         let deleted = event.op == Operation::Delete;
+        if edits.unstructured(!deleted) {
+            return Err(Error::Stringify(if deleted { BEFORE } else { ROUTED }.into()));
+        }
         let mut text = ArrayVec::<u8, ROUTE>::new();
         match (column.ok_or_else(failed)?, deleted) {
             (RouteBy::Column(column, raw, whole), _) => {
@@ -1235,7 +1243,7 @@ fn flatten(
             ["source", ref rest @ ..] => (Place::Source, rest),
             ["transaction", ref rest @ ..] => (Place::Transaction, rest),
             [whole @ ("before" | "after")] => {
-                edits.fail(format!("Field '{whole}' is not of type STRUCT").into(), false);
+                edits.unstruct(whole == "after");
                 continue;
             }
             ref field => (Place::Envelope, field),
@@ -1246,8 +1254,10 @@ fn flatten(
                 let headers = unwrap.into_iter().flat_map(|unwrap| &unwrap.headers);
                 let headed =
                     place != Place::Envelope && headers.into_iter().any(|of| of.place == place);
-                if headed || read.into_iter().next().is_some() {
-                    edits.fail("Cannot look up fields on non-struct type".into(), false);
+                if headed {
+                    edits.fail(UNLOOKED.into(), false);
+                } else if read.into_iter().next().is_some() {
+                    edits.look();
                 }
             }
             [field] => {
