@@ -20,6 +20,9 @@ use super::zone::Shift;
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 const CHAIN: usize = 3;
 const EDITED: usize = 1024;
+const UNSTRUCTURED: &str =
+    "Only Struct objects supported for [source field insertion], found: java.lang.String";
+pub const UNLOOKED: &str = "Cannot look up fields on non-struct type";
 pub const STRINGIFIED: Form =
     Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: false });
 
@@ -56,6 +59,8 @@ pub struct Edits {
     skipped: Vec<(usize, Box<str>, &'static str)>,
     paths: Targets,
     failure: Option<(Box<str>, bool)>,
+    unstructured: [bool; 2],
+    looks: bool,
     any: bool,
     step: usize,
     log: Vec<(usize, usize, usize)>,
@@ -198,6 +203,8 @@ impl Edits {
             skipped,
             paths,
             failure,
+            unstructured: [false; 2],
+            looks: false,
             any: false,
             step,
             log,
@@ -333,6 +340,28 @@ impl Edits {
 
     pub fn failure(&self, flat: bool) -> Option<&str> {
         self.failure.as_ref().filter(|(_, at)| *at == flat).map(|(failure, _)| &**failure)
+    }
+
+    pub const fn unstruct(&mut self, after: bool) {
+        self.unstructured[after as usize] = true;
+    }
+
+    pub const fn look(&mut self) {
+        self.looks = true;
+    }
+
+    pub const fn unstructured(&self, after: bool) -> bool {
+        self.unstructured[after as usize]
+    }
+
+    pub const fn unvalued(&self, delete: bool, rewrites: bool) -> Option<&'static str> {
+        if delete && !rewrites {
+            return None;
+        }
+        if self.unstructured(!delete) {
+            return Some(UNSTRUCTURED);
+        }
+        if self.looks { Some(UNLOOKED) } else { None }
     }
 
     pub const fn fails(&self) -> bool {
