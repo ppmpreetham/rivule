@@ -4,6 +4,7 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use chrono::{Local, SubsecRound};
+use rivule_core::{java_concurrent_order, java_hash};
 use serde::Deserialize;
 use tokio::time::sleep;
 use tokio_postgres::{Client, Config, NoTls};
@@ -218,7 +219,13 @@ impl Jdbc {
         let select = &*jdbc.select;
         let rows = jdbc.link.retried(async |driver| driver.rows(select).await).await?;
         for (key, value) in rows {
-            let (Some(key), Some(value)) = (key, value) else { continue };
+            let (Some(key), Some(value)) = (key, value) else {
+                let cause = "java.lang.NullPointerException";
+                return Err(Error::Failed(
+                    "the offset table holds a null key or value".into(),
+                    cause.into(),
+                ));
+            };
             match jdbc.data.iter_mut().find(|(known, _)| *known == key) {
                 Some((_, old)) => *old = value,
                 None => jdbc.data.push((key, value)),
@@ -240,10 +247,13 @@ impl Jdbc {
             None => self.data.push((key.into(), value.into())),
         }
         let Self { link, delete, insert, data, sequence, .. } = self;
+        let hashes: Vec<i32> =
+            data.iter().map(|(key, _)| java_hash(key).unwrap_or_default()).collect();
+        let order = java_concurrent_order(&hashes);
         let written = async |driver: &mut Driver| {
             driver.begin().await?;
             driver.run(delete).await?;
-            for (key, value) in data.iter() {
+            for (key, value) in order.iter().map(|&at| &data[at]) {
                 let at = Local::now().naive_local().trunc_subsecs(3);
                 *sequence = sequence.wrapping_add(1);
                 let id = Uuid::new_v4().to_string();
@@ -333,6 +343,21 @@ mod tests {
             let fraction = at.rsplit_once('.').map_or(0, |(_, fraction)| fraction.len());
             assert!(fraction <= 3, "{at}");
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_row_without_a_value_fails_the_start_like_java() {
+        let path = std::env::temp_dir().join(format!("rivule-{}.db", uuid::Uuid::new_v4()));
+        let path = path.to_string_lossy().replace('\\', "/");
+        let mut store = Jdbc::open(sqlite(&path)).await.expect("opened");
+        store.save("a", "1").await.expect("saved");
+        drop(store);
+        let mut seen = sqlite(&path);
+        seen.select = "SELECT offset_key, NULL AS offset_val FROM %s".into();
+        let Err(error) = Jdbc::open(seen).await else { panic!("refused") };
+        let cause = std::error::Error::source(&error).expect("a cause").to_string();
+        assert_eq!(cause, "java.lang.NullPointerException");
         let _ = std::fs::remove_file(&path);
     }
 

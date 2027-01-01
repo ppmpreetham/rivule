@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
 use regex::{Regex, RegexBuilder, RegexSet};
-use rivule_config::{Entries, Properties, any_case, flag, java_int, java_split, java_trim};
+use rivule_config::{
+    Entries, Properties, any_case, flag, java_int, java_split, java_trim, split_patterns,
+};
 use rivule_core::{
     JavaOrder, Operation, identifier_parts, java_compare, java_hash, java_zone, java_zone_offset,
     table_id,
@@ -1247,11 +1249,6 @@ fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
 pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<RegexSet, regex::Error> {
     let patterns = lists.into_iter().flat_map(split_patterns);
     RegexSet::new(patterns.map(|pattern| format!("^(?i:{pattern})$")))
-}
-
-fn split_patterns(list: &str) -> Vec<String> {
-    let list = list.replace("\\,", "\0");
-    list.split(',').map(|pattern| java_trim(pattern).replace('\0', ",")).collect()
 }
 
 fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&str>) -> bool {

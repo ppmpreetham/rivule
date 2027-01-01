@@ -13,6 +13,7 @@ tiberius.workspace = true
 tokio-util.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
+fancy-regex.workspace = true
 flate2.workspace = true
 itoa.workspace = true
 lz4_flex.workspace = true

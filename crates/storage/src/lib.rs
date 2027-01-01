@@ -101,7 +101,7 @@ impl OffsetStore {
     pub async fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         match self {
             Self::Memory => Ok(None),
-            Self::ConfigMap(store) => store.load(key),
+            Self::ConfigMap(store) => Ok(store.load(key)),
             Self::File(store) => store.load(key),
             Self::Jdbc(store) => Ok(store.load(key)),
             Self::Kafka(store) => store.load(key),

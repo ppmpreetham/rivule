@@ -68,7 +68,7 @@ pub(crate) fn signer(keys: Option<(&str, &str)>, region: &str) -> Signer<Credent
 }
 
 pub(crate) fn service(region: &str, endpoint: Option<&str>) -> String {
-    let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+    let domain = rivule_client::cloud::aws_domain(region);
     endpoint.map_or_else(
         || format!("https://s3.{region}.{domain}"),
         |endpoint| endpoint.trim_end_matches('/').into(),

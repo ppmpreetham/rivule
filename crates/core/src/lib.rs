@@ -1,6 +1,7 @@
 mod bins;
 mod blob;
 mod changes;
+mod concurrent;
 mod deep;
 mod event;
 mod geometry;
@@ -22,6 +23,7 @@ pub use changes::{
     ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, Unparsed,
     identifier_parts, same_name, table_id,
 };
+pub use concurrent::java_concurrent_order;
 pub use deep::deep;
 pub use event::{
     Change, Chunk, Description, Fields, Link, Metadata, Operation, Parent, Reshape, Row, Scalar,

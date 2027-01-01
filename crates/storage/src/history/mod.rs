@@ -13,7 +13,7 @@ pub(crate) mod s3;
 use std::io;
 use std::path::Path;
 
-use rivule_config::{Properties, any_case, flag};
+use rivule_config::{Properties, any_case, flag, split_patterns};
 use serde::Deserialize;
 
 pub use record::{Document, Record};
@@ -28,6 +28,7 @@ use redis::Redis;
 
 pub const CLASS: &str = "debezium.source.schema.history.internal";
 pub(crate) const PREFIX: &str = "debezium.source.schema.history.internal.";
+const DDL_FILTER_KEY: &str = "debezium.source.internal.schema.history.internal.ddl.filter";
 const KAFKA: &str = "io.debezium.storage.kafka.history.KafkaSchemaHistory";
 const STORES: [&str; 10] = [
     "file.",
@@ -94,6 +95,17 @@ fn ddl_filter() -> Box<str> {
     DDL_FILTER.into()
 }
 
+fn checked(filter: &str) -> Result<(), Error> {
+    for pattern in split_patterns(filter) {
+        if let Err(error) = fancy_regex::Regex::new(&format!("(?is){pattern}")) {
+            return Err(Error::Store(
+                format!("the DDL filter {pattern} is not valid: {error}").into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Interning {
@@ -112,7 +124,7 @@ pub struct Recovery {
     pub captured_tables: bool,
     #[serde(rename = "store.only.captured.databases.ddl", default, deserialize_with = "flag")]
     pub captured_databases: bool,
-    #[serde(rename = "ddl.filter", default = "ddl_filter")]
+    #[serde(skip, default = "ddl_filter")]
     pub ddl_filter: Box<str>,
     #[serde(rename = "prefer.ddl", default, deserialize_with = "flag")]
     pub prefer_ddl: bool,
@@ -234,6 +246,10 @@ impl Configured {
         if recovery.connector_id.is_none() {
             recovery.connector_id = prefix.map(Into::into);
         }
+        if let Some(filter) = properties.get(DDL_FILTER_KEY) {
+            recovery.ddl_filter = filter.into();
+        }
+        checked(&recovery.ddl_filter)?;
         let recovery_name = recovery.name.as_deref();
         let plan = match properties.get(CLASS).map_or(KAFKA, str::trim) {
             "io.debezium.relational.history.MemorySchemaHistory" => Plan::Memory,
@@ -355,6 +371,21 @@ mod tests {
             (recovery.connector_class.as_deref(), recovery.connector_id.as_deref()),
             (Some("c"), Some("i"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_ddl_filter_is_an_internal_option_like_java() -> Result<(), Box<dyn std::error::Error>> {
+        let memory = "debezium.source.schema.history.internal=io.debezium.relational.history.MemorySchemaHistory\n";
+        let ignored = format!("{memory}debezium.source.schema.history.internal.ddl.filter=a.*\n");
+        let recovery = Configured::new(&Properties::parse(&ignored)?)?.recovery;
+        assert!(recovery.ddl_filter.starts_with("DROP TEMPORARY TABLE"));
+        let internal = "debezium.source.internal.schema.history.internal.ddl.filter";
+        let set = format!("{memory}{internal}=a.*,b\\\\,c\n");
+        let recovery = Configured::new(&Properties::parse(&set)?)?.recovery;
+        assert_eq!(&*recovery.ddl_filter, r"a.*,b\,c");
+        let bad = format!("{memory}{internal}=a(\n");
+        assert!(Configured::new(&Properties::parse(&bad)?).is_err());
         Ok(())
     }
 

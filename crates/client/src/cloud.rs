@@ -35,6 +35,43 @@ const AWS_TRANSIENT: [&str; 7] = [
     "RequestInTheFuture",
 ];
 
+const AWS_PARTITIONS: [(&str, &str); 6] = [
+    ("cn", "amazonaws.com.cn"),
+    ("us-iso", "c2s.ic.gov"),
+    ("us-isob", "sc2s.sgov.gov"),
+    ("eu-isoe", "cloud.adc-e.uk"),
+    ("us-isof", "csp.hci.ic.gov"),
+    ("eusc-de", "amazonaws.eu"),
+];
+
+fn in_partition(region: &str, prefix: &str) -> bool {
+    let word = |part: &str| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let rest = region.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('-'));
+    let split = rest.and_then(|rest| rest.split_once('-'));
+    split.is_some_and(|(name, number)| {
+        word(name) && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+#[must_use]
+pub fn aws_domain(region: &str) -> &'static str {
+    let global = match region {
+        "aws-cn-global" => Some("amazonaws.com.cn"),
+        "aws-iso-global" => Some("c2s.ic.gov"),
+        "aws-iso-b-global" => Some("sc2s.sgov.gov"),
+        _ => None,
+    };
+    if let Some(domain) = global {
+        return domain;
+    }
+    AWS_PARTITIONS
+        .iter()
+        .find(|(prefix, _)| in_partition(region, prefix))
+        .map_or("amazonaws.com", |(_, domain)| domain)
+}
+
 pub const AWS: Retry = Retry { tries: 4, transient: aws_transient, delay: aws_delay };
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +197,25 @@ mod tests {
     use http::StatusCode;
 
     use super::{AWS, aws_code};
+
+    #[test]
+    fn regions_take_the_domain_of_their_sdk_partition() {
+        for (region, domain) in [
+            ("eu-west-1", "amazonaws.com"),
+            ("us-gov-west-1", "amazonaws.com"),
+            ("cn-north-1", "amazonaws.com.cn"),
+            ("cn-north", "amazonaws.com"),
+            ("us-iso-east-1", "c2s.ic.gov"),
+            ("us-isob-east-1", "sc2s.sgov.gov"),
+            ("eu-isoe-west-1", "cloud.adc-e.uk"),
+            ("us-isof-south-1", "csp.hci.ic.gov"),
+            ("eusc-de-east-1", "amazonaws.eu"),
+            ("aws-cn-global", "amazonaws.com.cn"),
+            ("aws-iso-b-global", "sc2s.sgov.gov"),
+        ] {
+            assert_eq!(super::aws_domain(region), domain, "{region}");
+        }
+    }
 
     #[test]
     fn aws_errors_are_read_from_xml_and_json() {

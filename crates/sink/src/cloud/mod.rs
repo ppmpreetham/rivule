@@ -109,7 +109,7 @@ impl Aws {
                 .no_imds()
                 .build(),
         };
-        let domain = if region.starts_with("cn-") { "amazonaws.com.cn" } else { "amazonaws.com" };
+        let domain = rivule_client::cloud::aws_domain(&region);
         let url = endpoint.unwrap_or_else(|| format!("https://{service}.{region}.{domain}/"));
         let signer = Signer::new(default_context(), provider, RequestSigner::new(service, &region));
         Ok((Self { client: client(ANSWER)?, signer: Some(signer), sdk: AWS }, url))

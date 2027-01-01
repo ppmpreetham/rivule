@@ -343,7 +343,7 @@ impl<T: AsRef<str>> PartialEq for JavaText<T> {
 
 impl<T: AsRef<str>> Eq for JavaText<T> {}
 
-const fn spread(hash: i32) -> u32 {
+pub(crate) const fn spread(hash: i32) -> u32 {
     let hash = hash.cast_unsigned();
     hash ^ hash >> 16
 }

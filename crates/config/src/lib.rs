@@ -141,6 +141,12 @@ pub fn java_trim(text: &str) -> &str {
     text.trim_matches(|char| char <= ' ')
 }
 
+#[must_use]
+pub fn split_patterns(list: &str) -> Vec<String> {
+    let list = list.replace("\\,", "\0");
+    list.split(',').map(|pattern| java_trim(pattern).replace('\0', ",")).collect()
+}
+
 pub fn java_split(text: &str, separator: char) -> impl Iterator<Item = &str> {
     let kept = text.trim_end_matches(separator);
     kept.split(separator).filter(move |_| text.is_empty() || !kept.is_empty())
