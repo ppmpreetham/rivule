@@ -12,6 +12,7 @@ base64.workspace = true
 bytes.workspace = true
 cbc.workspace = true
 des.workspace = true
+fallible-iterator.workspace = true
 futures-util.workspace = true
 chrono.workspace = true
 hashbrown.workspace = true
@@ -21,7 +22,6 @@ md-5.workspace = true
 md2.workspace = true
 num-bigint.workspace = true
 p12-keystore.workspace = true
-pem.workspace = true
 pbkdf2.workspace = true
 pg_walstream.workspace = true
 pkcs12.workspace = true
@@ -43,16 +43,19 @@ sha1.workspace = true
 sha2.workspace = true
 sha3.workspace = true
 smallvec.workspace = true
-tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tokio-postgres.workspace = true
 tokio-rustls.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 whoami.workspace = true
 x509-cert.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

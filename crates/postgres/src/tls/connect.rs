@@ -182,15 +182,19 @@ fn binding(certificate: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+impl<S> Tls<S> {
+    pub fn binding(&self) -> Option<Vec<u8>> {
+        let (_, session) = self.0.get_ref();
+        session.peer_certificates().and_then(<[_]>::first).and_then(|peer| binding(peer))
+    }
+}
+
 impl<S> TlsStream for Tls<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     fn channel_binding(&self) -> ChannelBinding {
-        let (_, session) = self.0.get_ref();
-        let peer = session.peer_certificates().and_then(<[_]>::first);
-        peer.and_then(|peer| binding(peer))
-            .map_or_else(ChannelBinding::none, ChannelBinding::tls_server_end_point)
+        self.binding().map_or_else(ChannelBinding::none, ChannelBinding::tls_server_end_point)
     }
 }
 

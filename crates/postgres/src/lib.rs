@@ -14,6 +14,7 @@ mod message;
 mod notice;
 mod offset;
 mod pgoutput;
+mod replication;
 mod search;
 mod session;
 mod slot;

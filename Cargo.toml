@@ -31,6 +31,7 @@ des = "0.9"
 diqwest = "3"
 encoding_rs = "0.8"
 envy = "0.4"
+fallible-iterator = "0.2"
 futures-util = { version = "0.3", default-features = false }
 hashbrown = { version = "0.17", default-features = false, features = ["default-hasher"] }
 hex = { version = "0.4", features = ["serde"] }
