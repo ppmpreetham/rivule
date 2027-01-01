@@ -87,7 +87,7 @@ pub struct JavaFloat<T>(pub T, pub Form);
 impl<T: Copy + Debug + UpperExp + Into<f64> + Serialize> Serialize for JavaFloat<T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let Self(value, form) = *self;
-        if value.into().is_finite() || form == Form::Binary {
+        if value.into().is_finite() || form.is_binary() {
             value.serialize(serializer)
         } else {
             serializer.collect_str(&JavaReal(value))

@@ -485,7 +485,7 @@ pub fn write_text<T: Serialize + ?Sized, S: Serializer>(
     let text = Text(value, json);
     match form {
         Form::Text(_) => serializer.collect_str(&text),
-        Form::Binary | Form::Java | Form::String => {
+        Form::Binary | Form::Proto | Form::Java | Form::String => {
             serialize_buffered::<EDITED, S>(&text, serializer)
         }
     }

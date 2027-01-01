@@ -647,9 +647,8 @@ impl Codec {
         let value = &view(match self {
             Self::Json(options) | Self::JsonSchema(_, options) => Form::Text(*options),
             Self::Text | Self::Header => Form::String,
-            Self::Raw | Self::Avro { .. } | Self::Protobuf { .. } | Self::Bytes(_) | Self::Null => {
-                Form::Binary
-            }
+            Self::Protobuf { .. } => Form::Proto,
+            Self::Raw | Self::Avro { .. } | Self::Bytes(_) | Self::Null => Form::Binary,
         });
         match self {
             Self::Json(_) => text::write_json(value, out)?,
@@ -739,7 +738,8 @@ mod tests {
     use allocation_counter::measure;
     use chrono::NaiveDate;
     use rivule_core::{
-        Decimals, Form, JsonOptions, Moment, RawBytes, Schema, Structure, Structured, Type,
+        Blob, Decimals, Form, JsonOptions, Moment, RawBytes, Scaled, Schema, Structure, Structured,
+        Type,
     };
     use serde::Serialize;
 
@@ -1085,6 +1085,42 @@ mod tests {
             let length = u8::try_from(value.len())?;
             assert_eq!(out, [&b"\0\0\0\0\x05\0\x0a"[..], &[length], value].concat());
         }
+        Ok(())
+    }
+
+    #[derive(Serialize)]
+    struct Listed {
+        n: Scaled,
+    }
+
+    #[test]
+    fn protobuf_decimals_keep_the_scale_of_the_value_like_protobuf_data()
+    -> Result<(), Box<dyn StdError>> {
+        let decimal = || Schema::logical(Type::Bytes, DECIMAL).parameter("scale", "0");
+        let bare = Codec::Protobuf { id: 5, root: Root::try_from(&decimal())? };
+        let wrapped = Root::try_from(&Schema::from(Type::Struct).field("n", decimal()))?;
+        let wrapped = Codec::Protobuf { id: 5, root: wrapped };
+        let scaled =
+            |bytes: &[u8], scale, form| Scaled { value: Blob { bytes: bytes.into(), form }, scale };
+        for (bytes, scale, value) in [
+            (&[0, 150][..], 2, &b"\x0a\x08\x0a\x02\x00\x96\x10\x03\x18\x02"[..]),
+            (&[12], 0, b"\x0a\x05\x0a\x01\x0c\x10\x02"),
+            (&[0], 2, b"\x0a\x07\x0a\x01\x00\x10\x01\x18\x02"),
+            (&[0x80], 2, b"\x0a\x07\x0a\x01\x80\x10\x03\x18\x02"),
+            (&[0x30, 0x39], 3, b"\x0a\x08\x0a\x02\x30\x39\x10\x05\x18\x03"),
+        ] {
+            let mut out = Vec::new();
+            wrapped.encode(|form| Listed { n: scaled(bytes, scale, form) }, &mut out)?;
+            assert_eq!(out, [&b"\0\0\0\0\x05\0"[..], value].concat());
+        }
+        let mut out = Vec::new();
+        bare.encode(|form| scaled(&[0, 150], 2, form), &mut out)?;
+        assert_eq!(out, b"\0\0\0\0\x05\0\x0a\x02\x00\x96\x10\x03\x18\x02");
+        let text =
+            Root::try_from(&Schema::from(Type::Struct).field("n", Schema::from(Type::String)))?;
+        let text = Codec::Protobuf { id: 5, root: text };
+        let failed = text.encode(|form| Listed { n: scaled(&[1], 1, form) }, &mut Vec::new());
+        assert!(failed.is_err());
         Ok(())
     }
 

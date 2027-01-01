@@ -4,6 +4,7 @@ use std::iter::repeat_n;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
 use num_bigint::BigInt;
+use serde::ser::SerializeTupleStruct;
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
@@ -12,6 +13,7 @@ use super::{JavaBuffer, JavaBytes, JavaDecimal};
 
 const I128_DIGITS: usize = 38;
 const CHUNK: usize = 48;
+pub const SCALED: &str = "confluent.type.Decimal";
 
 pub type Bytes = SmallVec<[u8; 96]>;
 
@@ -42,6 +44,7 @@ impl Default for JsonOptions {
 pub enum Form {
     Text(JsonOptions),
     Binary,
+    Proto,
     Java,
     String,
 }
@@ -52,6 +55,11 @@ impl Form {
     #[must_use]
     pub const fn is_java(self) -> bool {
         matches!(self, Self::Java | Self::String)
+    }
+
+    #[must_use]
+    pub const fn is_binary(self) -> bool {
+        matches!(self, Self::Binary | Self::Proto)
     }
 
     #[must_use]
@@ -86,7 +94,9 @@ impl Serialize for RawBytes<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self.1 {
             Form::Text(_) => serializer.collect_str(&Base64Display::new(self.0, &STANDARD)),
-            Form::Binary | Form::Java | Form::String => serializer.serialize_bytes(self.0),
+            Form::Binary | Form::Proto | Form::Java | Form::String => {
+                serializer.serialize_bytes(self.0)
+            }
         }
     }
 }
@@ -94,6 +104,21 @@ impl Serialize for RawBytes<'_> {
 impl Serialize for Blob {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         RawBytes(&self.bytes, self.form).serialize(serializer)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scaled {
+    pub value: Blob,
+    pub scale: i32,
+}
+
+impl Serialize for Scaled {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut decimal = serializer.serialize_tuple_struct(SCALED, 2)?;
+        decimal.serialize_field(&self.value)?;
+        decimal.serialize_field(&self.scale)?;
+        decimal.end()
     }
 }
 
@@ -129,7 +154,7 @@ impl Serialize for HexText<'_> {
         match self.form {
             Form::Text(_) => serializer.collect_str(self),
             Form::String => serializer.collect_str(&JavaBuffer(self.text.len() / 2)),
-            Form::Binary | Form::Java => serializer.collect_seq(self.octets()),
+            Form::Binary | Form::Proto | Form::Java => serializer.collect_seq(self.octets()),
         }
     }
 }

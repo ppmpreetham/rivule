@@ -156,7 +156,7 @@ impl Serialize for Entries<'_> {
             Form::Text(_) => serializer.collect_seq(self.0.ordered()),
             Form::String => serializer.collect_str(self),
             Form::Java => serializer.collect_map(self.0.ordered()),
-            Form::Binary => {
+            Form::Binary | Form::Proto => {
                 let entries = self.0.ordered().map(|(key, value)| Entry { key, value });
                 serializer.collect_seq(entries)
             }

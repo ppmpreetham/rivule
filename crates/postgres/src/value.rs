@@ -8,9 +8,9 @@ use chrono::NaiveTime;
 use md5::{Digest, Md5};
 use rivule_core::{
     Blob, Circle, Civil, Ewkb, Form, Geometry, HexText, Iso, IsoDate, JavaBuffer, JavaDate,
-    JavaDecimal, JavaFloat, JsonNumber, Line, Point, Reshape, Shape, Span, Structure, Structured,
-    bits, java_hash, parse_date, parse_time, parse_timestamp, serialize_text, skipped_ewkb,
-    unscaled,
+    JavaDecimal, JavaFloat, JsonNumber, Line, Point, Reshape, Scaled, Shape, Span, Structure,
+    Structured, bits, java_hash, parse_date, parse_time, parse_timestamp, serialize_text,
+    skipped_ewkb, unscaled,
 };
 use serde::ser::{Error as _, SerializeSeq};
 use serde::{Serialize, Serializer};
@@ -58,6 +58,7 @@ pub enum Fault {
     Unexpected,
     Binary,
     Required,
+    NoDefault,
     Interval,
 }
 
@@ -114,6 +115,9 @@ impl Display for Failed<'_> {
                 ),
                 Err(error) => error.fmt(f),
             },
+            Fault::NoDefault => f.write_str(
+                "Conversion error: null value for field that is required and has no default value",
+            ),
             Fault::Unexpected => write!(
                 f,
                 "Unexpected value for JDBC type {} and column '{table}.{column}', it is written as null",
@@ -184,6 +188,7 @@ pub enum Value<'a> {
     Money(Money<'a>),
     Padded(Padded<'a>),
     Mismatch(Mismatch),
+    Scaled(Scaled),
     JavaDecimal(JavaDecimal<'a>),
     Number(JsonNumber<JavaDecimal<'a>>),
     MoneyNumber(JsonNumber<Money<'a>>),
@@ -270,7 +275,7 @@ impl Serialize for Unknown<'_> {
             (BinaryMode::Bytes, Form::String) => {
                 serializer.collect_str(&JavaBuffer(self.octets().count()))
             }
-            (BinaryMode::Bytes, Form::Binary | Form::Java) => {
+            (BinaryMode::Bytes, Form::Binary | Form::Proto | Form::Java) => {
                 let mut seq = serializer.serialize_seq(Some(self.octets().count()))?;
                 self.octets().try_for_each(|byte| seq.serialize_element(&byte))?;
                 seq.end()
@@ -598,6 +603,9 @@ impl<'a> Value<'a> {
             () if form.is_java() => Self::JavaDecimal(decimal),
             () if form.is_numeric() => Self::Number(JsonNumber(decimal)),
             () if scale == schema => Self::Blob(Blob { bytes: unscaled(text, scale)?, form }),
+            () if form == Form::Proto => {
+                Self::Scaled(Scaled { value: Blob { bytes: unscaled(text, scale)?, form }, scale })
+            }
             () => Self::Mismatch(Mismatch { schema, value: scale }),
         })
     }
@@ -707,7 +715,7 @@ fn epoch(text: &str, unit: Unit) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use rivule_core::{Decimals, Form, JavaDate, JsonOptions};
+    use rivule_core::{Blob, Decimals, Form, JavaDate, JsonOptions};
     use serde_json::{Value as Json, json, to_value};
     use tokio_postgres::types::Type;
 
@@ -834,6 +842,8 @@ mod tests {
         let mismatch = "Decimal value has mismatching scale for given Decimal schema. Schema has scale 0, value has scale 3.";
         assert_eq!(written(precise, unscaled, "12.345", Form::TEXT), Some(Err(mismatch.into())));
         assert_eq!(written(precise, unscaled, "12.345", Form::Binary), Some(Err(mismatch.into())));
+        assert_eq!(written(precise, unscaled, "1.50", Form::Proto), Some(Ok("[[0,150],2]".into())));
+        assert_eq!(written(precise, unscaled, "12", Form::Proto), Some(Ok("[12]".into())));
         assert_eq!(written(precise, unscaled, "12", Form::TEXT), Some(Ok(r#""DA==""#.into())));
         assert_eq!(written(precise, variable, "3.5", Form::TEXT), Some(Ok(r#""AV4=""#.into())));
         assert_eq!(written(precise, unscaled, "NaN", Form::String), None);
@@ -862,6 +872,33 @@ mod tests {
         assert_eq!(written("-$1,235.00", Form::String).as_deref(), Some(r#""-1.24E+3""#));
         assert_eq!(written("$5.00", Form::TEXT).as_deref(), Some(r#""AQ==""#));
         assert_eq!(written("$0.50", Form::TEXT).as_deref(), Some(r#""AA==""#));
+    }
+
+    #[test]
+    fn the_largest_money_fraction_digits_write_a_huge_decimal_like_java() {
+        let config = sample("debezium.source.money.fraction.digits=32767");
+        let numeric = Form::Text(JsonOptions { decimals: Decimals::Numeric, replaces_null: true });
+        let written = |text, form| {
+            let value = Value::scalar(Kind::Money, text, Setup { config: &config, form })?;
+            serde_json::to_string(&value).ok()
+        };
+        let base64 = written("$1,234.56", Form::TEXT).unwrap_or_default();
+        assert_eq!(base64.len(), 18146);
+        assert!(base64.starts_with(r#""Ds0rsfJIkXfkD07NtkH40h8i4bJji/"#), "{}", &base64[..40]);
+        assert!(base64.ends_with(r#"AAAAAAAAAA""#));
+        let negative = written("-$0.50", Form::TEXT).unwrap_or_default();
+        assert!(negative.starts_with(r#""/nci4okNk8EjrTGPGdO8Q+1glJfn4I"#), "{}", &negative[..40]);
+        assert!(negative.ends_with(r#"AAAAAAAAA=""#));
+        let bytes =
+            Value::scalar(Kind::Money, "$1,234.56", Setup { config: &config, form: Form::Binary });
+        assert!(
+            matches!(bytes, Some(Value::Blob(Blob { ref bytes, .. })) if bytes.len() == 13_608)
+        );
+        let number = written("$1,234.56", numeric).unwrap_or_default();
+        assert_eq!((number.len(), &number[..12]), (32_772, "1234.5600000"));
+        assert_eq!(written("$0.00", numeric).as_deref(), Some("0E-32767"));
+        let text = written("$1,234.56", Form::String).unwrap_or_default();
+        assert_eq!((text.len(), &text[..12]), (32_774, r#""1234.560000"#));
     }
 
     #[test]

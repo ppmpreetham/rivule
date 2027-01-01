@@ -333,7 +333,7 @@ impl Serialize for Shaped<'_> {
                 self.layout.size().map_err(S::Error::custom)?;
                 serializer.collect_str(&Encoded(self.layout))
             }
-            Form::Binary | Form::Java => {
+            Form::Binary | Form::Proto | Form::Java => {
                 let size = self.layout.size().map_err(S::Error::custom)?;
                 let mut seq = serializer.serialize_seq(Some(size))?;
                 let mut sink =

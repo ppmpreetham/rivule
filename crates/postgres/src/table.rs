@@ -209,6 +209,9 @@ impl Field {
             match self.settle(fault, site.setup.config, false) {
                 Settled::Null => Value::Null,
                 Settled::Default if site.setup.form == Form::String => Value::Null,
+                Settled::Default if site.setup.form.keeps_null() => {
+                    Value::Failed(Failed { field: self, site, fault: Fault::NoDefault })
+                }
                 Settled::Default => self.absent(site.setup),
                 Settled::Stop(fault) => Value::Failed(Failed { field: self, site, fault }),
             }
@@ -604,6 +607,21 @@ mod tests {
         assert_eq!(written(&optional, Datum::Null, Form::Text(kept)), Some(Json::Null));
         assert_eq!(written(&required, Datum::Null, Form::Text(kept)), Some(json!(5)));
         assert_eq!(written(&optional, Datum::Text("7"), Form::Text(kept)), Some(json!(7)));
+        let date = field(DATE, true, Some("1970-01-02"), "date");
+        assert_eq!(written(&date, Datum::Text("zz"), Form::TEXT), Some(json!(1)));
+        assert_eq!(written(&date, Datum::Text("zz"), Form::Text(kept)), None);
+        let config = sample("");
+        let site = Site {
+            table: "s.t",
+            column: "c",
+            setup: Setup { config: &config, form: Form::Text(kept) },
+        };
+        let error =
+            to_value(date.value(Datum::Text("zz"), site)).map_err(|error| error.to_string());
+        let message =
+            "Conversion error: null value for field that is required and has no default value";
+        assert_eq!(error, Err(message.into()));
+        assert_eq!(written(&date, Datum::Text("zz"), Form::String), Some(Json::Null));
     }
 
     #[test]

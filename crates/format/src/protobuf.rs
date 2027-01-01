@@ -1,7 +1,11 @@
 use std::fmt::Display;
 use std::slice::Iter;
 
-use serde::ser::{self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple};
+use rivule_core::SCALED;
+use serde::ser::{
+    self, Impossible, SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple,
+    SerializeTupleStruct,
+};
 use serde::{Serialize, Serializer};
 use smallvec::SmallVec;
 
@@ -51,6 +55,8 @@ enum Target<'m> {
     Element(&'m Slot),
     Packed(&'m Slot),
     Decimal(i32),
+    Unscaled,
+    Scale,
     Text(u32),
     Byte,
     Raw,
@@ -71,6 +77,7 @@ enum Shape<'m> {
     Message(Iter<'m, Slot>),
     Entries(u32),
     Elements(Target<'m>),
+    Scaled(bool),
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
@@ -136,16 +143,24 @@ pub(crate) fn precision(bytes: &[u8]) -> u64 {
     }
 }
 
-fn decimal(out: &mut Vec<u8>, bytes: &[u8], scale: i32) {
+fn unscaled(out: &mut Vec<u8>, bytes: &[u8]) {
     if !bytes.is_empty() {
         delimited(out, 1, bytes);
     }
     key(out, 2, VARINT);
     varint(out, precision(bytes));
+}
+
+fn scale(out: &mut Vec<u8>, scale: i64) {
     if scale != 0 {
         key(out, 3, VARINT);
-        varint(out, i64::from(scale).cast_unsigned());
+        varint(out, scale.cast_unsigned());
     }
+}
+
+fn decimal(out: &mut Vec<u8>, bytes: &[u8], places: i32) {
+    unscaled(out, bytes);
+    scale(out, places.into());
 }
 
 impl<'m, 'o> Encoder<'m, 'o> {
@@ -157,6 +172,8 @@ impl<'m, 'o> Encoder<'m, 'o> {
             Target::Packed(_)
             | Target::Root(_)
             | Target::Decimal(_)
+            | Target::Unscaled
+            | Target::Scale
             | Target::Text(_)
             | Target::Byte
             | Target::Raw => {}
@@ -168,8 +185,10 @@ impl<'m, 'o> Encoder<'m, 'o> {
     }
 
     fn integer(self, value: i64) {
-        if matches!(self.target, Target::Byte) {
-            return self.out.push(value.to_le_bytes()[0]);
+        match self.target {
+            Target::Byte => return self.out.push(value.to_le_bytes()[0]),
+            Target::Scale => return scale(self.out, value),
+            _ => {}
         }
         self.scalar(VARINT, [], Some(value.cast_unsigned()));
     }
@@ -177,9 +196,13 @@ impl<'m, 'o> Encoder<'m, 'o> {
     const fn slot(&self) -> Result<&'m Slot, Error> {
         match self.target {
             Target::Field(slot) | Target::Element(slot) | Target::Packed(slot) => Ok(slot),
-            Target::Root(_) | Target::Decimal(_) | Target::Text(_) | Target::Byte | Target::Raw => {
-                Err(Error::Mismatch("a record is expected"))
-            }
+            Target::Root(_)
+            | Target::Decimal(_)
+            | Target::Unscaled
+            | Target::Scale
+            | Target::Text(_)
+            | Target::Byte
+            | Target::Raw => Err(Error::Mismatch("a record is expected")),
         }
     }
 
@@ -197,6 +220,10 @@ impl<'m, 'o> Encoder<'m, 'o> {
             }
             Target::Decimal(scale) => {
                 decimal(self.out, bytes, scale);
+                return Ok(());
+            }
+            Target::Unscaled => {
+                unscaled(self.out, bytes);
                 return Ok(());
             }
             _ => {}
@@ -250,7 +277,7 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
     type Error = Error;
     type SerializeSeq = Compound<'m, 'o>;
     type SerializeTuple = Compound<'m, 'o>;
-    type SerializeTupleStruct = Impossible<(), Error>;
+    type SerializeTupleStruct = Compound<'m, 'o>;
     type SerializeTupleVariant = Impossible<(), Error>;
     type SerializeMap = Compound<'m, 'o>;
     type SerializeStruct = Compound<'m, 'o>;
@@ -314,6 +341,8 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
             Target::Root(_)
             | Target::Field(_)
             | Target::Decimal(_)
+            | Target::Unscaled
+            | Target::Scale
             | Target::Byte
             | Target::Raw => Ok(()),
         }
@@ -392,10 +421,22 @@ impl<'m, 'o> Serializer for Encoder<'m, 'o> {
 
     fn serialize_tuple_struct(
         self,
-        _: &'static str,
+        name: &'static str,
         _: usize,
-    ) -> Result<Self::SerializeTupleStruct, Error> {
-        Err(Error::Mismatch("a tuple has no schema"))
+    ) -> Result<Compound<'m, 'o>, Error> {
+        let start = match self.target {
+            _ if name != SCALED => None,
+            Target::Decimal(_) => Some(None),
+            Target::Field(slot) | Target::Element(slot)
+                if matches!(slot.kind, Kind::Decimal { .. }) =>
+            {
+                key(self.out, slot.tag, DELIMITED);
+                Some(Some(self.out.len()))
+            }
+            _ => None,
+        };
+        let start = start.ok_or(Error::Mismatch("a tuple has no schema"))?;
+        Ok(Compound { out: self.out, shape: Shape::Scaled(false), start })
     }
 
     fn serialize_tuple_variant(
@@ -428,6 +469,11 @@ impl Compound<'_, '_> {
                 .ok_or(Error::Mismatch("a field is not in the schema"))?,
             Shape::Entries(_) => Target::Text(2),
             Shape::Elements(target) => *target,
+            Shape::Scaled(started) => {
+                let target = if *started { Target::Scale } else { Target::Unscaled };
+                *started = true;
+                target
+            }
         };
         value.serialize(Encoder { out: self.out, target })
     }
@@ -492,6 +538,19 @@ impl SerializeMap for Compound<'_, '_> {
     fn end(self) -> Result<(), Error> {
         self.finish();
         Ok(())
+    }
+}
+
+impl SerializeTupleStruct for Compound<'_, '_> {
+    type Ok = ();
+    type Error = Error;
+
+    fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Error> {
+        self.field(None, value)
+    }
+
+    fn end(self) -> Result<(), Error> {
+        SerializeSeq::end(self)
     }
 }
 

@@ -15,8 +15,8 @@ mod wkb;
 mod zone;
 
 pub use blob::{
-    Blob, Bytes, Decimals, Form, HexBytes, HexText, JsonOptions, RawBytes, bits, decimal_text,
-    unscaled,
+    Blob, Bytes, Decimals, Form, HexBytes, HexText, JsonOptions, RawBytes, SCALED, Scaled, bits,
+    decimal_text, unscaled,
 };
 pub use changes::{
     ChangeKind, ColumnDefinition, Invalid, TableChange, TableDefinition, TableId, Unparsed,
