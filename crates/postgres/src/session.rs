@@ -13,7 +13,7 @@ use super::config::Config;
 use super::connector::Connector;
 use super::error::Error;
 use super::offset::{Kept, Saved};
-use super::snapshot::interrupted;
+use super::snapshot::{Carried, interrupted};
 
 const SAVE: Duration = Duration::from_secs(5);
 const INITIAL: (&str, u16) = ("errors.retry.delay.initial.ms", 300);
@@ -297,7 +297,7 @@ async fn work(
         None => {
             let meters = engine.meters();
             if meters.is_registered() && meters.snapshot.is_running() {
-                interrupted(engine, false).await;
+                interrupted(engine, Carried::Fixed(0, None)).await;
             }
             save(engine, kept.saved.as_ref()).await;
             Ok(())

@@ -492,8 +492,10 @@ impl Connector<'_, Positioned<'_>> {
         let Self { config, filters, client, engine, hypertables, state } = self;
         state.held = None;
         let lost = config.heartbeat_query.is_some() && progress.drain.is_some();
+        let stored = state.saved.queue.stored() + state.transaction.stored();
+        let entries = state.offset.entries(false) + stored;
         let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-        Self::attend(config, state, progress.stop).during(catalog.beat()).await?;
+        Self::attend(config, state, progress.stop).during(catalog.beat(entries)).await?;
         if lost { Err(Error::Disconnected) } else { Ok(true) }
     }
 
@@ -656,7 +658,8 @@ impl Connector<'_, Positioned<'_>> {
             let transaction = engine.enter(&mut part).await?;
             let ts_ms = Utc::now().timestamp_millis();
             let body = Body { message, source, binary, ts_ms, transaction };
-            engine.notify(notice, &Prefix(message.prefix), &body).await
+            let entries = source.sizing().0;
+            engine.notify(notice, (&Prefix(message.prefix), &body), entries).await
         };
         let full = attendance.during(sent).await?;
         if !transactional {

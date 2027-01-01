@@ -3,7 +3,7 @@ use rivule_core::{Metadata, Schema, SnapshotRecord, Type, serialize_text, source
 use serde::{Serialize, Serializer};
 
 use super::config::Config;
-use super::offset::Offset;
+use super::offset::{Offset, entries};
 
 source! {
     #[derive(Debug, Clone, Copy)]
@@ -26,8 +26,9 @@ source! {
         origin_lsn: Option<Lsn> => Schema::from(Type::Int64).optional(),
     }
     sizing |source| {
-        let kept = usize::from(source.sequence.commit.is_some()) + usize::from(source.xmin.is_some());
-        if source.snapshot == SnapshotRecord::False { (kept + 6, 61) } else { (kept + 7, 0) }
+        let (commit, xmin) = (source.sequence.commit.is_some(), source.xmin.is_some());
+        let snapshot = source.snapshot != SnapshotRecord::False;
+        (entries(commit, xmin, snapshot), if snapshot { 0 } else { 61 })
     }
     metadata |source| {
         Metadata {

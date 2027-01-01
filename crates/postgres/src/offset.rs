@@ -79,6 +79,39 @@ impl<'de> Deserialize<'de> for Stored {
     }
 }
 
+#[derive(Serialize)]
+pub struct Current<'a> {
+    #[serde(flatten)]
+    pub offset: Offset,
+    #[serde(flatten)]
+    pub queue: &'a Queue,
+    #[serde(flatten)]
+    pub transaction: &'a Transaction,
+}
+
+#[derive(Clone, Copy)]
+pub struct Spot<'a> {
+    pub offset: Offset,
+    pub held: Option<Offset>,
+    pub transaction: &'a Transaction,
+}
+
+impl Current<'_> {
+    pub fn entries(&self) -> usize {
+        self.offset.entries(false) + self.queue.stored() + self.transaction.stored()
+    }
+}
+
+impl Spot<'_> {
+    pub fn kept(&self, changed: bool) -> Offset {
+        if changed { self.offset } else { self.held.unwrap_or(self.offset) }
+    }
+
+    pub fn current<'q>(&'q self, queue: &'q Queue) -> Current<'q> {
+        Current { offset: self.kept(queue.changed), queue, transaction: self.transaction }
+    }
+}
+
 #[derive(Default)]
 pub struct Kept {
     pub saved: Option<Saved>,
@@ -143,6 +176,7 @@ pub struct Mark {
     id: ArrayString<20>,
     lsn: Lsn,
     micros: i64,
+    entries: usize,
 }
 
 impl Display for Mark {
@@ -157,7 +191,7 @@ impl Mark {
         if let Some(xid) = offset.xid {
             id.push_str(itoa::Buffer::new().format(xid));
         }
-        Self { id, lsn, micros: offset.micros }
+        Self { id, lsn, micros: offset.micros, entries: offset.entries(false) }
     }
 
     pub fn id(&self) -> &str {
@@ -165,7 +199,8 @@ impl Mark {
     }
 
     pub fn position<'t>(&'t self, context: &'t mut Transaction) -> Position<'t> {
-        Position { context, suffix: self, ts_ms: self.micros.div_euclid(1000) }
+        let ts_ms = self.micros.div_euclid(1000);
+        Position { context, suffix: self, ts_ms, entries: self.entries }
     }
 
     pub fn part<'t>(
@@ -186,7 +221,16 @@ pub enum Resume {
     Event { last: Lsn, processed: u64 },
 }
 
+pub const fn entries(commit: bool, xmin: bool, snapshot: bool) -> usize {
+    commit as usize + xmin as usize + if snapshot { 7 } else { 6 }
+}
+
 impl Offset {
+    pub const fn entries(&self, snapshot: bool) -> usize {
+        let counted = self.xid.is_some() as usize + (self.events > 0) as usize;
+        entries(self.commit.is_some(), self.xmin.is_some(), snapshot) + counted - 2
+    }
+
     pub const fn starting(lsn: Lsn, xid: Option<u64>, micros: i64) -> Self {
         Self { lsn, processed: lsn, commit: None, events: 0, xid, xmin: None, micros }
     }
@@ -240,7 +284,9 @@ impl Resume {
 
 #[cfg(test)]
 mod tests {
-    use super::{JavaContext, Lsn, Mark, Offset, Resume, Saved, Stored};
+    use rivule_engine::Transaction;
+
+    use super::{JavaContext, Lsn, Mark, Offset, Queue, Resume, Saved, Spot, Stored};
 
     const OFFSET: Offset = Offset {
         lsn: Lsn(50),
@@ -359,6 +405,25 @@ mod tests {
         assert_eq!(stored.map(|saved| saved.offset.lsn), Some(Lsn(9)));
         let error = serde_json::from_str::<Stored>(r#"{"ts_usec":0}"#).err();
         assert!(error.is_some_and(|error| error.to_string().contains("lsn")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_notification_carries_the_position_a_checkpoint_would_save() -> Result<(), serde_json::Error>
+    {
+        let transaction = Transaction::default();
+        let mut queue = Queue::default();
+        let held = Offset { lsn: Lsn(30), ..OFFSET };
+        let spot = Spot { offset: OFFSET, held: Some(held), transaction: &transaction };
+        let saved = serde_json::to_value(spot.current(&queue))?;
+        assert_eq!(saved["lsn"], 30);
+        assert_eq!(serde_json::from_value::<Saved>(saved)?.offset, held);
+        queue.changed = true;
+        assert_eq!(spot.current(&queue).offset, OFFSET);
+        assert_eq!((OFFSET.entries(false), held.entries(true)), (7, 8));
+        assert_eq!(Offset::starting(Lsn(9), None, 0).entries(false), 4);
+        assert_eq!(Offset { events: 0, ..OFFSET }.entries(false), 6);
+        assert_eq!(spot.current(&queue).entries(), 7);
         Ok(())
     }
 

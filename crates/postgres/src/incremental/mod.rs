@@ -31,7 +31,7 @@ use super::config::{Config, Watermarks};
 use super::connector::{Connector, Positioned};
 use super::error::Error;
 use super::notice::{Completion, listed, table_ids};
-use super::offset::Offset;
+use super::offset::{Offset, Spot};
 use super::pgoutput::{Datum, Tuple};
 use super::source::Source;
 use super::stream::{Attendance, Progress, RowChange};
@@ -213,20 +213,28 @@ fn ignored(id: &str, kind: &str, error: &SignalError) {
 
 async fn notify(
     engine: &mut Engine,
+    spot: Spot<'_>,
     queue: &Queue,
     status: Status,
     data: &[(Key, Value<'_>)],
 ) -> Result<(), Error> {
     let aggregate = Aggregate::Incremental(queue.correlation.as_deref());
-    Ok(engine.notice(Notice { aggregate, status, data }, None).await?)
+    let current = spot.current(queue);
+    let carried = (current.entries(), Some(&current));
+    Ok(engine.notice(Notice { aggregate, status, data }, carried).await?)
 }
 
-async fn notify_listed(engine: &mut Engine, queue: &Queue, status: Status) -> Result<(), Error> {
+async fn notify_listed(
+    engine: &mut Engine,
+    spot: Spot<'_>,
+    queue: &Queue,
+    status: Status,
+) -> Result<(), Error> {
     if !engine.notifies() {
         return Ok(());
     }
     let names = listed(&queue.tables);
-    notify(engine, queue, status, &[(Key::DataCollections, Value::Text(&names))]).await
+    notify(engine, spot, queue, status, &[(Key::DataCollections, Value::Text(&names))]).await
 }
 
 fn keyed(edge: &Edge, classes: &[Class]) -> String {
@@ -236,6 +244,7 @@ fn keyed(edge: &Edge, classes: &[Class]) -> String {
 
 async fn notify_chunk(
     engine: &mut Engine,
+    spot: Spot<'_>,
     queue: &Queue,
     filled: &Filled,
     scanned: u64,
@@ -262,11 +271,12 @@ async fn notify_chunk(
             (Key::ChunkIndex, Value::Count(scanned.div_ceil(size).min(chunks))),
         ]);
     }
-    notify(engine, queue, Status::InProgress, &data).await
+    notify(engine, spot, queue, Status::InProgress, &data).await
 }
 
 async fn finish(
     engine: &mut Engine,
+    spot: Spot<'_>,
     queue: &mut Queue,
     scanned: &mut u64,
     completion: Completion,
@@ -282,7 +292,7 @@ async fn finish(
             (Key::Status, Value::Text(completion.name())),
         ]);
         data.extend(rows.map(|rows| (Key::TotalRows, Value::Count(rows))));
-        notify(engine, queue, Status::TableScanCompleted, &data).await?;
+        notify(engine, spot, queue, Status::TableScanCompleted, &data).await?;
     }
     let snapshot = &engine.meters().snapshot;
     if completion == Completion::Succeeded {
@@ -294,7 +304,7 @@ async fn finish(
     queue.skip();
     if queue.tables.is_empty() {
         snapshot.completed();
-        notify(engine, queue, Status::Completed, &[]).await?;
+        notify(engine, spot, queue, Status::Completed, &[]).await?;
         queue.correlation = None;
     }
     Ok(())
@@ -338,6 +348,7 @@ async fn read_first(
 
 async fn read_next(
     catalog: &mut Catalog<'_, '_>,
+    spot: Spot<'_>,
     queue: &mut Queue,
     scanned: &mut u64,
     (relations, window): (&mut Relations, &mut Option<Window>),
@@ -349,7 +360,7 @@ async fn read_next(
                 *scanned += filled.rows.len() as u64;
                 catalog.engine.meters().snapshot.scanned(&table, *scanned);
                 let size = u64::from(catalog.config.chunk_size.get());
-                notify_chunk(catalog.engine, queue, &filled, *scanned, size).await?;
+                notify_chunk(catalog.engine, spot, queue, &filled, *scanned, size).await?;
                 return Ok(Some((place, filled)));
             }
             Ok(None) if queue.position.is_none() => Completion::Empty,
@@ -359,7 +370,7 @@ async fn read_next(
                     "Error while executing incremental snapshot for table '{table}', skipping and continuing streaming"
                 );
                 *window = None;
-                finish(catalog.engine, queue, scanned, Completion::SqlException).await?;
+                finish(catalog.engine, spot, queue, scanned, Completion::SqlException).await?;
                 return Ok(None);
             }
             Ok(None) => Completion::Succeeded,
@@ -379,7 +390,7 @@ async fn read_next(
         if matches!(completion, Completion::Succeeded | Completion::Empty) {
             tracing::info!(table, "the incremental snapshot of a table is complete");
         }
-        finish(catalog.engine, queue, scanned, completion).await?;
+        finish(catalog.engine, spot, queue, scanned, completion).await?;
     }
     Ok(None)
 }
@@ -496,7 +507,8 @@ fn skipped(request: Option<&Request>, error: &Error) {
 impl Connector<'_, Positioned<'_>> {
     pub(super) async fn read_chunk(&mut self, progress: &mut Progress<'_>) -> Result<(), Error> {
         let Self { config, filters, client, engine, hypertables, state } = self;
-        let Positioned { link, saved, .. } = state;
+        let Positioned { link, saved, offset, held, transaction, .. } = state;
+        let spot = Spot { offset: *offset, held: *held, transaction };
         let queue = &mut saved.queue;
         let incremental = &mut progress.incremental;
         incremental.rejoin = false;
@@ -515,7 +527,7 @@ impl Connector<'_, Positioned<'_>> {
             }
             let low = if config.read_only { Some(current_snapshot(client).await?) } else { None };
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
-            let filled = read_next(&mut catalog, queue, scanned, (relations, kept)).await?;
+            let filled = read_next(&mut catalog, spot, queue, scanned, (relations, kept)).await?;
             let close = match (&mut watermark, low) {
                 (Some(watermark), _) => {
                     emit(client, config, watermark, Mark::Close, &id).await?;
@@ -536,7 +548,7 @@ impl Connector<'_, Positioned<'_>> {
                 skipped(queue.first(), &error);
                 if !queue.tables.is_empty() {
                     let scanned = &mut progress.incremental.scanned;
-                    finish(engine, queue, scanned, Completion::failed(&error)).await?;
+                    finish(engine, spot, queue, scanned, Completion::failed(&error)).await?;
                 }
                 if let Err(error) = heal(client, config, error.is_lost()).await {
                     let cause: &dyn std::error::Error = &error;
@@ -742,18 +754,20 @@ impl Connector<'_, Positioned<'_>> {
                 return Ok(());
             }
             let Self { engine, state, .. } = self;
-            let queue = &mut state.saved.queue;
+            let Positioned { saved, offset, held, transaction, .. } = state;
+            let spot = Spot { offset: *offset, held: *held, transaction };
+            let queue = &mut saved.queue;
             let Incremental { window, paused, rejoin, .. } = &mut progress.incremental;
             match action {
                 Ok(Action::Pause) if !*paused && !queue.tables.is_empty() => {
                     (*paused, *rejoin) = (true, false);
                     engine.meters().snapshot.paused();
-                    notify_listed(engine, queue, Status::Paused).await?;
+                    notify_listed(engine, spot, queue, Status::Paused).await?;
                 }
                 Ok(Action::Resume) if *paused && !queue.tables.is_empty() => {
                     (*paused, *rejoin) = (false, window.is_some());
                     engine.meters().snapshot.resumed();
-                    notify_listed(engine, queue, Status::Resumed).await?;
+                    notify_listed(engine, spot, queue, Status::Resumed).await?;
                 }
                 _ => {}
             }
@@ -772,7 +786,9 @@ impl Connector<'_, Positioned<'_>> {
             Some(tables)
         };
         let Self { engine, state, .. } = self;
-        let queue = &mut state.saved.queue;
+        let Positioned { saved, offset, held, transaction, .. } = state;
+        let spot = Spot { offset: *offset, held: *held, transaction };
+        let queue = &mut saved.queue;
         let signals = take(&mut queue.signals).into_iter();
         let (stops, kept): (VecDeque<_>, _) = signals.partition(|signal| signal.kind == STOP);
         (queue.signals, queue.changed) = (kept, true);
@@ -805,6 +821,7 @@ impl Connector<'_, Positioned<'_>> {
                 let names = listed(&stopped);
                 notify(
                     engine,
+                    spot,
                     queue,
                     Status::Aborted,
                     &[(Key::DataCollections, Value::Text(&names))],
@@ -839,7 +856,9 @@ impl Connector<'_, Positioned<'_>> {
         }
         let Some(tables) = self.known(stop).await? else { return Ok(false) };
         let Self { engine, state, .. } = self;
-        let (known, queue) = (known(&tables), &mut state.saved.queue);
+        let Positioned { saved, offset, held, transaction, .. } = state;
+        let spot = Spot { offset: *offset, held: *held, transaction };
+        let (known, queue) = (known(&tables), &mut saved.queue);
         let names = names(&known);
         let expanded = expand([Some(execute.tables())], &names);
         let conditions = expanded.iter().map(|name| execute.condition(name));
@@ -873,8 +892,8 @@ impl Connector<'_, Positioned<'_>> {
             let snapshot = &engine.meters().snapshot;
             snapshot.started();
             snapshot.determined(queue.tables.iter().map(Request::name));
-            notify_listed(engine, queue, Status::Started).await?;
-            notify_listed(engine, queue, Status::DataCollectionsResolved).await?;
+            notify_listed(engine, spot, queue, Status::Started).await?;
+            notify_listed(engine, spot, queue, Status::DataCollectionsResolved).await?;
         }
         Ok(true)
     }

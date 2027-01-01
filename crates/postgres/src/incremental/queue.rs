@@ -207,6 +207,20 @@ impl Queue {
     }
 }
 
+impl Queue {
+    const fn rows(&self) -> Option<u64> {
+        match (&self.position, &self.resumed) {
+            (Some(position), _) => position.rows,
+            (None, Some((_, rows))) => *rows,
+            (None, None) => None,
+        }
+    }
+
+    pub fn stored(&self) -> usize {
+        if self.tables.is_empty() { 0 } else { 4 + usize::from(self.rows().is_some()) }
+    }
+}
+
 impl Serialize for Queue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -220,12 +234,7 @@ impl Serialize for Queue {
             map.serialize_entry(PRIMARY_KEY, &serialize(last, classes))?;
             let end = position.map(|position| &position.end);
             map.serialize_entry(MAXIMUM_KEY, &serialize(end, classes))?;
-            let rows = match (position, &self.resumed) {
-                (Some(position), _) => position.rows,
-                (None, Some((_, rows))) => *rows,
-                (None, None) => None,
-            };
-            if let Some(rows) = rows {
+            if let Some(rows) = self.rows() {
                 map.serialize_entry(TOTAL_ROWS, &rows.to_string())?;
             }
             let collections = self.tables.iter().map(Request::stored).collect::<Vec<_>>();
