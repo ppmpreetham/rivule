@@ -1,53 +1,45 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::iter;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use idna::domain_to_ascii;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_cert_signed_by_trust_anchor;
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::server::ParsedCertificate;
-use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
-use webpki::anchor_from_trusted_cert;
+use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
+use x509_cert::der::oid::db::rfc5912::ID_CE_SUBJECT_ALT_NAME;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::{DirectoryString, GeneralName};
 
+use super::pkix::{Cert, Trust, alternative_names, handshake};
+
+const PARSE: &str = "Failed to parse server certificates";
+const LONGEST_CHAIN: usize = 10;
+
 #[derive(Debug)]
 pub struct Verifier {
-    pub roots: Option<RootCertStore>,
+    pub roots: Option<Vec<CertificateDer<'static>>>,
     pub algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl Verifier {
-    fn trusts(
+    fn signed(
         &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<(), Error> {
-        let Some(roots) = &self.roots else { return Ok(()) };
-        let anchor = anchor_from_trusted_cert(end_entity).ok();
-        let known = anchor.is_some_and(|own| {
-            roots.roots.iter().any(|root| {
-                root.subject == own.subject
-                    && root.subject_public_key_info == own.subject_public_key_info
-            })
-        });
-        if known {
-            return Ok(());
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+        tls13: bool,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let (scheme, signed) = (signature.scheme, signature.signature());
+        if handshake(&self.algorithms, certificate, scheme, message, signed, tls13) {
+            Ok(HandshakeSignatureValid::assertion())
+        } else {
+            Err(Error::InvalidCertificate(CertificateError::BadSignature))
         }
-        let parsed = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
-            &parsed,
-            roots,
-            intermediates,
-            now,
-            self.algorithms.all,
-        )
     }
 }
 
@@ -60,7 +52,25 @@ impl ServerCertVerifier for Verifier {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        self.trusts(end_entity, intermediates, now)?;
+        if intermediates.len() >= LONGEST_CHAIN {
+            let length = LONGEST_CHAIN + 1;
+            return Err(Error::General(format!(
+                "The certificate chain length ({length}) exceeds the maximum allowed length ({LONGEST_CHAIN})"
+            )));
+        }
+        let Some(roots) = &self.roots else { return Ok(ServerCertVerified::assertion()) };
+        let chain: Option<Vec<Cert<'_>>> = iter::once(end_entity)
+            .chain(intermediates)
+            .map(|cert| {
+                Cert::parse(cert)
+                    .filter(|cert| cert.extensions_decode() && cert.constraints_sound())
+            })
+            .collect();
+        let chain = chain.ok_or_else(|| Error::General(PARSE.into()))?;
+        let trust = Trust::new(roots, &self.algorithms);
+        trust
+            .server(&chain, now.as_secs())
+            .map_err(|refusal| Error::General(refusal.into_owned()))?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -70,7 +80,7 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, certificate, signature, &self.algorithms)
+        self.signed(message, certificate, signature, false)
     }
 
     fn verify_tls13_signature(
@@ -79,11 +89,13 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, certificate, signature, &self.algorithms)
+        self.signed(message, certificate, signature, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
+        let mut schemes = self.algorithms.supported_schemes();
+        schemes.push(SignatureScheme::RSA_PKCS1_SHA1);
+        schemes
     }
 }
 
@@ -107,10 +119,18 @@ pub fn matches(host: &str, end_entity: &[u8]) -> bool {
     let Some(host) = canonical(host) else { return false };
     let host = &*host;
     let Ok(certificate) = Certificate::from_der(end_entity) else { return false };
-    let Ok(names) = certificate.tbs_certificate().get_extension::<SubjectAltName>() else {
+    let tbs = certificate.tbs_certificate();
+    let names = alternative_names(tbs);
+    let present = tbs
+        .extensions()
+        .into_iter()
+        .flatten()
+        .any(|extension| extension.extn_id == ID_CE_SUBJECT_ALT_NAME);
+    if present && names.is_none() {
+        tracing::error!(host, "Unable to parse certificates for hostname {host}");
         return false;
-    };
-    let names = names.map(|(_, SubjectAltName(names))| names).unwrap_or_default();
+    }
+    let names = names.map(|SubjectAltName(names)| names).unwrap_or_default();
     let mut dns = false;
     for name in &names {
         let pattern = match name {
@@ -169,7 +189,6 @@ mod tests {
     use std::net::Ipv6Addr;
     use std::time::Duration;
 
-    use rustls::RootCertStore;
     use rustls::client::danger::ServerCertVerifier;
     use rustls::crypto::aws_lc_rs::default_provider;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -198,11 +217,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn verifier(root: Option<&[u8]>) -> Verifier {
-        let roots = root.map(|root| {
-            let mut store = RootCertStore::empty();
-            store.add_parsable_certificates([certificate(root).expect("root")]);
-            store
-        });
+        let roots = root.map(|root| vec![certificate(root).expect("root")]);
         let algorithms = default_provider().signature_verification_algorithms;
         Verifier { roots, algorithms }
     }
@@ -219,6 +234,26 @@ mod tests {
         assert!(accepts(&verifier(Some(CA)), SERVER));
         assert!(!accepts(&verifier(Some(SELF)), SERVER));
         assert!(accepts(&verifier(None), SERVER));
+    }
+
+    #[test]
+    fn chains_longer_than_java_allows_are_refused() {
+        let server: CertificateDer<'_> = certificate(SERVER).expect("server");
+        let intermediates: Vec<CertificateDer<'_>> =
+            (0..11).map(|_| certificate(CA).expect("ca")).collect();
+        let name = ServerName::try_from("localhost").expect("name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(NOW));
+        let refused = verifier(None).verify_server_cert(&server, &intermediates, &name, &[], now);
+        assert!(matches!(
+            refused,
+            Err(rustls::Error::General(text))
+                if text == "The certificate chain length (11) exceeds the maximum allowed length (10)"
+        ));
+        assert!(
+            verifier(None)
+                .verify_server_cert(&server, &intermediates[..9], &name, &[], now)
+                .is_ok()
+        );
     }
 
     #[test]

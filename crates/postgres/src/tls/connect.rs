@@ -27,8 +27,10 @@ use x509_cert::der::oid::db::rfc5912::{
     SHA_512_WITH_RSA_ENCRYPTION,
 };
 use x509_cert::der::{Decode, Encode};
+use x509_cert::name::Name;
 
 use super::error::Error;
+use super::pkix::same_name;
 use super::verifier::matches;
 use super::{ALPN, Identity, Session};
 
@@ -154,8 +156,15 @@ impl ResolvesClientCert for Client {
         match self {
             Self::Absent => None,
             Self::Ready { issuer, key } => {
-                let named = authorities.is_empty()
-                    || authorities.iter().any(|name| issuer.as_deref() == Some(*name));
+                let own = issuer.as_deref().and_then(|own| Name::from_der(own).ok());
+                let named_issuer = |name: &&[u8]| {
+                    issuer.as_deref() == Some(*name)
+                        || own
+                            .as_ref()
+                            .zip(Name::from_der(name).ok())
+                            .is_some_and(|(own, name)| same_name(own, &name))
+                };
+                let named = authorities.is_empty() || authorities.iter().any(named_issuer);
                 named.then(|| key.resolve(authorities, schemes)).flatten()
             }
             Self::Failed(failure) => {

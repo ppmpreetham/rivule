@@ -5,7 +5,7 @@ use std::iter::successors;
 use std::time::Duration;
 
 use rivule_engine::Problems;
-use rustls::{AlertDescription, CertificateError};
+use rustls::AlertDescription;
 use tokio::time::timeout;
 
 use super::catalog::{self, Usage};
@@ -55,8 +55,6 @@ impl Display for Jdbc<'_> {
     }
 }
 
-const PKIX: &str = "PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: unable to find valid certification path to requested target";
-
 enum Opening<'e> {
     Refused,
     Failed,
@@ -64,7 +62,7 @@ enum Opening<'e> {
     NoTls,
     Setup,
     Handshake(&'e TlsFailure),
-    Pkix,
+    Jsse(&'e str),
     Alert(&'static str),
     Tls(&'e dyn std::error::Error),
 }
@@ -151,9 +149,7 @@ impl<'e> Opening<'e> {
     fn tls(failure: &'e TlsFailure) -> Self {
         match failure {
             TlsFailure::Handshake(_) => match rustls_error(failure) {
-                Some(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
-                    Self::Pkix
-                }
+                Some(rustls::Error::General(text)) => Self::Jsse(text),
                 Some(rustls::Error::AlertReceived(alert)) if let Some(name) = jsse(*alert) => {
                     Self::Alert(name)
                 }
@@ -196,7 +192,7 @@ impl Display for Cause<'_> {
                     Opening::Protocol => {
                         formatter.write_str("Protocol error.  Session setup failed.")
                     }
-                    Opening::Pkix => write!(formatter, "SSL error: {PKIX}"),
+                    Opening::Jsse(text) => write!(formatter, "SSL error: {text}"),
                     Opening::Alert(alert) => {
                         write!(formatter, "SSL error: Received fatal alert: {alert}")
                     }

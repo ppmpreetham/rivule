@@ -6,6 +6,7 @@ use std::path::MAIN_SEPARATOR;
 use rustls::pki_types::CertificateDer;
 
 use super::error::Error;
+use super::pkix::Cert;
 use super::settings::Source;
 use super::x509::{certificate, certificates};
 
@@ -87,7 +88,9 @@ fn root(path: &str) -> (String, &str) {
 
 pub fn roots(path: &str) -> Result<Vec<CertificateDer<'static>>, Error> {
     let bytes = read(path).map_err(|source| Error::OpenRoot(path.into(), source))?;
-    let chain = certificates(&bytes).ok().filter(|chain| !chain.is_empty());
+    let chain = certificates(&bytes).ok();
+    let chain = chain
+        .filter(|chain| !chain.is_empty() && chain.iter().all(|root| Cert::parse(root).is_some()));
     chain.ok_or_else(|| Error::LoadRoot(path.into()))
 }
 
@@ -105,7 +108,16 @@ pub fn single(source: &Source) -> Result<CertificateDer<'static>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::java_path;
+    use super::super::error::Error;
+    use super::{java_path, roots};
+
+    const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tls/testdata/pkix/");
+
+    #[test]
+    fn a_root_without_a_subject_fails_the_trust_load_like_java() {
+        assert!(roots(&format!("{DATA}ca.crt")).is_ok());
+        assert!(matches!(roots(&format!("{DATA}empty.crt")), Err(Error::LoadRoot(_))));
+    }
 
     #[cfg(windows)]
     #[test]
