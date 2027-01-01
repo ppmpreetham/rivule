@@ -7,6 +7,7 @@ use regex::Regex;
 use rivule_config::{any_case, flag, java_trim};
 use rivule_core::{Decimals, Form, JsonOptions, Schema, Type, java_utf8};
 use serde::{Deserialize, Serialize};
+use serde_avro_fast::schema::SchemaMut;
 use serde_avro_fast::ser::SerializerConfig;
 
 use super::avro;
@@ -15,6 +16,7 @@ use super::proto::Root;
 use super::protobuf;
 use super::registry::{Apicurio, Auth, IfExists, Registry, Role, Secret, Token};
 use super::text;
+use super::written::Written;
 use super::{DECIMAL, Error};
 
 static DECIMAL_TAG: LazyLock<Option<Regex>> = LazyLock::new(|| {
@@ -199,8 +201,16 @@ pub enum Codec {
     Text,
     Header,
     Raw,
-    Avro { id: u32, schema: Box<serde_avro_fast::Schema>, header: Option<Box<Headed>> },
-    Protobuf { id: u32, root: Root },
+    Avro {
+        id: u32,
+        schema: Box<serde_avro_fast::Schema>,
+        header: Option<Box<Headed>>,
+        written: Option<Box<Written>>,
+    },
+    Protobuf {
+        id: u32,
+        root: Root,
+    },
     Bytes(Box<Self>),
     Null,
 }
@@ -575,7 +585,7 @@ impl Format {
             }
             Self::Binary(delegate) => delegate.ok_or(Error::NoDelegate)?.codec(schema),
             Self::Avro(registry) => match avro(registry, topic, role, schema).await?.0 {
-                Codec::Avro { id, schema, .. } => {
+                Codec::Avro { id, schema, written, .. } => {
                     let header = registry.id_header(role).map(|name| {
                         let encoding = match role {
                             Role::Key => "apicurio.key.encoding",
@@ -584,7 +594,7 @@ impl Format {
                         let id = header_id(id, registry.keeps_header_bytes());
                         Box::new(Headed { name: name.into(), id, encoding })
                     });
-                    Ok(Codec::Avro { id, schema, header })
+                    Ok(Codec::Avro { id, schema, header, written })
                 }
                 other => Ok(other),
             },
@@ -651,16 +661,20 @@ impl Codec {
             Self::Text => text::encode(value, out)?,
             Self::Header => text::encode_header(value, out)?,
             Self::Raw => protobuf::raw(value, out)?,
-            Self::Avro { id, schema, header } => {
+            Self::Avro { id, schema, header, written } => {
                 if header.is_none() {
                     frame(out, *id);
                 }
+                let start = out.len();
                 let mut config = SerializerConfig::new(schema);
                 serde_avro_fast::to_datum(
                     value,
                     out.by_ref(),
                     config.allow_slow_sequence_to_bytes(),
                 )?;
+                if let Some(written) = written {
+                    written.rewrite(out, start)?;
+                }
             }
             Self::Protobuf { id, root } => {
                 frame(out, *id);
@@ -687,14 +701,18 @@ pub async fn registered(
     role: Role,
     text: &str,
 ) -> Result<(Codec, u32), Error> {
-    let schema = local(text)?;
-    let id = registry.register(topic, role, "AVRO", text).await?;
-    Ok((Codec::Avro { id, schema, header: None }, id))
+    let schema = Box::new(nodes(text)?.freeze()?);
+    let (id, latest) = registry.lookup(topic, role, "AVRO", text).await?;
+    let written = match latest {
+        Some(latest) => Written::new(nodes(text)?, nodes(&latest)?, &latest).map(Box::new),
+        None => None,
+    };
+    Ok((Codec::Avro { id, schema, header: None, written }, id))
 }
 
-fn local(text: &str) -> Result<Box<serde_avro_fast::Schema>, Error> {
+fn nodes(text: &str) -> Result<SchemaMut, Error> {
     let plain = DECIMAL_TAG.as_ref().map_or(Cow::Borrowed(text), |tag| tag.replace_all(text, ""));
-    Ok(Box::new(plain.parse()?))
+    Ok(plain.parse()?)
 }
 
 fn header_id(id: u32, bytes: bool) -> ArrayVec<u8, 24> {
@@ -906,7 +924,8 @@ mod tests {
     #[test]
     fn avro_follows_the_specification_without_heap() -> Result<(), Box<dyn StdError>> {
         let text = Names::default().convert(&schema()).to_string();
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
+        let codec =
+            Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None, written: None };
         check(&codec, b"\0\0\0\0\x05\xd8\x04\x02\x06abc\x04\x02x\x02y\0\x04\x01\x02")
     }
 
@@ -926,7 +945,8 @@ mod tests {
         for logical in ["date", "time-millis", "timestamp-millis"] {
             assert!(text.contains(&format!(r#""logicalType":"{logical}""#)), "{text}");
         }
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
+        let codec =
+            Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None, written: None };
         let mut out = Vec::new();
         codec.encode(|_| Moments { d: 1, t: 2, s: 3 }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x04\x06");
@@ -941,7 +961,8 @@ mod tests {
         let entry = r#"{"type":"array","items":{"type":"record","name":"MapEntry","namespace":"io.confluent.connect.avro","fields":[{"name":"key","type":{"type":"int","connect.type":"int16"}},{"name":"value","type":"double"}]}}"#;
         assert!(text.contains(entry), "{text}");
         assert!(text.contains(r#""type":{"type":"array","items":"MapEntry"}"#), "{text}");
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
+        let codec =
+            Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None, written: None };
         let mut out = Vec::new();
         codec.encode(|_| Sparse { v: [Entry { key: 3, value: 1.0 }], w: [] }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x06\0\0\0\0\0\0\xf0\x3f\0\0");
@@ -1002,7 +1023,8 @@ mod tests {
         let event = || Dated {
             d: Some(Structured { structure: Structure::Date, moment: Moment::Date(date.into()) }),
         };
-        let avro = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None };
+        let avro =
+            Codec::Avro { id: 5, schema: Box::new(text.parse()?), header: None, written: None };
         let root = Root::try_from(&schema)?;
         let proto = root.to_string();
         assert!(proto.contains(r#"int32 month = 2 [(confluent.field_meta) = { params: [{ key: "connect.type", value: "int8" }] }];"#), "{proto}");
@@ -1073,8 +1095,8 @@ mod tests {
             .parameter("scale", "-2")
             .parameter("connect.decimal.precision", "5");
         let text = super::avro::schema_text(&Schema::from(Type::Struct).field("d", decimal))?;
-        let schema = super::local(&text)?;
-        let codec = Codec::Avro { id: 5, schema, header: None };
+        let schema = Box::new(super::nodes(&text)?.freeze()?);
+        let codec = Codec::Avro { id: 5, schema, header: None, written: None };
         let mut out = Vec::new();
         codec.encode(|form| Priced { d: RawBytes(&[123], form) }, &mut out)?;
         assert_eq!(out, b"\0\0\0\0\x05\x02\x7b");
@@ -1181,7 +1203,7 @@ mod tests {
             id: 5u64.to_be_bytes().into_iter().collect(),
             encoding: "apicurio.value.encoding",
         }));
-        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header };
+        let codec = Codec::Avro { id: 5, schema: Box::new(text.parse()?), header, written: None };
         check(&codec, b"\xd8\x04\x02\x06abc\x04\x02x\x02y\0\x04\x01\x02")?;
         let headers = codec.headers().collect::<Vec<_>>();
         let expected = [
