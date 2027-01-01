@@ -18,7 +18,7 @@ use tokio_postgres::{Client, Config as ClientConfig, Error as PgError, NoTls, Ro
 
 use super::config::{Action, Autocreate, Config, Filters, offset_session, session_options};
 use super::error::Error;
-use super::kind::{DECIMAL, Kind, NUMERIC};
+use super::kind::{DECIMAL, Kind, NUMERIC, VARIABLE_LENGTH};
 use super::literal::struct_default;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
@@ -42,7 +42,6 @@ macro_rules! element {
 
 const BASE: i8 = b'b'.cast_signed();
 const UNSET: i32 = -1;
-const VARIABLE_LENGTH: i32 = 131_089;
 const ENUM: i8 = b'e'.cast_signed();
 const TABLES: &str = "SELECT c.oid, n.nspname, c.relname FROM pg_class c \
     JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -1193,7 +1192,8 @@ mod tests {
         assert_eq!(adaptive[10], Some((Kind::RowId, false)));
         assert_eq!(adaptive[11], None);
         let negative = Some((Kind::Numeric { precision: 5, scale: Some(-2) }, false));
-        assert_eq!((adaptive[13], adaptive[14]), (negative, negative));
+        let loose = Some((Kind::Loose { precision: 5, scale: -2, padded: false }, false));
+        assert_eq!((adaptive[13], adaptive[14]), (negative, loose));
         let unscaled = table.columns.iter().map(|column| Definition::listed(column, None, &[]));
         let unscaled = unscaled.map(|listed| listed.unscaled()).collect::<Vec<_>>();
         assert_eq!(unscaled.iter().filter(|&&unscaled| unscaled).count(), 1);

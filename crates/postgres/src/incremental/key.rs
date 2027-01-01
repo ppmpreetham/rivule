@@ -73,7 +73,7 @@ impl Class {
             Kind::Bool => Self::Boolean,
             Kind::Real => Self::Float,
             Kind::Double => Self::Double,
-            Kind::Numeric { .. } => Self::Decimal,
+            Kind::Numeric { .. } | Kind::Loose { .. } => Self::Decimal,
             Kind::Money => Self::Money,
             Kind::Bytes => Self::Bytes,
             Kind::Text(Text::Uuid) => Self::Uuid,

@@ -10,6 +10,7 @@ use super::config::{BinaryMode, Config, DecimalMode, HstoreMode, IntervalMode, T
 
 const ENUM: i8 = b'e'.cast_signed();
 const DEFAULT_PRECISION: i32 = 6;
+pub const VARIABLE_LENGTH: i32 = 131_089;
 const BIT: i32 = -7;
 const TINYINT: i32 = -6;
 const SMALLINT: i32 = 5;
@@ -50,6 +51,7 @@ pub enum Kind {
     Real,
     Double,
     Numeric { precision: i32, scale: Option<i32> },
+    Loose { precision: i32, scale: i32, padded: bool },
     Money,
     Text(Text),
     Unstreamed,
@@ -240,7 +242,7 @@ impl Kind {
             BIGINT => Self::Int(Width::Long),
             REAL => Self::Real,
             FLOAT | DOUBLE => Self::Double,
-            NUMERIC | DECIMAL => Self::Numeric { precision: length, scale: Some(listed?) },
+            NUMERIC | DECIMAL => Self::Loose { precision: length, scale: listed?, padded: false },
             CHAR | NCHAR | NVARCHAR | LONGNVARCHAR | NCLOB | VARCHAR | LONGVARCHAR | CLOB
             | DATALINK => Self::Text(Text::Plain),
             SQLXML => Self::Text(Text::Xml),
@@ -308,12 +310,12 @@ impl Kind {
             None => -1,
         };
         match self {
-            Self::Numeric { scale: Some(kept), .. } => Self::Numeric {
-                precision: length,
-                scale: Some(match listed {
-                    Some(scale) => scale,
-                    None => kept,
-                }),
+            Self::Numeric { scale: Some(kept), .. } => match listed {
+                Some(scale) if length == VARIABLE_LENGTH => {
+                    Self::Loose { precision: length, scale, padded: true }
+                }
+                Some(scale) => Self::Numeric { precision: length, scale: Some(scale) },
+                None => Self::Loose { precision: length, scale: kept, padded: true },
             },
             Self::Bits { .. } => Self::Bits { length },
             Self::TimestampTz { .. } => Self::TimestampTz {
@@ -456,6 +458,9 @@ impl Kind {
             Self::Spatial(_) => EMPTY_GEOMETRY,
             Self::Bytes => "\\x",
             Self::Date(_) | Self::Timestamp(_) => "1970-01-01",
+            Self::Loose { precision, scale, .. } => {
+                return (Self::Numeric { precision, scale: Some(scale) }, "0");
+            }
             Self::TimestampTz { .. } => return (Self::TimestampTz { width: None }, "1970-01-01"),
             Self::RowId => return (Self::Bits { length: 0 }, ""),
             Self::Time(_) | Self::TimeTz => "00:00:00",
@@ -486,6 +491,9 @@ impl Kind {
             Self::Int(Width::Long | Width::Oid) => Connect::Int64.into(),
             Self::Real => Connect::Float.into(),
             Self::Double => Connect::Double.into(),
+            Self::Loose { precision, scale, .. } => {
+                Self::Numeric { precision, scale: Some(scale) }.schema(allowed, config)
+            }
             Self::Numeric { precision, scale } => match (config.decimal, scale) {
                 (DecimalMode::Double, _) => Connect::Double.into(),
                 (DecimalMode::String, _) => Connect::String.into(),
@@ -502,7 +510,7 @@ impl Kind {
             Self::Money => match config.decimal {
                 DecimalMode::Double => Connect::Double.into(),
                 DecimalMode::String => Connect::String.into(),
-                DecimalMode::Precise => decimal(config.money_fraction_digits),
+                DecimalMode::Precise => decimal(config.money_scale()),
             },
             Self::Text(text) => text.schema(allowed),
             Self::Bytes | Self::Unknown if config.binary == BinaryMode::Bytes => {
@@ -698,9 +706,9 @@ mod tests {
             (4, 10, 0, adaptive, Some(Kind::Int(Width::Int))),
             (-5, 19, 0, adaptive, Some(Kind::Int(Width::Long))),
             (6, 17, 17, adaptive, Some(Kind::Double)),
-            (2, -1, 2, adaptive, Some(Kind::Numeric { precision: -1, scale: Some(2) })),
+            (2, -1, 2, adaptive, Some(Kind::Loose { precision: -1, scale: 2, padded: false })),
             (2, 5, -1, adaptive, None),
-            (3, 5, -2, adaptive, Some(Kind::Numeric { precision: 5, scale: Some(-2) })),
+            (3, 5, -2, adaptive, Some(Kind::Loose { precision: 5, scale: -2, padded: false })),
             (93, 26, -1, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Millis)))),
             (93, 26, 6, adaptive, Some(Kind::Timestamp(Clock::Epoch(Unit::Micros)))),
             (93, 26, 6, structured, Some(Kind::Structured(Structure::Timestamp(6)))),
@@ -732,7 +740,12 @@ mod tests {
     fn listed_lengths_and_scales_replace_the_rebuilt_modifier() {
         let numeric = Kind::Numeric { precision: 0, scale: Some(2) };
         assert_eq!(numeric.measured(-1, Some(2)), Kind::Numeric { precision: -1, scale: Some(2) });
-        assert_eq!(numeric.measured(5, None), Kind::Numeric { precision: 5, scale: Some(2) });
+        assert_eq!(numeric.measured(5, None), Kind::Loose { precision: 5, scale: 2, padded: true });
+        let variable = Kind::Loose { precision: 131_089, scale: 3, padded: true };
+        assert_eq!(numeric.measured(131_089, Some(3)), variable);
+        assert_eq!(numeric.measured(0, Some(3)), Kind::Numeric { precision: 0, scale: Some(3) });
+        let jdbc = Kind::Loose { precision: 9, scale: 2, padded: false };
+        assert_eq!(jdbc.zero(), (Kind::Numeric { precision: 9, scale: Some(2) }, "0"));
         let negative = Kind::Numeric { precision: 5, scale: Some(-2) };
         assert_eq!(numeric.measured(5, Some(-2)), negative);
         let variable = Kind::Numeric { precision: 0, scale: None };
