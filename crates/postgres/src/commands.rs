@@ -123,17 +123,17 @@ pub fn start_command(slot: &str, from: Lsn, params: &str, fixed: &[(&str, &str)]
         }
         parsed
     });
-    let mut options: Vec<(&str, &str)> = Vec::new();
-    for (key, value) in pairs.chain(fixed.iter().copied()) {
-        match options.iter_mut().find(|(name, _)| *name == key) {
-            Some(option) => option.1 = value,
-            None => options.push((key, value)),
-        }
+    let mut params: Vec<(&str, &str)> = Vec::new();
+    for (key, value) in pairs {
+        upsert(&mut params, key, value);
     }
-    let mut order = JavaOrder::default();
-    order.sort(BUCKETS, options.iter().map(|(key, _)| java_hash(key).unwrap_or_default()));
+    let mut options: Vec<(&str, &str)> = properties(&params).map(|at| params[at]).collect();
+    for &(key, value) in fixed {
+        upsert(&mut options, key, value);
+    }
+    let order: Vec<usize> = properties(&options).collect();
     let mut command = format!("START_REPLICATION SLOT \"{slot}\" LOGICAL {from}");
-    for (at, index) in order.order().enumerate() {
+    for (at, &index) in order.iter().enumerate() {
         let (key, value) = options[index];
         let separator = if at == 0 { " (" } else { ", " };
         for part in [separator, "\"", key, "\" '", value, "'"] {
@@ -147,6 +147,59 @@ pub fn start_command(slot: &str, from: Lsn, params: &str, fixed: &[(&str, &str)]
 }
 
 const BUCKETS: u32 = 16;
+const BINS: usize = 16;
+const HASH_BITS: u32 = 0x7fff_ffff;
+
+type Node = (u32, usize);
+
+fn upsert<'a>(options: &mut Vec<(&'a str, &'a str)>, key: &'a str, value: &'a str) {
+    match options.iter_mut().find(|(name, _)| *name == key) {
+        Some(option) => option.1 = value,
+        None => options.push((key, value)),
+    }
+}
+
+fn properties(options: &[(&str, &str)]) -> impl Iterator<Item = usize> {
+    let hash = |at: usize| java_hash(options[at].0).unwrap_or_default();
+    let stored = concurrent((0..options.len()).map(hash));
+    let mut order = JavaOrder::default();
+    order.sort(BUCKETS, stored.iter().map(|&at| hash(at)));
+    order.into_order().map(move |at| stored[at])
+}
+
+fn concurrent(hashes: impl Iterator<Item = i32>) -> Vec<usize> {
+    let mut table: Vec<Vec<Node>> = (0..BINS).map(|_| Vec::new()).collect();
+    for (at, hash) in hashes.enumerate() {
+        let hash = hash.cast_unsigned();
+        let spread = (hash ^ hash >> 16) & HASH_BITS;
+        let bins = table.len();
+        table[spread as usize & (bins - 1)].push((spread, at));
+        if at + 1 >= bins - bins / 4 {
+            table = transferred(table);
+        }
+    }
+    table.into_iter().flatten().map(|(_, at)| at).collect()
+}
+
+fn transferred(table: Vec<Vec<Node>>) -> Vec<Vec<Node>> {
+    let bins = table.len();
+    let mut next: Vec<Vec<Node>> = (0..bins * 2).map(|_| Vec::new()).collect();
+    for (index, bin) in table.into_iter().enumerate() {
+        let high = |&(spread, _): &Node| spread as usize & bins != 0;
+        let Some(first) = bin.first() else { continue };
+        let (mut run, mut bit) = (0, high(first));
+        for (at, node) in bin.iter().enumerate().skip(1) {
+            if high(node) != bit {
+                (run, bit) = (at, high(node));
+            }
+        }
+        for node in bin[..run].iter().rev() {
+            next[index + if high(node) { bins } else { 0 }].push(*node);
+        }
+        next[index + if bit { bins } else { 0 }].extend_from_slice(&bin[run..]);
+    }
+    next
+}
 
 #[cfg(test)]
 mod tests {
@@ -177,6 +230,32 @@ mod tests {
             start_command("s", Lsn(0), ";", &FIXED),
             "START_REPLICATION SLOT \"s\" LOGICAL 0/0 (\"proto_version\" '1', \"publication_names\" 'pub')"
         );
+    }
+
+    #[test]
+    fn many_stream_params_follow_the_resized_java_properties() {
+        let fixed = [FIXED[0], FIXED[1], ("messages", "true")];
+        let names = |params: &str| {
+            let command = start_command("s", Lsn(0), params, &fixed);
+            let options = command.split_once(" (").map_or("", |(_, options)| options);
+            let names = options.split(", ").filter_map(|option| option.split('"').nth(1));
+            names.collect::<Vec<_>>().join(",")
+        };
+        assert_eq!(
+            names("a=1;b=2;c=3;d=4;e=5;f=6;g=7;h=8;i=9;j=10;k=11;l=12;m=13"),
+            "a,b,c,d,e,f,g,h,i,j,k,l,m,proto_version,publication_names,messages"
+        );
+        assert_eq!(
+            names(
+                "streaming=on;binary=true;origin=any;two_phase=off;x1=1;x2=2;x3=3;x4=4;x5=5;x6=6;x7=7;x8=8;x9=9;y1=1"
+            ),
+            "x8,x9,origin,two_phase,proto_version,publication_names,streaming,binary,y1,x1,messages,x2,x3,x4,x5,x6,x7"
+        );
+        assert_eq!(
+            names("Aa=1;BB=2;AaAa=3;BBBB=4;AaBB=5;BBAa=6;q=1;r=2;s=3;t=4"),
+            "Aa,BB,q,proto_version,publication_names,r,s,t,messages,AaAa,BBBB,AaBB,BBAa"
+        );
+        assert_eq!(names("a=1;b=2"), "a,proto_version,publication_names,b,messages");
     }
 
     #[test]

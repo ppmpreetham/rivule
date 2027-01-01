@@ -1,6 +1,5 @@
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -14,17 +13,13 @@ use postgres_protocol::message::backend::{ErrorFields, Header, Message};
 use postgres_protocol::message::frontend;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
-use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_util::either::Either;
 
 use super::catalog::STREAMING;
 use super::config::{Config, session_options};
-use super::tls::{Failure as TlsFailure, Fallback, Session, Tls};
+use super::tls::Failure as TlsFailure;
+use super::wire::{self, Attempt, Retry, Wire};
 
-const CANCEL_TIMEOUT: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 * 1024;
 const HEADROOM: usize = 8 * 1024;
 const POSTGRES_EPOCH_MILLIS: u128 = 946_684_800_000;
@@ -56,6 +51,16 @@ pub enum Failure {
     Sasl,
     #[error("Protocol error.  Session setup failed.")]
     Protocol,
+    #[error("An error occurred while setting up the SSL connection.")]
+    SslSetup,
+    #[error("An I/O error occurred while sending to the backend.")]
+    Sending(#[source] Unexpected),
+    #[error("Database connection failed when starting copy")]
+    Starting(#[source] Unexpected),
+    #[error("Database connection failed when reading from copy")]
+    Reading(#[source] Unexpected),
+    #[error("This replication stream has been closed.")]
+    Closed,
 
     #[error("the server ended the replication stream")]
     Ended,
@@ -74,6 +79,9 @@ impl Failure {
 
     #[must_use]
     pub fn sqlstate(&self) -> Option<SqlState> {
+        if matches!(self, Self::Closed) {
+            return Some(SqlState::CONNECTION_DOES_NOT_EXIST);
+        }
         self.server()
             .filter(|server| !server.code.is_empty())
             .map(|server| SqlState::from_code(&server.code))
@@ -83,15 +91,29 @@ impl Failure {
     pub const fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
     }
+}
 
+impl Retry for Failure {
     fn refused(&self) -> bool {
         self.sqlstate() == Some(SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
     }
 
-    const fn failed_io(&self) -> bool {
+    fn failed_io(&self) -> bool {
         matches!(self, Self::Io(_))
     }
+
+    fn timed_out(&self) -> bool {
+        matches!(self, Self::Io(error) if error.kind() == io::ErrorKind::TimedOut)
+    }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("Unexpected packet type{0}: {1}")]
+pub struct Unexpected(&'static str, u8);
+
+const QUERYING: &str = "";
+const COPYING: &str = " during copy";
+const UNKNOWN_TAG: &str = "unknown message tag";
 
 pub struct Rows(Vec<Vec<Option<String>>>);
 
@@ -105,14 +127,16 @@ impl Rows {
 enum Incoming {
     Message(Message),
     CopyBoth,
+    Other(u8),
 }
 
 pub struct Replication {
-    wire: Either<TcpStream, Tls<TcpStream>>,
+    wire: Wire,
     input: BytesMut,
     output: BytesMut,
     peer: SocketAddr,
     key: Option<(i32, i32)>,
+    tag: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -124,12 +148,7 @@ pub struct Cancel {
 
 impl Cancel {
     pub async fn send(self) {
-        let sent = timeout(CANCEL_TIMEOUT, self.request())
-            .await
-            .unwrap_or_else(|elapsed| Err(elapsed.into()));
-        if let Err(error) = sent {
-            tracing::debug!(%error, "Ignoring exception on cancel request");
-        }
+        wire::cancelled(self.request()).await;
     }
 
     async fn request(self) -> io::Result<()> {
@@ -143,62 +162,13 @@ impl Cancel {
 
 impl Replication {
     pub async fn connect(config: &Config) -> Result<Self, Failure> {
-        let session = config.tls.load();
-        let fallback = session.fallback();
-        let first = match fallback {
-            Fallback::Encrypted => Self::open(config, session, SslMode::Disable).await,
-            Fallback::Never | Fallback::Plain => {
-                Self::open(config, session, session.ssl_mode()).await
-            }
-        };
-        let error = match first {
-            Ok(connected) => return Ok(connected),
-            Err(error) => error,
-        };
-        let retried = match fallback {
-            Fallback::Encrypted if error.refused() || error.failed_io() => {
-                Self::open(config, config.tls.encrypted(), SslMode::Require).await
-            }
-            Fallback::Plain if error.refused() => {
-                Self::open(config, session, SslMode::Disable).await
-            }
-            _ => return Err(error),
-        };
-        retried.map_err(|retry| {
-            let retry: &dyn std::error::Error = &retry;
-            tracing::warn!(error = retry, "the connection failed again with the other TLS mode");
-            error
-        })
+        wire::connect(&config.tls, |attempt| Self::open(config, attempt)).await
     }
 
-    async fn open(config: &Config, session: Session<'_>, mode: SslMode) -> Result<Self, Failure> {
-        let mut tcp = TcpStream::connect((config.host.as_str(), config.port)).await?;
-        tcp.set_nodelay(true)?;
-        let peer = tcp.peer_addr()?;
-        let wire = match mode {
-            SslMode::Disable => Either::Left(tcp),
-            _ if session.negotiation() == SslNegotiation::Postgres
-                && !accepts_tls(&mut tcp).await? =>
-            {
-                if mode == SslMode::Require {
-                    return Err(Failure::NoTls);
-                }
-                Either::Left(tcp)
-            }
-            _ => {
-                let mut connector = session.connector();
-                let handshake = match MakeTlsConnect::<TcpStream>::make_tls_connect(
-                    &mut connector,
-                    &config.host,
-                ) {
-                    Ok(handshake) => handshake,
-                    Err(never) => match never {},
-                };
-                Either::Right(handshake.connect(tcp).await?)
-            }
-        };
+    async fn open(config: &Config, attempt: Attempt<'_>) -> Result<Self, Failure> {
+        let (wire, peer) = wire::open(&config.host, config.port, attempt).await?;
         let input = BytesMut::with_capacity(CHUNK);
-        let mut connection = Self { wire, input, output: BytesMut::new(), peer, key: None };
+        let mut connection = Self { wire, input, output: BytesMut::new(), peer, key: None, tag: 0 };
         connection.start(config).await?;
         Ok(connection)
     }
@@ -273,10 +243,7 @@ impl Replication {
     }
 
     async fn scram(&mut self, password: &[u8], plain: bool, plus: bool) -> Result<(), Failure> {
-        let bound = match &self.wire {
-            Either::Left(_) => None,
-            Either::Right(tls) => tls.binding(),
-        };
+        let bound = self.wire.binding();
         let (binding, mechanism) = match (plus, plain, bound) {
             (true, _, Some(bound)) => {
                 (ChannelBinding::tls_server_end_point(bound), SCRAM_SHA_256_PLUS)
@@ -328,9 +295,20 @@ impl Replication {
                     Message::RowDescription(_)
                     | Message::CommandComplete(_)
                     | Message::EmptyQueryResponse
-                    | Message::ParameterStatus(_),
+                    | Message::ParameterStatus(_)
+                    | Message::NotificationResponse(_)
+                    | Message::ParseComplete
+                    | Message::BindComplete
+                    | Message::CloseComplete
+                    | Message::NoData
+                    | Message::CopyDone
+                    | Message::CopyData(_),
                 ) => {}
-                Incoming::Message(_) | Incoming::CopyBoth => return Err(Failure::Protocol),
+                Incoming::Message(_) => {
+                    return Err(Failure::Sending(Unexpected(QUERYING, self.tag)));
+                }
+                Incoming::CopyBoth => return Err(Failure::Sending(Unexpected(QUERYING, b'W'))),
+                Incoming::Other(code) => return Err(Failure::Sending(Unexpected(QUERYING, code))),
             }
         }
     }
@@ -354,9 +332,13 @@ impl Replication {
                     Message::RowDescription(_)
                     | Message::DataRow(_)
                     | Message::CommandComplete(_)
+                    | Message::NotificationResponse(_)
                     | Message::ParameterStatus(_),
                 ) => {}
-                Incoming::Message(_) => return Err(Failure::Protocol),
+                Incoming::Message(_) => {
+                    return Err(Failure::Starting(Unexpected(COPYING, self.tag)));
+                }
+                Incoming::Other(code) => return Err(Failure::Starting(Unexpected(COPYING, code))),
             }
         }
     }
@@ -371,14 +353,29 @@ impl Replication {
 
     async fn copied(&mut self) -> Result<Bytes, Failure> {
         loop {
-            match self.message().await? {
-                Message::CopyData(body) => return Ok(body.into_bytes()),
-                Message::NoticeResponse(body) => notice(&server(body.fields())?),
-                Message::ParameterStatus(_) => {}
-                Message::ErrorResponse(body) => return Err(failed(body.fields())?),
-                Message::CopyDone => return Err(Failure::Ended),
-                _ => return Err(Failure::Protocol),
-            }
+            let code = match self.incoming().await? {
+                Incoming::Message(Message::CopyData(body)) => return Ok(body.into_bytes()),
+                Incoming::Message(Message::NoticeResponse(body)) => {
+                    notice(&server(body.fields())?);
+                    continue;
+                }
+                Incoming::Message(
+                    Message::ParameterStatus(_)
+                    | Message::RowDescription(_)
+                    | Message::DataRow(_)
+                    | Message::CommandComplete(_)
+                    | Message::NotificationResponse(_),
+                ) => continue,
+                Incoming::Message(Message::ReadyForQuery(_)) => return Err(Failure::Closed),
+                Incoming::Message(Message::ErrorResponse(body)) => {
+                    return Err(failed(body.fields())?);
+                }
+                Incoming::Message(Message::CopyDone) => return Err(Failure::Ended),
+                Incoming::Message(_) => self.tag,
+                Incoming::CopyBoth => b'W',
+                Incoming::Other(code) => code,
+            };
+            return Err(Failure::Reading(Unexpected(COPYING, code)));
         }
     }
 
@@ -407,7 +404,7 @@ impl Replication {
     async fn message(&mut self) -> Result<Message, Failure> {
         match self.incoming().await? {
             Incoming::Message(message) => Ok(message),
-            Incoming::CopyBoth => Err(Failure::Protocol),
+            Incoming::CopyBoth | Incoming::Other(_) => Err(Failure::Protocol),
         }
     }
 
@@ -421,8 +418,16 @@ impl Replication {
                     self.input.advance(length);
                     return Ok(Incoming::CopyBoth);
                 }
-            } else if let Some(message) = Message::parse(&mut self.input)? {
-                return Ok(Incoming::Message(message));
+            } else if let Some(header) = Header::parse(&self.input)? {
+                self.tag = header.tag();
+                match Message::parse(&mut self.input) {
+                    Ok(Some(message)) => return Ok(Incoming::Message(message)),
+                    Ok(None) => {}
+                    Err(error) if error.to_string().starts_with(UNKNOWN_TAG) => {
+                        return Ok(Incoming::Other(header.tag()));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             if self.input.capacity() - self.input.len() < HEADROOM {
                 self.input.reserve(CHUNK);
@@ -432,13 +437,6 @@ impl Replication {
             }
         }
     }
-}
-
-async fn accepts_tls(tcp: &mut TcpStream) -> Result<bool, Failure> {
-    let mut request = BytesMut::new();
-    frontend::ssl_request(&mut request);
-    tcp.write_all(&request).await?;
-    Ok(tcp.read_u8().await? == b'S')
 }
 
 fn clock() -> i64 {
@@ -480,6 +478,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
+    use super::super::catalog::{self, Usage};
     use super::super::config::Config;
     use super::{Cancel, Failure, Replication};
 
@@ -599,6 +598,121 @@ mod tests {
         Cancel { peer, process: 7, secret: 9 }.send().await;
         assert_eq!(server.await??, [0, 0, 0, 16, 4, 210, 22, 46, 0, 0, 0, 7, 0, 0, 0, 9]);
         Ok(())
+    }
+
+    async fn silent_then_plain(listener: TcpListener) -> Outcome {
+        let (mut silent, _) = listener.accept().await?;
+        let mut request = [0; 8];
+        silent.read_exact(&mut request).await?;
+        assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47]);
+        let (mut socket, _) = listener.accept().await?;
+        let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+        socket.read_exact(&mut startup).await?;
+        assert_eq!(&startup[..4], [0, 3, 0, 0]);
+        socket.write_all(&message(b'R', &[0, 0, 0, 0])).await?;
+        socket.write_all(&message(b'Z', b"I")).await?;
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).await?;
+        drop(silent);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefer_goes_plain_when_the_server_never_answers_the_ssl_request() -> Outcome {
+        let timeout = "debezium.source.database.sslResponseTimeout=200\n";
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let streaming = config(listener.local_addr()?.port(), timeout);
+        let server = tokio::spawn(silent_then_plain(listener));
+        drop(Replication::connect(&streaming).await?);
+        server.await??;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let general = config(listener.local_addr()?.port(), timeout);
+        let server = tokio::spawn(silent_then_plain(listener));
+        let (client, _) = catalog::connect(&general, Usage::General).await?;
+        drop(client);
+        server.await?
+    }
+
+    #[tokio::test]
+    async fn require_fails_when_the_server_never_answers_the_ssl_request() -> Outcome {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let extra = "debezium.source.database.sslmode=require\n\
+                     debezium.source.database.sslResponseTimeout=100\n";
+        let required = config(listener.local_addr()?.port(), extra);
+        let server = tokio::spawn(read_all(listener));
+        let failed = Replication::connect(&required).await.err();
+        assert!(
+            matches!(&failed, Some(Failure::Io(error)) if error.to_string() == "Read timed out")
+        );
+        assert_eq!(server.await??, 8);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let extra = "debezium.source.database.sslResponseTimeout=soon\n";
+        let wrong = config(listener.local_addr()?.port(), extra);
+        let server = tokio::spawn(read_all(listener));
+        let failed = Replication::connect(&wrong).await.err().map(|error| error.to_string());
+        assert_eq!(
+            failed.as_deref(),
+            Some("sslResponseTimeout parameter value must be an integer but was: soon")
+        );
+        assert_eq!(server.await??, 0);
+        Ok(())
+    }
+
+    async fn read_all(listener: TcpListener) -> std::io::Result<usize> {
+        let (mut socket, _) = listener.accept().await?;
+        let mut rest = Vec::new();
+        socket.read_to_end(&mut rest).await
+    }
+
+    #[tokio::test]
+    async fn unexpected_messages_after_setup_read_like_pgjdbc() -> Outcome {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let config =
+            config(listener.local_addr()?.port(), "debezium.source.database.sslmode=disable\n");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut startup = vec![0; socket.read_i32().await? as usize - 4];
+            socket.read_exact(&mut startup).await?;
+            socket.write_all(&message(b'R', &[0, 0, 0, 0])).await?;
+            socket.write_all(&message(b'Z', b"I")).await?;
+            read(&mut socket).await?;
+            socket.write_all(&message(b'X', b"")).await?;
+            read(&mut socket).await?;
+            socket.write_all(&message(b'W', &[0, 0, 0])).await?;
+            socket.write_all(&message(b'T', &[0, 0])).await?;
+            socket.write_all(&message(b'C', b"COPY 0\0")).await?;
+            socket.write_all(&message(b'Y', b"")).await?;
+            socket.write_all(&message(b'Z', b"I")).await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let mut connection = Replication::connect(&config).await?;
+        let failed = connection.query("IDENTIFY_SYSTEM").await.err().map(|error| {
+            let cause = std::error::Error::source(&error).map(ToString::to_string);
+            (error.to_string(), cause)
+        });
+        assert_eq!(
+            failed,
+            Some((
+                "An I/O error occurred while sending to the backend.".into(),
+                Some("Unexpected packet type: 88".into())
+            ))
+        );
+        connection.stream("START_REPLICATION SLOT \"s\" LOGICAL 0/0").await?;
+        let stop = CancellationToken::new();
+        let failed = connection.next(&stop).await.err().map(|error| {
+            let cause = std::error::Error::source(&error).map(ToString::to_string);
+            (error.to_string(), cause)
+        });
+        assert_eq!(
+            failed,
+            Some((
+                "Database connection failed when reading from copy".into(),
+                Some("Unexpected packet type during copy: 89".into())
+            ))
+        );
+        let closed = connection.next(&stop).await.err().map(|error| error.to_string());
+        assert_eq!(closed.as_deref(), Some("This replication stream has been closed."));
+        Ok(server.await??)
     }
 
     #[test]

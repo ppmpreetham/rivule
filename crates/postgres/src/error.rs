@@ -9,6 +9,7 @@ use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
 use super::replication::Failure;
 use super::tls::Error as TlsError;
+use super::wire::Retry;
 
 const AUTHORIZATION: &str = "28";
 const DISTINCT_SLOT: &str = "; when setting up multiple connectors for the same database host, please make sure to use a distinct replication slot name for each.";
@@ -222,6 +223,27 @@ fn lost(error: &tokio_postgres::Error) -> bool {
     error.is_closed() || io.any(|cause| LOST_IO.contains(&cause.kind()))
 }
 
+impl Retry for Error {
+    fn refused(&self) -> bool {
+        self.code() == Some(SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
+    }
+
+    fn failed_io(&self) -> bool {
+        match self {
+            Self::Replication(failure) => failure.failed_io(),
+            Self::Query(error) => {
+                error.is_closed()
+                    || error.source().is_some_and(<dyn std::error::Error>::is::<io::Error>)
+            }
+            _ => false,
+        }
+    }
+
+    fn timed_out(&self) -> bool {
+        matches!(self, Self::Replication(failure) if failure.timed_out())
+    }
+}
+
 impl Error {
     pub(super) fn code(&self) -> Option<SqlState> {
         match self {
@@ -321,7 +343,11 @@ impl Error {
         let database = match self {
             Self::Replication(_) | Self::Query(_) | Self::Disconnected | Self::Position(_) => true,
             Self::Engine(error) => error.is_temporary(),
-            Self::Timescale(_, error) => matches!(&**error, Self::Query(error) if lost(error)),
+            Self::Timescale(_, error) => match &**error {
+                Self::Query(error) => lost(error),
+                Self::Replication(Failure::Io(error)) => LOST_IO.contains(&error.kind()),
+                _ => false,
+            },
             Self::NotStarted(_, _, error)
             | Self::PublicationTimeout(error)
             | Self::Toastable(error) => {

@@ -1,6 +1,4 @@
 use std::borrow::Cow;
-use std::error::Error as StdError;
-use std::io;
 
 use pg_walstream::Lsn;
 use postgres_protocol::escape::escape_identifier;
@@ -12,9 +10,8 @@ use rivule_engine::Engine;
 use tokio::sync::oneshot;
 use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::error::SqlState;
-use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::types::{Kind as TypeKind, Type};
-use tokio_postgres::{Client, Config as ClientConfig, Error as PgError, NoTls, Row, Socket};
+use tokio_postgres::{Client, Config as ClientConfig, Row};
 
 use super::config::{Action, Autocreate, Config, Filters, offset_session, session_options};
 use super::error::Error;
@@ -25,8 +22,9 @@ use super::pgoutput::{Relation, RelationColumn};
 use super::replication::Replication;
 use super::table::{Column, Field, Table};
 use super::timescale::{self, Hypertables};
-use super::tls::{self, Fallback};
+use super::tls;
 use super::value::{Setup, Value};
+use super::wire::{self, Attempt, Ready};
 
 macro_rules! labels {
     () => {
@@ -168,77 +166,26 @@ pub async fn open(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
 }
 
 async fn attempt(to: &Endpoint<'_>) -> Result<(Client, Shutdown), Error> {
-    let session = to.tls.load();
+    wire::connect(to.tls, |attempt| start(to, attempt)).await
+}
+
+async fn start(to: &Endpoint<'_>, attempt: Attempt<'_>) -> Result<(Client, Shutdown), Error> {
+    let (wire, _) = wire::open(to.host, to.port, attempt).await?;
     let mut client = ClientConfig::new();
     client
-        .host(to.host)
-        .port(to.port)
         .user(to.user)
         .dbname(to.database)
         .application_name(to.usage.application())
-        .ssl_mode(session.ssl_mode())
-        .ssl_negotiation(session.negotiation());
+        .ssl_mode(SslMode::Require)
+        .ssl_negotiation(SslNegotiation::Direct);
     if let Some(password) = to.password {
         client.password(password);
     }
     if to.usage != Usage::Timescale {
         client.options(session_options());
     }
+    let (client, connection) = client.connect_raw(wire, Ready).await?;
     let usage = to.usage;
-    let fallback = session.fallback();
-    let first = match fallback {
-        Fallback::Encrypted => start(&client, NoTls, usage).await,
-        Fallback::Never | Fallback::Plain => start(&client, session.connector(), usage).await,
-    };
-    let error = match first {
-        Ok(connected) => return Ok(connected),
-        Err(error) => error,
-    };
-    let retried = match fallback {
-        Fallback::Encrypted if refused(&error) || failed_io(&error) => {
-            upgraded(&mut client, to, usage).await
-        }
-        Fallback::Plain if refused(&error) => {
-            client.ssl_mode(SslMode::Disable).ssl_negotiation(SslNegotiation::Postgres);
-            start(&client, NoTls, usage).await.map_err(Error::from)
-        }
-        _ => return Err(error.into()),
-    };
-    retried.map_err(|retry| {
-        let retry: &dyn StdError = &retry;
-        tracing::warn!(error = retry, "the connection failed again with the other TLS mode");
-        error.into()
-    })
-}
-
-async fn upgraded(
-    client: &mut ClientConfig,
-    to: &Endpoint<'_>,
-    usage: Usage,
-) -> Result<(Client, Shutdown), Error> {
-    let session = to.tls.encrypted();
-    client.ssl_mode(SslMode::Require).ssl_negotiation(session.negotiation());
-    Ok(start(client, session.connector(), usage).await?)
-}
-
-fn refused(error: &PgError) -> bool {
-    error.code() == Some(&SqlState::INVALID_AUTHORIZATION_SPECIFICATION)
-}
-
-fn failed_io(error: &PgError) -> bool {
-    error.is_closed() || StdError::source(error).is_some_and(<dyn StdError>::is::<io::Error>)
-}
-
-async fn start<T>(
-    client: &ClientConfig,
-    tls: T,
-    usage: Usage,
-) -> Result<(Client, Shutdown), PgError>
-where
-    T: MakeTlsConnect<Socket>,
-    T::Stream: Send + 'static,
-{
-    let (client, connection) = client.connect(tls).await?;
     let (shut, shutdown) = oneshot::channel();
     tokio::spawn(async move {
         if let Err(error) = connection.await {

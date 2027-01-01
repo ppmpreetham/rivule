@@ -65,8 +65,18 @@ pub enum Error {
         "Private key file \"{0}\" has insecure permissions. Non-owner principal \"{1}\" has read access."
     )]
     Readable(Box<str>, String),
+    #[error("sslResponseTimeout parameter value must be an integer but was: {0}")]
+    ResponseTimeout(Box<str>),
+    #[error(
+        "Something unusual has occurred to cause the driver to fail. Please report this exception."
+    )]
+    NegativeTimeout(#[source] Negative),
     #[error("the TLS settings cannot be used")]
     Unusable(#[from] rustls::Error),
     #[error("cannot write the TLS files of the replication connection")]
     Files(#[from] io::Error),
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("timeout can't be negative")]
+pub struct Negative;

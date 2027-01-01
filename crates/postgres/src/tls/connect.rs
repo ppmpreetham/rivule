@@ -5,6 +5,7 @@ use std::net::Ipv4Addr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use rustls::SignatureScheme;
 use rustls::client::ResolvesClientCert;
@@ -14,6 +15,7 @@ use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot::Sender;
+use tokio::time::timeout;
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream as Stream;
@@ -31,6 +33,7 @@ use super::verifier::matches;
 use super::{ALPN, Identity, Session};
 
 const VERIFIER: &str = "PgjdbcHostnameVerifier";
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
@@ -97,7 +100,8 @@ impl Handshake<'_> {
             |_| ServerName::IpAddress(Ipv4Addr::UNSPECIFIED.into()),
             |name| name.to_owned(),
         );
-        let stream = TlsConnector::from(Arc::new(config)).connect(name, stream).await?;
+        let connecting = TlsConnector::from(Arc::new(config)).connect(name, stream);
+        let stream = timeout(CONNECT_TIMEOUT, connecting).await.map_err(|_| timed_out())??;
         let (_, connection) = stream.get_ref();
         if session.direct && connection.alpn_protocol() != Some(ALPN) {
             return Err(Failure::Alpn);
@@ -111,6 +115,10 @@ impl Handshake<'_> {
         }
         Ok(Tls(stream))
     }
+}
+
+pub fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Read timed out")
 }
 
 impl Client {
