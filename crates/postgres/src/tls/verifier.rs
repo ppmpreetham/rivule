@@ -1,53 +1,41 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::iter;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use idna::domain_to_ascii;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_cert_signed_by_trust_anchor;
-use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::server::ParsedCertificate;
-use rustls::{DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
-use webpki::anchor_from_trusted_cert;
+use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::{DirectoryString, GeneralName};
 
+use super::pkix::{Cert, Trust, handshake};
+
 #[derive(Debug)]
 pub struct Verifier {
-    pub roots: Option<RootCertStore>,
+    pub roots: Option<Vec<CertificateDer<'static>>>,
+    pub jdk: bool,
     pub algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl Verifier {
-    fn trusts(
+    fn signed(
         &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        now: UnixTime,
-    ) -> Result<(), Error> {
-        let Some(roots) = &self.roots else { return Ok(()) };
-        let anchor = anchor_from_trusted_cert(end_entity).ok();
-        let known = anchor.is_some_and(|own| {
-            roots.roots.iter().any(|root| {
-                root.subject == own.subject
-                    && root.subject_public_key_info == own.subject_public_key_info
-            })
-        });
-        if known {
-            return Ok(());
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        let scheme = signature.scheme;
+        if handshake(&self.algorithms, certificate, scheme, message, signature.signature()) {
+            Ok(HandshakeSignatureValid::assertion())
+        } else {
+            Err(Error::InvalidCertificate(CertificateError::BadSignature))
         }
-        let parsed = ParsedCertificate::try_from(end_entity)?;
-        verify_server_cert_signed_by_trust_anchor(
-            &parsed,
-            roots,
-            intermediates,
-            now,
-            self.algorithms.all,
-        )
     }
 }
 
@@ -60,7 +48,14 @@ impl ServerCertVerifier for Verifier {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        self.trusts(end_entity, intermediates, now)?;
+        let Some(roots) = &self.roots else { return Ok(ServerCertVerified::assertion()) };
+        let chain: Option<Vec<Cert<'_>>> =
+            iter::once(end_entity).chain(intermediates).map(|cert| Cert::parse(cert)).collect();
+        let chain = chain.ok_or(Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let trust = Trust::new(roots, self.jdk, &self.algorithms);
+        trust
+            .server(&chain, now.as_secs())
+            .map_err(|refusal| Error::General(refusal.into_owned()))?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -70,7 +65,7 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls12_signature(message, certificate, signature, &self.algorithms)
+        self.signed(message, certificate, signature)
     }
 
     fn verify_tls13_signature(
@@ -79,11 +74,13 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        verify_tls13_signature(message, certificate, signature, &self.algorithms)
+        self.signed(message, certificate, signature)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
+        let mut schemes = self.algorithms.supported_schemes();
+        schemes.push(SignatureScheme::RSA_PKCS1_SHA1);
+        schemes
     }
 }
 
@@ -169,7 +166,6 @@ mod tests {
     use std::net::Ipv6Addr;
     use std::time::Duration;
 
-    use rustls::RootCertStore;
     use rustls::client::danger::ServerCertVerifier;
     use rustls::crypto::aws_lc_rs::default_provider;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -198,13 +194,9 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn verifier(root: Option<&[u8]>) -> Verifier {
-        let roots = root.map(|root| {
-            let mut store = RootCertStore::empty();
-            store.add_parsable_certificates([certificate(root).expect("root")]);
-            store
-        });
+        let roots = root.map(|root| vec![certificate(root).expect("root")]);
         let algorithms = default_provider().signature_verification_algorithms;
-        Verifier { roots, algorithms }
+        Verifier { roots, jdk: false, algorithms }
     }
 
     fn accepts(verifier: &Verifier, server: &[u8]) -> bool {

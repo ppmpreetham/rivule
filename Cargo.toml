@@ -97,9 +97,9 @@ tempfile = "3"
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls", "chrono"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rustls-native-certs = "0.8"
-rustls-webpki = { version = "0.103", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_avro_fast = "2"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order", "raw_value"] }

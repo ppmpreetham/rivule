@@ -3,6 +3,7 @@ mod error;
 mod files;
 mod key;
 mod pbe;
+mod pkix;
 mod settings;
 mod verifier;
 mod x509;
@@ -12,9 +13,9 @@ use std::time::Duration;
 
 use rivule_client::system_roots;
 use rivule_config::java_int;
+use rustls::ClientConfig;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::CertificateDer;
-use rustls::{ClientConfig, RootCertStore};
 use tokio::sync::oneshot::{Receiver, channel};
 use tokio_postgres::config::{SslMode, SslNegotiation};
 use zeroize::Zeroizing;
@@ -25,6 +26,7 @@ pub use error::Error;
 pub use settings::{Raw, Settings, keys};
 
 use connect::Client;
+use pkix::Cert;
 use settings::{Factory, TlsMode};
 use verifier::Verifier;
 
@@ -142,18 +144,20 @@ impl<'s> Session<'s> {
     fn config(&self) -> Result<(ClientConfig, Receiver<Error>), Error> {
         let Trust { roots, identity } = self.trust()?;
         let provider = default_provider();
-        let roots = roots.map(|roots| {
-            let mut store = RootCertStore::empty();
-            let (_, ignored) = store.add_parsable_certificates(roots);
+        let roots = roots.map(|mut roots| {
+            let count = roots.len();
+            roots.retain(|root| Cert::parse(root).is_some());
+            let ignored = count - roots.len();
             if ignored > 0 {
                 tracing::warn!(ignored, "root certificates that cannot be parsed are ignored");
             }
-            store
+            roots
         });
         let (refused, refusal) = channel();
         let client = Client::new(identity, &provider, refused);
         let algorithms = provider.signature_verification_algorithms;
-        let verifier = Verifier { roots, algorithms };
+        let jdk = matches!(self.settings.factory, Factory::DefaultJava);
+        let verifier = Verifier { roots, jdk, algorithms };
         let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .dangerous()
