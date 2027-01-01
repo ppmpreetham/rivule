@@ -75,6 +75,7 @@ impl Expression {
         Regex::new(&reader.out).map(Self).map_err(|error| fail(&error.to_string()))
     }
 
+    #[must_use]
     pub fn is_match(&self, text: &str) -> bool {
         self.0.is_match(text).unwrap_or_else(|error| {
             tracing::warn!(%error, "a pattern gave up on a text, so it does not match");

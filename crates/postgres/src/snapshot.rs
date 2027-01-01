@@ -7,10 +7,10 @@ use std::time::Duration;
 use chrono::Utc;
 use futures_util::TryStreamExt;
 use pg_walstream::Lsn;
-use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
+use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_postgres::error::SqlState;
@@ -21,7 +21,7 @@ use super::catalog::{
     row_count, table_name, transaction_micros,
 };
 use super::commands::create;
-use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, selects};
+use super::config::{Config, Isolation, Patterns, Policy, Reads, RowOrder, patterns_of, selects};
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
 use super::identity;
@@ -53,7 +53,17 @@ pub enum Scope<'s> {
 #[derive(Clone, Copy)]
 pub enum Carried<'s> {
     Fixed(usize, Option<&'static str>),
-    Stream(usize, &'s Current<'s>),
+    Stream(usize, &'s Current<'s>, Option<i64>),
+    Blocking(usize, Offset),
+}
+
+#[derive(Serialize)]
+struct Blocked {
+    #[serde(flatten)]
+    offset: Offset,
+    snapshot: &'static str,
+    last_snapshot_record: bool,
+    snapshot_completed: bool,
 }
 
 const EMPTY: &str = "{}";
@@ -67,9 +77,9 @@ impl<'s> Scope<'s> {
         }
     }
 
-    fn patterns(self) -> Result<Option<RegexSet>, Error> {
+    fn patterns(self) -> Result<Option<Patterns>, Error> {
         let Self::Requested(blocking, ..) = self else { return Ok(None) };
-        Ok(Some(patterns_of(blocking.tables())?))
+        Ok(Some(patterns_of(blocking.tables()).map_err(Error::Filter)?))
     }
 
     const fn is_consistent(self) -> bool {
@@ -80,15 +90,17 @@ impl<'s> Scope<'s> {
         match self {
             Self::Captured(_, _, false) => Carried::Fixed(0, Some(EMPTY)),
             Self::Captured(..) => Carried::Fixed(offset.entries(false), None),
-            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current, None),
         }
     }
 
-    const fn running(self, offset: &Offset) -> Carried<'s> {
+    fn running(self, offset: &Offset, stamp: Option<i64>) -> Carried<'s> {
         match self {
             Self::Captured(..) => Carried::Fixed(offset.entries(true), Some(RUNNING)),
             Self::Requested(_, _, current) => {
-                Carried::Stream(current.offset.entries(true), current)
+                let micros = stamp.unwrap_or(current.offset.micros);
+                let offset = Offset { micros, ..current.offset };
+                Carried::Blocking(offset.entries(false) + 3, offset)
             }
         }
     }
@@ -97,14 +109,14 @@ impl<'s> Scope<'s> {
         match self {
             Self::Captured(..) if locked => Carried::Fixed(offset.entries(true), Some(RUNNING)),
             Self::Captured(..) => Carried::Fixed(0, Some(EMPTY)),
-            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current, None),
         }
     }
 
-    fn completed(self, offset: &Offset) -> Carried<'s> {
+    fn completed(self, offset: &Offset, micros: Option<i64>) -> Carried<'s> {
         match self {
             Self::Captured(..) => Carried::Fixed(offset.entries(false), None),
-            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current, micros),
         }
     }
 }
@@ -289,7 +301,7 @@ async fn roll_back(client: &Client) {
 pub(super) async fn interrupted(engine: &mut Engine, carried: Carried<'_>) {
     tracing::warn!("Snapshot was interrupted before completion");
     tracing::info!("Snapshot - Final stage");
-    not_completed(matches!(carried, Carried::Stream(..)));
+    not_completed(matches!(carried, Carried::Stream(..) | Carried::Blocking(..)));
     engine.meters().snapshot.aborted();
     match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[], carried)).await {
         Ok(Ok(())) => {}
@@ -313,8 +325,21 @@ async fn initial(
             let offset = offset.map(serde_json::from_str::<&RawValue>).transpose()?;
             Ok(engine.notice(notice, (entries, offset)).await?)
         }
-        Carried::Stream(entries, current) => {
-            Ok(engine.notice(notice, (entries, Some(current))).await?)
+        Carried::Stream(entries, current, micros) => {
+            let offset =
+                Offset { micros: micros.unwrap_or(current.offset.micros), ..current.offset };
+            let current = Current { offset, ..*current };
+            Ok(engine.notice(notice, (entries, Some(&current))).await?)
+        }
+        Carried::Blocking(entries, offset) => {
+            let snapshot = "BLOCKING";
+            let blocked = Blocked {
+                offset,
+                snapshot,
+                last_snapshot_record: false,
+                snapshot_completed: false,
+            };
+            Ok(engine.notice(notice, (entries, Some(&blocked))).await?)
         }
     }
 }
@@ -396,6 +421,7 @@ impl<'c> Connector<'c, Connected> {
         };
         *replicated = true;
         let mut replication = self.replicate(found.is_some()).await?;
+        let unsaved = saved.is_some() && last.as_ref().is_some_and(|last| last.unsaved);
         let kept = saved.and_then(|_| last.take().or(stored));
         let (queue, transaction) =
             kept.map(|kept| (kept.queue, kept.transaction)).unwrap_or_default();
@@ -424,7 +450,7 @@ impl<'c> Connector<'c, Connected> {
         };
         let Self { config, filters, client, engine, hypertables, state: Connected(shutdown) } =
             self;
-        let saved = last.insert(Saved { offset, queue, transaction });
+        let saved = last.insert(Saved { offset, queue, transaction, unsaved });
         let link = Link::new(replication, config.flush);
         let state = Positioned::new(saved, link, (found.is_none(), plan), shutdown);
         Ok(Some(Connector { config, filters, client, engine, hypertables, state }))
@@ -557,7 +583,7 @@ impl Catalog<'_, '_> {
         let (status, carried) = if read.is_ok() {
             tracing::info!("Snapshot completed");
             snapshot.completed();
-            (Status::Completed, scope.completed(offset))
+            (Status::Completed, scope.completed(offset, read.as_ref().ok().copied().flatten()))
         } else {
             not_completed(matches!(scope, Scope::Requested(..)));
             snapshot.aborted();
@@ -614,6 +640,7 @@ impl Catalog<'_, '_> {
         self.lock(&tables).await?;
         *locked = true;
         let positioned = Utc::now().timestamp_micros();
+        let mut stamp = None;
         let toasted = self.toasted(scope, tables.iter().chain(&others)).await?;
         if toasted {
             offset.micros = transaction_micros(self.client).await?;
@@ -631,12 +658,7 @@ impl Catalog<'_, '_> {
         let tables = self.ordered(tables).await?;
         let names = named(&tables);
         let progress = if notifies { java_set(&names) } else { String::new() };
-        let mut filled = Vec::with_capacity(tables.len());
-        for row in &tables {
-            let custom = matches!(scope.select(&table_name(row)), Select::Statement(_));
-            let unchecked = custom || toasted || !scope.is_consistent();
-            filled.push(unchecked || has_rows(self.client, row.get(1), row.get(2)).await?);
-        }
+        let filled = self.filled(&tables, scope, toasted).await?;
         let last = filled.iter().rposition(|&rows| rows);
         let mut held = None;
         for (index, (row, rows)) in tables.iter().zip(filled).enumerate() {
@@ -645,7 +667,8 @@ impl Catalog<'_, '_> {
                 (Key::CurrentCollectionInProgress, current),
                 (Key::DataCollections, Value::Text(&progress)),
             ];
-            initial(self.engine, Status::InProgress, &data, scope.running(offset)).await?;
+            let running = scope.running(offset, stamp);
+            initial(self.engine, Status::InProgress, &data, running).await?;
             let read = if rows {
                 let table = self.table(row.get(0), row.get(1), row.get(2)).await?;
                 let place = Place { first: index == 0, last: Some(index) == last };
@@ -658,30 +681,48 @@ impl Catalog<'_, '_> {
                 Err(error @ Error::Query(_)) => {
                     let failed = Value::Text(Completion::SqlException.name());
                     let data = [(Key::ScannedCollection, current), (Key::Status, failed)];
-                    initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset))
-                        .await?;
+                    initial(self.engine, Status::TableScanCompleted, &data, running).await?;
                     return Err(error);
                 }
                 read => read?,
             };
             snapshot.finished(names.get(index).map_or("", String::as_str), scanned);
+            if scanned > 0 {
+                stamp = Some(offset.micros);
+            }
             let data = [
                 (Key::ScannedCollection, current),
                 (Key::DataCollections, Value::Text(&captured)),
                 (Key::TotalRowsScanned, Value::Count(scanned)),
                 (Key::Status, Value::Text(Completion::Succeeded.name())),
             ];
-            initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset)).await?;
+            initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset, stamp))
+                .await?;
         }
         let micros = match scope {
             _ if held.is_some() => Some(offset.micros),
             Scope::Captured(..) => Some(positioned),
-            Scope::Requested(..) => None,
+            Scope::Requested(..) => stamp,
         };
         let held = held.map(|held| Held { snapshot: SnapshotRecord::Last, ..held });
         release(self.engine, self.config, offset, held).await?;
         self.engine.flush().await?;
         Ok(micros)
+    }
+
+    async fn filled(
+        &self,
+        tables: &[Found],
+        scope: Scope<'_>,
+        toasted: bool,
+    ) -> Result<Vec<bool>, Error> {
+        let mut filled = Vec::with_capacity(tables.len());
+        for row in tables {
+            let custom = matches!(scope.select(&table_name(row)), Select::Statement(_));
+            let unchecked = custom || toasted || !scope.is_consistent();
+            filled.push(unchecked || has_rows(self.client, row.get(1), row.get(2)).await?);
+        }
+        Ok(filled)
     }
 
     async fn lock(&self, tables: &[Found]) -> Result<(), Error> {
@@ -863,7 +904,7 @@ impl Connector<'_, Positioned<'_>> {
                     if began {
                         roll_back(client).await;
                         let entries = current.entries();
-                        interrupted(engine, Carried::Stream(entries, &current)).await;
+                        interrupted(engine, Carried::Stream(entries, &current, None)).await;
                     }
                     return Ok(());
                 }
@@ -894,27 +935,44 @@ mod tests {
     use pg_walstream::Lsn;
 
     use super::{
-        Carried, Column, EMPTY, Offset, Place, RUNNING, Scope, cursor, first_rows_limit, locking,
-        marker, short,
+        Blocked, Carried, Column, EMPTY, Offset, Place, RUNNING, Scope, cursor, first_rows_limit,
+        locking, marker, short,
     };
 
     #[test]
     fn initial_snapshot_notifications_carry_java_offsets() {
         let fixed = |carried| match carried {
             Carried::Fixed(entries, offset) => Some((entries, offset)),
-            Carried::Stream(..) => None,
+            Carried::Stream(..) | Carried::Blocking(..) => None,
         };
         let offset = Offset::starting(Lsn(9), Some(4), 0);
         let selects = Selects::default();
         let fresh = Scope::Captured(&selects, true, false);
         assert_eq!(fixed(fresh.started(&offset)), Some((0, Some(EMPTY))));
-        assert_eq!(fixed(fresh.running(&offset)), Some((6, Some(RUNNING))));
+        assert_eq!(fixed(fresh.running(&offset, None)), Some((6, Some(RUNNING))));
         assert_eq!(fixed(fresh.aborted(false, &offset)), Some((0, Some(EMPTY))));
         assert_eq!(fixed(fresh.aborted(true, &offset)), Some((6, Some(RUNNING))));
-        assert_eq!(fixed(fresh.completed(&offset)), Some((5, None)));
+        assert_eq!(fixed(fresh.completed(&offset, None)), Some((5, None)));
         let again = Scope::Captured(&selects, true, true);
         assert_eq!(fixed(again.started(&offset)), Some((5, None)));
         assert_eq!(fixed(again.aborted(false, &offset)), Some((0, Some(EMPTY))));
+    }
+
+    #[test]
+    fn blocking_snapshot_progress_carries_javas_snapshot_offset() -> Result<(), serde_json::Error> {
+        let offset =
+            Offset { commit: Some(Lsn(7)), events: 2, ..Offset::starting(Lsn(9), Some(4), 5) };
+        let blocked = Blocked {
+            offset,
+            snapshot: "BLOCKING",
+            last_snapshot_record: false,
+            snapshot_completed: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&blocked)?,
+            r#"{"lsn":9,"lsn_proc":9,"lsn_commit":7,"lsn_events_processed":2,"txId":4,"ts_usec":5,"snapshot":"BLOCKING","last_snapshot_record":false,"snapshot_completed":false}"#
+        );
+        Ok(())
     }
 
     #[test]

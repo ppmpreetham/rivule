@@ -46,6 +46,8 @@ pub struct Saved {
     pub queue: Queue,
     #[serde(flatten)]
     pub transaction: Transaction,
+    #[serde(skip)]
+    pub unsaved: bool,
 }
 
 pub enum Stored {

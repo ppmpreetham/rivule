@@ -201,6 +201,7 @@ impl Connector<'_, Positioned<'_>> {
         let kept = self.state.kept();
         let Self { engine, client, state: Positioned { transaction, saved, link, .. }, .. } = self;
         drop((client, link));
+        saved.unsaved |= result.is_err();
         let result = match result {
             Err(error) if error.is_retriable() => {
                 tokio::select! {
@@ -259,7 +260,10 @@ impl Connector<'_, Positioned<'_>> {
     }
 
     async fn begin(&mut self) -> Result<Start, Error> {
-        self.engine.commit(&*self.state.saved).await?;
+        if self.state.saved.unsaved {
+            self.engine.commit(&*self.state.saved).await?;
+            self.state.saved.unsaved = false;
+        }
         let captured = captured_tables(&self.client, &self.filters).await?;
         let known = known(&captured);
         identity::describe(&self.client, &known).await;

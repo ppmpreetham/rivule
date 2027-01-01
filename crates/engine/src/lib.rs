@@ -39,6 +39,7 @@ pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 pub use exporter::Exporter;
+pub use expression::Expression;
 pub use metrics::Meters;
 pub use naming::check_naming;
 pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};

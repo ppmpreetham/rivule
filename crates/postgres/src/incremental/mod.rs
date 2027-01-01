@@ -13,7 +13,7 @@ use arrayvec::ArrayVec;
 use chrono::{SecondsFormat, Utc};
 use pg_walstream::{CancellationToken, Lsn};
 use postgres_protocol::escape::escape_literal;
-use rivule_core::{Change, SnapshotRecord, TableId, java_hash};
+use rivule_core::{Change, SnapshotRecord, TableId, identifier_parts, java_hash};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Action, Error as SignalError, Execute, Mark, Patterns, Signal};
 use serde_json::json;
@@ -470,14 +470,7 @@ fn expand<'a>(
     expanded
 }
 
-fn table_names(
-    known: &[(&str, &str)],
-    names: &[String],
-    name: &str,
-) -> Option<(Option<Box<str>>, Box<str>)> {
-    if let Some(at) = names.iter().position(|known| known == name) {
-        return Some((Some(known[at].0.into()), known[at].1.into()));
-    }
+fn table_names(name: &str) -> Option<(Option<Box<str>>, Box<str>)> {
     let Ok(parsed) = TableId::parse(name) else {
         tracing::warn!("Unable to parse table identifier from {name}. Skipping it.");
         return None;
@@ -829,6 +822,11 @@ impl Connector<'_, Positioned<'_>> {
         });
         let stops = stops.collect::<Vec<_>>();
         let expanded = expand(stops.iter().map(Option::as_ref), &names);
+        if let Some(Err(unparsed)) =
+            expanded.iter().map(|name| identifier_parts(name)).find(Result::is_err)
+        {
+            return Err(Error::TableName(unparsed.to_string().into()));
+        }
         tracing::info!("Removing '{}' collections from incremental snapshot", listed(&expanded));
         let current = queue.first().map(Request::name);
         let (mut stopped, removed) = queue.stop(&expanded);
@@ -904,7 +902,7 @@ impl Connector<'_, Positioned<'_>> {
         let started = queue.tables.is_empty();
         queue.correlation = correlation.map(Into::into);
         for (name, condition) in expanded.into_iter().zip(conditions) {
-            let Some((schema, table)) = table_names(&known, &names, name) else { continue };
+            let Some((schema, table)) = table_names(name) else { continue };
             queue.tables.push_back(Request {
                 schema,
                 table,
@@ -970,11 +968,11 @@ mod tests {
     }
 
     #[test]
-    fn requested_names_that_match_no_captured_table_are_kept_like_java() {
-        let known = [("s", "a.b")];
-        let names = ["s.a.b".to_owned()];
-        let found = |name| table_names(&known, &names, name);
-        assert_eq!(found("s.a.b"), Some((Some("s".into()), "a.b".into())));
+    fn requested_names_are_parsed_like_java_table_ids() {
+        let found = table_names;
+        assert_eq!(found("s.a.b"), Some((None, "s.a.b".into())));
+        assert_eq!(found("s.my table"), None);
+        assert_eq!(found(" s . t "), Some((Some("s".into()), "t".into())));
         assert_eq!(found("s.missing"), Some((Some("s".into()), "missing".into())));
         assert_eq!(found("\"S\".\"T\""), Some((Some("S".into()), "T".into())));
         assert_eq!(found("lonely"), Some((None, "lonely".into())));

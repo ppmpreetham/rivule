@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
-use regex::{Regex, RegexBuilder, RegexSet};
+use regex::Regex;
 use rivule_config::{
     Entries, Properties, any_case, flag, java_int, java_split, java_trim, split_patterns,
 };
@@ -12,7 +12,7 @@ use rivule_core::{
     JavaOrder, Operation, identifier_parts, java_compare, java_hash, java_zone, java_zone_offset,
     table_id,
 };
-use rivule_engine::{Engine, Problems};
+use rivule_engine::{Engine, Expression, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -1016,7 +1016,8 @@ impl Config {
                 .as_deref()
                 .filter(|list| !list.trim().is_empty())
                 .map(patterns)
-                .transpose()?,
+                .transpose()
+                .map_err(Error::Filter)?,
             mappers: self.rules()?,
             keys: self.key_columns.as_deref().map_or(Ok(Vec::new()), key_patterns)?.into(),
         })
@@ -1072,10 +1073,11 @@ impl Config {
             Some(patterns(list.as_deref()?).map(rule))
         });
         let early = early.iter().map(Mapper::rule);
-        Ok(early
+        early
             .chain(propagated)
             .chain(late.iter().map(Mapper::rule))
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<_, _>>()
+            .map_err(Error::Filter)
     }
 }
 
@@ -1104,7 +1106,7 @@ struct Mapper {
 }
 
 impl Mapper {
-    fn rule(&self) -> Result<Rule<'_>, regex::Error> {
+    fn rule(&self) -> Result<Rule<'_>, rivule_engine::Error> {
         let action = self.action.borrowed();
         patterns(&self.columns).map(|columns| Rule { columns, datatype: false, action })
     }
@@ -1234,13 +1236,13 @@ static KEY_PATTERN: LazyLock<Regex> =
 
 const KEY_COLUMNS: &str = r"^[\t\n\x0B\x0C\r ]*([^:]+):([^:,]+(,[^:,]+)*)[\t\n\x0B\x0C\r ]*$";
 
-fn key_patterns(list: &str) -> Result<Vec<RegexSet>, Error> {
+fn key_patterns(list: &str) -> Result<Vec<Patterns>, Error> {
     let tables = java_split(list, ';').filter_map(|segment| segment.split_once(':'));
     let columns = tables.flat_map(|(table, columns)| {
         let columns = columns.split(',');
         columns.map(move |column| format!("{table}.{}", java_trim(column)))
     });
-    Ok(columns.map(|pattern| patterns(&pattern)).collect::<Result<_, _>>()?)
+    columns.map(|pattern| patterns(&pattern)).collect::<Result<_, _>>().map_err(Error::Filter)
 }
 
 #[derive(Debug)]
@@ -1251,22 +1253,35 @@ pub struct Filters<'c> {
     tables: Filter,
     columns: Filter,
     messages: Filter,
-    snapshot: Option<RegexSet>,
+    snapshot: Option<Patterns>,
     mappers: Box<[Rule<'c>]>,
-    keys: Box<[RegexSet]>,
+    keys: Box<[Patterns]>,
 }
 
 #[derive(Debug)]
 struct Rule<'c> {
-    columns: RegexSet,
+    columns: Patterns,
     datatype: bool,
     action: Action<'c>,
 }
 
 #[derive(Debug)]
 struct Filter {
-    include: Option<RegexSet>,
-    exclude: Option<RegexSet>,
+    include: Option<Patterns>,
+    exclude: Option<Patterns>,
+}
+
+#[derive(Debug)]
+pub struct Patterns(Box<[Expression]>);
+
+impl Patterns {
+    pub fn is_match(&self, text: &str) -> bool {
+        self.0.iter().any(|pattern| pattern.is_match(text))
+    }
+
+    fn first(&self, text: &str) -> Option<usize> {
+        self.0.iter().position(|pattern| pattern.is_match(text))
+    }
 }
 
 impl Filter {
@@ -1279,7 +1294,7 @@ impl Filter {
         if include.is_some() && exclude.is_some() {
             return Err(Error::BothLists(name));
         }
-        let compile = |list: Option<&str>| list.map(patterns).transpose();
+        let compile = |list: Option<&str>| list.map(patterns).transpose().map_err(Error::Filter);
         Ok(Self { include: compile(include)?, exclude: compile(exclude)? })
     }
 
@@ -1293,13 +1308,18 @@ fn given(list: Option<&str>) -> Option<&str> {
     list.filter(|list| !list.trim().is_empty())
 }
 
-fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
+fn patterns(list: &str) -> Result<Patterns, rivule_engine::Error> {
     patterns_of([list])
 }
 
-pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<RegexSet, regex::Error> {
+pub fn patterns_of<'l>(
+    lists: impl IntoIterator<Item = &'l str>,
+) -> Result<Patterns, rivule_engine::Error> {
     let patterns = lists.into_iter().flat_map(split_patterns);
-    RegexSet::new(patterns.map(|pattern| format!("^(?i:{pattern})$")))
+    patterns
+        .map(|pattern| Expression::whole(&pattern, true))
+        .collect::<Result<_, _>>()
+        .map(Patterns)
 }
 
 fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&str>) -> bool {
@@ -1309,13 +1329,17 @@ fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&st
     false
 }
 
-fn invalid_pattern(list: &str) -> Option<regex::Error> {
-    split_patterns(list)
+fn invalid_pattern(list: &str) -> Option<Box<str>> {
+    let error = split_patterns(list)
         .into_iter()
-        .find_map(|pattern| RegexBuilder::new(&pattern).case_insensitive(true).build().err())
+        .find_map(|pattern| Expression::whole(&pattern, true).err())?;
+    Some(match error {
+        rivule_engine::Error::Expression(_, reason) => reason,
+        error => error.to_string().into(),
+    })
 }
 
-pub fn selects(set: &RegexSet, schema: &str, table: &str) -> bool {
+pub fn selects(set: &Patterns, schema: &str, table: &str) -> bool {
     let quoted = || format!("{}.{}", escape_identifier(schema), escape_identifier(table));
     set.is_match(&format!("{schema}.{table}")) || set.is_match(&quoted())
 }
@@ -1346,10 +1370,7 @@ impl<'c> Filters<'c> {
 
     pub fn rank(&self, name: &str) -> usize {
         let include = self.tables.include.as_ref();
-        include.map_or(0, |include| {
-            let matches = include.matches(name);
-            matches.iter().next().unwrap_or(usize::MAX)
-        })
+        include.map_or(0, |include| include.first(name).unwrap_or(usize::MAX))
     }
 
     pub fn action(
@@ -1740,21 +1761,18 @@ mod tests {
             datatype.propagate.source.type=[x\nsnapshot.include.collection.list=ok\\\\,fine,also"
         );
         let error = parse(&text).err().map(|error| error.to_string()).unwrap_or_default();
-        let expected = "A comma-separated list of valid regular expressions is expected, but regex parse error:";
+        let expected = "A comma-separated list of valid regular expressions is expected, but";
         assert!(
             error.starts_with(&format!(
                 "Connector configuration is not valid. The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
                 The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
-                The 'table.include.list' value is invalid: {expected}\n    (b\n"
+                The 'table.include.list' value is invalid: {expected} "
             )),
             "{error}"
         );
-        assert!(
-            error.contains(&format!(
-                "The 'datatype.propagate.source.type' value is invalid: {expected}\n    [x\n"
-            )),
-            "{error}"
-        );
+        let propagated = "The 'datatype.propagate.source.type' value is invalid:";
+        assert!(error.contains(&format!("{propagated} {expected} ")), "{error}");
+        assert!(!error.contains("snapshot.include.collection.list"), "{error}");
         let mapper = format!("{REQUIRED}column.mask.with.3.chars=(a\nsnapshot.delay.ms=-1");
         let error = parse(&mapper).err().map(|error| error.to_string()).unwrap_or_default();
         assert!(error.starts_with("Connector configuration is not valid. The 'snapshot.delay.ms'"));
@@ -1763,6 +1781,19 @@ mod tests {
             mapper.map(|error| error.to_string()).as_deref(),
             Some("a filter is not a valid pattern")
         );
+    }
+
+    #[test]
+    fn filters_take_java_pattern_syntax_and_ascii_case_folding() {
+        let list = r"table.include.list=s\\.(?!skip)[a-z]+,(t)\\.\\1x,s\\.ä";
+        let config =
+            parse(&format!("{REQUIRED}{list}\nmessage.prefix.include.list=a.c")).expect("config");
+        let filters = config.filters().expect("filters");
+        assert!(filters.table("s", "keep") && filters.table("S", "KEEP"));
+        assert!(!filters.table("s", "skip"));
+        assert!(filters.table("t", "tx") && !filters.table("t", "ux"));
+        assert!(filters.table("S", "ä") && !filters.table("s", "Ä"));
+        assert!(filters.message("abc") && !filters.message("a\rc"));
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use postgres_protocol::escape::escape_identifier;
 use regex::Regex;
 use rivule_config::{Entries, java_split};
+use rivule_engine::Expression;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
@@ -54,7 +55,7 @@ fn statement(schema: &str, table: &str, identity: &Identity) -> String {
     }
 }
 
-type Rule = (Regex, Identity);
+type Rule = (Expression, Identity);
 
 #[derive(Debug)]
 pub struct Identities(Result<Box<[Rule]>, Box<str>>);
@@ -76,7 +77,7 @@ fn rule(table: &str, identity: &str, index: Option<&str>) -> Result<Rule, Box<st
             "io.debezium.connector.postgresql.connection.ReplicaIdentityInfo.ReplicaIdentity";
         return Err(format!("No enum constant {class}.{kind}").into());
     };
-    let pattern = Regex::new(&format!("^(?i:{table})$")).map_err(|error| error.to_string())?;
+    let pattern = Expression::whole(table, true).map_err(|error| error.to_string())?;
     let target = index.map_or(Identity::Kind(kind), |index| Identity::Index(index.into()));
     Ok((pattern, target))
 }
