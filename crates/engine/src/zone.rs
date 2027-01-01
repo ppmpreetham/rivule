@@ -37,7 +37,6 @@ static OFFSET: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"^[+-][0-9]{2}:[0-9]{2}(:[0-9]{2})?$").ok());
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "type")]
     _type: String,

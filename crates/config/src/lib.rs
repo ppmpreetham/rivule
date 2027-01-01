@@ -4,7 +4,7 @@ use encoding_rs::UTF_8;
 use fancy_regex::Regex;
 use java_properties::PropertiesIter;
 use serde::de::value::StringDeserializer;
-use serde::de::{DeserializeOwned, IntoDeserializer};
+use serde::de::{DeserializeOwned, IntoDeserializer, Visitor};
 use serde::{Deserialize, Deserializer};
 
 mod uri;
@@ -92,14 +92,65 @@ impl Properties {
         excluded: &[&str],
     ) -> Result<T, Error> {
         let Lenient(value, ignored) = self.section_without(prefix, excluded)?;
+        self.ignore(prefix, ignored);
+        Ok(value)
+    }
+
+    pub fn lenient_within<T: DeserializeOwned>(
+        &self,
+        prefix: &str,
+        included: &[&str],
+    ) -> Result<T, Error> {
+        let Lenient(value, ignored) = self.section_within(prefix, included)?;
+        self.ignore(prefix, ignored);
+        Ok(value)
+    }
+
+    fn ignore(&self, prefix: &str, ignored: Vec<String>) {
         for key in ignored {
             let key = self
                 .pairs(prefix)
                 .find(|(name, _)| name.eq_ignore_ascii_case(&key))
                 .map_or(key.as_str(), |(name, _)| name);
-            tracing::warn!("the option {prefix}{key} is not known and is ignored");
+            ignored_option(prefix, key);
         }
-        Ok(value)
+    }
+}
+
+pub fn ignored_option(prefix: &str, key: &str) {
+    tracing::warn!("the option {prefix}{key} is ignored");
+}
+
+#[must_use]
+pub fn fields<T: DeserializeOwned>() -> &'static [&'static str] {
+    let mut names = None;
+    let _ = T::deserialize(Fields(&mut names));
+    names.unwrap_or_default()
+}
+
+struct Fields<'n>(&'n mut Option<&'static [&'static str]>);
+
+impl<'de> Deserializer<'de> for Fields<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom("not a struct"))
+    }
+
+    fn deserialize_struct<V: Visitor<'de>>(
+        self,
+        _: &'static str,
+        fields: &'static [&'static str],
+        _: V,
+    ) -> Result<V::Value, Self::Error> {
+        *self.0 = Some(fields);
+        Err(serde::de::Error::custom("only the field names are read"))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
+        option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier
+        ignored_any
     }
 }
 
@@ -122,8 +173,9 @@ impl Properties {
         skipped: &[&str],
     ) -> Result<T, Error> {
         let mut pairs = Vec::new();
-        let shared =
-            self.pairs(shared).filter(|(key, _)| !skipped.iter().any(|name| is_under(key, name)));
+        let shared = self
+            .pairs(shared)
+            .filter(|(key, _)| !key.is_empty() && !skipped.iter().any(|name| is_under(key, name)));
         for (key, value) in shared.chain(self.pairs(own)) {
             let value = java_trim(value);
             match pairs.iter_mut().find(|(known, _): &&mut (&str, &str)| *known == key) {
@@ -525,6 +577,14 @@ mod tests {
         let within: Loose = properties.section_within("x.", &["port"]).expect("within");
         assert_eq!(within, Loose { port: 5 });
         assert!(properties.lenient::<Loose>("y.", &[]).is_err());
+        let within: Loose = properties.lenient_within("x.", &["port", "Other."]).expect("within");
+        assert_eq!(within, Loose { port: 5 });
+    }
+
+    #[test]
+    fn field_names_are_read_from_the_struct() {
+        assert_eq!(super::fields::<Section>(), ["port", "a.b"]);
+        assert_eq!(super::fields::<u32>(), <[&str; 0]>::default());
     }
 
     #[test]

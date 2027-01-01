@@ -65,7 +65,6 @@ pub fn offset_session(offset: bool) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "connector.class")]
     _class: Option<Class>,
@@ -636,6 +635,7 @@ fn server_flag(text: &str) -> bool {
 }
 
 const HISTORY: &str = "schema.history.internal";
+const DDL_FILTER: &str = "internal.schema.history.internal.ddl.filter";
 
 impl Config {
     pub fn reads_toastable(&self) -> bool {
@@ -701,9 +701,10 @@ impl Config {
     pub fn read(properties: &mut Properties, problems: &mut Problems) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
         let mut shared =
-            [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE, HISTORY]].concat();
+            [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE, HISTORY, DDL_FILTER]]
+                .concat();
         shared.extend(tls_keys.iter().map(String::as_str));
-        let config: Self = properties.section_without(SOURCE, &shared)?;
+        let config: Self = properties.lenient(SOURCE, &shared)?;
         if let Some(list) =
             config.key_columns.as_deref().filter(|list| !key_entries(list).is_valid())
         {
@@ -1471,7 +1472,18 @@ mod tests {
     fn schema_history_keys_are_accepted_as_java() {
         let history = "schema.history.internal.file.filename=h.dat\nschema.history.internal.x=1";
         assert!(parse(&format!("{REQUIRED}{history}")).is_ok());
-        assert!(parse(&format!("{REQUIRED}schema.historyx=1")).is_err());
+        assert!(parse(&format!("{REQUIRED}schema.historyx=1")).is_ok());
+    }
+
+    #[test]
+    fn unknown_options_are_ignored_and_known_ones_checked_like_java() {
+        let unknown = "topic.naming.strategy=io.debezium.schema.SchemaTopicNamingStrategy\n\
+                       snapshot.max.threads.multiplier=2\nOther=1\n\
+                       driver.connectTimeout=5\noffset.flush.timeout.ms=1\nsignal.other=1\n\
+                       signal.kafka.other=1\ndatabase.names=a,b\ntasks.max=x";
+        assert!(parse(&format!("{REQUIRED}{unknown}")).is_ok());
+        assert!(parse(&format!("{REQUIRED}{unknown}\nsnapshot.mode=bogus")).is_err());
+        assert!(parse(&format!("{REQUIRED}{unknown}\nsnapshot.delay.ms=x")).is_err());
     }
 
     #[test]
@@ -1506,8 +1518,8 @@ mod tests {
         assert!(matches!(direct, (SslMode::Require, SslNegotiation::Direct)));
         let preferred = session("database.sslNegotiation=direct");
         assert!(matches!(preferred, (SslMode::Require, SslNegotiation::Direct)));
-        assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_err());
-        assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_ok());
+        assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_ok());
         assert!(parse(&format!("{REQUIRED}database.sslmode=strict")).is_err());
     }
 

@@ -1,4 +1,5 @@
 use rivule_config::{Properties, any_case};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::Error;
@@ -43,23 +44,78 @@ enum Unevaluable {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", deny_unknown_fields)]
-enum Settings {
+enum Kind {
     #[serde(rename = "org.apache.kafka.connect.transforms.predicates.TopicNameMatches")]
-    Topic { pattern: String },
+    Topic,
     #[serde(rename = "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone")]
-    Tombstone {},
+    Tombstone,
     #[serde(rename = "org.apache.kafka.connect.transforms.predicates.HasHeaderKey")]
-    Header { name: String },
+    Header,
     #[serde(rename = "io.debezium.transforms.predicates.FieldValueMatches")]
-    Field {
-        field: String,
-        pattern: String,
-        #[serde(rename = "match.mode", default, deserialize_with = "any_case")]
-        mode: Mode,
-        #[serde(rename = "unevaluable.value", default, deserialize_with = "any_case")]
-        unevaluable: Unevaluable,
-    },
+    Field,
+}
+
+#[derive(Debug, Deserialize)]
+struct Typed {
+    #[serde(rename = "type")]
+    kind: Kind,
+}
+
+#[derive(Debug, Deserialize)]
+struct Topic {
+    pattern: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tombstone {}
+
+#[derive(Debug, Deserialize)]
+struct Header {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Matching {
+    field: String,
+    pattern: String,
+    #[serde(rename = "match.mode", default, deserialize_with = "any_case")]
+    mode: Mode,
+    #[serde(rename = "unevaluable.value", default, deserialize_with = "any_case")]
+    unevaluable: Unevaluable,
+}
+
+#[derive(Debug)]
+enum Settings {
+    Topic(Topic),
+    Tombstone,
+    Header(Header),
+    Field(Matching),
+}
+
+impl Settings {
+    fn read(properties: &Properties, prefix: &str, warns: bool) -> Result<Self, Error> {
+        fn own<T: DeserializeOwned>(
+            of: &Properties,
+            prefix: &str,
+            warns: bool,
+        ) -> Result<T, Error> {
+            let typed = ["type"];
+            Ok(if warns {
+                of.lenient(prefix, &typed)?
+            } else {
+                of.section_without(prefix, &typed)?
+            })
+        }
+        let Typed { kind } = properties.section_within(prefix, &["type"])?;
+        Ok(match kind {
+            Kind::Topic => Self::Topic(own(properties, prefix, warns)?),
+            Kind::Tombstone => {
+                own::<Tombstone>(properties, prefix, warns).map(|_| Self::Tombstone)?
+            }
+            Kind::Header => Self::Header(own(properties, prefix, warns)?),
+            Kind::Field => Self::Field(own(properties, prefix, warns)?),
+        })
+    }
 }
 
 fn whole(pattern: &str) -> Result<Expression, Error> {
@@ -68,7 +124,7 @@ fn whole(pattern: &str) -> Result<Expression, Error> {
 
 impl Predicate {
     pub fn check(properties: &Properties, name: &str) -> Result<(), Error> {
-        Self::try_from(properties.section::<Settings>(&format!("debezium.predicates.{name}."))?)
+        Self::try_from(Settings::read(properties, &format!("debezium.predicates.{name}."), true)?)
             .map(drop)
     }
 }
@@ -78,10 +134,10 @@ impl TryFrom<Settings> for Predicate {
 
     fn try_from(settings: Settings) -> Result<Self, Error> {
         Ok(match settings {
-            Settings::Topic { pattern } => Self::Topic(whole(&pattern)?),
-            Settings::Tombstone {} => Self::Tombstone,
-            Settings::Header { name } => Self::Header(name.into()),
-            Settings::Field { field, pattern, mode, unevaluable } => {
+            Settings::Topic(Topic { pattern }) => Self::Topic(whole(&pattern)?),
+            Settings::Tombstone => Self::Tombstone,
+            Settings::Header(Header { name }) => Self::Header(name.into()),
+            Settings::Field(Matching { field, pattern, mode, unevaluable }) => {
                 if field.split('.').chain([&*pattern]).any(|part| part.trim().is_empty()) {
                     return Err(Error::FieldPath(field.into()));
                 }
@@ -121,8 +177,8 @@ impl Condition {
         if !known.any(|known| known.trim() == name) {
             return Err(Error::UnknownPredicate(name.into()));
         }
-        let predicate =
-            properties.section::<Settings>(&format!("debezium.predicates.{name}."))?.try_into()?;
+        let predicate = Settings::read(properties, &format!("debezium.predicates.{name}."), false)?
+            .try_into()?;
         let negate = match properties.get(&format!("{section}negate")).map(str::trim) {
             Some(text) if text.eq_ignore_ascii_case("true") => true,
             Some(text) if !text.eq_ignore_ascii_case("false") => {
@@ -177,7 +233,7 @@ mod tests {
             "type=io.debezium.transforms.predicates.FieldValueMatches\nfield={path}\n\
              pattern={pattern}\n{more}"
         );
-        match Properties::parse(&text)?.section::<Settings>("")?.try_into()? {
+        match Settings::read(&Properties::parse(&text)?, "", true)?.try_into()? {
             Predicate::Field(field) => Ok(field),
             _ => Err("not a field predicate".into()),
         }
@@ -213,6 +269,26 @@ mod tests {
         let mut found = of.test(&EVENT)?;
         let heap = measure(|| found &= of.test(&EVENT).is_ok_and(|found| found));
         assert_eq!((found, heap.count_total), (true, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_options_are_ignored_and_known_ones_checked_like_java()
+    -> Result<(), Box<dyn StdError>> {
+        let tombstone = "org.apache.kafka.connect.transforms.predicates.RecordIsTombstone";
+        let topic = "org.apache.kafka.connect.transforms.predicates.TopicNameMatches";
+        let read = |text: &str| -> Result<Predicate, Box<dyn StdError>> {
+            Ok(Settings::read(&Properties::parse(text)?, "p.", true)?.try_into()?)
+        };
+        assert!(matches!(read(&format!("p.type={tombstone}\np.extra=1"))?, Predicate::Tombstone));
+        assert!(matches!(
+            read(&format!("p.type={topic}\np.pattern=a.*\np.name=x"))?,
+            Predicate::Topic(_)
+        ));
+        assert!(read(&format!("p.type={topic}\np.name=x")).is_err());
+        assert!(read("p.type=org.example.Other\np.pattern=a").is_err());
+        assert!(read("p.pattern=a").is_err());
+        assert!(field("after.text", "paid", "other.option=1")?.test(&EVENT)?);
         Ok(())
     }
 }

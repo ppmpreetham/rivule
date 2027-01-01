@@ -11,7 +11,7 @@ pub use cloud::{
     Cloud, CloudCodec, Data as CloudData, Metadata as CloudMetadata, Origin as CloudOrigin,
     Shape as CloudShape, extension_name,
 };
-pub use codec::{Codec, Format, Plain, Settings, json_options};
+pub use codec::{Codec, Format, Plain, ROLES, Settings, json_options};
 pub use registry::Role;
 pub use text::{JavaSink, NULL_HEADER, encode as write_java, write_json};
 

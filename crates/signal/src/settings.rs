@@ -7,6 +7,7 @@ use super::process::InProcess;
 use super::{Error, Signaler};
 
 const SECTION: &str = "debezium.source.signal.";
+const CONSUMER: &str = "consumer";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,7 +20,7 @@ enum Channel {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct Settings {
     #[serde(rename = "enabled.channels", deserialize_with = "items")]
     channels: Vec<Channel>,
@@ -31,7 +32,7 @@ pub struct Settings {
     pub(super) topic: Option<String>,
     #[serde(rename = "kafka.bootstrap.servers")]
     pub(super) servers: Option<String>,
-    #[serde(rename = "kafka.groupId")]
+    #[serde(rename = "kafka.groupid")]
     pub(super) group: String,
     #[serde(rename = "kafka.poll.timeout.ms")]
     pub(super) timeout: u64,
@@ -74,8 +75,12 @@ impl Settings {
     ];
 
     pub fn new(properties: &Properties) -> Result<Self, Error> {
-        let settings: Self =
-            properties.section_without(SECTION, &["data.collection", "consumer"])?;
+        let owned: Vec<_> = Self::OPTIONS
+            .iter()
+            .filter_map(|option| option.strip_prefix("signal."))
+            .filter(|option| *option != CONSUMER)
+            .collect();
+        let settings: Self = properties.lenient_within(SECTION, &owned)?;
         let consumer = properties.pairs("debezium.source.signal.consumer.");
         let consumer = consumer.map(|(key, value)| (key.into(), value.into())).collect();
         let in_process = InProcess::new(settings.reads_in_process());

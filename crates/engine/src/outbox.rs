@@ -34,7 +34,7 @@ const TIMES: [&str; 3] = [
 ];
 
 #[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     #[serde(rename = "type")]
     _type: String,

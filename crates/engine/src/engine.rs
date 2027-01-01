@@ -5,7 +5,7 @@ use std::mem::take;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
-use rivule_config::Properties;
+use rivule_config::{Properties, ignored_option};
 use rivule_core::{
     Adjuster, Adjustment, Change, Chunk, Description, FieldNamers, Fields, Form, NameKind,
     Operation, Row, Source, java_utf8_in_place,
@@ -54,6 +54,19 @@ const KNOWN: [&str; 7] = [
     "shutdown.on.completion",
 ];
 const ROUTES: usize = 10_000;
+
+fn known(properties: &Properties, key: &str) -> bool {
+    KNOWN.iter().any(|known| match key.strip_prefix(known) {
+        Some(_) if known.ends_with('.') => true,
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('.').is_some_and(|rest| {
+            let name = rest.split_once('.').map_or(rest, |(name, _)| name);
+            let list = properties.get(&format!("debezium.{known}")).unwrap_or_default();
+            rest.contains('.') && list.split(',').any(|listed| listed.trim() == name)
+        }),
+        None => false,
+    })
+}
 const AVRO_CONVERTERS: [&str; 2] = [
     "io.confluent.connect.avro.AvroConverter",
     "io.apicurio.registry.utils.converter.AvroConverter",
@@ -62,7 +75,6 @@ const AVRO_CONVERTERS: [&str; 2] = [
 const OFFSET_OWNED: [&str; 2] = ["storage", "mismatch.strategy"];
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct OffsetSettings {
     #[serde(rename = "flush.interval.ms", default = "default_interval")]
     interval: u64,
@@ -240,12 +252,10 @@ impl Engine {
         connector: &str,
         meters: &'static Meters,
     ) -> Result<Self, Error> {
-        let mut options = properties.pairs("debezium.");
-        if let Some((key, _)) =
-            options.find(|(key, _)| !KNOWN.iter().any(|known| key.starts_with(known)))
-        {
-            return Err(Error::UnknownOption(key.into()));
-        }
+        properties
+            .pairs("debezium.")
+            .filter(|(key, _)| !known(properties, key))
+            .for_each(|(key, _)| ignored_option("debezium.", key));
         let settings = properties.section::<Settings>("debezium.source.")?;
         let offsets = properties
             .section_without::<OffsetSettings>("debezium.source.offset.", &OFFSET_OWNED)?;

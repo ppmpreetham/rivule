@@ -311,7 +311,6 @@ pub enum Deletes {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UnwrapSettings {
     #[serde(rename = "type")]
     _type: String,
@@ -344,6 +343,8 @@ struct UnwrapSettings {
 const fn yes() -> bool {
     true
 }
+
+const CLAIM_STORAGE: &str = "claim.check.storage.";
 
 fn shaping_option<'p>(
     properties: &'p Properties,
@@ -389,7 +390,6 @@ fn srids(text: &str) -> Result<Box<[i32]>, Error> {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Changed {
     #[serde(rename = "type")]
     _type: String,
@@ -627,7 +627,7 @@ impl Step {
 impl Action {
     fn new(properties: &Properties, section: &str, class: &str) -> Result<Self, Error> {
         fn read<T: DeserializeOwned>(of: &Properties, section: &str) -> Result<T, Error> {
-            Ok(of.section_without(section, &Condition::KEYS)?)
+            Ok(of.lenient(section, &Condition::KEYS)?)
         }
         Ok(match class {
             "io.debezium.transforms.outbox.EventRouter" => {
@@ -686,17 +686,18 @@ impl Action {
                 Self::Activate(read(properties, section)?)
             }
             "io.debezium.transforms.Neo4jCudConverter" => {
-                let settings = read::<CudSettings>(properties, section)?;
+                let settings: CudSettings =
+                    properties.section_without(section, &Condition::KEYS)?;
                 Self::Cud(Box::new(Cud::new(&settings, properties.pairs(section))?))
             }
             "io.debezium.transforms.EnforceRecordSize" => {
-                let storage = format!("{section}claim.check.storage.");
-                let excluded = [&Condition::KEYS[..], &[storage.as_str()][..]].concat();
-                let settings: EnforceSettings = properties.section_without(section, &excluded)?;
+                let storage = format!("{section}{CLAIM_STORAGE}");
+                let excluded = [&Condition::KEYS[..], &[CLAIM_STORAGE][..]].concat();
+                let settings: EnforceSettings = properties.lenient(section, &excluded)?;
                 let enforce = Enforce::new(&settings)?;
                 let claim = if enforce.claim {
                     let class = properties.get(&format!("{storage}class"));
-                    let storage = properties.section_without(&storage, &["class"])?;
+                    let storage = properties.lenient(&storage, &["class"])?;
                     Some(Box::new(Claim::new(&settings, class, &storage)?))
                 } else {
                     None
@@ -1139,6 +1140,36 @@ mod tests {
         let outlet = |dead| done(&transforms, Start::outbox(topic, (0, dead, false), &[]));
         assert_eq!(outlet(false).expect("kept").place.topic, "x.outbox.event.Order");
         assert!(outlet(true).is_none());
+    }
+
+    #[test]
+    fn unknown_options_are_ignored_and_known_ones_checked_like_java() {
+        let built = |kind: &str, options: &str| {
+            let options = options.replace(';', "\ndebezium.transforms.t.");
+            let text = format!(
+                "debezium.transforms=t\n\
+                debezium.transforms.t.type=io.debezium.transforms.{kind}\n\
+                debezium.transforms.t.{options}\n"
+            );
+            Transforms::new(&Properties::parse(&text).expect("properties")).is_ok()
+        };
+        assert!(built("ExtractNewRecordState", "drop.tombstones=false;Other=1"));
+        assert!(!built("ExtractNewRecordState", "delete.tombstone.handling.mode=keep;x=1"));
+        assert!(built("ExtractChangedRecordState", "header.changed.name=c;unknown=1"));
+        assert!(built("outbox.EventRouter", "table.op.invalid.behavior=warn;x=1"));
+        assert!(built("HeaderToValue", "headers=h;fields=f;operation=copy;x=1"));
+        assert!(built("TimezoneConverter", "converted.timezone=UTC;x.y=1"));
+        assert!(built("StringifyFields", "fields=after.a;x=1"));
+        assert!(!built("StringifyFields", "fields.to.stringify=after.a"));
+        assert!(built("tracing.ActivateTracingSpan", "x=1"));
+        assert!(built("ExtractSchemaToNewRecord", "x=1"));
+        assert!(built(
+            "partitions.PartitionRouting",
+            "partition.payload.fields=after.id;partition.topic.num=2;x=1"
+        ));
+        assert!(built("ByLogicalTableRouter", "topic.regex=(.*);topic.replacement=x;x=1"));
+        assert!(built("EnforceRecordSize", "max.bytes=100;x=1"));
+        assert!(!built("EnforceRecordSize", "max.byte=100"));
     }
 
     #[test]

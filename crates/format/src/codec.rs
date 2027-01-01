@@ -4,11 +4,12 @@ use std::sync::LazyLock;
 
 use arrayvec::ArrayVec;
 use regex::Regex;
-use rivule_config::{any_case, flag, java_trim};
+use rivule_config::{Properties, any_case, fields, flag, ignored_option, java_trim};
 use rivule_core::{Decimals, Form, JsonOptions, Schema, Type, java_utf8};
 use serde::{Deserialize, Serialize};
 use serde_avro_fast::schema::SchemaMut;
 use serde_avro_fast::ser::SerializerConfig;
+use serde_json::Value;
 
 use super::avro;
 use super::cloud::{Cloud, CloudSettings, Serializer as CloudSerializer};
@@ -38,7 +39,6 @@ pub enum Encoding {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default, rename = "")]
     encoding: Encoding,
@@ -94,13 +94,13 @@ pub struct Settings {
     scope: Option<Box<str>>,
     #[serde(rename = ".apicurio.registry.headers.enabled")]
     headers: Option<Box<str>>,
-    #[serde(rename = ".apicurio.registry.headers.key.globalId.name")]
+    #[serde(rename = ".apicurio.registry.headers.key.globalid.name")]
     key_global: Option<Box<str>>,
-    #[serde(rename = ".apicurio.registry.headers.value.globalId.name")]
+    #[serde(rename = ".apicurio.registry.headers.value.globalid.name")]
     value_global: Option<Box<str>>,
-    #[serde(rename = ".apicurio.registry.headers.key.contentId.name")]
+    #[serde(rename = ".apicurio.registry.headers.key.contentid.name")]
     key_content: Option<Box<str>>,
-    #[serde(rename = ".apicurio.registry.headers.value.contentId.name")]
+    #[serde(rename = ".apicurio.registry.headers.value.contentid.name")]
     value_content: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.url")]
     ce_apicurio: Option<Box<str>>,
@@ -132,13 +132,13 @@ pub struct Settings {
     ce_scope: Option<Box<str>>,
     #[serde(rename = ".avro.apicurio.registry.headers.enabled")]
     ce_headers: Option<Box<str>>,
-    #[serde(rename = ".avro.apicurio.registry.headers.key.globalId.name")]
+    #[serde(rename = ".avro.apicurio.registry.headers.key.globalid.name")]
     ce_key_global: Option<Box<str>>,
-    #[serde(rename = ".avro.apicurio.registry.headers.value.globalId.name")]
+    #[serde(rename = ".avro.apicurio.registry.headers.value.globalid.name")]
     ce_value_global: Option<Box<str>>,
-    #[serde(rename = ".avro.apicurio.registry.headers.key.contentId.name")]
+    #[serde(rename = ".avro.apicurio.registry.headers.key.contentid.name")]
     ce_key_content: Option<Box<str>>,
-    #[serde(rename = ".avro.apicurio.registry.headers.value.contentId.name")]
+    #[serde(rename = ".avro.apicurio.registry.headers.value.contentid.name")]
     ce_value_content: Option<Box<str>>,
     #[serde(rename = ".delegate.converter.type")]
     delegate: Option<String>,
@@ -168,6 +168,96 @@ pub struct Settings {
     ce_header_name: Option<Box<str>>,
     #[serde(rename = ".metadata.source", default)]
     ce_metadata: Option<Box<str>>,
+    #[serde(rename = ".schema.content", default)]
+    schema_content: Option<Box<str>>,
+    #[serde(rename = ".json.schema.content", default)]
+    ce_schema_content: Option<Box<str>>,
+    #[serde(rename = ".delegate.converter.type.schema.content", default)]
+    delegate_schema_content: Option<Box<str>>,
+}
+
+const SCHEMA_CONTENT: &str =
+    "Failed to parse schema in converter config due to serialization error: ";
+pub const ROLES: [&str; 3] = [".key", ".value", ".header"];
+
+impl Settings {
+    pub fn ignore_unknown(properties: &Properties) {
+        Self::unknown(properties).for_each(|key| ignored_option("debezium.format", key));
+    }
+
+    fn unknown(properties: &Properties) -> impl Iterator<Item = &str> {
+        let known = fields::<Self>();
+        properties.pairs("debezium.format").map(|(key, _)| key).filter(|key| {
+            let own = ROLES.iter().find_map(|role| {
+                key.strip_prefix(role).filter(|rest| rest.is_empty() || rest.starts_with('.'))
+            });
+            let own = own.unwrap_or(key);
+            key.starts_with('.') && !known.iter().any(|name| name.eq_ignore_ascii_case(own))
+        })
+    }
+}
+
+fn schema_content(text: Option<&str>) -> Result<(), Error> {
+    let Some(text) = text.filter(|text| !text.is_empty()) else { return Ok(()) };
+    let node = serde_json::Deserializer::from_str(text).into_iter::<Value>().next().transpose();
+    let node = node.map_err(|_| Error::Converter(SCHEMA_CONTENT.into()))?;
+    let checked = node.as_ref().map_or(Ok(()), connect_schema);
+    checked.map_err(|text| Error::Converter(text.into()))
+}
+
+fn connect_schema(node: &Value) -> Result<(), Cow<'static, str>> {
+    if node.is_null() {
+        return Ok(());
+    }
+    match node.get("type").and_then(Value::as_str) {
+        None => return Err("Schema must contain 'type' field".into()),
+        Some(
+            "boolean" | "int8" | "int16" | "int32" | "int64" | "float" | "double" | "bytes"
+            | "string",
+        ) => {}
+        Some("array") => match node.get("items") {
+            None | Some(Value::Null) => {
+                return Err("Array schema did not specify the element type".into());
+            }
+            Some(items) => connect_schema(items)?,
+        },
+        Some("map") => {
+            let keys = node.get("keys").ok_or("Map schema did not specify the key type")?;
+            let values = node.get("values").ok_or("Map schema did not specify the value type")?;
+            connect_schema(keys)?;
+            connect_schema(values)?;
+            if keys.is_null() {
+                return Err("keySchema cannot be null.".into());
+            }
+            if values.is_null() {
+                return Err("valueSchema cannot be null.".into());
+            }
+        }
+        Some("struct") => {
+            let fields = node.get("fields").and_then(Value::as_array);
+            let fields = fields.ok_or("Struct schema's \"fields\" argument is not an array.")?;
+            let mut names = Vec::with_capacity(fields.len());
+            for field in fields {
+                let name = field.get("field").and_then(Value::as_str);
+                let name = name.ok_or("Struct schema's field name not specified properly")?;
+                connect_schema(field)?;
+                if name.is_empty() {
+                    return Err("fieldName cannot be null.".into());
+                }
+                if names.contains(&name) {
+                    let duplicate = "Cannot create field because of field name duplication";
+                    return Err(format!("{duplicate} {name}").into());
+                }
+                names.push(name);
+            }
+        }
+        Some(other) => return Err(format!("Unknown schema type: {other}").into()),
+    }
+    let parameters = node.get("parameters").and_then(Value::as_object);
+    if parameters.is_some_and(|parameters| parameters.values().any(|value| !value.is_string())) {
+        return Err("Schema parameters must have string values.".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,13 +543,14 @@ impl Settings {
     fn delegate(&self) -> Result<Option<Plain>, Error> {
         Ok(match self.delegate.as_deref() {
             None => None,
-            Some("org.apache.kafka.connect.json.JsonConverter") => Some(Plain::Json {
-                schemas: self.delegate_schemas,
-                options: json_options(
+            Some("org.apache.kafka.connect.json.JsonConverter") => {
+                let options = json_options(
                     self.delegate_decimals.as_deref(),
                     self.delegate_replaces_null.as_deref(),
-                )?,
-            }),
+                )?;
+                schema_content(self.delegate_schema_content.as_deref())?;
+                Some(Plain::Json { schemas: self.delegate_schemas, options })
+            }
             Some("org.apache.kafka.connect.storage.StringConverter") => Some(Plain::Text),
             Some(other) => return Err(Error::Delegate(other.into())),
         })
@@ -507,6 +598,7 @@ impl TryFrom<Settings> for Format {
                 Self::Registered(registry("json")?)
             }
             Encoding::Json | Encoding::JsonByteArray => {
+                schema_content(settings.schema_content.as_deref())?;
                 Self::Plain(Plain::Json { schemas: settings.schemas, options })
             }
             Encoding::SimpleString => Self::Plain(Plain::Text),
@@ -521,6 +613,10 @@ impl TryFrom<Settings> for Format {
                     tracing::warn!(
                         "json.converter.type has no effect on CloudEvents, as in Debezium"
                     );
+                }
+                if settings.ce_serializer.unwrap_or(CloudSerializer::Json) == CloudSerializer::Json
+                {
+                    schema_content(settings.ce_schema_content.as_deref())?;
                 }
                 let cloud = Cloud::new(settings.cloud(), settings.cloud_apicurio()?)?;
                 Self::CloudEvents(Box::new(cloud))
@@ -803,6 +899,107 @@ mod tests {
         assert_eq!(out.len(), 6 + 128 + 936 * 3);
         assert!(matches!(avro::schema_text(&schema), Err(Error::AvroDepth(64))));
         assert!(avro::schema_text(&nested(63)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_format_options_are_listed_once() -> Result<(), Box<dyn StdError>> {
+        let text = "debezium.format.value=json\ndebezium.format.value.schemas.enable=false\n\
+                    debezium.format.schemas.enable=false\ndebezium.format.key.Other=1\n\
+                    debezium.format.x=1\ndebezium.format.header.schema.content={}\n\
+                    debezium.format.keyx=1\ndebezium.format.apicurio.registry.headers.key.globalId.name=g";
+        let properties = rivule_config::Properties::parse(text)?;
+        let unknown: Vec<_> = Settings::unknown(&properties).collect();
+        assert_eq!(unknown, [".key.Other", ".x", ".keyx"]);
+        let value: Settings =
+            properties.layered("debezium.format", "debezium.format.value", &super::ROLES)?;
+        assert_eq!(value.key_global.as_deref(), Some("g"));
+        assert!(value.schema_content.is_none());
+        let bare = rivule_config::Properties::parse("debezium.format=avro")?;
+        let value: Settings =
+            bare.layered("debezium.format", "debezium.format.value", &super::ROLES)?;
+        assert_eq!(value.encoding, super::Encoding::Json);
+        Ok(())
+    }
+
+    #[test]
+    fn schema_content_is_checked_like_kafkas_json_converter() -> Result<(), Box<dyn StdError>> {
+        let failure = |entries: &[(&str, &str)]| -> Result<Option<String>, Box<dyn StdError>> {
+            Ok(Format::try_from(settings(entries)?).err().map(|error| error.to_string()))
+        };
+        let plain = |content: &str| failure(&[("", "json"), (".schema.content", content)]);
+        let valid = r#"{"type":"struct","fields":[{"field":"a","type":"map","keys":{"type":"string"},"values":{"type":"array","items":{"type":"int32"}}}],"parameters":{"p":"v"}}"#;
+        let trailing = format!("{valid} x");
+        for fine in ["", "null", valid, &trailing] {
+            assert_eq!(plain(fine)?, None, "{fine}");
+        }
+        let cases = [
+            ("{", "Failed to parse schema in converter config due to serialization error: "),
+            ("{}", "Schema must contain 'type' field"),
+            (r#"{"type":1}"#, "Schema must contain 'type' field"),
+            (r#"{"type":"date"}"#, "Unknown schema type: date"),
+            (r#"{"type":"array"}"#, "Array schema did not specify the element type"),
+            (r#"{"type":"array","items":null}"#, "Array schema did not specify the element type"),
+            (
+                r#"{"type":"map","values":{"type":"string"}}"#,
+                "Map schema did not specify the key type",
+            ),
+            (
+                r#"{"type":"map","keys":null,"values":{"type":"string"}}"#,
+                "keySchema cannot be null.",
+            ),
+            (r#"{"type":"map","keys":null}"#, "Map schema did not specify the value type"),
+            (
+                r#"{"type":"map","keys":{"type":"string"},"values":null}"#,
+                "valueSchema cannot be null.",
+            ),
+            (
+                r#"{"type":"struct","fields":[{"field":"","type":"string"}]}"#,
+                "fieldName cannot be null.",
+            ),
+            (
+                r#"{"type":"map","keys":{"type":"string"}}"#,
+                "Map schema did not specify the value type",
+            ),
+            (r#"{"type":"struct"}"#, "Struct schema's \"fields\" argument is not an array."),
+            (
+                r#"{"type":"struct","fields":[{"type":"string"}]}"#,
+                "Struct schema's field name not specified properly",
+            ),
+            (r#"{"type":"struct","fields":[{"field":"a","type":"x"}]}"#, "Unknown schema type: x"),
+            (
+                r#"{"type":"struct","fields":[{"field":"a","type":"string"},{"field":"a","type":"string"}]}"#,
+                "Cannot create field because of field name duplication a",
+            ),
+            (
+                r#"{"type":"string","parameters":{"p":1}}"#,
+                "Schema parameters must have string values.",
+            ),
+        ];
+        for (content, message) in cases {
+            assert_eq!(plain(content)?.as_deref(), Some(message), "{content}");
+        }
+        let cloud = |entries: &[(&str, &str)]| {
+            failure(&[&[("", "cloudevents"), (".json.schema.content", "{")], entries].concat())
+        };
+        assert!(cloud(&[])?.is_some());
+        assert_eq!(
+            cloud(&[
+                (".serializer.type", "avro"),
+                (".data.serializer.type", "avro"),
+                (".avro.schema.registry.url", "http://r")
+            ])?,
+            None
+        );
+        let binary = [
+            ("", "binary"),
+            (".delegate.converter.type", "org.apache.kafka.connect.json.JsonConverter"),
+        ];
+        assert!(
+            failure(&[&binary[..], &[(".delegate.converter.type.schema.content", "{}")]].concat())?
+                .is_some()
+        );
+        assert_eq!(failure(&[("", "simplestring"), (".schema.content", "{")])?, None);
         Ok(())
     }
 

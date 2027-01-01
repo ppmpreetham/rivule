@@ -39,7 +39,6 @@ pub enum Encoding {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ActivateSettings {
     #[serde(rename = "type")]
     _type: String,
