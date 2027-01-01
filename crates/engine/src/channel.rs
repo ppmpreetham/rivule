@@ -7,7 +7,9 @@ use rivule_config::Properties;
 use rivule_core::{
     Chunk, Description, Fields, Form, JsonOptions, Namer, Operation, Row, Schema, Source, Type,
 };
-use rivule_format::{CloudData, CloudShape, Codec, Format, Plain, Role, Settings, write_java};
+use rivule_format::{
+    CloudData, CloudShape, Codec, Format, Plain, ROLES, Role, Settings, write_java,
+};
 use rivule_sink::{Demands, Draft};
 use serde_json::to_string;
 use smallvec::SmallVec;
@@ -267,8 +269,7 @@ pub struct Tombstone {
 }
 
 fn format(properties: &Properties, section: &str) -> Result<Format, Error> {
-    let roles = [".key", ".value", ".header"];
-    Ok(properties.layered::<Settings>("debezium.format", section, &roles)?.try_into()?)
+    Ok(properties.layered::<Settings>("debezium.format", section, &ROLES)?.try_into()?)
 }
 
 impl Layout {
@@ -346,9 +347,9 @@ impl Layout {
         names: Option<Namer>,
         server: &str,
     ) -> Result<Self, Error> {
-        let roles = [".key", ".value", ".header"];
+        Settings::ignore_unknown(properties);
         let header =
-            properties.layered::<Settings>("debezium.format", "debezium.format.header", &roles)?;
+            properties.layered::<Settings>("debezium.format", "debezium.format.header", &ROLES)?;
         let bytes = header.keeps_header_bytes();
         let header = Format::try_from(header.without_apicurio())?;
         if !matches!(header, Format::Plain(_)) {

@@ -10,7 +10,6 @@ use super::transform::Reference;
 use super::view::{Changes, Single};
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "type")]
     _type: String,
@@ -34,7 +33,6 @@ pub enum Origin {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SchemaSettings {
     #[serde(rename = "type")]
     _type: String,

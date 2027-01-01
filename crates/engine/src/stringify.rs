@@ -14,7 +14,6 @@ const DEPTH: usize = 8;
 const UNPICKED: &str = "StringifyFields found no struct on the path";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct StringifySettings {
     #[serde(rename = "type")]
     _type: String,

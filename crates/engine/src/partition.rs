@@ -23,7 +23,6 @@ const DAY_MILLIS: i64 = 86_400_000;
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(rename = "type")]
     _type: String,

@@ -29,7 +29,6 @@ pub struct Pattern {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RouteSettings {
     #[serde(rename = "type")]
     _type: String,
@@ -54,7 +53,6 @@ pub struct RouteSettings {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegexSettings {
     #[serde(rename = "type")]
     _type: String,

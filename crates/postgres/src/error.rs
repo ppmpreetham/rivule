@@ -36,13 +36,27 @@ pub enum Error {
     #[error(transparent)]
     Tls(#[from] TlsError),
     #[error(
-        "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only'"
+        "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only', but the snapshot mode is '{0}'"
     )]
-    AfterSnapshot,
+    AfterSnapshot(Box<str>),
     #[error(
         "'debezium.shutdown.after.snapshot' requires 'debezium.shutdown.on.completion=true', otherwise the process keeps running after the engine stops"
     )]
     AfterSnapshotCompletion,
+    #[error(
+        "'debezium.shutdown.after.snapshot' supports a single task, but 'debezium.source.tasks.max' is {0}"
+    )]
+    AfterSnapshotTasks(i32),
+    #[error(
+        "'debezium.shutdown.after.snapshot' supports a single database, but 'debezium.source.database.names' is '{0}'"
+    )]
+    AfterSnapshotDatabases(Box<str>),
+    #[error(
+        "SRCFG00039: The config property debezium.source.tasks.max with the config value \"{0}\" threw an Exception whilst being converted SRCFG00029: Expected an integer value, got \"{1}\""
+    )]
+    Integer(Box<str>, Box<str>),
+    #[error("topic.naming.strategy {0} is not supported")]
+    Naming(Box<str>),
     #[error("Failed to start replication stream at {0}{hint}", hint = if *.1 { DISTINCT_SLOT } else { "" })]
     NotStarted(Lsn, bool, #[source] Box<Self>),
     #[error(

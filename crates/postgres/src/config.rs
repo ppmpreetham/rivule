@@ -26,6 +26,7 @@ use super::timescale;
 use super::tls::{self, Raw, keys};
 
 const SOURCE: &str = "debezium.source.";
+const SNAPSHOT_MODE: &str = "debezium.source.snapshot.mode";
 const DATABASE: &str = "debezium.source.database.";
 const DRIVER: &str = "debezium.source.driver.";
 const MAPPED: [&str; 2] = ["column.mask.", "column.truncate."];
@@ -65,10 +66,15 @@ pub fn offset_session(offset: bool) -> bool {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "connector.class")]
     _class: Option<Class>,
+    #[serde(rename = "tasks.max")]
+    _tasks: Option<String>,
+    #[serde(rename = "database.names")]
+    _databases: Option<String>,
+    #[serde(rename = "topic.naming.strategy")]
+    naming: Option<String>,
     #[serde(rename = "plugin.name", default, deserialize_with = "any_case")]
     _plugin: Plugin,
     #[serde(rename = "topic.prefix")]
@@ -632,6 +638,38 @@ fn server_flag(text: &str) -> bool {
 }
 
 const HISTORY: &str = "schema.history.internal";
+const DDL_FILTER: &str = "internal.schema.history.internal.ddl.filter";
+const NAMING: &str = "io.debezium.schema.SchemaTopicNamingStrategy";
+
+fn after_snapshot(properties: &Properties, shutdown_on_completion: bool) -> Result<(), Error> {
+    let raw = |key| properties.get(key).filter(|text| !text.is_empty());
+    let tasks = raw("debezium.source.tasks.max").filter(|text| !java_trim(text).is_empty());
+    let tasks = tasks.map(|text| {
+        java_int::<i32>(java_trim(text))
+            .ok_or_else(|| Error::Integer(text.into(), java_trim(text).into()))
+    });
+    let tasks = tasks.transpose()?;
+    let mode = raw(SNAPSHOT_MODE).unwrap_or("initial");
+    if !mode.eq_ignore_ascii_case("initial_only") {
+        return Err(Error::AfterSnapshot(mode.into()));
+    }
+    if let Some(tasks) = tasks.filter(|&tasks| tasks > 1) {
+        return Err(Error::AfterSnapshotTasks(tasks));
+    }
+    if let Some(names) = raw("debezium.source.database.names") {
+        let mut distinct: Vec<&str> = names.split(',').map(java_trim).collect();
+        distinct.retain(|name| !name.is_empty());
+        distinct.sort_unstable();
+        distinct.dedup();
+        if distinct.len() > 1 {
+            return Err(Error::AfterSnapshotDatabases(names.into()));
+        }
+    }
+    if !shutdown_on_completion {
+        return Err(Error::AfterSnapshotCompletion);
+    }
+    Ok(())
+}
 
 impl Config {
     pub fn reads_toastable(&self) -> bool {
@@ -648,9 +686,10 @@ impl Config {
     pub fn read(properties: &mut Properties, problems: &mut Problems) -> Result<Self, Error> {
         let tls_keys: Vec<String> = keys().collect();
         let mut shared =
-            [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE, HISTORY]].concat();
+            [&Engine::SHARED[..], &Settings::OPTIONS, &MAPPED, &[OVERRIDE, HISTORY, DDL_FILTER]]
+                .concat();
         shared.extend(tls_keys.iter().map(String::as_str));
-        let config: Self = properties.section_without(SOURCE, &shared)?;
+        let config: Self = properties.lenient(SOURCE, &shared)?;
         if let Some(list) =
             config.key_columns.as_deref().filter(|list| !key_entries(list).is_valid())
         {
@@ -669,6 +708,14 @@ impl Config {
             }
             (locking, _) => locking,
         };
+        if let Some(naming) = config
+            .naming
+            .as_deref()
+            .map(java_trim)
+            .filter(|naming| !naming.is_empty() && *naming != NAMING)
+        {
+            problems.refuse(Error::Naming(naming.into()));
+        }
         let overrides = config.overridden.as_deref().map(|list| overrides(properties, list));
         config.check_ranges(problems);
         if config.poll_millis().is_some_and(|millis| millis > POLL_CAPPED) {
@@ -699,13 +746,9 @@ impl Config {
             |key| properties.get(key).filter(|text| !java_trim(text).is_empty()).map(server_flag);
         let exit_after_snapshot = flag("debezium.shutdown.after.snapshot").unwrap_or(false);
         let shutdown_on_completion = flag("debezium.shutdown.on.completion").unwrap_or(true);
-        let shutdown = if exit_after_snapshot && config.snapshot != SnapshotMode::InitialOnly {
-            Some(Error::AfterSnapshot)
-        } else if exit_after_snapshot && !shutdown_on_completion {
-            Some(Error::AfterSnapshotCompletion)
-        } else {
-            None
-        };
+        let shutdown = exit_after_snapshot
+            .then(|| after_snapshot(properties, shutdown_on_completion))
+            .and_then(Result::err);
         let signals = Settings::new(properties)?;
         let tls = properties.layered::<Raw>(DRIVER, DATABASE, &[])?.try_into()?;
         let timescale = timescale::Settings::all(properties)?;
@@ -1368,7 +1411,69 @@ mod tests {
     fn schema_history_keys_are_accepted_as_java() {
         let history = "schema.history.internal.file.filename=h.dat\nschema.history.internal.x=1";
         assert!(parse(&format!("{REQUIRED}{history}")).is_ok());
-        assert!(parse(&format!("{REQUIRED}schema.historyx=1")).is_err());
+        assert!(parse(&format!("{REQUIRED}schema.historyx=1")).is_ok());
+    }
+
+    #[test]
+    fn unknown_options_are_ignored_and_known_ones_checked_like_java() {
+        let unknown = "topic.naming.strategy=io.debezium.schema.SchemaTopicNamingStrategy\n\
+                       snapshot.max.threads.multiplier=2\nOther=1\n\
+                       driver.connectTimeout=5\noffset.flush.timeout.ms=1\nsignal.other=1\n\
+                       signal.kafka.other=1\ndatabase.names=a,b\ntasks.max=x";
+        assert!(parse(&format!("{REQUIRED}{unknown}")).is_ok());
+        assert!(parse(&format!("{REQUIRED}{unknown}\nsnapshot.mode=bogus")).is_err());
+        let naming = "topic.naming.strategy=io.debezium.schema.DefaultTopicNamingStrategy";
+        let refused = parse(&format!("{REQUIRED}{naming}")).err().map(|error| error.to_string());
+        assert!(
+            refused
+                .is_some_and(|text| text.contains("DefaultTopicNamingStrategy is not supported"))
+        );
+        assert!(parse(&format!("{REQUIRED}{unknown}\nsnapshot.delay.ms=x")).is_err());
+    }
+
+    #[test]
+    fn shutdown_after_snapshot_checks_tasks_and_databases_like_java() {
+        let after = |options: &str| {
+            let text = format!(
+                "debezium.shutdown.after.snapshot=true\n\
+                 debezium.source.{}",
+                format!("{REQUIRED}snapshot.mode=initial_only\n{options}")
+                    .replace('\n', "\ndebezium.source.")
+            );
+            Config::new(&mut Properties::parse(&text).expect("properties"))
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(after("tasks.max=1\ndatabase.names= a ,a,"), None);
+        assert_eq!(
+            after("snapshot.mode=Initial_Only\nsnapshot.mode=initial").as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' requires 'debezium.source.snapshot.mode=initial_only', but the snapshot mode is 'initial'"
+            )
+        );
+        assert_eq!(after("tasks.max= "), None);
+        assert_eq!(
+            after("tasks.max=2").as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' supports a single task, but 'debezium.source.tasks.max' is 2"
+            )
+        );
+        assert_eq!(
+            after("tasks.max=x ").as_deref(),
+            Some(
+                "SRCFG00039: The config property debezium.source.tasks.max with the config value \"x \" threw an Exception whilst being converted SRCFG00029: Expected an integer value, got \"x\""
+            )
+        );
+        assert!(
+            after("tasks.max=x\nsnapshot.mode=initial")
+                .is_some_and(|text| text.starts_with("SRCFG00039"))
+        );
+        assert_eq!(
+            after("database.names=a, b ").as_deref(),
+            Some(
+                "'debezium.shutdown.after.snapshot' supports a single database, but 'debezium.source.database.names' is 'a, b '"
+            )
+        );
     }
 
     #[test]
@@ -1403,8 +1508,8 @@ mod tests {
         assert!(matches!(direct, (SslMode::Require, SslNegotiation::Direct)));
         let preferred = session("database.sslNegotiation=direct");
         assert!(matches!(preferred, (SslMode::Require, SslNegotiation::Direct)));
-        assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_err());
-        assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_err());
+        assert!(parse(&format!("{REQUIRED}database.sslnegotiation=direct")).is_ok());
+        assert!(parse(&format!("{REQUIRED}driver.connectTimeout=5")).is_ok());
         assert!(parse(&format!("{REQUIRED}database.sslmode=strict")).is_err());
     }
 

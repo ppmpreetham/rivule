@@ -68,8 +68,6 @@ pub enum Error {
     OutboxVersion(Option<i32>),
     #[error("{0}")]
     OutboxValue(Box<str>),
-    #[error("the option debezium.{0} is not supported")]
-    UnknownOption(Box<str>),
     #[error("debezium.format.header must be json or simplestring")]
     Header,
     #[error("the transform {0} is not supported")]

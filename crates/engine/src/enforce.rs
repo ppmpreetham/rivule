@@ -21,7 +21,6 @@ use super::route::KeyField;
 const DECIMAL: &str = "org.apache.kafka.connect.data.Decimal";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EnforceSettings {
     #[serde(rename = "type")]
     _type: String,
