@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::repeat_with;
+use std::mem::take;
 use std::time::{Duration, Instant};
 
 use bumpalo::Bump;
@@ -80,7 +81,8 @@ pub struct Engine {
     interval: Duration,
     saved: Instant,
     committed: bool,
-    pending: Option<&'static str>,
+    pending: Vec<u8>,
+    pends: bool,
     offset_key: Box<str>,
     arena: Bump,
     lookup: Vec<u8>,
@@ -90,7 +92,7 @@ pub struct Engine {
     tombstones: bool,
     buries: bool,
     enqueued: usize,
-    offsets: usize,
+    spilled: bool,
     heartbeat: Option<Heartbeat>,
     transactions: Option<Channel>,
     notifier: Option<Notifier>,
@@ -144,7 +146,7 @@ impl Slot {
 struct Queue<'a> {
     meters: &'static Meters,
     count: &'a mut usize,
-    headers: usize,
+    entries: usize,
 }
 
 const fn fixed(topic: &str, headers: usize) -> u64 {
@@ -164,7 +166,7 @@ async fn announce(
         let sizes = || Sizes::new(&channel.row, channel.key.as_ref());
         let measured = Slot::measured(slots, channel, sizes);
         let (key, value) = (Plain(key, Form::Java), Plain(value, Form::Java));
-        measured.sizes.size(fixed(&channel.topic, queue.headers), Some(&key), Some(&value))
+        measured.sizes.size(fixed(&channel.topic, queue.entries), Some(&key), Some(&value))
     });
     let path = layout.announcement(Slot::paths(slots, channel), channel, value).await?;
     let Some(Path::Notice(Announcement { address, value: codec })) = path else { return Ok(()) };
@@ -290,11 +292,12 @@ impl Engine {
             tombstones: settings.tombstones && demands.tombstones,
             buries: settings.tombstones,
             enqueued: 0,
-            offsets: 0,
+            spilled: false,
             interval: Duration::from_millis(offsets.interval),
             saved: Instant::now(),
             committed: false,
-            pending: None,
+            pending: Vec::new(),
+            pends: false,
             offset_key: json!([settings.name, { "server": settings.prefix }]).to_string().into(),
             heartbeat,
             transactions,
@@ -324,7 +327,7 @@ impl Engine {
     }
 
     pub async fn commit(&mut self, offset: &impl Serialize) -> Result<(), Error> {
-        self.pending = None;
+        self.pends = false;
         self.flush().await?;
         self.save(&serde_json::to_string(offset)?).await
     }
@@ -351,23 +354,31 @@ impl Engine {
         self.heartbeat.as_ref().map(Heartbeat::until_due)
     }
 
-    pub async fn beat(&mut self) -> Result<(), Error> {
-        let Some(heartbeat) = &mut self.heartbeat else { return Ok(()) };
+    pub async fn beat(&mut self, entries: usize) -> Result<(), Error> {
+        if self.heartbeat.is_none() {
+            return Ok(());
+        }
+        self.room().await?;
+        let Self { layout, slots, batch, meters, enqueued, heartbeat: Some(heartbeat), .. } = self
+        else {
+            return Ok(());
+        };
         let (channel, server, beat) = heartbeat.beat();
-        let Self { layout, slots, batch, meters, enqueued, offsets, .. } = self;
-        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        let queue = Queue { meters, count: enqueued, entries };
         announce(layout, slots, batch, queue, (channel, Some(0)), (&server, &beat)).await?;
+        self.spilled = false;
         self.flush().await
     }
 
     pub async fn notify(
         &mut self,
         channel: &Channel,
-        key: &impl Fields,
-        value: &impl Fields,
+        (key, value): (&impl Fields, &impl Fields),
+        entries: usize,
     ) -> Result<bool, Error> {
-        let Self { layout, slots, batch, meters, enqueued, offsets, .. } = self;
-        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        self.room().await?;
+        let Self { layout, slots, batch, meters, enqueued, .. } = self;
+        let queue = Queue { meters, count: enqueued, entries };
         announce(layout, slots, batch, queue, (channel, None), (key, value)).await?;
         self.flush_full().await
     }
@@ -377,19 +388,22 @@ impl Engine {
         self.notifier.is_some()
     }
 
-    pub async fn notice(
+    pub async fn notice<O: Serialize + ?Sized>(
         &mut self,
         notice: Notice<'_>,
-        offset: Option<&'static str>,
+        (entries, offset): (usize, Option<&O>),
     ) -> Result<(), Error> {
+        if self.notifier.as_ref().is_some_and(|notifier| notifier.sink.is_some()) {
+            self.room().await?;
+        }
         let Self {
             layout,
             slots,
             batch,
             pending,
+            pends,
             meters,
             enqueued,
-            offsets,
             notifier: Some(notifier),
             ..
         } = &mut *self
@@ -398,10 +412,13 @@ impl Engine {
         };
         let note = notifier.note(&notice);
         if let Some(channel) = &notifier.sink {
-            let queue = Queue { meters, count: enqueued, headers: *offsets };
+            let queue = Queue { meters, count: enqueued, entries };
             announce(layout, slots, batch, queue, (channel, None), (&note.key(), &note)).await?;
             if let Some(offset) = offset {
-                *pending = Some(offset);
+                *pends = false;
+                pending.clear();
+                serde_json::to_writer(&mut *pending, offset)?;
+                *pends = true;
             }
         }
         drop(note);
@@ -434,7 +451,15 @@ impl Engine {
         if full {
             self.flush().await?;
         }
-        Ok(full)
+        Ok(take(&mut self.spilled) || full)
+    }
+
+    async fn room(&mut self) -> Result<(), Error> {
+        if self.enqueued >= self.limit {
+            Box::pin(self.flush()).await?;
+            self.spilled = true;
+        }
+        Ok(())
     }
 
     fn drained(&mut self) {
@@ -444,7 +469,7 @@ impl Engine {
 
     pub fn restart(&mut self) {
         self.batch.clear();
-        self.pending = None;
+        (self.pends, self.spilled) = (false, false);
         self.drained();
         self.rest();
     }
@@ -459,10 +484,12 @@ impl Engine {
             Box::pin(self.sink.write(&mut self.batch)).await?;
             self.batch.clear();
         }
-        if (!self.committed || self.saved.elapsed() >= self.interval)
-            && let Some(offset) = self.pending.take()
-        {
-            return self.save(offset).await;
+        if self.pends && (!self.committed || self.saved.elapsed() >= self.interval) {
+            self.pends = false;
+            let pending = take(&mut self.pending);
+            let saved = self.save(&String::from_utf8_lossy(&pending)).await;
+            self.pending = pending;
+            return saved;
         }
         Ok(())
     }
@@ -525,21 +552,17 @@ impl Engine {
     }
 
     async fn mark(&mut self, position: &mut Position<'_>, status: Status) -> Result<(), Error> {
-        let Self {
-            layout,
-            slots,
-            batch,
-            meters,
-            enqueued,
-            offsets,
-            transactions: Some(channel),
-            ..
-        } = self
+        if self.transactions.is_none() {
+            return Ok(());
+        }
+        self.room().await?;
+        let Self { layout, slots, batch, meters, enqueued, transactions: Some(channel), .. } = self
         else {
             return Ok(());
         };
+        let entries = position.entries + position.context.stored();
         let record = position.record(status)?;
-        let queue = Queue { meters, count: enqueued, headers: *offsets };
+        let queue = Queue { meters, count: enqueued, entries };
         announce(layout, slots, batch, queue, (channel, None), (&record.key(), &record)).await
     }
 
@@ -607,7 +630,7 @@ impl Engine {
         if let Some(table) = table {
             self.meters.changed(event.op, table);
         }
-        self.enqueue(channel, event, stamp, true);
+        self.enqueue(channel, event, stamp, true).await?;
         let input = if event.op == Operation::Delete { Input::Delete } else { Input::Change };
         let Self {
             layout,
@@ -694,15 +717,15 @@ impl Engine {
         outbox.write(routed, outlet, draft)
     }
 
-    fn enqueue<R: Row, S: Source>(
+    async fn enqueue<R: Row, S: Source>(
         &mut self,
         channel: &Channel,
         event: &Event<R>,
         stamp: &Stamp<S>,
         valued: bool,
-    ) {
+    ) -> Result<(), Error> {
+        self.room().await?;
         let (offsets, unset) = stamp.source.sizing();
-        self.offsets = offsets;
         self.enqueued += 1;
         let Self { layout, slots, meters, .. } = self;
         meters.enqueued(|| {
@@ -719,6 +742,7 @@ impl Engine {
             let unset = if value.is_some() { unset } else { 0 };
             measured.sizes.size(fixed, key.as_ref(), value.as_ref()).saturating_sub(unset)
         });
+        Ok(())
     }
 
     async fn bury<R: Row, S: Source>(
@@ -731,7 +755,7 @@ impl Engine {
             return Ok(());
         }
         let stamp = &Stamp::now(source, event.op);
-        self.enqueue(channel, event, stamp, false);
+        self.enqueue(channel, event, stamp, false).await?;
         if !self.tombstones {
             return Ok(());
         }
@@ -1387,10 +1411,9 @@ mod tests {
         Ok(())
     }
 
-    async fn queued(
+    async fn opened(
         extra: &str,
-        change: Change<Defaulted>,
-    ) -> Result<(bool, usize, &'static crate::metrics::Meters), Box<dyn StdError>> {
+    ) -> Result<(Engine, Channel, &'static crate::metrics::Meters), Box<dyn StdError>> {
         let text = format!(
             "debezium.source.topic.prefix=t\n\
             debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
@@ -1411,9 +1434,47 @@ mod tests {
             chunk: None,
         };
         let channel = engine.define(description).await?;
+        Ok((engine, channel, meters))
+    }
+
+    async fn queued(
+        extra: &str,
+        change: Change<Defaulted>,
+    ) -> Result<(bool, usize, &'static crate::metrics::Meters), Box<dyn StdError>> {
+        let (mut engine, channel, meters) = opened(extra).await?;
         let source = Streamed { name: "n", snapshot: "true" };
         let full = engine.emit(&channel, change, source, None).await?;
         Ok((full, engine.batch.len(), meters))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_poll_takes_max_batch_size_records_and_leaves_the_rest_queued()
+    -> Result<(), Box<dyn StdError>> {
+        let (mut engine, channel, meters) = opened("debezium.source.max.batch.size=2\n").await?;
+        let source = Streamed { name: "n", snapshot: "true" };
+        let full = engine.emit(&channel, Change::Create(Defaulted), source, None).await?;
+        assert_eq!((full, engine.batch.len(), meters.remaining()), (false, 1, 8191));
+        let full = engine.emit(&channel, Change::Delete(Defaulted), source, None).await?;
+        assert_eq!((full, engine.batch.len(), meters.remaining()), (true, 1, 8191));
+        let full = engine.emit(&channel, Change::Create(Defaulted), source, None).await?;
+        assert_eq!((full, engine.batch.len(), meters.remaining()), (true, 0, 8192));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn non_change_records_count_their_own_offset_entries() -> Result<(), Box<dyn StdError>> {
+        use crate::{Aggregate, Notice, Status};
+
+        let sink = "debezium.source.notification.enabled.channels=sink\n\
+            debezium.source.notification.sink.topic.name=notif\n";
+        let (mut engine, _, meters) = opened(sink).await?;
+        let notice = Notice { aggregate: Aggregate::Initial, status: Status::Started, data: &[] };
+        engine.notice(notice, (0, Some(&json!({})))).await?;
+        let alone = meters.queued_bytes();
+        let notice = Notice { aggregate: Aggregate::Initial, status: Status::Started, data: &[] };
+        engine.notice(notice, (7, None::<&Value>)).await?;
+        assert_eq!(meters.queued_bytes(), 2 * alone + 700);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3482,20 +3543,22 @@ mod tests {
         );
         let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
         let notice = |status| Notice { aggregate: Aggregate::Initial, status, data: &[] };
-        engine.notice(notice(Status::Started), Some("{}")).await?;
+        engine.notice(notice(Status::Started), (0, Some(&json!({})))).await?;
         assert_eq!(engine.batch.len(), 1);
         assert_eq!(engine.load::<Value>().await?, None);
         engine.flush().await?;
         assert_eq!(engine.load::<Value>().await?, Some(json!({})));
-        engine.notice(notice(Status::InProgress), Some("{\"snapshot\":\"INITIAL\"}")).await?;
+        engine
+            .notice(notice(Status::InProgress), (7, Some(&json!({"snapshot": "INITIAL"}))))
+            .await?;
         engine.flush().await?;
         assert_eq!(engine.load::<Value>().await?, Some(json!({})));
-        engine.notice(notice(Status::Aborted), Some("{\"snapshot\":\"INITIAL\"}")).await?;
+        engine.notice(notice(Status::Aborted), (7, Some(&json!({"snapshot": "INITIAL"})))).await?;
         engine.restart();
         engine.commit(&json!({"lsn": 1})).await?;
         engine.flush().await?;
         assert_eq!(engine.load::<Value>().await?, Some(json!({"lsn": 1})));
-        engine.notice(notice(Status::Skipped), None).await?;
+        engine.notice(notice(Status::Skipped), (6, None::<&Value>)).await?;
         engine.flush().await?;
         assert_eq!(engine.load::<Value>().await?, Some(json!({"lsn": 1})));
         std::fs::remove_file(&path)?;
@@ -3503,7 +3566,7 @@ mod tests {
     }
 
     fn part<'t>(context: &'t mut Transaction, id: Option<&'t str>) -> Part<'t> {
-        let position = Position { context, suffix: &":5", ts_ms: 3 };
+        let position = Position { context, suffix: &":5", ts_ms: 3, entries: 0 };
         Part { position, id, collection: Collection::Named("s.a") }
     }
 
@@ -3524,12 +3587,16 @@ mod tests {
         let channel = engine.define(description).await?;
         let (mut context, origin, row) = (Transaction::default(), Origin { name: "n" }, Line("r"));
         let change = Change::Update(Some(row), row);
-        engine.started(Position { context: &mut context, suffix: &":1", ts_ms: 2 }, "7").await?;
+        engine
+            .started(Position { context: &mut context, suffix: &":1", ts_ms: 2, entries: 0 }, "7")
+            .await?;
         for id in ["7", "8"] {
             engine.emit(&channel, change, origin, Some(part(&mut context, Some(id)))).await?;
         }
         engine.enter(&mut part(&mut context, None)).await?;
-        engine.committed(Position { context: &mut context, suffix: &":9", ts_ms: 4 }).await?;
+        engine
+            .committed(Position { context: &mut context, suffix: &":9", ts_ms: 4, entries: 0 })
+            .await?;
         engine.batch.seal();
         let values = engine.batch.messages().map(|message| {
             let value = message.value.map(String::from_utf8_lossy).unwrap_or_default();

@@ -220,6 +220,11 @@ impl Transaction {
         self.open
     }
 
+    #[must_use]
+    pub fn stored(&self) -> usize {
+        usize::from(self.open) + self.counts.len().min(self.active)
+    }
+
     fn entries(&self) -> impl Iterator<Item = (&Name, i64)> {
         self.counts.iter().take(self.active).map(|(name, &count)| (name, count))
     }
@@ -405,6 +410,7 @@ pub struct Position<'t> {
     pub context: &'t mut Transaction,
     pub suffix: &'t dyn Display,
     pub ts_ms: i64,
+    pub entries: usize,
 }
 
 pub struct Part<'t> {
@@ -527,7 +533,8 @@ mod tests {
     }
 
     fn event(context: &mut Transaction, lsn: u64, collection: Collection<'_>) -> Block {
-        let mut position = Position { context, suffix: &format_args!(":{lsn}"), ts_ms: 9 };
+        let mut position =
+            Position { context, suffix: &format_args!(":{lsn}"), ts_ms: 9, entries: 0 };
         position.starts("7");
         position.event(collection).unwrap_or_else(|error| panic!("{error}"))
     }
@@ -537,7 +544,8 @@ mod tests {
     }
 
     fn record(context: &mut Transaction, status: Status) -> Value {
-        let mut position = Position { context, suffix: &":90", ts_ms: 1_700_000_000_123 };
+        let mut position =
+            Position { context, suffix: &":90", ts_ms: 1_700_000_000_123, entries: 0 };
         let record = position.record(status).unwrap_or_else(|error| panic!("{error}"));
         json!({"key": json(&Plain(record.key(), Form::Java)), "value": json(&Plain(record, Form::Java))})
     }
@@ -576,7 +584,7 @@ mod tests {
     #[test]
     fn a_begin_has_no_counts() {
         let mut context = Transaction::default();
-        Position { context: &mut context, suffix: &":1", ts_ms: 5 }.starts("8");
+        Position { context: &mut context, suffix: &":1", ts_ms: 5, entries: 0 }.starts("8");
         let begin = record(&mut context, Status::Begin);
         let value = json!({"status": "BEGIN", "id": "8:90", "event_count": null, "data_collections": null, "ts_ms": 1_700_000_000_123_i64});
         assert_eq!(begin, json!({"key": {"id": "8:90"}, "value": value}));
@@ -587,7 +595,7 @@ mod tests {
         let mut context = Transaction::default();
         event(&mut context, 1, Collection::Named("s1.a"));
         event(&mut context, 2, Collection::Unnamed(MESSAGE));
-        assert!(!Position { context: &mut context, suffix: &"", ts_ms: 0 }.starts("7"));
+        assert!(!Position { context: &mut context, suffix: &"", ts_ms: 0, entries: 0 }.starts("7"));
         context.end();
         let block = json(&event(&mut context, 3, Collection::Named("s1.a")));
         assert_eq!(block, json!({"id": "7:3", "total_order": 1, "data_collection_order": 1}));
@@ -632,7 +640,7 @@ mod tests {
         let loaded = serde_json::from_str::<Saved>(&saved)?;
         let mut context = Transaction::default();
         context.assign(&loaded.transaction);
-        let mut position = Position { context: &mut context, suffix: &":4", ts_ms: 0 };
+        let mut position = Position { context: &mut context, suffix: &":4", ts_ms: 0, entries: 0 };
         assert!(!position.starts("7"));
         let block = position.event(Collection::Named("s2.a")).map(|block| json(&block)).ok();
         assert_eq!(block, Some(json!({"id": "7:4", "total_order": 4, "data_collection_order": 2})));

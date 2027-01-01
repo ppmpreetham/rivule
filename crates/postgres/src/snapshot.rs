@@ -11,6 +11,7 @@ use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
 use rivule_signal::{Blocking, Select, Selects};
+use serde_json::value::RawValue;
 use tokio::time::{Instant, sleep, timeout_at};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row as Found, SimpleColumn, SimpleQueryMessage, SimpleQueryRow};
@@ -24,7 +25,7 @@ use super::config::{Config, Isolation, Policy, Reads, RowOrder, patterns_of, sel
 use super::connector::{Connected, Connector, Link, Positioned};
 use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
-use super::offset::{JavaContext, Kept, Offset, Saved, Stored};
+use super::offset::{Current, JavaContext, Kept, Offset, Saved, Spot, Stored};
 use super::pgoutput::Tuple;
 use super::replication::Replication;
 use super::slot::{self, JavaLsn, Plan};
@@ -45,7 +46,13 @@ const FATAL: [SqlState; 3] =
 #[derive(Clone, Copy)]
 pub enum Scope<'s> {
     Captured(&'s Selects, bool, bool),
-    Requested(&'s Blocking, bool),
+    Requested(&'s Blocking, bool, &'s Current<'s>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Carried<'s> {
+    Fixed(usize, Option<&'static str>),
+    Stream(usize, &'s Current<'s>),
 }
 
 const EMPTY: &str = "{}";
@@ -55,38 +62,48 @@ impl<'s> Scope<'s> {
     fn select(self, table: &str) -> Select<'s> {
         match self {
             Self::Captured(overrides, ..) => overrides.select(table),
-            Self::Requested(blocking, _) => blocking.select(table),
+            Self::Requested(blocking, ..) => blocking.select(table),
         }
     }
 
     fn patterns(self) -> Result<Option<RegexSet>, Error> {
-        let Self::Requested(blocking, _) = self else { return Ok(None) };
+        let Self::Requested(blocking, ..) = self else { return Ok(None) };
         Ok(Some(patterns_of(blocking.tables())?))
     }
 
     const fn is_consistent(self) -> bool {
-        matches!(self, Self::Captured(_, true, _) | Self::Requested(_, true))
+        matches!(self, Self::Captured(_, true, _) | Self::Requested(_, true, _))
     }
 
-    const fn started(self) -> Option<&'static str> {
+    fn started(self, offset: &Offset) -> Carried<'s> {
         match self {
-            Self::Captured(_, _, false) => Some(EMPTY),
-            _ => None,
+            Self::Captured(_, _, false) => Carried::Fixed(0, Some(EMPTY)),
+            Self::Captured(..) => Carried::Fixed(offset.entries(false), None),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
         }
     }
 
-    const fn running(self) -> Option<&'static str> {
+    const fn running(self, offset: &Offset) -> Carried<'s> {
         match self {
-            Self::Captured(..) => Some(RUNNING),
-            Self::Requested(..) => None,
+            Self::Captured(..) => Carried::Fixed(offset.entries(true), Some(RUNNING)),
+            Self::Requested(_, _, current) => {
+                Carried::Stream(current.offset.entries(true), current)
+            }
         }
     }
 
-    const fn aborted(self, locked: bool) -> Option<&'static str> {
+    fn aborted(self, locked: bool, offset: &Offset) -> Carried<'s> {
         match self {
-            Self::Captured(..) if locked => Some(RUNNING),
-            Self::Captured(..) => Some(EMPTY),
-            Self::Requested(..) => None,
+            Self::Captured(..) if locked => Carried::Fixed(offset.entries(true), Some(RUNNING)),
+            Self::Captured(..) => Carried::Fixed(0, Some(EMPTY)),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
+        }
+    }
+
+    fn completed(self, offset: &Offset) -> Carried<'s> {
+        match self {
+            Self::Captured(..) => Carried::Fixed(offset.entries(false), None),
+            Self::Requested(_, _, current) => Carried::Stream(current.entries(), current),
         }
     }
 }
@@ -280,12 +297,12 @@ async fn roll_back(client: &Client) {
     }
 }
 
-pub(super) async fn interrupted(engine: &mut Engine, requested: bool) {
+pub(super) async fn interrupted(engine: &mut Engine, carried: Carried<'_>) {
     tracing::warn!("Snapshot was interrupted before completion");
     tracing::info!("Snapshot - Final stage");
-    not_completed(requested);
+    not_completed(matches!(carried, Carried::Stream(..)));
     engine.meters().snapshot.aborted();
-    match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[], None)).await {
+    match tokio::time::timeout(NOTIFY, initial(engine, Status::Aborted, &[], carried)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
             let cause: &dyn std::error::Error = &error;
@@ -299,9 +316,18 @@ async fn initial(
     engine: &mut Engine,
     status: Status,
     data: &[(Key, Value<'_>)],
-    offset: Option<&'static str>,
+    carried: Carried<'_>,
 ) -> Result<(), Error> {
-    Ok(engine.notice(Notice { aggregate: Aggregate::Initial, status, data }, offset).await?)
+    let notice = Notice { aggregate: Aggregate::Initial, status, data };
+    match carried {
+        Carried::Fixed(entries, offset) => {
+            let offset = offset.map(serde_json::from_str::<&RawValue>).transpose()?;
+            Ok(engine.notice(notice, (entries, offset)).await?)
+        }
+        Carried::Stream(entries, current) => {
+            Ok(engine.notice(notice, (entries, Some(current))).await?)
+        }
+    }
 }
 
 async fn written(engine: &mut Engine, error: &Error) {
@@ -351,7 +377,7 @@ impl<'c> Connector<'c, Connected> {
                 let start = Start { reads: true, previous: running || saved.is_some() };
                 self.first_offset(&Slot { start: None, exported: None, fresh }, start).await?;
             } else {
-                self.skipped(saved.is_none().then_some(EMPTY)).await?;
+                self.skipped(saved.as_ref()).await?;
             }
             return Ok(None);
         }
@@ -393,7 +419,7 @@ impl<'c> Connector<'c, Connected> {
         self.started().await?;
         let offset = match (saved, &created) {
             (Some(offset), _) => {
-                self.skipped(None).await?;
+                self.skipped(Some(&offset)).await?;
                 offset
             }
             (None, Some(slot)) => self.first_offset(slot, first).await?,
@@ -466,15 +492,17 @@ impl<'c> Connector<'c, Connected> {
                 offset.micros = micros;
             }
         } else {
-            self.skipped(Some(EMPTY)).await?;
+            self.skipped(None).await?;
         }
         self.engine.commit(&offset).await?;
         Ok(offset)
     }
 
-    async fn skipped(&mut self, offset: Option<&'static str>) -> Result<(), Error> {
+    async fn skipped(&mut self, saved: Option<&Offset>) -> Result<(), Error> {
         self.engine.meters().snapshot.skipped();
-        initial(self.engine, Status::Skipped, &[], offset).await?;
+        let entries = saved.map_or(0, |offset| offset.entries(false));
+        let carried = Carried::Fixed(entries, saved.is_none().then_some(EMPTY));
+        initial(self.engine, Status::Skipped, &[], carried).await?;
         Ok(self.engine.flush().await?)
     }
 
@@ -513,7 +541,7 @@ impl Catalog<'_, '_> {
     ) -> Result<Option<i64>, Error> {
         let snapshot = &self.engine.meters().snapshot;
         snapshot.started();
-        initial(self.engine, Status::Started, &[], scope.started()).await?;
+        initial(self.engine, Status::Started, &[], scope.started(offset)).await?;
         let mut locked = false;
         let read = match self.read_tables(begin, scope, offset, &mut locked).await {
             Ok(micros) => {
@@ -527,7 +555,9 @@ impl Catalog<'_, '_> {
             }
         };
         let read = match read {
-            Ok(micros) if self.engine.until_beat().is_some() => self.beat().await.map(|()| micros),
+            Ok(micros) if self.engine.until_beat().is_some() => {
+                self.beat(offset.entries(false)).await.map(|()| micros)
+            }
             read => read,
         };
         if let Err(error) = &read {
@@ -538,11 +568,11 @@ impl Catalog<'_, '_> {
         let (status, carried) = if read.is_ok() {
             tracing::info!("Snapshot completed");
             snapshot.completed();
-            (Status::Completed, None)
+            (Status::Completed, scope.completed(offset))
         } else {
             not_completed(matches!(scope, Scope::Requested(..)));
             snapshot.aborted();
-            (Status::Aborted, scope.aborted(locked))
+            (Status::Aborted, scope.aborted(locked, offset))
         };
         let notified = initial(self.engine, status, &[], carried).await;
         if let Err(error) = &read {
@@ -551,8 +581,8 @@ impl Catalog<'_, '_> {
         read.and_then(|micros| notified.map(|()| micros))
     }
 
-    pub async fn beat(&mut self) -> Result<(), Error> {
-        self.engine.beat().await?;
+    pub async fn beat(&mut self, entries: usize) -> Result<(), Error> {
+        self.engine.beat(entries).await?;
         let Some(query) = &self.config.heartbeat_query else { return Ok(()) };
         let result = self.client.batch_execute(query).await;
         self.engine.rest();
@@ -587,7 +617,8 @@ impl Catalog<'_, '_> {
             names.sort_unstable_by(|left, right| java_compare(left, right));
             let resolved = listed(&names);
             let data = [(Key::DataCollections, Value::Text(&resolved))];
-            initial(self.engine, Status::DataCollectionsResolved, &data, scope.started()).await?;
+            let carried = scope.started(offset);
+            initial(self.engine, Status::DataCollectionsResolved, &data, carried).await?;
         }
         self.lock(&tables).await?;
         *locked = true;
@@ -616,7 +647,7 @@ impl Catalog<'_, '_> {
                 (Key::CurrentCollectionInProgress, current),
                 (Key::DataCollections, Value::Text(&progress)),
             ];
-            initial(self.engine, Status::InProgress, &data, scope.running()).await?;
+            initial(self.engine, Status::InProgress, &data, scope.running(offset)).await?;
             let read = if rows {
                 let table = self.table(row.get(0), row.get(1), row.get(2)).await?;
                 let place = Place { first: index == 0, last: Some(index) == last };
@@ -629,7 +660,7 @@ impl Catalog<'_, '_> {
                 Err(error @ Error::Query(_)) => {
                     let failed = Value::Text(Completion::SqlException.name());
                     let data = [(Key::ScannedCollection, current), (Key::Status, failed)];
-                    initial(self.engine, Status::TableScanCompleted, &data, scope.running())
+                    initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset))
                         .await?;
                     return Err(error);
                 }
@@ -642,7 +673,7 @@ impl Catalog<'_, '_> {
                 (Key::TotalRowsScanned, Value::Count(scanned)),
                 (Key::Status, Value::Text(Completion::Succeeded.name())),
             ];
-            initial(self.engine, Status::TableScanCompleted, &data, scope.running()).await?;
+            initial(self.engine, Status::TableScanCompleted, &data, scope.running(offset)).await?;
         }
         let micros = held.is_some().then_some(offset.micros);
         let held = held.map(|held| Held { snapshot: SnapshotRecord::Last, ..held });
@@ -788,7 +819,9 @@ impl Connector<'_, Positioned<'_>> {
             }
             let Self { config, filters, client, engine, hypertables, state } = self;
             state.held = None;
-            let Positioned { offset, link, isolated, .. } = state;
+            let Positioned { offset, link, isolated, transaction, saved, .. } = state;
+            let spot = Spot { offset: *offset, held: None, transaction };
+            let current = spot.current(&saved.queue);
             pause(config.snapshot_delay()).await;
             let (begin, consistent) = opening(config.isolation, *isolated);
             let begin = format!("{begin}; {UNLIMITED}");
@@ -797,7 +830,8 @@ impl Connector<'_, Positioned<'_>> {
             let mut catalog = Catalog::new(client, config, filters, engine, hypertables);
             let read = async {
                 began = true;
-                catalog.snapshot(&begin, Scope::Requested(&blocking, consistent), offset).await
+                let scope = Scope::Requested(&blocking, consistent, &current);
+                catalog.snapshot(&begin, scope, offset).await
             };
             let attendance = Attendance::new(config, link, progress.stop);
             let read = attendance.unless_stopped(Box::pin(read)).await;
@@ -807,7 +841,8 @@ impl Connector<'_, Positioned<'_>> {
                 Ok(None) => {
                     if began {
                         roll_back(client).await;
-                        interrupted(engine, true).await;
+                        let entries = current.entries();
+                        interrupted(engine, Carried::Stream(entries, &current)).await;
                     }
                     return Ok(());
                 }
@@ -835,22 +870,30 @@ mod tests {
 
     use rivule_signal::Selects;
 
+    use pg_walstream::Lsn;
+
     use super::{
-        Column, EMPTY, Place, RUNNING, Scope, cursor, first_rows_limit, locking, marker, pick,
-        short,
+        Carried, Column, EMPTY, Offset, Place, RUNNING, Scope, cursor, first_rows_limit, locking,
+        marker, pick, short,
     };
 
     #[test]
     fn initial_snapshot_notifications_carry_java_offsets() {
+        let fixed = |carried| match carried {
+            Carried::Fixed(entries, offset) => Some((entries, offset)),
+            Carried::Stream(..) => None,
+        };
+        let offset = Offset::starting(Lsn(9), Some(4), 0);
         let selects = Selects::default();
         let fresh = Scope::Captured(&selects, true, false);
-        assert_eq!(fresh.started(), Some(EMPTY));
-        assert_eq!(fresh.running(), Some(RUNNING));
-        assert_eq!(fresh.aborted(false), Some(EMPTY));
-        assert_eq!(fresh.aborted(true), Some(RUNNING));
+        assert_eq!(fixed(fresh.started(&offset)), Some((0, Some(EMPTY))));
+        assert_eq!(fixed(fresh.running(&offset)), Some((6, Some(RUNNING))));
+        assert_eq!(fixed(fresh.aborted(false, &offset)), Some((0, Some(EMPTY))));
+        assert_eq!(fixed(fresh.aborted(true, &offset)), Some((6, Some(RUNNING))));
+        assert_eq!(fixed(fresh.completed(&offset)), Some((5, None)));
         let again = Scope::Captured(&selects, true, true);
-        assert_eq!(again.started(), None);
-        assert_eq!(again.aborted(false), Some(EMPTY));
+        assert_eq!(fixed(again.started(&offset)), Some((5, None)));
+        assert_eq!(fixed(again.aborted(false, &offset)), Some((0, Some(EMPTY))));
     }
 
     #[test]
