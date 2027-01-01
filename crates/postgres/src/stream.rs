@@ -4,7 +4,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use chrono::Utc;
 use futures_util::future::poll_immediate;
-use pg_walstream::{CancellationToken, Lsn, Result as Reply};
+use pg_walstream::{CancellationToken, Lsn};
 use rivule_core::{Change, Operation, Source as _};
 use rivule_engine::{Channel, Collection, Transaction};
 use rivule_signal::{Blocking, Inbox, Signal};
@@ -16,7 +16,7 @@ use super::catalog::{
     self, Catalog, Usage, captured_tables, ensure_publication, has_messages, limit, wal_end,
 };
 use super::changes::Relations;
-use super::commands::{create, stream_options};
+use super::commands::{create, start_command};
 use super::config::Config;
 use super::connector::{Connector, Link, Positioned};
 use super::error::Error;
@@ -25,13 +25,14 @@ use super::incremental::{Incremental, known, signal};
 use super::message::{Body, Logical, Prefix, define};
 use super::offset::{Mark, Offset, Resume};
 use super::pgoutput::{Frame, Message, Relation, Tuple};
+use super::replication::Failure;
 use super::search::Search;
 use super::slot::{self, Feedback, Resumed, Schedule, Start, advance, catalog_xmin};
 use super::source::Source;
 use super::table::{Row, check, unchanged};
 use super::timescale;
 
-type Received = Reply<Bytes>;
+type Received = Result<Bytes, Failure>;
 
 const GRACE: Duration = Duration::from_secs(5);
 const BACKLOG: u64 = 10_000;
@@ -170,7 +171,7 @@ impl<'r> Attendance<'r> {
                 }
                 () = &mut stopped => return Err(Error::Stopped),
                 () = sleep_until(self.link.reported + self.interval), if lost.is_none() => {
-                    lost = self.link.report().await.err();
+                    lost = self.link.report(false).await.err();
                 }
             }
         }
@@ -266,7 +267,7 @@ impl Connector<'_, Positioned<'_>> {
             ("messages", "true"),
         ];
         let fixed = &fixed[..if has_messages(&self.client).await? { 3 } else { 2 }];
-        let options = stream_options(&self.config.stream_params, fixed);
+        let params = self.config.stream_params.as_str();
         limit(&self.client, self.config).await?;
         ensure_publication(&self.client, self.config, &self.filters).await.map_err(Error::jdbc)?;
         if let Some(identities) = &self.config.identities {
@@ -280,9 +281,8 @@ impl Connector<'_, Positioned<'_>> {
                 if let Some(lsn) = start.seek {
                     advance(client, &config.slot, lsn).await?;
                 }
-                let started =
-                    link.connection.start_replication_async(&config.slot, start.from.0, &options);
-                Ok::<_, Error>(started.await?)
+                let command = start_command(&config.slot, start.from, params, fixed);
+                Ok::<_, Error>(link.connection.stream(&command).await?)
             };
             let Err(error) = started.await else { break };
             let error = error.startable(&config.slot)?;
@@ -396,7 +396,7 @@ impl Connector<'_, Positioned<'_>> {
 
     async fn receive(&mut self, progress: &Progress<'_>) -> Result<Option<Received>, Error> {
         let stop = progress.stop;
-        let next = self.state.link.connection.get_copy_data_async(stop);
+        let next = self.state.link.connection.next(stop);
         if let Some(received) = poll_immediate(next).await {
             return Ok(Some(received));
         }
@@ -417,7 +417,7 @@ impl Connector<'_, Positioned<'_>> {
             progress.search.as_ref().and_then(Search::until_due),
         ];
         let due = due.into_iter().flatten().min();
-        let next = state.link.connection.get_copy_data_async(stop);
+        let next = state.link.connection.next(stop);
         match due {
             Some(due) => Ok(timeout(due, next).await.ok()),
             None => Ok(Some(next.await)),
@@ -801,7 +801,7 @@ impl Connector<'_, Positioned<'_>> {
         let lsn = kept.flushed();
         link.feedback.confirm(lsn);
         let limit = config.flush_timeout();
-        let mut report = pin!(link.report());
+        let mut report = pin!(link.report(true));
         if let Ok(reported) = timeout(limit, &mut report).await {
             return reported;
         }

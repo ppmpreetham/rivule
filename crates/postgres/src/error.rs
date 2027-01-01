@@ -7,6 +7,7 @@ use pg_walstream::{Lsn, ReplicationError};
 use rivule_signal::Mark;
 use tokio_postgres::error::{DbError, ErrorPosition, SqlState};
 
+use super::replication::Failure;
 use super::tls::Error as TlsError;
 
 const AUTHORIZATION: &str = "28";
@@ -57,7 +58,7 @@ pub enum Error {
     #[error("a query failed")]
     Query(#[from] tokio_postgres::Error),
     #[error("the replication connection failed")]
-    Replication(#[from] ReplicationError),
+    Replication(#[from] Failure),
     #[error(transparent)]
     Config(#[from] rivule_config::Error),
     #[error("a filter is not a valid pattern")]
@@ -100,6 +101,8 @@ pub enum Error {
         "A logical publication for all tables named '{0}' for plugin 'PGOUTPUT' and database '{1}' is already active on the server and can not be altered. If you need to exclude some tables or include only specific subset, please recreate the publication with necessary configuration or let plugin recreate it by dropping existing publication. Otherwise please change the 'publication.autocreate.mode' property to 'all_tables'."
     )]
     AllTables(Box<str>, Box<str>),
+    #[error("a log sequence number cannot be read")]
+    Position(#[from] ReplicationError),
     #[error("no table matches the filters for publication {0}")]
     NoTables(Box<str>),
     #[error("unknown option {0}")]
@@ -158,8 +161,6 @@ pub enum Error {
     PublicationTimeout(#[source] Box<Self>),
     #[error("Creation of replication slot failed{hint}", hint = if *.0 { DISTINCT_SLOT } else { "" })]
     SlotFailed(bool, #[source] Box<Self>),
-    #[error("the creation of replication slot '{0}' did not stop after it was cancelled")]
-    SlotStuck(Box<str>),
     #[error("{0}")]
     Timescale(&'static str, #[source] Box<Self>),
     #[error("TimescaleDB extension is not installed")]
@@ -203,11 +204,13 @@ impl Display for Pgjdbc<'_> {
                 line(formatter, "Position", position)?;
                 line(formatter, "Where", server.where_())
             }
-            Error::Replication(error) if let Some(server) = error.server_error() => {
+            Error::Replication(error) if let Some(server) = error.server() => {
                 write!(formatter, "{}: {}", server.severity, server.message)?;
                 line(formatter, "Detail", server.detail.as_deref())?;
-                line(formatter, "Hint", server.hint.as_deref())
+                line(formatter, "Hint", server.hint.as_deref())?;
+                line(formatter, "Where", server.place.as_deref())
             }
+            Error::Replication(error) => write!(formatter, "{error}"),
             error => write!(formatter, "{error}"),
         }
     }
@@ -223,16 +226,14 @@ impl Error {
     pub(super) fn code(&self) -> Option<SqlState> {
         match self {
             Self::Query(error) => error.code().map(|code| SqlState::from_code(code.code())),
-            Self::Replication(error) => {
-                error.sqlstate().map(|code| SqlState::from_code(code.as_str()))
-            }
+            Self::Replication(error) => error.sqlstate(),
             _ => None,
         }
     }
 
     fn server_message(&self) -> Option<&str> {
         match self {
-            Self::Replication(error) => error.server_error().map(|error| error.message.as_str()),
+            Self::Replication(error) => error.server().map(|error| &*error.message),
             Self::Query(error) => error.as_db_error().map(DbError::message),
             _ => None,
         }
@@ -288,7 +289,7 @@ impl Error {
 
     pub(super) fn setup(self, existing: bool) -> Self {
         match self {
-            Self::Setup(_) | Self::SlotFailed(..) | Self::SlotStuck(_) => self,
+            Self::Setup(_) | Self::SlotFailed(..) => self,
             Self::PublicationTimeout(cause) if !existing => {
                 Self::PublicationTimeout(Box::new(Self::Setup(cause)))
             }
@@ -318,8 +319,7 @@ impl Error {
     #[must_use]
     pub fn is_retriable(&self) -> bool {
         let database = match self {
-            Self::Replication(error) => !matches!(error, ReplicationError::Config(_)),
-            Self::Query(_) | Self::Disconnected | Self::SlotStuck(_) => true,
+            Self::Replication(_) | Self::Query(_) | Self::Disconnected | Self::Position(_) => true,
             Self::Engine(error) => error.is_temporary(),
             Self::Timescale(_, error) => matches!(&**error, Self::Query(error) if lost(error)),
             Self::NotStarted(_, _, error)
@@ -348,18 +348,17 @@ impl Error {
 
 #[cfg(test)]
 mod tests {
-    use pg_walstream::{Lsn, ReplicationError, ServerError};
+    use pg_walstream::Lsn;
     use rivule_signal::Mark;
 
+    use super::super::replication::{Failure, Server};
     use super::Error;
 
     #[test]
     fn a_slot_in_use_hints_at_distinct_slot_names() {
         let failed = |message: &str| {
-            let mut server = ServerError::default();
-            server.message = message.into();
-            let error = ReplicationError::Protocol("failed".into(), Some(Box::new(server)));
-            Error::Replication(error).not_started(Lsn(16)).to_string()
+            let server = Server { message: message.into(), ..Server::default() };
+            Error::Replication(Failure::Server(Box::new(server))).not_started(Lsn(16)).to_string()
         };
         assert_eq!(
             failed("replication slot \"s\" is active for PID 7"),
@@ -395,10 +394,8 @@ mod tests {
     #[test]
     fn a_failed_slot_creation_is_wrapped_like_java() {
         let failed = |code: &str, message: &str| {
-            let mut server = ServerError::default();
-            (server.message, server.code) = (message.into(), code.parse().ok());
-            let error = ReplicationError::Protocol("failed".into(), Some(Box::new(server)));
-            Error::Replication(error).slot_failed()
+            let server = Server { message: message.into(), code: code.into(), ..Server::default() };
+            Error::Replication(Failure::Server(Box::new(server))).slot_failed()
         };
         assert_eq!(
             failed("42710", "replication slot \"s\" already exists").to_string(),
@@ -413,15 +410,18 @@ mod tests {
         let negative = Error::QueryTimeout.slot_failed();
         assert!(matches!(negative, Error::SlotFailed(false, _)));
         assert!(matches!(Error::Overflow.slot_failed(), Error::Overflow));
-        assert!(matches!(Error::SlotStuck("s".into()).slot_failed(), Error::SlotStuck(_)));
     }
 
     fn server(code: &str, message: &str) -> Error {
-        let mut server = ServerError::default();
-        (server.severity, server.message, server.code) =
-            ("ERROR".into(), message.into(), code.parse().ok());
-        server.detail = Some("the slot was invalidated".into());
-        Error::Replication(ReplicationError::Protocol("failed".into(), Some(Box::new(server))))
+        let server = Server {
+            severity: "ERROR".into(),
+            code: code.into(),
+            message: message.into(),
+            detail: Some("the slot was invalidated".into()),
+            hint: None,
+            place: None,
+        };
+        Error::Replication(Failure::Server(Box::new(server)))
     }
 
     #[test]
@@ -480,7 +480,6 @@ mod tests {
         assert!(matches!(denied, Error::Setup(_)) && !denied.is_retriable());
         let refused = server("28000", "refused").setup(false);
         assert!(matches!(refused, Error::Replication(_)) && !refused.is_retriable());
-        assert!(matches!(Error::SlotStuck("s".into()).setup(false), Error::SlotStuck(_)));
         let timeout = || Error::PublicationTimeout(Box::new(server("57014", "canceled")));
         let created = timeout().setup(false);
         assert!(matches!(created, Error::PublicationTimeout(_)) && !created.is_retriable());

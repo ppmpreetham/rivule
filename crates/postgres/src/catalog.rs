@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::io;
 
-use pg_walstream::{Lsn, PgReplicationConnection};
+use pg_walstream::Lsn;
 use postgres_protocol::escape::escape_identifier;
 use rivule_core::{
     ColumnDefinition, Description, Form, JavaText, Schema, TableDefinition, Type as Connect,
@@ -22,6 +22,7 @@ use super::kind::{DECIMAL, Kind, NUMERIC, VARIABLE_LENGTH};
 use super::literal::struct_default;
 use super::mapping::{Mapping, truncates};
 use super::pgoutput::{Relation, RelationColumn};
+use super::replication::Replication;
 use super::table::{Column, Field, Table};
 use super::timescale::{self, Hypertables};
 use super::tls::{self, Fallback};
@@ -288,9 +289,9 @@ pub async fn row_count(client: &Client, schema: &str, table: &str) -> Result<i64
     Ok(client.query_one(&query, &[]).await?.get(0))
 }
 
-pub async fn wal_end(replication: &mut PgReplicationConnection) -> Result<Lsn, Error> {
-    let system = replication.identify_system_async().await?;
-    Ok(system.get_value(0, 2).ok_or(Error::Malformed)?.parse()?)
+pub async fn wal_end(replication: &mut Replication) -> Result<Lsn, Error> {
+    let system = replication.query("IDENTIFY_SYSTEM").await?;
+    Ok(system.value(0, 2).ok_or(Error::Malformed)?.parse()?)
 }
 
 pub async fn has_messages(client: &Client) -> Result<bool, Error> {

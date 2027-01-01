@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::TryStreamExt;
-use pg_walstream::{Lsn, PgReplicationConnection};
+use pg_walstream::Lsn;
 use regex::RegexSet;
 use rivule_core::{Change, SnapshotRecord, java_compare, same_name};
 use rivule_engine::{Aggregate, Engine, Key, Notice, Status, Value};
@@ -26,6 +26,7 @@ use super::error::Error;
 use super::notice::{Completion, java_order, java_set, listed};
 use super::offset::{JavaContext, Kept, Offset, Saved, Stored};
 use super::pgoutput::Tuple;
+use super::replication::Replication;
 use super::slot::{self, JavaLsn, Plan};
 use super::source::Source;
 use super::stream::{Attendance, Progress};
@@ -472,7 +473,7 @@ impl<'c> Connector<'c, Connected> {
         Ok(self.engine.flush().await?)
     }
 
-    async fn create_slot(&self, replication: &mut PgReplicationConnection) -> Result<Slot, Error> {
+    async fn create_slot(&self, replication: &mut Replication) -> Result<Slot, Error> {
         ensure_publication(&self.client, self.config, &self.filters).await?;
         let created = create(&self.client, replication, self.config).await;
         let (start, exported) = created.map_err(Error::slot_failed)?;
