@@ -20,7 +20,7 @@ const HORIZONTAL: &str = r"\x20\t\xA0\x{1680}\x{180E}\x{2000}-\x{200A}\x{202F}\x
 const VERTICAL: &str = r"\n\x0B\f\r\x{85}\x{2028}\x{2029}";
 
 #[derive(Debug)]
-pub struct Expression(Regex);
+pub struct Expression(Box<(Regex, Box<str>)>);
 
 #[derive(Debug)]
 pub struct Replacement(Box<[Part]>);
@@ -72,25 +72,34 @@ impl Expression {
         if whole {
             reader.out.push_str(r")\z");
         }
-        Regex::new(&reader.out).map(Self).map_err(|error| fail(&error.to_string()))
+        let regex = Regex::new(&reader.out).map_err(|error| fail(&error.to_string()))?;
+        Ok(Self(Box::new((regex, java.into()))))
     }
 
+    pub fn try_match(&self, text: &str) -> Result<bool, Error> {
+        let (regex, java) = &*self.0;
+        regex.is_match(text).map_err(|error| {
+            Error::Unmatched(java.as_ref().into(), text.into(), error.to_string().into())
+        })
+    }
+
+    #[must_use]
     pub fn is_match(&self, text: &str) -> bool {
-        self.0.is_match(text).unwrap_or_else(|error| {
+        self.0.0.is_match(text).unwrap_or_else(|error| {
             tracing::warn!(%error, "a pattern gave up on a text, so it does not match");
             false
         })
     }
 
     fn first<'t>(&self, text: &'t str) -> Option<Captures<'t, str>> {
-        self.0.captures(text).unwrap_or_else(|error| {
+        self.0.0.captures(text).unwrap_or_else(|error| {
             tracing::warn!(%error, "a pattern gave up on a text, so it does not match");
             None
         })
     }
 
     fn groups(&self) -> usize {
-        self.0.captures_len() - 1
+        self.0.0.captures_len() - 1
     }
 }
 
@@ -123,7 +132,7 @@ impl Replacement {
                                 "named capturing group is missing trailing '}'".into(),
                             ));
                         }
-                        if !pattern.0.capture_names().flatten().any(|known| known == name) {
+                        if !pattern.0.0.capture_names().flatten().any(|known| known == name) {
                             return Err(fail(format!("No group with name {{{name}}}")));
                         }
                         Part::Named(name.into())

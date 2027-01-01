@@ -39,6 +39,7 @@ pub use channel::Channel;
 pub use context::{Stamp, transaction_schema};
 pub use engine::Engine;
 pub use exporter::Exporter;
+pub use expression::Expression;
 pub use metrics::Meters;
 pub use naming::check_naming;
 pub use notification::{Aggregate, Key, Notice, Status, Value, check_notifications};
@@ -65,6 +66,8 @@ pub enum Error {
     Pattern(#[from] regex::Error),
     #[error("the pattern {0:?} is not valid: {1}")]
     Expression(Box<str>, Box<str>),
+    #[error("the pattern {0:?} could not be matched against {1:?}: {2}")]
+    Unmatched(Box<str>, Box<str>, Box<str>),
     #[error("outbox events of schema version {0:?} carry payloads of different schemas")]
     OutboxVersion(Option<i32>),
     #[error("{0}")]

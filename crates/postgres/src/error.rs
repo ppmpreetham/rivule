@@ -75,7 +75,9 @@ pub enum Error {
     #[error(transparent)]
     Config(#[from] rivule_config::Error),
     #[error("a filter is not a valid pattern")]
-    Filter(#[from] regex::Error),
+    Filter(#[source] rivule_engine::Error),
+    #[error(transparent)]
+    Unmatched(rivule_engine::Error),
     #[error(
         "The connector is trying to read change stream starting at {0}, but this is no longer available on the server. Reconfigure the connector to use a snapshot mode when needed."
     )]

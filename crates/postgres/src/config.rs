@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use postgres_protocol::escape::escape_identifier;
-use regex::{Regex, RegexBuilder, RegexSet};
+use regex::Regex;
 use rivule_config::{
     Entries, Properties, any_case, flag, java_int, java_split, java_trim, split_patterns,
 };
@@ -12,7 +12,7 @@ use rivule_core::{
     JavaOrder, Operation, identifier_parts, java_compare, java_hash, java_zone, java_zone_offset,
     table_id,
 };
-use rivule_engine::{Engine, Problems};
+use rivule_engine::{Engine, Expression, Problems};
 use rivule_signal::{Selects, Settings};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
@@ -1016,7 +1016,8 @@ impl Config {
                 .as_deref()
                 .filter(|list| !list.trim().is_empty())
                 .map(patterns)
-                .transpose()?,
+                .transpose()
+                .map_err(Error::Filter)?,
             mappers: self.rules()?,
             keys: self.key_columns.as_deref().map_or(Ok(Vec::new()), key_patterns)?.into(),
         })
@@ -1072,10 +1073,11 @@ impl Config {
             Some(patterns(list.as_deref()?).map(rule))
         });
         let early = early.iter().map(Mapper::rule);
-        Ok(early
+        early
             .chain(propagated)
             .chain(late.iter().map(Mapper::rule))
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<_, _>>()
+            .map_err(Error::Filter)
     }
 }
 
@@ -1104,7 +1106,7 @@ struct Mapper {
 }
 
 impl Mapper {
-    fn rule(&self) -> Result<Rule<'_>, regex::Error> {
+    fn rule(&self) -> Result<Rule<'_>, rivule_engine::Error> {
         let action = self.action.borrowed();
         patterns(&self.columns).map(|columns| Rule { columns, datatype: false, action })
     }
@@ -1234,13 +1236,13 @@ static KEY_PATTERN: LazyLock<Regex> =
 
 const KEY_COLUMNS: &str = r"^[\t\n\x0B\x0C\r ]*([^:]+):([^:,]+(,[^:,]+)*)[\t\n\x0B\x0C\r ]*$";
 
-fn key_patterns(list: &str) -> Result<Vec<RegexSet>, Error> {
+fn key_patterns(list: &str) -> Result<Vec<Patterns>, Error> {
     let tables = java_split(list, ';').filter_map(|segment| segment.split_once(':'));
     let columns = tables.flat_map(|(table, columns)| {
         let columns = columns.split(',');
         columns.map(move |column| format!("{table}.{}", java_trim(column)))
     });
-    Ok(columns.map(|pattern| patterns(&pattern)).collect::<Result<_, _>>()?)
+    columns.map(|pattern| patterns(&pattern)).collect::<Result<_, _>>().map_err(Error::Filter)
 }
 
 #[derive(Debug)]
@@ -1251,22 +1253,42 @@ pub struct Filters<'c> {
     tables: Filter,
     columns: Filter,
     messages: Filter,
-    snapshot: Option<RegexSet>,
+    snapshot: Option<Patterns>,
     mappers: Box<[Rule<'c>]>,
-    keys: Box<[RegexSet]>,
+    keys: Box<[Patterns]>,
 }
 
 #[derive(Debug)]
 struct Rule<'c> {
-    columns: RegexSet,
+    columns: Patterns,
     datatype: bool,
     action: Action<'c>,
 }
 
 #[derive(Debug)]
 struct Filter {
-    include: Option<RegexSet>,
-    exclude: Option<RegexSet>,
+    include: Option<Patterns>,
+    exclude: Option<Patterns>,
+}
+
+#[derive(Debug)]
+pub struct Patterns(Box<[Expression]>);
+
+type Matched<T> = Result<T, Error>;
+
+impl Patterns {
+    pub fn is_match(&self, text: &str) -> Matched<bool> {
+        Ok(self.first(text)?.is_some())
+    }
+
+    fn first(&self, text: &str) -> Matched<Option<usize>> {
+        for (at, pattern) in self.0.iter().enumerate() {
+            if pattern.try_match(text).map_err(Error::Unmatched)? {
+                return Ok(Some(at));
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Filter {
@@ -1279,13 +1301,20 @@ impl Filter {
         if include.is_some() && exclude.is_some() {
             return Err(Error::BothLists(name));
         }
-        let compile = |list: Option<&str>| list.map(patterns).transpose();
+        let compile = |list: Option<&str>| list.map(patterns).transpose().map_err(Error::Filter);
         Ok(Self { include: compile(include)?, exclude: compile(exclude)? })
     }
 
-    fn accepts(&self, name: &str) -> bool {
-        self.include.as_ref().is_none_or(|set| set.is_match(name))
-            && !self.exclude.as_ref().is_some_and(|set| set.is_match(name))
+    fn accepts(&self, name: &str) -> Matched<bool> {
+        let included = match &self.include {
+            Some(set) => set.is_match(name)?,
+            None => true,
+        };
+        let excluded = match &self.exclude {
+            Some(set) => set.is_match(name)?,
+            None => false,
+        };
+        Ok(included && !excluded)
     }
 }
 
@@ -1293,13 +1322,18 @@ fn given(list: Option<&str>) -> Option<&str> {
     list.filter(|list| !list.trim().is_empty())
 }
 
-fn patterns(list: &str) -> Result<RegexSet, regex::Error> {
+fn patterns(list: &str) -> Result<Patterns, rivule_engine::Error> {
     patterns_of([list])
 }
 
-pub fn patterns_of<'l>(lists: impl IntoIterator<Item = &'l str>) -> Result<RegexSet, regex::Error> {
+pub fn patterns_of<'l>(
+    lists: impl IntoIterator<Item = &'l str>,
+) -> Result<Patterns, rivule_engine::Error> {
     let patterns = lists.into_iter().flat_map(split_patterns);
-    RegexSet::new(patterns.map(|pattern| format!("^(?i:{pattern})$")))
+    patterns
+        .map(|pattern| Expression::whole(&pattern, true))
+        .collect::<Result<_, _>>()
+        .map(Patterns)
 }
 
 fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&str>) -> bool {
@@ -1309,47 +1343,48 @@ fn check_patterns(problems: &mut Problems, field: &'static str, list: Option<&st
     false
 }
 
-fn invalid_pattern(list: &str) -> Option<regex::Error> {
-    split_patterns(list)
+fn invalid_pattern(list: &str) -> Option<Box<str>> {
+    let error = split_patterns(list)
         .into_iter()
-        .find_map(|pattern| RegexBuilder::new(&pattern).case_insensitive(true).build().err())
+        .find_map(|pattern| Expression::whole(&pattern, true).err())?;
+    Some(match error {
+        rivule_engine::Error::Expression(_, reason) => reason,
+        error => error.to_string().into(),
+    })
 }
 
-pub fn selects(set: &RegexSet, schema: &str, table: &str) -> bool {
+pub fn selects(set: &Patterns, schema: &str, table: &str) -> Matched<bool> {
     let quoted = || format!("{}.{}", escape_identifier(schema), escape_identifier(table));
-    set.is_match(&format!("{schema}.{table}")) || set.is_match(&quoted())
+    Ok(set.is_match(&format!("{schema}.{table}"))? || set.is_match(&quoted())?)
 }
 
 impl<'c> Filters<'c> {
-    pub fn message(&self, prefix: &str) -> bool {
+    pub fn message(&self, prefix: &str) -> Matched<bool> {
         self.messages.accepts(prefix)
     }
 
-    pub fn table(&self, schema: &str, table: &str) -> bool {
+    pub fn table(&self, schema: &str, table: &str) -> Matched<bool> {
         let system = self.ignore_builtin
             && (SYSTEM_TABLES.iter().any(|system| system.eq_ignore_ascii_case(table))
                 || SYSTEM_SCHEMAS.iter().any(|system| system.eq_ignore_ascii_case(schema))
                 || schema.starts_with("pg_temp"));
-        self.is_signal(schema, table)
+        Ok(self.is_signal(schema, table)
             || !system
-                && self.schemas.accepts(schema)
-                && self.tables.accepts(&format!("{schema}.{table}"))
+                && self.schemas.accepts(schema)?
+                && self.tables.accepts(&format!("{schema}.{table}"))?)
     }
 
-    pub fn snapshots(&self, schema: &str, table: &str) -> bool {
-        self.snapshot.as_ref().is_none_or(|set| selects(set, schema, table))
+    pub fn snapshots(&self, schema: &str, table: &str) -> Matched<bool> {
+        self.snapshot.as_ref().map_or(Ok(true), |set| selects(set, schema, table))
     }
 
     pub fn is_signal(&self, schema: &str, table: &str) -> bool {
         self.signal == Some((schema, table))
     }
 
-    pub fn rank(&self, name: &str) -> usize {
-        let include = self.tables.include.as_ref();
-        include.map_or(0, |include| {
-            let matches = include.matches(name);
-            matches.iter().next().unwrap_or(usize::MAX)
-        })
+    pub fn rank(&self, name: &str) -> Matched<usize> {
+        let Some(include) = &self.tables.include else { return Ok(0) };
+        Ok(include.first(name)?.unwrap_or(usize::MAX))
     }
 
     pub fn action(
@@ -1358,14 +1393,15 @@ impl<'c> Filters<'c> {
         table: &str,
         column: &str,
         kind: &str,
-    ) -> Option<Action<'c>> {
+    ) -> Matched<Option<Action<'c>>> {
         let named = format!("{schema}.{table}.{column}");
         let typed = format!("{schema}.{table}.{kind}");
-        let rule = self
-            .mappers
-            .iter()
-            .find(|rule| rule.columns.is_match(if rule.datatype { &typed } else { &named }));
-        rule.map(|rule| rule.action)
+        for rule in &self.mappers {
+            if rule.columns.is_match(if rule.datatype { &typed } else { &named })? {
+                return Ok(Some(rule.action));
+            }
+        }
+        Ok(None)
     }
 
     pub fn key_columns<'n>(
@@ -1373,18 +1409,25 @@ impl<'c> Filters<'c> {
         schema: &str,
         table: &str,
         columns: impl Iterator<Item = &'n str>,
-    ) -> Box<[usize]> {
+    ) -> Matched<Box<[usize]>> {
         let names = columns.map(|column| format!("{schema}.{table}.{column}"));
-        let names = &names.collect::<Vec<_>>();
-        let keys = self.keys.iter();
-        keys.flat_map(|set| (0..names.len()).filter(move |&at| set.is_match(&names[at]))).collect()
+        let names = names.collect::<Vec<_>>();
+        let mut keys = Vec::new();
+        for set in &self.keys {
+            for (at, name) in names.iter().enumerate() {
+                if set.is_match(name)? {
+                    keys.push(at);
+                }
+            }
+        }
+        Ok(keys.into())
     }
 
     pub const fn filters_columns(&self) -> bool {
         self.columns.include.is_some() || self.columns.exclude.is_some()
     }
 
-    pub fn column(&self, schema: &str, table: &str, column: &str) -> bool {
+    pub fn column(&self, schema: &str, table: &str, column: &str) -> Matched<bool> {
         self.columns.accepts(&format!("{schema}.{table}.{column}"))
     }
 }
@@ -1564,8 +1607,11 @@ mod tests {
         let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
         assert_eq!((config.decimal, config.port), (DecimalMode::String, 5432));
-        assert!(filters.table("public", "A") && filters.table("public", "b"));
-        assert!(!filters.table("public", "ab"));
+        assert!(
+            filters.table("public", "A").expect("matched")
+                && filters.table("public", "b").expect("matched")
+        );
+        assert!(!filters.table("public", "ab").expect("matched"));
     }
 
     #[test]
@@ -1573,14 +1619,19 @@ mod tests {
         let config = parse(REQUIRED).expect("config");
         let filters = config.filters().expect("filters");
         assert!(
-            !filters.table("public", "spatial_ref_sys") && !filters.table("gis", "SPATIAL_REF_SYS")
+            !filters.table("public", "spatial_ref_sys").expect("matched")
+                && !filters.table("gis", "SPATIAL_REF_SYS").expect("matched")
         );
-        assert!(filters.table("public", "spatial_ref"));
-        assert!(!filters.table("INFORMATION_SCHEMA", "t") && !filters.table("pg_temp_3", "t"));
+        assert!(filters.table("public", "spatial_ref").expect("matched"));
+        assert!(
+            !filters.table("INFORMATION_SCHEMA", "t").expect("matched")
+                && !filters.table("pg_temp_3", "t").expect("matched")
+        );
         let config = parse(&format!("{REQUIRED}table.ignore.builtin=false")).expect("config");
         let filters = config.filters().expect("filters");
         assert!(
-            filters.table("public", "spatial_ref_sys") && filters.table("INFORMATION_SCHEMA", "t")
+            filters.table("public", "spatial_ref_sys").expect("matched")
+                && filters.table("INFORMATION_SCHEMA", "t").expect("matched")
         );
     }
 
@@ -1601,7 +1652,10 @@ mod tests {
         let text = format!("{REQUIRED}table.include.list=public.t\\\\d{{1\\\\,3}}");
         let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
-        assert!(filters.table("public", "t123") && !filters.table("public", "t1234"));
+        assert!(
+            filters.table("public", "t123").expect("matched")
+                && !filters.table("public", "t1234").expect("matched")
+        );
     }
 
     #[test]
@@ -1620,7 +1674,7 @@ mod tests {
         );
         let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
-        let action = |column| filters.action("public", "T", column, "text");
+        let action = |column| filters.action("public", "T", column, "text").expect("matched");
         assert!(matches!(action("c"), Some(Action::Mask(3))));
         assert!(matches!(action("d"), Some(Action::Truncate(2))));
         assert!(matches!(action("e"), Some(Action::Propagate)));
@@ -1636,13 +1690,20 @@ mod tests {
         {
             let config = parse(&format!("{REQUIRED}{ignored}=public.t.c")).expect("config");
             assert!(
-                config.filters().expect("filters").action("public", "t", "c", "text").is_none()
+                config
+                    .filters()
+                    .expect("filters")
+                    .action("public", "t", "c", "text")
+                    .expect("matched")
+                    .is_none()
             );
         }
         let config = parse(&format!("{REQUIRED}column.truncate.to.99999999999.chars=.*"));
         let filters = config.as_ref().map(Config::filters);
         assert!(filters.is_ok_and(|filters| {
-            filters.is_ok_and(|filters| filters.action("s", "t", "c", "text").is_none())
+            filters.is_ok_and(|filters| {
+                filters.action("s", "t", "c", "text").expect("matched").is_none()
+            })
         }));
     }
 
@@ -1651,9 +1712,10 @@ mod tests {
         let text = format!("{REQUIRED}message.key.columns=public.t:b, a;public.(.*):c;x.y:a;");
         let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
-        let keys = filters.key_columns("public", "t", ["a", "b", "c"].into_iter());
+        let keys =
+            filters.key_columns("public", "t", ["a", "b", "c"].into_iter()).expect("matched");
         assert_eq!(&*keys, [1, 0, 2]);
-        assert!(filters.key_columns("other", "t", ["a"].into_iter()).is_empty());
+        assert!(filters.key_columns("other", "t", ["a"].into_iter()).expect("matched").is_empty());
         for bad in ["public.t", "", "a:b;;c:d", "a:b,"] {
             assert!(parse(&format!("{REQUIRED}message.key.columns={bad}")).is_err(), "{bad}");
         }
@@ -1740,21 +1802,18 @@ mod tests {
             datatype.propagate.source.type=[x\nsnapshot.include.collection.list=ok\\\\,fine,also"
         );
         let error = parse(&text).err().map(|error| error.to_string()).unwrap_or_default();
-        let expected = "A comma-separated list of valid regular expressions is expected, but regex parse error:";
+        let expected = "A comma-separated list of valid regular expressions is expected, but";
         assert!(
             error.starts_with(&format!(
                 "Connector configuration is not valid. The 'table.exclude.list' value is invalid: \"table.include.list\" is already specified \
                 The 'snapshot.delay.ms' value is invalid: A non-negative long value is expected \
-                The 'table.include.list' value is invalid: {expected}\n    (b\n"
+                The 'table.include.list' value is invalid: {expected} "
             )),
             "{error}"
         );
-        assert!(
-            error.contains(&format!(
-                "The 'datatype.propagate.source.type' value is invalid: {expected}\n    [x\n"
-            )),
-            "{error}"
-        );
+        let propagated = "The 'datatype.propagate.source.type' value is invalid:";
+        assert!(error.contains(&format!("{propagated} {expected} ")), "{error}");
+        assert!(!error.contains("snapshot.include.collection.list"), "{error}");
         let mapper = format!("{REQUIRED}column.mask.with.3.chars=(a\nsnapshot.delay.ms=-1");
         let error = parse(&mapper).err().map(|error| error.to_string()).unwrap_or_default();
         assert!(error.starts_with("Connector configuration is not valid. The 'snapshot.delay.ms'"));
@@ -1763,6 +1822,43 @@ mod tests {
             mapper.map(|error| error.to_string()).as_deref(),
             Some("a filter is not a valid pattern")
         );
+    }
+
+    #[test]
+    fn filters_take_java_pattern_syntax_and_ascii_case_folding() {
+        let list = r"table.include.list=s\\.(?!skip)[a-z]+,(t)\\.\\1x,s\\.ä";
+        let config =
+            parse(&format!("{REQUIRED}{list}\nmessage.prefix.include.list=a.c")).expect("config");
+        let filters = config.filters().expect("filters");
+        assert!(
+            filters.table("s", "keep").expect("matched")
+                && filters.table("S", "KEEP").expect("matched")
+        );
+        assert!(!filters.table("s", "skip").expect("matched"));
+        assert!(
+            filters.table("t", "tx").expect("matched")
+                && !filters.table("t", "ux").expect("matched")
+        );
+        assert!(
+            filters.table("S", "ä").expect("matched") && !filters.table("s", "Ä").expect("matched")
+        );
+        assert!(
+            filters.message("abc").expect("matched") && !filters.message("a\rc").expect("matched")
+        );
+    }
+
+    #[test]
+    fn a_filter_pattern_that_gives_up_fails_instead_of_not_matching() {
+        let list = r"table.exclude.list=s\\.(a|b|ab)*(?=c)";
+        let config = parse(&format!("{REQUIRED}{list}")).expect("config");
+        let filters = config.filters().expect("filters");
+        let error = filters.table("s", &"ab".repeat(30)).err();
+        let error = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            error.contains("(a|b|ab)*(?=c)") && error.contains("could not be matched"),
+            "{error}"
+        );
+        assert!(filters.table("s", "x").is_ok_and(|kept| kept));
     }
 
     #[test]
@@ -1837,12 +1933,18 @@ mod tests {
         let text = format!("{REQUIRED}snapshot.include.collection.list=public.a,\"s\"\\.\"b\"");
         let config = parse(&text).expect("config");
         let filters = config.filters().expect("filters");
-        assert!(filters.snapshots("public", "A") && filters.snapshots("s", "b"));
-        assert!(!filters.snapshots("public", "b") && !filters.snapshots("s", "a"));
+        assert!(
+            filters.snapshots("public", "A").expect("matched")
+                && filters.snapshots("s", "b").expect("matched")
+        );
+        assert!(
+            !filters.snapshots("public", "b").expect("matched")
+                && !filters.snapshots("s", "a").expect("matched")
+        );
         assert!(parse(&format!("{REQUIRED}snapshot.include.collection.list=public.(")).is_err());
         assert!(parse(&format!("{REQUIRED}table.include.list=public.(")).is_err());
         let all = parse(&format!("{REQUIRED}snapshot.include.collection.list= ")).expect("config");
-        assert!(all.filters().expect("filters").snapshots("x", "y"));
+        assert!(all.filters().expect("filters").snapshots("x", "y").expect("matched"));
     }
 
     #[test]

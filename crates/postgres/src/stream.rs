@@ -201,6 +201,7 @@ impl Connector<'_, Positioned<'_>> {
         let kept = self.state.kept();
         let Self { engine, client, state: Positioned { transaction, saved, link, .. }, .. } = self;
         drop((client, link));
+        saved.unsaved |= result.is_err();
         let result = match result {
             Err(error) if error.is_retriable() => {
                 tokio::select! {
@@ -259,7 +260,10 @@ impl Connector<'_, Positioned<'_>> {
     }
 
     async fn begin(&mut self) -> Result<Start, Error> {
-        self.engine.commit(&*self.state.saved).await?;
+        if self.state.saved.unsaved {
+            self.engine.commit(&*self.state.saved).await?;
+            self.state.saved.unsaved = false;
+        }
         let captured = captured_tables(&self.client, &self.filters).await?;
         let known = known(&captured);
         identity::describe(&self.client, &known).await;
@@ -276,7 +280,7 @@ impl Connector<'_, Positioned<'_>> {
         limit(&self.client, self.config).await?;
         ensure_publication(&self.client, self.config, &self.filters).await.map_err(Error::jdbc)?;
         if let Some(identities) = &self.config.identities {
-            identities.apply(&self.client, &captured).await;
+            identities.apply(&self.client, &captured).await?;
         }
         let start = self.slot().await?;
         let Self { config, client, state: Positioned { link, .. }, .. } = self;
@@ -635,7 +639,7 @@ impl Connector<'_, Positioned<'_>> {
         }
         progress.backlog.note(true, beats);
         let beaten = !message.transactional && self.beat(progress).await?;
-        if !self.filters.message(message.prefix) {
+        if !self.filters.message(message.prefix)? {
             self.engine.meters().filtered(Operation::Message);
             if !message.transactional && !beaten {
                 self.state.held.get_or_insert(before);
@@ -676,7 +680,7 @@ impl Connector<'_, Positioned<'_>> {
         progress: &mut Progress<'_>,
         relation: &Relation<'_>,
     ) -> Result<(), Error> {
-        let captured = self.filters.table(relation.schema, relation.name);
+        let captured = self.filters.table(relation.schema, relation.name)?;
         let table = if captured { Some(self.catalog().relation(relation).await?) } else { None };
         progress.tables.define(relation.id, table);
         Ok(())

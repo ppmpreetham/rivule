@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use postgres_protocol::escape::escape_identifier;
 use regex::Regex;
 use rivule_config::{Entries, java_split};
+use rivule_engine::Expression;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
@@ -54,7 +55,7 @@ fn statement(schema: &str, table: &str, identity: &Identity) -> String {
     }
 }
 
-type Rule = (Regex, Identity);
+type Rule = (Expression, Identity);
 
 #[derive(Debug)]
 pub struct Identities(Result<Box<[Rule]>, Box<str>>);
@@ -76,7 +77,7 @@ fn rule(table: &str, identity: &str, index: Option<&str>) -> Result<Rule, Box<st
             "io.debezium.connector.postgresql.connection.ReplicaIdentityInfo.ReplicaIdentity";
         return Err(format!("No enum constant {class}.{kind}").into());
     };
-    let pattern = Regex::new(&format!("^(?i:{table})$")).map_err(|error| error.to_string())?;
+    let pattern = Expression::whole(table, true).map_err(|error| error.to_string())?;
     let target = index.map_or(Identity::Kind(kind), |index| Identity::Index(index.into()));
     Ok((pattern, target))
 }
@@ -97,25 +98,31 @@ impl Identities {
         Ok(Self(rules.collect()))
     }
 
-    fn find(&self, table: &str) -> Result<Option<&Identity>, Box<str>> {
-        let rules = self.0.as_deref().map_err(|message| Box::<str>::from(&**message))?;
-        let mut found = rules.iter().filter(|(pattern, _)| pattern.is_match(table));
-        let first = found.next().map(|(_, target)| target);
-        match found.next() {
-            Some(_) => {
-                Err(format!("More than one Regular expressions matched table {table}").into())
+    fn find(&self, table: &str) -> Result<Result<Option<&Identity>, Box<str>>, Error> {
+        let rules = match self.0.as_deref() {
+            Ok(rules) => rules,
+            Err(message) => return Ok(Err(Box::<str>::from(&**message))),
+        };
+        let mut found = None;
+        for (pattern, target) in rules {
+            if !pattern.try_match(table).map_err(Error::Unmatched)? {
+                continue;
             }
-            None => Ok(first),
+            if found.replace(target).is_some() {
+                let message = format!("More than one Regular expressions matched table {table}");
+                return Ok(Err(message.into()));
+            }
         }
+        Ok(Ok(found))
     }
 
-    pub async fn apply(&self, client: &Client, rows: &[Row]) {
+    pub async fn apply(&self, client: &Client, rows: &[Row]) -> Result<(), Error> {
         tracing::info!("Updating Replica Identity");
         let mut tables = rows.iter().map(|row| (table_name(row), row)).collect::<Vec<_>>();
         tables.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
         for (name, row) in tables {
             let (schema, table) = (row.get::<_, &str>(1), row.get::<_, &str>(2));
-            match self.find(&name) {
+            match self.find(&name)? {
                 Err(message) => {
                     tracing::error!(
                         "Unable to update Replica Identity for table {name}: {message}"
@@ -141,6 +148,7 @@ impl Identities {
                 },
             }
         }
+        Ok(())
     }
 }
 
@@ -271,7 +279,19 @@ mod tests {
     use super::{ENTRY, Identities, Identity, Kind, statement};
 
     fn found(identities: &Identities, table: &str) -> Result<Option<String>, Box<str>> {
-        identities.find(table).map(|found| found.map(ToString::to_string))
+        let found = identities.find(table).expect("matched");
+        found.map(|found| found.map(ToString::to_string))
+    }
+
+    #[test]
+    fn a_pattern_that_gives_up_fails_instead_of_not_matching() {
+        let identities = Identities::new("s\\.(a|b|ab)*(?=c):FULL").expect("valid");
+        let error = identities.find(&format!("s.{}", "ab".repeat(30))).err();
+        let error = error.map(|error| error.to_string()).unwrap_or_default();
+        assert!(
+            error.contains("(a|b|ab)*(?=c)") && error.contains("could not be matched"),
+            "{error}"
+        );
     }
 
     #[test]

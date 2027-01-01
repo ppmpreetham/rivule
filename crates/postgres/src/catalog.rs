@@ -210,14 +210,18 @@ pub async fn reconnect(config: &Config) -> Result<Client, Error> {
 }
 
 pub async fn captured_tables(client: &Client, filters: &Filters<'_>) -> Result<Vec<Row>, Error> {
-    let mut tables = client.query(TABLES, &[]).await?;
-    tables.retain(|row| filters.table(row.get(1), row.get(2)));
-    tables.sort_by_cached_key(|row| order(filters, table_name(row)));
-    Ok(tables)
+    let mut ranked = Vec::new();
+    for row in client.query(TABLES, &[]).await? {
+        if filters.table(row.get(1), row.get(2))? {
+            ranked.push((order(filters, table_name(&row))?, row));
+        }
+    }
+    ranked.sort_by(|(left, _), (right, _)| left.cmp(right));
+    Ok(ranked.into_iter().map(|(_, row)| row).collect())
 }
 
-fn order(filters: &Filters<'_>, name: String) -> (usize, JavaText<String>) {
-    (filters.rank(&name), JavaText(name))
+fn order(filters: &Filters<'_>, name: String) -> Result<(usize, JavaText<String>), Error> {
+    Ok((filters.rank(&name)?, JavaText(name)))
 }
 
 pub async fn relation(client: &Client, schema: &str, table: &str) -> Result<Option<u32>, Error> {
@@ -413,7 +417,10 @@ impl Catalog<'_, '_> {
 
     pub async fn current(&mut self, schema: &str, name: &str) -> Result<Table, Error> {
         let found = relation(self.client, schema, name).await?;
-        let id = found.filter(|_| self.filters.table(schema, name)).ok_or(Error::NoTable)?;
+        let id = match found {
+            Some(id) if self.filters.table(schema, name)? => id,
+            _ => return Err(Error::NoTable),
+        };
         self.columns(id, schema, name, false).await
     }
 
@@ -473,7 +480,7 @@ impl Catalog<'_, '_> {
         let of = columns.map(|(at, column)| Definition::listed(column, table.key(at), &types));
         let of = of.collect::<Vec<_>>();
         let custom =
-            !self.filters.key_columns(schema, name, of.iter().map(|of| of.name)).is_empty();
+            !self.filters.key_columns(schema, name, of.iter().map(|of| of.name))?.is_empty();
         let repeated =
             repeated_key(table).filter(|&at| !custom && of[at].kind(self.config).is_some());
         if let Some(at) = repeated {
@@ -488,12 +495,14 @@ impl Catalog<'_, '_> {
         name: &str,
         of: &[Definition<'_>],
     ) -> Result<Table, Error> {
-        let visible = |column: &str| self.filters.column(schema, name, column);
+        let shown = of.iter().map(|of| self.filters.column(schema, name, of.name));
+        let shown = shown.collect::<Result<Vec<_>, _>>()?;
         let mut columns = of
             .iter()
-            .map(|of| of.column(self.config, (schema, name), visible))
+            .zip(shown)
+            .map(|(of, shown)| of.column(self.config, (schema, name), |_| shown))
             .collect::<Box<[_]>>();
-        let keys = self.filters.key_columns(schema, name, of.iter().map(|of| of.name));
+        let keys = self.filters.key_columns(schema, name, of.iter().map(|of| of.name))?;
         let keys = if keys.is_empty() { Definition::keys(of) } else { keys };
         if let Some(twice) = keys.iter().enumerate().find(|&(at, key)| keys[..at].contains(key)) {
             return Err(Error::Duplicate(of[*twice.1].name.into()));
@@ -501,7 +510,7 @@ impl Catalog<'_, '_> {
         let actions = of
             .iter()
             .map(|of| self.filters.action(schema, name, of.name, of.matched_type()))
-            .collect::<Box<[_]>>();
+            .collect::<Result<Box<[_]>, _>>()?;
         for (at, column) in columns.iter_mut().enumerate() {
             if let Some(action) = actions[at].filter(|_| column.visible) {
                 column.mapping = Mapping::new(action, of[at].is_string(), of[at].length())?;
@@ -1059,7 +1068,7 @@ mod tests {
         let config = sample(r"debezium.source.table.include.list=s\\.z,s.*");
         let filters = config.filters().expect("filters");
         let names = ["s_x.t", "s.a", "s.B", "S.z", "s.\u{10000}", "s.\u{ffff}", "s.z"];
-        let mut names = names.map(|name| order(&filters, name.into()));
+        let mut names = names.map(|name| order(&filters, name.into()).expect("matched"));
         names.sort();
         let names = names.map(|(_, JavaText(name))| name);
         let expected = ["S.z", "s.z", "s.B", "s.a", "s.\u{10000}", "s.\u{ffff}", "s_x.t"];
