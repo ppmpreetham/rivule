@@ -11,10 +11,11 @@ use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
 use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use x509_cert::der::oid::db::rfc4519::COMMON_NAME;
+use x509_cert::der::oid::db::rfc5912::ID_CE_SUBJECT_ALT_NAME;
 use x509_cert::ext::pkix::SubjectAltName;
 use x509_cert::ext::pkix::name::{DirectoryString, GeneralName};
 
-use super::pkix::{Cert, Trust, handshake};
+use super::pkix::{Cert, Trust, alternative_names, handshake};
 
 const PARSE: &str = "Failed to parse server certificates";
 const LONGEST_CHAIN: usize = 10;
@@ -58,8 +59,10 @@ impl ServerCertVerifier for Verifier {
             )));
         }
         let Some(roots) = &self.roots else { return Ok(ServerCertVerified::assertion()) };
-        let chain: Option<Vec<Cert<'_>>> =
-            iter::once(end_entity).chain(intermediates).map(|cert| Cert::parse(cert)).collect();
+        let chain: Option<Vec<Cert<'_>>> = iter::once(end_entity)
+            .chain(intermediates)
+            .map(|cert| Cert::parse(cert).filter(Cert::constraints_sound))
+            .collect();
         let chain = chain.ok_or_else(|| Error::General(PARSE.into()))?;
         let trust = Trust::new(roots, &self.algorithms);
         trust
@@ -113,10 +116,18 @@ pub fn matches(host: &str, end_entity: &[u8]) -> bool {
     let Some(host) = canonical(host) else { return false };
     let host = &*host;
     let Ok(certificate) = Certificate::from_der(end_entity) else { return false };
-    let Ok(names) = certificate.tbs_certificate().get_extension::<SubjectAltName>() else {
+    let tbs = certificate.tbs_certificate();
+    let names = alternative_names(tbs);
+    let present = tbs
+        .extensions()
+        .into_iter()
+        .flatten()
+        .any(|extension| extension.extn_id == ID_CE_SUBJECT_ALT_NAME);
+    if present && names.is_none() {
+        tracing::error!(host, "Unable to parse certificates for hostname {host}");
         return false;
-    };
-    let names = names.map(|(_, SubjectAltName(names))| names).unwrap_or_default();
+    }
+    let names = names.map(|SubjectAltName(names)| names).unwrap_or_default();
     let mut dns = false;
     for name in &names {
         let pattern = match name {

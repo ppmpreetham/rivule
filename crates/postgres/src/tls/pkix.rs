@@ -89,6 +89,7 @@ const HANDLED: [ObjectIdentifier; 9] = [
     ID_CE_POLICY_CONSTRAINTS,
     ID_CE_INHIBIT_ANY_POLICY,
 ];
+const ESCAPED: &str = ",+<>;\"\\";
 const KEYWORDS: [&str; 9] = [
     "2.5.4.3",
     "2.5.4.6",
@@ -112,9 +113,13 @@ enum Hash {
     Sha512,
 }
 
+type Canonical = Vec<Vec<String>>;
+
 pub struct Cert<'a> {
     der: &'a [u8],
     inner: Certificate,
+    subject: Canonical,
+    issuer: Canonical,
 }
 
 pub struct Trust<'a> {
@@ -139,8 +144,6 @@ impl<'a> Cert<'a> {
                 ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
                 ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
                 ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).is_ok(),
-                ID_CE_NAME_CONSTRAINTS => NameConstraints::from_der(value)
-                    .is_ok_and(|constraints| Constraints::parse(&constraints).is_ok()),
                 ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value)
                     .is_ok_and(|alternative| names::alternative(&alternative).is_ok()),
                 ID_CE_CERTIFICATE_POLICIES => CertificatePolicies::from_der(value).is_ok(),
@@ -160,7 +163,12 @@ impl<'a> Cert<'a> {
                             .is_ok_and(|SubjectAltName(names)| !names.is_empty())
                 }));
         let complete = named && !tbs.issuer().is_empty();
-        (complete && !repeated && sound).then_some(Self { der, inner })
+        if !(complete && !repeated && sound) {
+            return None;
+        }
+        let subject = canonical(tbs.subject());
+        let issuer = canonical(tbs.issuer());
+        Some(Self { der, inner, subject, issuer })
     }
 
     fn tbs(&self) -> &TbsCertificate {
@@ -171,8 +179,26 @@ impl<'a> Cert<'a> {
         self.tbs().subject()
     }
 
-    fn issuer(&self) -> &Name {
-        self.tbs().issuer()
+    pub fn constraints_sound(&self) -> bool {
+        let extensions = self.tbs().extensions().into_iter().flatten();
+        let mut constraints =
+            extensions.filter(|extension| extension.extn_id == ID_CE_NAME_CONSTRAINTS);
+        constraints.all(|extension| {
+            NameConstraints::from_der(extension.extn_value.as_bytes())
+                .is_ok_and(|constraints| Constraints::parse(&constraints).is_ok())
+        })
+    }
+
+    const fn named(&self) -> &Canonical {
+        &self.subject
+    }
+
+    const fn issued(&self) -> &Canonical {
+        &self.issuer
+    }
+
+    fn alternative(&self) -> Option<SubjectAltName> {
+        alternative_names(self.tbs())
     }
 
     fn key(&self) -> &SubjectPublicKeyInfoOwned {
@@ -198,7 +224,7 @@ impl<'a> Cert<'a> {
     }
 
     fn self_issued(&self) -> bool {
-        same_name(self.subject(), self.issuer())
+        self.subject == self.issuer
     }
 }
 
@@ -213,9 +239,9 @@ impl<'a> Trust<'a> {
         if self.trusted(leaf) {
             return Ok(());
         }
-        let mut issuer: Option<&Name> = None;
+        let mut issuer: Option<&Canonical> = None;
         for (at, cert) in chain.iter().enumerate() {
-            if issuer.is_some_and(|issuer| !same_name(cert.subject(), issuer)) {
+            if issuer.is_some_and(|issuer| cert.named() != issuer) {
                 return self.build(chain, now);
             }
             if at > 0 && self.trusted(cert) {
@@ -223,10 +249,10 @@ impl<'a> Trust<'a> {
                 let anchor = self.validate(path, now)?;
                 return serves(leaf, path.get(1..).and_then(<[_]>::last), anchor);
             }
-            issuer = Some(cert.issuer());
+            issuer = Some(cert.issued());
         }
         let top = chain.last().unwrap_or(leaf);
-        let anchored = self.anchors.iter().any(|anchor| same_name(anchor.subject(), top.issuer()));
+        let anchored = self.anchors.iter().any(|anchor| anchor.named() == top.issued());
         if anchored {
             let anchor = self.validate(chain, now)?;
             serves(leaf, chain.get(1..).and_then(<[_]>::last), anchor)
@@ -237,8 +263,7 @@ impl<'a> Trust<'a> {
 
     fn trusted(&self, cert: &Cert<'_>) -> bool {
         self.anchors.iter().any(|anchor| {
-            anchor.der == cert.der
-                || (same_name(anchor.subject(), cert.subject()) && anchor.key() == cert.key())
+            anchor.der == cert.der || (anchor.named() == cert.named() && anchor.key() == cert.key())
         })
     }
 
@@ -273,8 +298,8 @@ impl<'a> Trust<'a> {
     ) -> Option<&Cert<'a>> {
         *budget = budget.checked_sub(1)?;
         let &current = path.last()?;
-        let issuer = current.issuer();
-        for anchor in self.anchors.iter().filter(|anchor| same_name(anchor.subject(), issuer)) {
+        let issuer = current.issued();
+        for anchor in self.anchors.iter().filter(|anchor| anchor.named() == issuer) {
             *budget = budget.checked_sub(1)?;
             if self.walk(anchor, path, now).is_ok() {
                 return Some(anchor);
@@ -286,7 +311,7 @@ impl<'a> Trust<'a> {
         for (at, candidate) in pool.iter().enumerate() {
             let repeated = pool[..at].iter().any(|earlier| earlier.der == candidate.der);
             let fresh = !path.iter().any(|&cert| ptr::eq(cert, candidate));
-            if !repeated && fresh && same_name(candidate.subject(), issuer) {
+            if !repeated && fresh && candidate.named() == issuer {
                 path.push(candidate);
                 if let Some(anchor) = self.search(pool, path, budget, now) {
                     return Some(anchor);
@@ -304,7 +329,7 @@ impl<'a> Trust<'a> {
         let length = path.len();
         let jdk = roots::JDK.contains(&fingerprint(anchor.der).as_str());
         let mut key = anchor.key();
-        let mut subject = anchor.subject();
+        let mut subject = anchor.named();
         let mut room = length;
         let mut constraints: Vec<Constraints> = Vec::new();
         let mut policy = Policy::new(length);
@@ -319,23 +344,22 @@ impl<'a> Trust<'a> {
                 room = constrained(cert, position, room)?;
             }
             if !constraints.is_empty() && (last || !cert.self_issued()) {
-                let alternative = cert.extension::<SubjectAltName>();
-                match names::permits(&constraints, cert.subject(), alternative.as_ref()) {
+                let alternative = cert.alternative();
+                match names::permits(
+                    &constraints,
+                    cert.named(),
+                    cert.subject(),
+                    alternative.as_ref(),
+                ) {
                     Ok(true) => {}
                     Ok(false) => return Err(names::FAILED.into()),
                     Err(Unsupported(reason)) => return Err(reason.into()),
                 }
             }
-            if let Some(found) = cert.extension::<NameConstraints>() {
-                if let Ok(parsed) = Constraints::parse(&found) {
-                    constraints.push(parsed);
-                } else {
-                    let holder = principal(cert.subject());
-                    tracing::warn!(
-                        certificate = holder,
-                        "name constraints that cannot be parsed are ignored"
-                    );
-                }
+            if let Some(found) = cert.extension::<NameConstraints>()
+                && let Ok(parsed) = Constraints::parse(&found)
+            {
+                constraints.push(parsed);
             }
             policy.check(cert, last)?;
             let validity = cert.tbs().validity();
@@ -344,7 +368,7 @@ impl<'a> Trust<'a> {
             if now < start || now > end {
                 return Err(VALIDITY.into());
             }
-            if !same_name(cert.issuer(), subject) {
+            if cert.issued() != subject {
                 return Err(CHAINING.into());
             }
             if !self.signs(key, cert) {
@@ -369,7 +393,7 @@ impl<'a> Trust<'a> {
                 return Err(CRITICAL.into());
             }
             key = cert.key();
-            subject = cert.subject();
+            subject = cert.named();
         }
         Ok(())
     }
@@ -422,6 +446,18 @@ impl<'a> Trust<'a> {
         let signature = cert.inner.signature().raw_bytes();
         let algorithm = cert.inner.signature_algorithm();
         if is_rsa(key) {
+            if key.algorithm.oid == ID_RSASSA_PSS {
+                let restricted = key.algorithm.parameters.is_some();
+                let compatible = algorithm.oid == ID_RSASSA_PSS
+                    && (!restricted
+                        || (pss_hashes(&key.algorithm) == pss_hashes(algorithm)
+                            && pss(&key.algorithm)
+                                .zip(pss(algorithm))
+                                .is_some_and(|((_, own), (_, used))| own <= used)));
+                if !compatible {
+                    return false;
+                }
+            }
             let rsa = match algorithm.oid {
                 MD_2_WITH_RSA_ENCRYPTION => Some((Hash::Md2, None)),
                 MD_5_WITH_RSA_ENCRYPTION => Some((Hash::Md5, None)),
@@ -487,7 +523,8 @@ pub fn handshake(
         _ => None,
     };
     if let Some((hash, salt)) = rsa {
-        return is_rsa(key) && rsa_verifies(key, hash, salt, message, signature);
+        return key.algorithm.oid == RSA_ENCRYPTION
+            && rsa_verifies(key, hash, salt, message, signature);
     }
     let Some(key_id) = content(&key.algorithm) else { return false };
     algorithms
@@ -505,7 +542,7 @@ pub fn handshake(
 }
 
 fn selects(anchor: &Cert<'_>, top: &Cert<'_>) -> bool {
-    if !same_name(anchor.subject(), top.issuer()) {
+    if anchor.named() != top.issued() {
         return false;
     }
     let Some(authority) = top.extension::<AuthorityKeyIdentifier>() else { return true };
@@ -755,6 +792,11 @@ fn principal(name: &Name) -> String {
     rdns.into_iter().rev().collect::<Vec<_>>().join(", ")
 }
 
+pub fn alternative_names(tbs: &TbsCertificate) -> Option<SubjectAltName> {
+    let found = tbs.get_extension::<SubjectAltName>().ok().flatten();
+    found.map(|(_, names)| names).filter(|found| names::alternative(found).is_ok())
+}
+
 pub fn same_name(left: &Name, right: &Name) -> bool {
     left == right || canonical(left) == canonical(right)
 }
@@ -781,11 +823,11 @@ fn canonical_value(attribute: &AttributeTypeAndValue) -> String {
         return hex;
     };
     let mut compact = String::with_capacity(text.len() + 1);
-    if text.starts_with('#') {
-        compact.push('\\');
-    }
     let mut white = false;
-    for char in text.chars() {
+    for (at, char) in text.chars().enumerate() {
+        if (at == 0 && char == '#') || ESCAPED.contains(char) {
+            compact.push('\\');
+        }
         let space = char == ' ';
         if !(space && white) {
             compact.push(char);
@@ -999,6 +1041,56 @@ mod tests {
     }
 
     #[test]
+    fn an_unparseable_alternative_name_is_absent_for_both_checks() {
+        assert_eq!(check(CA, data!("chain_bank.crt")), Ok(()));
+        let leaf = certificate(data!("bank.crt")).expect("leaf");
+        assert!(!super::super::verifier::matches("db.bank.com", &leaf));
+        assert!(!super::super::verifier::matches("x.p.example", &leaf));
+        let parsed = Cert::parse(&leaf).expect("parse");
+        assert!(parsed.alternative().is_none());
+    }
+
+    #[test]
+    fn names_are_canonicalised_once_per_certificate() {
+        let leaf = certificate(data!("v3.crt")).expect("leaf");
+        let parsed = Cert::parse(&leaf).expect("parse");
+        assert_eq!(parsed.named(), &super::canonical(parsed.subject()));
+        assert_eq!(parsed.issued(), &super::canonical(parsed.tbs().issuer()));
+        assert!(!parsed.self_issued());
+    }
+
+    #[test]
+    fn undecodable_name_constraints_refuse_the_certificate() {
+        let broken = certificate(data!("interx400.crt")).expect("der");
+        let broken = Cert::parse(&broken).expect("parse");
+        assert!(!broken.constraints_sound());
+        let sound = certificate(data!("interv3.crt")).expect("der");
+        assert!(Cert::parse(&sound).expect("parse").constraints_sound());
+    }
+
+    #[test]
+    fn a_pss_key_verifies_only_pss_signatures() {
+        let algorithms = default_provider().signature_verification_algorithms;
+        let roots = certificates(CA).expect("root");
+        let trust = Trust::new(&roots, &algorithms);
+        let issuer = certificate(data!("r1024.crt")).expect("issuer");
+        let issuer_pss = certificate(data!("r1024pss.crt")).expect("issuer");
+        let leaf = certificate(data!("by_r1024.crt")).expect("leaf");
+        let (issuer, issuer_pss) =
+            (Cert::parse(&issuer).expect("parse"), Cert::parse(&issuer_pss).expect("parse"));
+        let leaf = Cert::parse(&leaf).expect("parse");
+        assert!(trust.signs(issuer.key(), &leaf));
+        assert!(!trust.signs(issuer_pss.key(), &leaf));
+        let message = data!("message.txt");
+        for (scheme, signature) in [
+            (SignatureScheme::RSA_PKCS1_SHA256, data!("message.pkcs1").as_slice()),
+            (SignatureScheme::RSA_PSS_SHA256, data!("message.pss")),
+        ] {
+            assert!(!handshake(&algorithms, issuer_pss.der, scheme, message, signature, false));
+        }
+    }
+
+    #[test]
     fn path_building_gives_up_within_its_budget() {
         assert_eq!(check(CA, data!("chain_loop9.crt")), Err(BUILD.into()));
     }
@@ -1035,5 +1127,10 @@ mod tests {
         let hashed = name(b"\x30\x16\x31\x14\x30\x12\x06\x03\x55\x04\x03\x0c\x0b#1403616263");
         let teletex = name(b"\x30\x0e\x31\x0c\x30\x0a\x06\x03\x55\x04\x03\x14\x03abc");
         assert!(!same_name(&hashed, &teletex));
+        let escaped = name(b"\x30\x10\x31\x0e\x30\x0c\x06\x03\x55\x04\x03\x0c\x05\\\\#ab");
+        let plain = name(b"\x30\x0f\x31\x0d\x30\x0b\x06\x03\x55\x04\x03\x0c\x04\\#ab");
+        let bare = name(b"\x30\x0e\x31\x0c\x30\x0a\x06\x03\x55\x04\x03\x0c\x03#ab");
+        assert!(!same_name(&plain, &bare));
+        assert!(!same_name(&escaped, &plain));
     }
 }

@@ -71,15 +71,18 @@ impl Constraints {
         Ok(Self { permitted, excluded, distance })
     }
 
-    fn allows(&self, name: &Form) -> Result<bool, Unsupported> {
+    fn allows(
+        &self,
+        relate: impl Fn(&Form) -> Result<Relation, Unsupported>,
+    ) -> Result<bool, Unsupported> {
         for excluded in &self.excluded {
-            if matches!(relation(excluded, name)?, Relation::Match | Relation::Narrows) {
+            if matches!(relate(excluded)?, Relation::Match | Relation::Narrows) {
                 return Ok(false);
             }
         }
         let mut same = false;
         for permitted in &self.permitted {
-            match relation(permitted, name)? {
+            match relate(permitted)? {
                 Relation::Different => {}
                 Relation::Widens | Relation::Same => same = true,
                 Relation::Match | Relation::Narrows => return Ok(true),
@@ -94,20 +97,20 @@ fn subtrees(trees: &[GeneralSubtree]) -> Result<Vec<Form>, Invalid> {
 }
 
 pub fn alternative(names: &SubjectAltName) -> Result<(), Invalid> {
+    if names.0.is_empty() {
+        return Err(Invalid);
+    }
     names.0.iter().try_for_each(|name| form(name, false).map(drop))
 }
 
 pub fn permits(
     constraints: &[Constraints],
+    named: &[Vec<String>],
     subject: &Name,
     alternative: Option<&SubjectAltName>,
 ) -> Result<bool, Unsupported> {
     if let Some(reason) = constraints.iter().find_map(|constraint| constraint.distance) {
         return Err(Unsupported(reason));
-    }
-    let mut names = Vec::new();
-    if !subject.is_empty() {
-        names.push(Form::Directory(canonical(subject)));
     }
     let parsed: Option<Vec<Form>> = alternative.and_then(|SubjectAltName(found)| {
         found.iter().map(|name| form(name, false).ok()).collect()
@@ -145,10 +148,16 @@ pub fn permits(
             }
         }
     }
-    names.extend(alternatives);
     for constraint in constraints {
-        for name in &names {
-            if !constraint.allows(name)? {
+        let directory = |tree: &Form| match tree {
+            Form::Directory(tree) => Ok(directory_relation(tree, named)),
+            _ => Ok(Relation::Different),
+        };
+        if !subject.is_empty() && !constraint.allows(directory)? {
+            return Ok(false);
+        }
+        for name in &alternatives {
+            if !constraint.allows(|tree| relation(tree, name))? {
                 return Ok(false);
             }
         }
@@ -232,28 +241,66 @@ fn scheme(text: &str) -> Option<&str> {
     valid.then_some(rest)
 }
 
+fn uri_syntax(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let escapes = bytes.iter().enumerate().filter(|&(_, &byte)| byte == b'%').all(|(at, _)| {
+        bytes.get(at + 1..at + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    });
+    let legal = text.chars().all(|char| {
+        !char.is_control()
+            && !char.is_whitespace()
+            && !matches!(char, '"' | '<' | '>' | '{' | '}' | '|' | '\\' | '^' | '`')
+    });
+    escapes && legal
+}
+
+fn hostname(host: &str) -> bool {
+    let bare = host.strip_suffix('.').unwrap_or(host);
+    let labels: Vec<&str> = bare.split('.').collect();
+    let label = |label: &str| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+    };
+    labels.iter().all(|part| label(part))
+        && labels
+            .last()
+            .and_then(|top| top.chars().next())
+            .is_some_and(|char| char.is_ascii_alphabetic())
+}
+
 fn uri(text: &str) -> Result<Form, Invalid> {
     let rest = scheme(text).ok_or(Invalid)?;
+    if rest.is_empty() || !uri_syntax(text) {
+        return Err(Invalid);
+    }
     let Some(authority) = rest.strip_prefix("//") else { return Ok(Form::Uri(None)) };
     let end = authority.find(['/', '?', '#']).unwrap_or(authority.len());
     let authority = &authority[..end];
+    if authority.is_empty() {
+        return Err(Invalid);
+    }
     let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
     if let Some(literal) = authority.strip_prefix('[') {
-        let literal = literal.split_once(']').map_or(literal, |(literal, _)| literal);
+        let (literal, _) = literal.split_once(']').ok_or(Invalid)?;
         literal.parse::<Ipv6Addr>().map_err(|_| Invalid)?;
         return Ok(Form::Uri(Some(Host { text: format!("[{literal}]"), dns: false })));
     }
-    let host = authority.rsplit_once(':').map_or(authority, |(host, _)| host);
-    if host.is_empty() {
+    let (host, port) = authority.rsplit_once(':').unwrap_or((authority, ""));
+    if host.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return Ok(Form::Uri(None));
     }
     let text = host.to_owned();
-    if dns(host, false) {
-        Ok(Form::Uri(Some(Host { text, dns: true })))
-    } else if host.parse::<Ipv4Addr>().is_ok() {
+    if host.parse::<Ipv4Addr>().is_ok() {
         Ok(Form::Uri(Some(Host { text, dns: false })))
-    } else {
+    } else if !hostname(host) {
         Ok(Form::Uri(None))
+    } else if dns(host, false) {
+        Ok(Form::Uri(Some(Host { text, dns: true })))
+    } else {
+        Err(Invalid)
     }
 }
 
@@ -431,9 +478,30 @@ mod tests {
     use x509_cert::name::Name;
 
     use super::{
-        Constraints, MINIMUM, Relation, Unsupported, dns_relation, email_relation, ip_relation,
-        permits,
+        Constraints, Invalid, MINIMUM, Relation, Unsupported, dns_relation, email_relation,
+        ip_relation, permits, uri,
     };
+
+    #[test]
+    fn uri_names_parse_like_java_uri_name() {
+        let rejected = |text| matches!(uri(text), Err(Invalid));
+        for text in [
+            "x",
+            "x:",
+            "http://",
+            "http://a.example./",
+            "http://[::1",
+            "http://a b/",
+            "http://a/%zz",
+        ] {
+            assert!(rejected(text), "{text}");
+        }
+        for text in
+            ["mailto:a@b", "http://a_b.example/", "http://db.example:5432/x", "http://127.0.0.1/"]
+        {
+            assert!(uri(text).is_ok(), "{text}");
+        }
+    }
 
     #[test]
     fn base_distances_fail_only_when_a_name_is_checked() {
@@ -445,7 +513,7 @@ mod tests {
         let empty = NameConstraints { permitted_subtrees: None, excluded_subtrees: None };
         assert!(Constraints::parse(&empty).is_ok());
         assert!(matches!(
-            permits(&[parsed], &Name::default(), None),
+            permits(&[parsed], &[], &Name::default(), None),
             Err(Unsupported(reason)) if reason == MINIMUM
         ));
     }
