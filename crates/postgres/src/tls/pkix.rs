@@ -1,3 +1,7 @@
+mod names;
+mod policy;
+mod roots;
+
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ptr;
@@ -29,15 +33,20 @@ use x509_cert::der::oid::db::rfc5912::{
 };
 use x509_cert::der::oid::db::rfc8410::{ID_ED_448, ID_ED_25519};
 use x509_cert::der::oid::{AssociatedOid, ObjectIdentifier};
-use x509_cert::der::{self, Any, Decode, Encode, Reader, SliceReader};
+use x509_cert::der::{self, Any, Decode, Encode, Reader, SliceReader, Tag, Tagged};
+use x509_cert::ext::Extension;
 use x509_cert::ext::pkix::name::DirectoryString;
 use x509_cert::ext::pkix::{
-    AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, NameConstraints,
+    AuthorityKeyIdentifier, BasicConstraints, CertificatePolicies, ExtendedKeyUsage,
+    InhibitAnyPolicy, KeyUsage, NameConstraints, PolicyConstraints, PolicyMappings, SubjectAltName,
     SubjectKeyIdentifier,
 };
 use x509_cert::name::Name;
 use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::{Certificate, attr::AttributeTypeAndValue};
+
+use names::{Constraints, Unsupported};
+use policy::Policy;
 
 pub type Refusal = Cow<'static, str>;
 
@@ -56,8 +65,12 @@ const CRITICAL: &str = "unrecognized critical extension(s)";
 const SIGNING: &str = "KeyUsage does not allow digital signatures";
 const SERVING: &str = "Extended key usage does not permit use for TLS server authentication";
 const NETSCAPE_SERVING: &str = "Netscape cert type does not permit use for SSL server";
-const USAGE: &str = "tls server";
 const LONGEST: usize = 6;
+const ATTEMPTS: usize = 256;
+const DAY: u64 = 86_400;
+const APRIL_16_2019: u64 = 18_002;
+const DECEMBER_31_2019: u64 = 18_261;
+const NOVEMBER_11_2024: u64 = 20_038;
 const ECDSA_WITH_SHA_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.1");
 const SECP_192_R_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.1");
 const ANY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
@@ -106,25 +119,48 @@ pub struct Cert<'a> {
 
 pub struct Trust<'a> {
     anchors: Vec<Cert<'a>>,
-    jdk: bool,
     algorithms: &'a WebPkiSupportedAlgorithms,
 }
 
 impl<'a> Cert<'a> {
     pub fn parse(der: &'a [u8]) -> Option<Self> {
         let inner = Certificate::from_der(der).ok()?;
-        let extensions = inner.tbs_certificate().extensions().into_iter().flatten();
-        let sound = extensions.filter(|extension| extension.critical).all(|extension| {
+        let tbs = inner.tbs_certificate();
+        if !same_algorithm(tbs.signature(), inner.signature_algorithm()) {
+            return None;
+        }
+        let extensions: &[Extension] = tbs.extensions().map_or(&[], Vec::as_slice);
+        let repeated = extensions.iter().enumerate().any(|(at, extension)| {
+            extensions[..at].iter().any(|earlier| earlier.extn_id == extension.extn_id)
+        });
+        let sound = extensions.iter().filter(|extension| extension.critical).all(|extension| {
             let value = extension.extn_value.as_bytes();
             match extension.extn_id {
                 ID_CE_KEY_USAGE => KeyUsage::from_der(value).is_ok(),
                 ID_CE_EXT_KEY_USAGE => ExtendedKeyUsage::from_der(value).is_ok(),
                 ID_CE_BASIC_CONSTRAINTS => BasicConstraints::from_der(value).is_ok(),
-                ID_CE_NAME_CONSTRAINTS => NameConstraints::from_der(value).is_ok(),
+                ID_CE_NAME_CONSTRAINTS => NameConstraints::from_der(value)
+                    .is_ok_and(|constraints| Constraints::parse(&constraints).is_ok()),
+                ID_CE_SUBJECT_ALT_NAME => SubjectAltName::from_der(value)
+                    .is_ok_and(|alternative| names::alternative(&alternative).is_ok()),
+                ID_CE_CERTIFICATE_POLICIES => CertificatePolicies::from_der(value).is_ok(),
+                ID_CE_POLICY_MAPPINGS => PolicyMappings::from_der(value).is_ok(),
+                ID_CE_POLICY_CONSTRAINTS => PolicyConstraints::from_der(value).is_ok(),
+                ID_CE_INHIBIT_ANY_POLICY => InhibitAnyPolicy::from_der(value).is_ok(),
                 _ => true,
             }
         });
-        sound.then_some(Self { der, inner })
+        let alternative =
+            extensions.iter().find(|extension| extension.extn_id == ID_CE_SUBJECT_ALT_NAME);
+        let named = !tbs.subject().is_empty()
+            || (tbs.version() == Version::V3
+                && alternative.is_some_and(|alternative| {
+                    alternative.critical
+                        && SubjectAltName::from_der(alternative.extn_value.as_bytes())
+                            .is_ok_and(|SubjectAltName(names)| !names.is_empty())
+                }));
+        let complete = named && !tbs.issuer().is_empty();
+        (complete && !repeated && sound).then_some(Self { der, inner })
     }
 
     fn tbs(&self) -> &TbsCertificate {
@@ -167,13 +203,9 @@ impl<'a> Cert<'a> {
 }
 
 impl<'a> Trust<'a> {
-    pub fn new(
-        roots: &'a [impl AsRef<[u8]>],
-        jdk: bool,
-        algorithms: &'a WebPkiSupportedAlgorithms,
-    ) -> Self {
+    pub fn new(roots: &'a [impl AsRef<[u8]>], algorithms: &'a WebPkiSupportedAlgorithms) -> Self {
         let anchors = roots.iter().filter_map(|root| Cert::parse(root.as_ref())).collect();
-        Self { anchors, jdk, algorithms }
+        Self { anchors, algorithms }
     }
 
     pub fn server(&self, chain: &[Cert<'_>], now: u64) -> Result<(), Refusal> {
@@ -187,14 +219,17 @@ impl<'a> Trust<'a> {
                 return self.build(chain, now);
             }
             if at > 0 && self.trusted(cert) {
-                return self.validate(&chain[..at], now).and_then(|()| serves(leaf));
+                let path = &chain[..at];
+                let anchor = self.validate(path, now)?;
+                return serves(leaf, path.get(1..).and_then(<[_]>::last), anchor);
             }
             issuer = Some(cert.issuer());
         }
         let top = chain.last().unwrap_or(leaf);
         let anchored = self.anchors.iter().any(|anchor| same_name(anchor.subject(), top.issuer()));
         if anchored {
-            self.validate(chain, now).and_then(|()| serves(leaf))
+            let anchor = self.validate(chain, now)?;
+            serves(leaf, chain.get(1..).and_then(<[_]>::last), anchor)
         } else {
             self.build(chain, now)
         }
@@ -207,13 +242,13 @@ impl<'a> Trust<'a> {
         })
     }
 
-    fn validate(&self, chain: &[Cert<'_>], now: u64) -> Result<(), Refusal> {
+    fn validate(&self, chain: &[Cert<'_>], now: u64) -> Result<&Cert<'a>, Refusal> {
         let path: Vec<&Cert<'_>> = chain.iter().collect();
         let Some(top) = path.last() else { return Err(BUILD.into()) };
         let mut failure = Cow::Borrowed(NO_ANCHOR);
         for anchor in self.anchors.iter().filter(|anchor| selects(anchor, top)) {
             match self.walk(anchor, &path, now) {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(anchor),
                 Err(reason) => failure = reason,
             }
         }
@@ -223,48 +258,86 @@ impl<'a> Trust<'a> {
     fn build(&self, chain: &[Cert<'_>], now: u64) -> Result<(), Refusal> {
         let Some((leaf, pool)) = chain.split_first() else { return Err(BUILD.into()) };
         let mut path = vec![leaf];
-        if self.search(pool, &mut path, now) { serves(leaf) } else { Err(BUILD.into()) }
+        let mut budget = ATTEMPTS;
+        let anchor = self.search(pool, &mut path, &mut budget, now).ok_or(Cow::Borrowed(BUILD))?;
+        let sub = path.get(1..).and_then(<[_]>::last).copied();
+        serves(leaf, sub, anchor)
     }
 
-    fn search<'c, 'x>(&self, pool: &'c [Cert<'x>], path: &mut Vec<&'c Cert<'x>>, now: u64) -> bool {
-        let Some(&current) = path.last() else { return false };
+    fn search<'c, 'x>(
+        &self,
+        pool: &'c [Cert<'x>],
+        path: &mut Vec<&'c Cert<'x>>,
+        budget: &mut usize,
+        now: u64,
+    ) -> Option<&Cert<'a>> {
+        *budget = budget.checked_sub(1)?;
+        let &current = path.last()?;
         let issuer = current.issuer();
-        let anchored = self.anchors.iter().any(|anchor| {
-            same_name(anchor.subject(), issuer) && self.walk(anchor, path, now).is_ok()
-        });
-        if anchored {
-            return true;
-        }
-        if path.len() >= LONGEST {
-            return false;
-        }
-        for candidate in pool {
-            let fresh = !path.iter().any(|&cert| ptr::eq(cert, candidate));
-            if fresh && same_name(candidate.subject(), issuer) {
-                path.push(candidate);
-                if self.search(pool, path, now) {
-                    return true;
-                }
-                path.pop();
+        for anchor in self.anchors.iter().filter(|anchor| same_name(anchor.subject(), issuer)) {
+            *budget = budget.checked_sub(1)?;
+            if self.walk(anchor, path, now).is_ok() {
+                return Some(anchor);
             }
         }
-        false
+        if path.len() >= LONGEST {
+            return None;
+        }
+        for (at, candidate) in pool.iter().enumerate() {
+            let repeated = pool[..at].iter().any(|earlier| earlier.der == candidate.der);
+            let fresh = !path.iter().any(|&cert| ptr::eq(cert, candidate));
+            if !repeated && fresh && same_name(candidate.subject(), issuer) {
+                path.push(candidate);
+                if let Some(anchor) = self.search(pool, path, budget, now) {
+                    return Some(anchor);
+                }
+                path.pop();
+                if *budget == 0 {
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     fn walk(&self, anchor: &Cert<'_>, path: &[&Cert<'_>], now: u64) -> Result<(), Refusal> {
         let length = path.len();
+        let jdk = roots::JDK.contains(&fingerprint(anchor.der).as_str());
         let mut key = anchor.key();
         let mut subject = anchor.subject();
         let mut room = length;
+        let mut constraints: Vec<Constraints> = Vec::new();
+        let mut policy = Policy::new(length);
         for (index, cert) in path.iter().rev().enumerate() {
             let position = index + 1;
-            self.algorithm(cert, (position == 1).then_some(key))?;
-            if position < length {
+            let last = position == length;
+            self.algorithm(cert, (position == 1).then_some(key), jdk)?;
+            if !last {
                 if cert.extension::<KeyUsage>().is_some_and(|usage| !usage.key_cert_sign()) {
                     return Err(CA_USAGE.into());
                 }
                 room = constrained(cert, position, room)?;
             }
+            if !constraints.is_empty() && (last || !cert.self_issued()) {
+                let alternative = cert.extension::<SubjectAltName>();
+                match names::permits(&constraints, cert.subject(), alternative.as_ref()) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(names::FAILED.into()),
+                    Err(Unsupported(reason)) => return Err(reason.into()),
+                }
+            }
+            if let Some(found) = cert.extension::<NameConstraints>() {
+                if let Ok(parsed) = Constraints::parse(&found) {
+                    constraints.push(parsed);
+                } else {
+                    let holder = principal(cert.subject());
+                    tracing::warn!(
+                        certificate = holder,
+                        "name constraints that cannot be parsed are ignored"
+                    );
+                }
+            }
+            policy.check(cert, last)?;
             let validity = cert.tbs().validity();
             let start = validity.not_before.to_unix_duration().as_secs();
             let end = validity.not_after.to_unix_duration().as_secs();
@@ -277,15 +350,18 @@ impl<'a> Trust<'a> {
             if !self.signs(key, cert) {
                 return Err(SIGNATURE.into());
             }
-            if [ID_CE_POLICY_CONSTRAINTS, ID_CE_INHIBIT_ANY_POLICY, ID_CE_POLICY_MAPPINGS]
-                .into_iter()
-                .any(|oid| cert.raw_extension(oid).is_some())
-            {
-                let holder = principal(cert.subject());
-                tracing::warn!(
-                    certificate = holder,
-                    "the policy constraints of a certificate are not checked"
-                );
+            let usage = cert.extension::<KeyUsage>();
+            let unusable = usage.is_some_and(|usage| {
+                !(usage.digital_signature()
+                    || usage.non_repudiation()
+                    || usage.key_encipherment()
+                    || usage.data_encipherment()
+                    || usage.key_agreement()
+                    || usage.key_cert_sign()
+                    || usage.crl_sign())
+            });
+            if unusable {
+                return Err(KEY_BITS.into());
             }
             let extensions = cert.tbs().extensions().into_iter().flatten();
             let mut unknown = extensions.filter(|extension| extension.critical);
@@ -302,21 +378,10 @@ impl<'a> Trust<'a> {
         &self,
         cert: &Cert<'_>,
         anchor: Option<&SubjectPublicKeyInfoOwned>,
+        jdk: bool,
     ) -> Result<(), Refusal> {
-        let usage = cert.extension::<KeyUsage>();
-        let unusable = usage.is_some_and(|usage| {
-            !(usage.digital_signature()
-                || usage.non_repudiation()
-                || usage.key_encipherment()
-                || usage.data_encipherment()
-                || usage.key_agreement()
-                || usage.key_cert_sign()
-                || usage.crl_sign())
-        });
-        if unusable {
-            return Err(KEY_BITS.into());
-        }
-        let signature = cert.inner.signature_algorithm().oid;
+        let algorithm = cert.inner.signature_algorithm();
+        let signature = algorithm.oid;
         if matches!(signature, MD_2_WITH_RSA_ENCRYPTION | MD_5_WITH_RSA_ENCRYPTION) {
             let name = java_name(signature);
             return Err(format!(
@@ -326,23 +391,26 @@ impl<'a> Trust<'a> {
         }
         if let Some((family, bits)) = anchor.and_then(weak) {
             return Err(format!(
-                "Algorithm constraints check failed on keysize limits: {family} {bits} bit key.. Usage was {USAGE}"
+                "Algorithm constraints check failed on keysize limits: {family} {bits} bit key."
             )
             .into());
         }
-        if self.jdk
-            && matches!(signature, SHA_1_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_1 | DSA_WITH_SHA_1)
-        {
+        let sha1 = match signature {
+            SHA_1_WITH_RSA_ENCRYPTION | ECDSA_WITH_SHA_1 | DSA_WITH_SHA_1 => true,
+            ID_RSASSA_PSS => pss_hashes(algorithm).is_some_and(|hashes| hashes.contains(&ID_SHA_1)),
+            _ => false,
+        };
+        if jdk && sha1 {
             let holder = principal(cert.subject());
             return Err(format!(
-                "Usage constraint TLSServer check failed: SHA1 used with certificate: {holder}. Usage was {USAGE}"
+                "Usage constraint TLSServer check failed: SHA1 used with certificate: {holder}"
             )
             .into());
         }
         if let Some((family, bits)) = weak(cert.key()) {
             let holder = principal(cert.subject());
             return Err(format!(
-                "Algorithm constraints check failed on keysize limits: {family} {bits} bit key used with certificate: {holder}. Usage was {USAGE}"
+                "Algorithm constraints check failed on keysize limits: {family} {bits} bit key used with certificate: {holder}"
             )
             .into());
         }
@@ -392,8 +460,21 @@ pub fn handshake(
     scheme: SignatureScheme,
     message: &[u8],
     signature: &[u8],
+    tls13: bool,
 ) -> bool {
-    let Some(cert) = Cert::parse(certificate) else { return false };
+    let allowed = !tls13
+        || matches!(
+            scheme,
+            SignatureScheme::ECDSA_NISTP256_SHA256
+                | SignatureScheme::ECDSA_NISTP384_SHA384
+                | SignatureScheme::ECDSA_NISTP521_SHA512
+                | SignatureScheme::RSA_PSS_SHA256
+                | SignatureScheme::RSA_PSS_SHA384
+                | SignatureScheme::RSA_PSS_SHA512
+                | SignatureScheme::ED25519
+                | SignatureScheme::ED448
+        );
+    let Some(cert) = Cert::parse(certificate).filter(|_| allowed) else { return false };
     let key = cert.key();
     let rsa = match scheme {
         SignatureScheme::RSA_PKCS1_SHA1 => Some((Hash::Sha1, None)),
@@ -413,7 +494,9 @@ pub fn handshake(
         .mapping
         .iter()
         .filter(|(offered, _)| *offered == scheme)
-        .flat_map(|(_, candidates)| candidates.iter())
+        .flat_map(|(_, candidates)| {
+            candidates.iter().take(if tls13 { 1 } else { candidates.len() })
+        })
         .filter(|candidate| candidate.public_key_alg_id().as_ref() == key_id)
         .any(|candidate| {
             let public = key.subject_public_key.raw_bytes();
@@ -449,13 +532,6 @@ fn constrained(cert: &Cert<'_>, position: usize, room: usize) -> Result<usize, R
         (position == 1 && cert.self_issued()).then_some(usize::MAX)
     };
     let Some(limit) = limit else { return Err(NOT_CA.into()) };
-    if cert.extension::<NameConstraints>().is_some() {
-        let holder = principal(cert.subject());
-        tracing::warn!(
-            certificate = holder,
-            "the name constraints of a certificate are not checked"
-        );
-    }
     let room = if cert.self_issued() {
         room
     } else {
@@ -464,7 +540,7 @@ fn constrained(cert: &Cert<'_>, position: usize, room: usize) -> Result<usize, R
     Ok(room.min(limit))
 }
 
-fn serves(leaf: &Cert<'_>) -> Result<(), Refusal> {
+fn serves(leaf: &Cert<'_>, sub: Option<&Cert<'_>>, anchor: &Cert<'_>) -> Result<(), Refusal> {
     if leaf.extension::<KeyUsage>().is_some_and(|usage| !usage.digital_signature()) {
         return Err(SIGNING.into());
     }
@@ -485,7 +561,58 @@ fn serves(leaf: &Cert<'_>) -> Result<(), Refusal> {
         }
         Some(Err(_)) => false,
     };
-    if netscape_server { Ok(()) } else { Err(NETSCAPE_SERVING.into()) }
+    if !netscape_server {
+        return Err(NETSCAPE_SERVING.into());
+    }
+    let issued = leaf.tbs().validity().not_before.to_unix_duration().as_secs() / DAY;
+    let trusted = fingerprint(anchor.der);
+    if roots::SYMANTEC.contains(&trusted.as_str()) {
+        let exempt =
+            sub.filter(|sub| roots::SYMANTEC_EXEMPT.contains(&fingerprint(sub.der).as_str()));
+        match exempt {
+            Some(_) => return distrust(issued, DECEMBER_31_2019, "Symantec", anchor),
+            None => distrust(issued, APRIL_16_2019, "Symantec", anchor)?,
+        }
+    }
+    if roots::ENTRUST.contains(&trusted.as_str()) {
+        distrust(issued, NOVEMBER_11_2024, "Entrust", anchor)?;
+    }
+    Ok(())
+}
+
+fn distrust(issued: u64, day: u64, owner: &str, holder: &Cert<'_>) -> Result<(), Refusal> {
+    if issued <= day {
+        return Ok(());
+    }
+    let date = match day {
+        APRIL_16_2019 => "2019-04-16",
+        DECEMBER_31_2019 => "2019-12-31",
+        _ => "2024-11-11",
+    };
+    let holder = principal(holder.subject());
+    Err(format!(
+        "TLS Server certificate issued after {date} and anchored by a distrusted legacy {owner} root CA: {holder}"
+    )
+    .into())
+}
+
+fn fingerprint(der: &[u8]) -> String {
+    let mut text = String::with_capacity(64);
+    for byte in Sha256::digest(der) {
+        write!(text, "{byte:02X}").ok();
+    }
+    text
+}
+
+fn same_algorithm(inner: &AlgorithmIdentifierOwned, outer: &AlgorithmIdentifierOwned) -> bool {
+    let parameters = |algorithm: &AlgorithmIdentifierOwned| {
+        algorithm
+            .parameters
+            .as_ref()
+            .filter(|parameters| parameters.tag() != Tag::Null)
+            .and_then(|parameters| parameters.to_der().ok())
+    };
+    inner.oid == outer.oid && parameters(inner) == parameters(outer)
 }
 
 const fn is_rsa(key: &SubjectPublicKeyInfoOwned) -> bool {
@@ -546,6 +673,13 @@ fn pss(algorithm: &AlgorithmIdentifierOwned) -> Option<(Hash, Option<usize>)> {
     let mask = &parameters.mask_gen;
     let same = mask.parameters.as_ref().is_some_and(|inner| inner.oid == parameters.hash.oid);
     (mask.oid == ID_MGF_1 && same).then_some((hash, Some(usize::from(parameters.salt_len))))
+}
+
+fn pss_hashes(algorithm: &AlgorithmIdentifierOwned) -> Option<[ObjectIdentifier; 2]> {
+    let parameters = algorithm.parameters.as_ref()?.to_der().ok()?;
+    let parameters = RsaPssParams::<Any>::from_der(&parameters).ok()?;
+    let mask = parameters.mask_gen.parameters.as_ref().map_or(ID_SHA_1, |inner| inner.oid);
+    Some([parameters.hash.oid, mask])
 }
 
 fn rsa_verifies(
@@ -646,7 +780,10 @@ fn canonical_value(attribute: &AttributeTypeAndValue) -> String {
         }
         return hex;
     };
-    let mut compact = String::with_capacity(text.len());
+    let mut compact = String::with_capacity(text.len() + 1);
+    if text.starts_with('#') {
+        compact.push('\\');
+    }
     let mut white = false;
     for char in text.chars() {
         let space = char == ' ';
@@ -677,7 +814,10 @@ mod tests {
     use x509_cert::name::Name;
 
     use super::super::x509::{certificate, certificates};
-    use super::{Cert, Trust, handshake, same_name};
+    use super::{
+        APRIL_16_2019, Cert, DECEMBER_31_2019, NOVEMBER_11_2024, Trust, distrust, fingerprint,
+        handshake, roots, same_name,
+    };
 
     const NOW: u64 = 1_800_000_000;
 
@@ -691,7 +831,7 @@ mod tests {
         let roots = certificates(root).expect("root");
         let chain = certificates(server).expect("server");
         let algorithms = default_provider().signature_verification_algorithms;
-        let trust = Trust::new(&roots, false, &algorithms);
+        let trust = Trust::new(&roots, &algorithms);
         let chain: Vec<Cert<'_>> =
             chain.iter().map(|cert| Cert::parse(cert).expect("parse")).collect();
         trust.server(&chain, NOW).map_err(Cow::into_owned)
@@ -755,7 +895,7 @@ mod tests {
         assert_eq!(
             check(CA, data!("r512.crt")),
             validation(
-                "Algorithm constraints check failed on keysize limits: RSA 512 bit key used with certificate: CN=localhost. Usage was tls server"
+                "Algorithm constraints check failed on keysize limits: RSA 512 bit key used with certificate: CN=localhost"
             )
         );
     }
@@ -770,19 +910,97 @@ mod tests {
     }
 
     #[test]
-    fn sha1_is_refused_only_under_the_system_roots() {
+    fn sha1_is_refused_only_under_a_jdk_root() {
         let roots = certificates(CA).expect("root");
-        let chain = certificates(data!("sha1.crt")).expect("server");
         let algorithms = default_provider().signature_verification_algorithms;
-        let trust = Trust::new(&roots, true, &algorithms);
-        let chain: Vec<Cert<'_>> =
-            chain.iter().map(|cert| Cert::parse(cert).expect("parse")).collect();
+        let trust = Trust::new(&roots, &algorithms);
+        let server = certificate(data!("sha1.crt")).expect("server");
+        let server = Cert::parse(&server).expect("parse");
         assert_eq!(
-            trust.server(&chain, NOW).map_err(Cow::into_owned),
-            Err(format!(
-                "{VALIDATION}Usage constraint TLSServer check failed: SHA1 used with certificate: CN=localhost. Usage was tls server"
-            ))
+            trust.algorithm(&server, None, true).map_err(Cow::into_owned),
+            Err(
+                "Usage constraint TLSServer check failed: SHA1 used with certificate: CN=localhost"
+                    .into()
+            )
         );
+        assert!(trust.algorithm(&server, None, false).is_ok());
+        assert!(
+            roots::JDK
+                .contains(&"96BCEC06264976F37460779ACF28C5A7CFE8A3C0AAE11A8FFCEE05C0BDDF08C6")
+        );
+        assert!(!roots::JDK.contains(&fingerprint(&roots[0]).as_str()));
+    }
+
+    #[test]
+    fn distrusted_roots_refuse_later_server_certificates() {
+        let anchor = certificate(CA).expect("root");
+        let anchor = Cert::parse(&anchor).expect("parse");
+        assert!(distrust(NOVEMBER_11_2024, NOVEMBER_11_2024, "Entrust", &anchor).is_ok());
+        assert_eq!(
+            distrust(NOVEMBER_11_2024 + 1, NOVEMBER_11_2024, "Entrust", &anchor).map_err(Cow::into_owned),
+            Err("TLS Server certificate issued after 2024-11-11 and anchored by a distrusted legacy Entrust root CA: CN=Test CA".into())
+        );
+    }
+
+    #[test]
+    fn name_constraints_of_intermediates_are_enforced() {
+        assert_eq!(
+            check(CA, data!("chain_ncinter_leaf.crt")),
+            Err(format!("{VALIDATION}name constraints check failed"))
+        );
+        assert_eq!(check(CA, data!("chain_ncinter_leafex.crt")), Ok(()));
+    }
+
+    #[test]
+    fn certificate_policies_are_checked_like_java() {
+        let validation = |reason: &str| Err(format!("{VALIDATION}{reason}"));
+        assert_eq!(
+            check(CA, data!("chain_pcinter_leaf.crt")),
+            validation("non-null policy tree required and policy tree is null")
+        );
+        assert_eq!(
+            check(CA, data!("chain_mapinter_leaf.crt")),
+            validation("encountered an issuerDomainPolicy of ANY_POLICY")
+        );
+        assert_eq!(
+            check(CA, data!("qual.crt")),
+            validation("critical policy qualifiers present in certificate")
+        );
+    }
+
+    #[test]
+    fn malformed_certificates_are_not_parsed() {
+        for broken in [data!("dup.crt").as_slice(), data!("mismatch.crt")] {
+            let broken = certificate(broken).expect("der");
+            assert!(Cert::parse(&broken).is_none());
+        }
+    }
+
+    #[test]
+    fn empty_issuers_and_subjects_are_not_parsed_like_java() {
+        for incomplete in [data!("by_empty.crt").as_slice(), data!("empty.crt")] {
+            let incomplete = certificate(incomplete).expect("der");
+            assert!(Cert::parse(&incomplete).is_none());
+        }
+    }
+
+    #[test]
+    fn symantec_roots_name_the_root_for_exempt_sub_cas_too() {
+        let anchor = certificate(CA).expect("root");
+        let anchor = Cert::parse(&anchor).expect("parse");
+        assert_eq!(
+            distrust(APRIL_16_2019 + 1, APRIL_16_2019, "Symantec", &anchor).map_err(Cow::into_owned),
+            Err("TLS Server certificate issued after 2019-04-16 and anchored by a distrusted legacy Symantec root CA: CN=Test CA".into())
+        );
+        assert!(distrust(APRIL_16_2019, APRIL_16_2019, "Symantec", &anchor).is_ok());
+        assert_eq!(APRIL_16_2019 * 86_400, 1_555_372_800);
+        assert_eq!(DECEMBER_31_2019 * 86_400, 1_577_750_400);
+        assert_eq!(NOVEMBER_11_2024 * 86_400, 1_731_283_200);
+    }
+
+    #[test]
+    fn path_building_gives_up_within_its_budget() {
+        assert_eq!(check(CA, data!("chain_loop9.crt")), Err(BUILD.into()));
     }
 
     #[test]
@@ -792,16 +1010,15 @@ mod tests {
         let message = data!("message.txt");
         let pkcs1 = data!("message.pkcs1");
         let pss = data!("message.pss");
-        assert!(handshake(&algorithms, &server, SignatureScheme::RSA_PKCS1_SHA256, message, pkcs1));
-        assert!(handshake(&algorithms, &server, SignatureScheme::RSA_PSS_SHA256, message, pss));
-        assert!(!handshake(&algorithms, &server, SignatureScheme::RSA_PSS_SHA256, message, pkcs1));
-        assert!(!handshake(
-            &algorithms,
-            &server,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            b"other",
-            pkcs1
-        ));
+        let signed = |scheme, message: &[u8], signature: &[u8], tls13| {
+            handshake(&algorithms, &server, scheme, message, signature, tls13)
+        };
+        assert!(signed(SignatureScheme::RSA_PKCS1_SHA256, message, pkcs1, false));
+        assert!(signed(SignatureScheme::RSA_PSS_SHA256, message, pss, false));
+        assert!(signed(SignatureScheme::RSA_PSS_SHA256, message, pss, true));
+        assert!(!signed(SignatureScheme::RSA_PKCS1_SHA256, message, pkcs1, true));
+        assert!(!signed(SignatureScheme::RSA_PSS_SHA256, message, pkcs1, false));
+        assert!(!signed(SignatureScheme::RSA_PKCS1_SHA256, b"other", pkcs1, false));
     }
 
     #[test]
@@ -815,5 +1032,8 @@ mod tests {
         let ia5 = name(b"\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x16\x06tee st");
         let ia5_upper = name(b"\x30\x11\x31\x0f\x30\x0d\x06\x03\x55\x04\x03\x16\x06TEE ST");
         assert!(!same_name(&ia5, &ia5_upper));
+        let hashed = name(b"\x30\x16\x31\x14\x30\x12\x06\x03\x55\x04\x03\x0c\x0b#1403616263");
+        let teletex = name(b"\x30\x0e\x31\x0c\x30\x0a\x06\x03\x55\x04\x03\x14\x03abc");
+        assert!(!same_name(&hashed, &teletex));
     }
 }

@@ -16,10 +16,12 @@ use x509_cert::ext::pkix::name::{DirectoryString, GeneralName};
 
 use super::pkix::{Cert, Trust, handshake};
 
+const PARSE: &str = "Failed to parse server certificates";
+const LONGEST_CHAIN: usize = 10;
+
 #[derive(Debug)]
 pub struct Verifier {
     pub roots: Option<Vec<CertificateDer<'static>>>,
-    pub jdk: bool,
     pub algorithms: WebPkiSupportedAlgorithms,
 }
 
@@ -29,9 +31,10 @@ impl Verifier {
         message: &[u8],
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
+        tls13: bool,
     ) -> Result<HandshakeSignatureValid, Error> {
-        let scheme = signature.scheme;
-        if handshake(&self.algorithms, certificate, scheme, message, signature.signature()) {
+        let (scheme, signed) = (signature.scheme, signature.signature());
+        if handshake(&self.algorithms, certificate, scheme, message, signed, tls13) {
             Ok(HandshakeSignatureValid::assertion())
         } else {
             Err(Error::InvalidCertificate(CertificateError::BadSignature))
@@ -48,11 +51,17 @@ impl ServerCertVerifier for Verifier {
         _: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        if intermediates.len() >= LONGEST_CHAIN {
+            let length = LONGEST_CHAIN + 1;
+            return Err(Error::General(format!(
+                "The certificate chain length ({length}) exceeds the maximum allowed length ({LONGEST_CHAIN})"
+            )));
+        }
         let Some(roots) = &self.roots else { return Ok(ServerCertVerified::assertion()) };
         let chain: Option<Vec<Cert<'_>>> =
             iter::once(end_entity).chain(intermediates).map(|cert| Cert::parse(cert)).collect();
-        let chain = chain.ok_or(Error::InvalidCertificate(CertificateError::BadEncoding))?;
-        let trust = Trust::new(roots, self.jdk, &self.algorithms);
+        let chain = chain.ok_or_else(|| Error::General(PARSE.into()))?;
+        let trust = Trust::new(roots, &self.algorithms);
         trust
             .server(&chain, now.as_secs())
             .map_err(|refusal| Error::General(refusal.into_owned()))?;
@@ -65,7 +74,7 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.signed(message, certificate, signature)
+        self.signed(message, certificate, signature, false)
     }
 
     fn verify_tls13_signature(
@@ -74,7 +83,7 @@ impl ServerCertVerifier for Verifier {
         certificate: &CertificateDer<'_>,
         signature: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        self.signed(message, certificate, signature)
+        self.signed(message, certificate, signature, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -196,7 +205,7 @@ mod tests {
     fn verifier(root: Option<&[u8]>) -> Verifier {
         let roots = root.map(|root| vec![certificate(root).expect("root")]);
         let algorithms = default_provider().signature_verification_algorithms;
-        Verifier { roots, jdk: false, algorithms }
+        Verifier { roots, algorithms }
     }
 
     fn accepts(verifier: &Verifier, server: &[u8]) -> bool {
@@ -211,6 +220,26 @@ mod tests {
         assert!(accepts(&verifier(Some(CA)), SERVER));
         assert!(!accepts(&verifier(Some(SELF)), SERVER));
         assert!(accepts(&verifier(None), SERVER));
+    }
+
+    #[test]
+    fn chains_longer_than_java_allows_are_refused() {
+        let server: CertificateDer<'_> = certificate(SERVER).expect("server");
+        let intermediates: Vec<CertificateDer<'_>> =
+            (0..11).map(|_| certificate(CA).expect("ca")).collect();
+        let name = ServerName::try_from("localhost").expect("name");
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(NOW));
+        let refused = verifier(None).verify_server_cert(&server, &intermediates, &name, &[], now);
+        assert!(matches!(
+            refused,
+            Err(rustls::Error::General(text))
+                if text == "The certificate chain length (11) exceeds the maximum allowed length (10)"
+        ));
+        assert!(
+            verifier(None)
+                .verify_server_cert(&server, &intermediates[..9], &name, &[], now)
+                .is_ok()
+        );
     }
 
     #[test]

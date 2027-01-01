@@ -156,8 +156,7 @@ impl<'s> Session<'s> {
         let (refused, refusal) = channel();
         let client = Client::new(identity, &provider, refused);
         let algorithms = provider.signature_verification_algorithms;
-        let jdk = matches!(self.settings.factory, Factory::DefaultJava);
-        let verifier = Verifier { roots, jdk, algorithms };
+        let verifier = Verifier { roots, algorithms };
         let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .dangerous()
