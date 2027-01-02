@@ -23,7 +23,7 @@ use super::enforce::{Claimable, Enforce, Enforcing};
 use super::header::{CHUNK, CONTEXT, Constant, Plain as PlainFields};
 use super::lift::{Available, Lift, Lifts, Moved};
 use super::neo4j::CudTable;
-use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes};
+use super::outbox::{Event as Routed, Outbox, Outlet, Outlets, Planned, Routes, java_class};
 use super::partition::Router;
 use super::route::{Destination, KeyField, adjusted, identity};
 use super::span::{Tracer, context};
@@ -104,7 +104,22 @@ impl Write for Spill {
     }
 }
 
-impl JavaSink for Spill {}
+impl JavaSink for Spill {
+    fn mark(&self) -> Option<usize> {
+        Some(self.bytes().len())
+    }
+
+    fn rewind(&mut self, mark: usize) {
+        if self.spilled.is_empty() {
+            self.held.truncate(mark);
+        } else {
+            self.spilled.truncate(mark);
+            if self.spilled.is_empty() {
+                self.held.clear();
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum RouteBy {
@@ -158,6 +173,7 @@ pub struct Table {
     pub reference_headers: Box<[Option<(Codec, bool)>]>,
     pub echoes: Box<[Constant]>,
     pub dropping: Option<Box<Dropping>>,
+    pub cast: Option<Cast>,
     pub partition: Box<[Router]>,
     pub edits: Edits,
     pub lifts: Lifts,
@@ -168,6 +184,12 @@ pub struct Table {
     pub chunks: Box<[Chunked]>,
     pub names: Names,
     pub lost: Box<[usize]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cast {
+    Context,
+    Header(usize, &'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -840,16 +862,15 @@ impl Layout {
         let (database, chunk) = (channel.database.as_deref(), channel.chunk.as_ref());
         let Plan { place, unwrap: unwrap_at, shared, changed, echoes, .. } = plan;
         let address = self.address(place, key).await?;
-        let dropping = self.dropping::<S>(plan, key, row)?;
         let raised = self.raised::<S>(plan, channel);
         let mut edits = self.edits::<S>(plan, row, table, raised.as_ref().ok())?;
+        let (dropping, cast) = self.dropping::<S>(plan, key, row, &edits);
         let traces = self.traces(plan, row, &edits);
         let row = edits.schema(renamed(row, &place.value_name));
         let (mut references, mut null) = (Vec::new(), None);
         let lifts;
         let mut bare = None;
-        let enforced = plan.enforce.first().map(|(at, ..)| *at);
-        if plan.cud.zip(enforced).is_some_and(|(step, enforced)| enforced < step) {
+        if plan.cud.zip(plan.enforce.first()).is_some_and(|(step, (at, ..))| *at < step) {
             return Err(Error::Neo4j(
                 "Neo4jCudConverter after EnforceRecordSize is not supported".into(),
             ));
@@ -921,6 +942,7 @@ impl Layout {
             reference_headers: references.into(),
             echoes: self.echoes::<S>(echoes).await?,
             dropping,
+            cast,
             partition: Box::default(),
             edits,
             lifts,
@@ -1176,19 +1198,26 @@ impl Layout {
         plan: &Plan,
         key: Option<&Schema<'_>>,
         row: &Schema<'_>,
-    ) -> Result<Option<Box<Dropping>>, Error> {
-        let Some(at) = plan.unwrap else { return Ok(None) };
-        let Some(unwrap) = self.transforms.unwrap(Some(at)) else { return Ok(None) };
-        let Some(drop) = &unwrap.drop else { return Ok(None) };
+        edits: &Edits,
+    ) -> (Option<Box<Dropping>>, Option<Cast>) {
+        let Some(at) = plan.unwrap else { return (None, None) };
+        let Some(unwrap) = self.transforms.unwrap(Some(at)) else { return (None, None) };
+        let Some(drop) = &unwrap.drop else { return (None, None) };
+        if self.headers().any(|name| name == &*drop.header) {
+            return (None, Some(Cast::Context));
+        }
         let Some(changed) = self.transforms.drops(&plan.changed, at) else {
-            let added = unwrap.headers.iter().filter(|of| reference_schema::<S>(of).is_some());
-            let mut names = self.headers().chain(added.map(|of| &*of.name));
-            let other = names.any(|name| name == &*drop.header);
-            return if other {
-                Err(Error::DropHeader(drop.header.as_ref().into()))
-            } else {
-                Ok(None)
-            };
+            let mut added = unwrap.headers.iter().enumerate().filter_map(|(step, of)| {
+                let schema = reference_schema::<S>(of)?;
+                let class = if edits.texted(&of.path(), at) {
+                    java_class(Type::String, None)
+                } else {
+                    java_class(schema.r#type, schema.name.as_deref())
+                };
+                Some((step, of, class))
+            });
+            let found = added.find(|(_, of, _)| of.name == drop.header);
+            return (None, found.map(|(step, _, class)| Cast::Header(step, class)));
         };
         let fields = row.fields.as_deref().unwrap_or_default();
         let words = fields.len().div_ceil(64);
@@ -1206,7 +1235,7 @@ impl Layout {
         });
         let keys = keys.collect::<Box<[_]>>();
         let place = &plan.place;
-        Ok(Some(Box::new(Dropping {
+        let dropping = Box::new(Dropping {
             changed,
             droppable: droppable.into(),
             key_mask: vec![0; keys.len().div_ceil(64)],
@@ -1218,7 +1247,8 @@ impl Layout {
             mask: vec![0; words],
             variants: LruCache::new(VARIANTS),
             schemaless: !self.value.depends_on_schema() && !self.key.depends_on_schema(),
-        })))
+        });
+        (Some(dropping), None)
     }
 
     pub async fn variant<S: Source>(
@@ -1419,4 +1449,50 @@ impl Table {
 fn list_schema(name: &str) -> Schema<'_> {
     let list = Schema::array(Schema::from(Type::String).optional()).optional();
     Schema { name: Some(name.into()), ..list }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+    use std::io::Write as _;
+
+    use allocation_counter::measure;
+    use rivule_format::{JavaSink as _, write_java};
+    use serde::Serialize;
+
+    use super::Spill;
+
+    #[derive(Serialize)]
+    struct Long {
+        #[serde(rename = "field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x1")]
+        none: Option<i32>,
+        #[serde(rename = "field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x2")]
+        some: Option<i32>,
+    }
+
+    #[test]
+    fn a_spill_rewinds_held_and_spilled_bytes() -> Result<(), Box<dyn StdError>> {
+        let mut spill = Spill::default();
+        spill.write_all(b"ab")?;
+        spill.write_all(&[b'x'; 2000])?;
+        spill.rewind(2);
+        assert_eq!(spill.bytes(), b"ab");
+        spill.rewind(0);
+        spill.write_all(b"c")?;
+        assert_eq!(spill.bytes(), b"c");
+        Ok(())
+    }
+
+    #[test]
+    fn long_field_names_in_a_spill_use_no_heap() -> Result<(), Box<dyn StdError>> {
+        let value = [Long { none: None, some: Some(3) }];
+        let mut spill = Spill::default();
+        let mut result = Ok(());
+        let heap = measure(|| result = write_java(&value, &mut spill));
+        result?;
+        let expected =
+            "[Struct{field_name_longer_than_sixty_four_bytes_which_postgres_never_allows_x2=3}]";
+        assert_eq!((str::from_utf8(spill.bytes())?, heap.count_total), (expected, 0));
+        Ok(())
+    }
 }
