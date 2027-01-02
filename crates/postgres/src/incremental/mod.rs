@@ -197,14 +197,22 @@ pub fn signal(change: RowChange<'_>, config: &Config) -> Option<Signal> {
         _ => return None,
     };
     let mut data =
-        Tuple::data(row).map(|datum| if let Datum::Text(text) = datum { text } else { "" });
+        Tuple::data(row).map(|datum| if let Datum::Text(text) = datum { Some(text) } else { None });
     let [id, kind, text] = [data.next()?, data.next()?, data.next()?];
     if data.next().is_some() {
         tracing::warn!("the signal table must have three columns");
         return None;
     }
-    let (kind, text) = if deleted { (Mark::Close.name(), "") } else { (kind, text) };
-    Signal::new(id, kind, text).inspect_err(|error| ignored(id, kind, error)).ok()
+    if !deleted {
+        return Signal::received(id, kind, text.unwrap_or_default());
+    }
+    let Some(id) = id else {
+        let error = "java.lang.NullPointerException";
+        tracing::warn!(error, "Exception while preparing to process the signal");
+        return None;
+    };
+    let id = id.replace("open", "close");
+    Signal::received(id.as_str(), Some(Mark::Close.name()), text.unwrap_or_default())
 }
 
 fn ignored(id: &str, kind: &str, error: &SignalError) {

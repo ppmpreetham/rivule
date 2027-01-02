@@ -55,6 +55,7 @@ pub struct Site<'a> {
 #[derive(Debug, Clone, Copy)]
 pub enum Fault {
     Convert,
+    Missing,
     Unexpected,
     Binary,
     Required,
@@ -102,7 +103,7 @@ impl Display for Failed<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let Site { table, column, setup } = self.site;
         match self.fault {
-            Fault::Convert => write!(
+            Fault::Convert | Fault::Missing => write!(
                 f,
                 "Failed to properly convert data value for '{table}.{column}' of type {}",
                 self.field.type_name()

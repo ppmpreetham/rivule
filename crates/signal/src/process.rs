@@ -35,23 +35,7 @@ impl InProcess {
 
     pub(super) fn read(&self) -> Option<Signal> {
         let Sent { id, kind, data } = self.signals.lock().ok()?.try_recv().ok()?;
-        match Signal::new(&*id, &kind, &data) {
-            Ok(signal) => Some(signal),
-            Err(_) if !Signal::known(&kind) => {
-                tracing::warn!(
-                    "Signal '{id}' has been received but the type '{kind}' is not recognized"
-                );
-                None
-            }
-            Err(error) => {
-                let cause: &dyn std::error::Error = &error;
-                tracing::warn!(
-                    error = cause,
-                    "Signal '{id}' has been received but the data '{data}' cannot be parsed"
-                );
-                None
-            }
-        }
+        Signal::received(&*id, Some(&kind), &data)
     }
 
     pub(super) fn close(&self) {
@@ -77,6 +61,7 @@ impl Signaler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Action;
     use super::{Error, InProcess};
 
     #[test]
@@ -114,10 +99,17 @@ mod tests {
         channel.signaler().signal("2", "custom", "{").expect("accepted");
         channel.signaler().signal("3", "custom", "{}").expect("accepted");
         channel.signaler().signal("4", "log", r#"{"message":"a"}"#).expect("accepted");
+        channel.signaler().signal("5", "log", r#"{"message":"b"} rest"#).expect("accepted");
+        channel.signaler().signal("6", "pause-snapshot", "[1]").expect("accepted");
+        channel.signaler().signal("7", "pause-snapshot", " ").expect("accepted");
         assert!(channel.read().is_none());
         assert!(channel.read().is_none());
-        assert_eq!(channel.read().expect("unknown types pass").kind, "custom");
+        assert!(channel.read().is_none());
         assert_eq!(channel.read().expect("parsed").id(), "4");
+        let first = channel.read().expect("the first object is read, as Jackson's reader");
+        assert!(matches!(first.action(), Ok(Action::Log(message)) if message == "b"));
+        assert!(channel.read().is_none());
+        assert!(channel.read().is_none());
         assert!(channel.read().is_none());
     }
 }
