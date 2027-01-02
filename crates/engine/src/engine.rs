@@ -8,7 +8,7 @@ use bumpalo::Bump;
 use rivule_config::{Properties, ignored_option};
 use rivule_core::{
     Adjuster, Adjustment, Change, Chunk, Description, FieldNamers, Fields, Form, NameKind,
-    Operation, Row, Source, java_utf8_in_place,
+    Operation, Row, Source, Type, java_utf8_in_place,
 };
 use rivule_format::{Codec, Format, NULL_HEADER, Plain as PlainFormat};
 use rivule_sink::{Batch, Body, Demands, Draft, Sink};
@@ -20,11 +20,11 @@ use uuid::Uuid;
 
 use super::Error;
 use super::channel::{
-    Announcement, Channel, Dropping, Known, Layout, List, Path, Paths, Table, Tombstone, Trace,
-    chunk_names, late,
+    Announcement, Cast, Channel, Dropping, Known, Layout, List, Path, Paths, Table, Tombstone,
+    Trace, chunk_names, late,
 };
 use super::claim::{Claimed, Oversized, Request};
-use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Found, Unregistered};
+use super::cloud::{Body as CloudBody, Clouded, Event as Cloud, Unregistered};
 use super::context::{Retabled, Stamp, envelope_schema};
 use super::edit::{Edited, Edits, STRINGIFIED, Texted};
 use super::enforce::{Cut, Cuts, Enforcing, Sizes};
@@ -35,11 +35,11 @@ use super::metrics::Meters;
 use super::naming::Naming;
 use super::neo4j::{CudValue, Verdict};
 use super::notification::{Notice, Notifier};
-use super::outbox::{Envelopes, Value};
+use super::outbox::{Envelopes, Value, cast, java_class};
 use super::settings::Settings;
 use super::span::{Carried, Tracer, context};
 use super::transaction::{self, Block, Collection, Part, Position, Status};
-use super::transform::{Input, Names};
+use super::transform::{Input, Names, Unwrap};
 use super::tree::Question;
 use super::view::{Changes, Extra, Keyed};
 use super::view::{Event, Single, View};
@@ -54,6 +54,7 @@ const KNOWN: [&str; 7] = [
     "shutdown.on.completion",
 ];
 const ROUTES: usize = 10_000;
+const LIST: &str = "java.util.List";
 
 fn known(properties: &Properties, key: &str) -> bool {
     KNOWN.iter().any(|known| match key.strip_prefix(known) {
@@ -828,6 +829,23 @@ fn write_traced(layout: &Layout, draft: &mut Draft<'_>, carried: &Carried) -> Re
     Ok(())
 }
 
+fn uncast<S: Source>(
+    unwrap: &Unwrap,
+    cast: Option<Cast>,
+    stamp: &Stamp<S>,
+    scratch: &mut Vec<u8>,
+) -> Option<&'static str> {
+    match cast? {
+        Cast::Context => Some(java_class(Type::String, None)),
+        Cast::Header(at, class) => {
+            scratch.clear();
+            let single = Single { of: unwrap.headers.get(at)?, stamp, form: STRINGIFIED };
+            let written = serde_json::to_writer(&mut *scratch, &single);
+            (written.is_err() || scratch.as_slice() != b"null").then_some(class)
+        }
+    }
+}
+
 fn write_additions<R: Row, S: Source>(
     layout: &Layout,
     draft: &mut Draft<'_>,
@@ -895,7 +913,7 @@ fn write_cloud<R: Row, S: Source>(
     if body.empty(cloud) {
         return Ok(None);
     }
-    let Some(found) = Found::read(&cloud.codec, |name| draft.last_header(name), scratch)? else {
+    let Some(found) = cloud.found(|name| draft.last_header(name), scratch)? else {
         return Ok(None);
     };
     let named = match found.name(scratch)? {
@@ -1207,6 +1225,9 @@ fn write<'c, R: Row, S: Source>(
         Enforced::Skip => return Ok(None),
         Enforced::Claim(request) => return Ok(Some(Pending::Claim(request))),
     };
+    if let Some(class) = unwrap.and_then(|unwrap| uncast(unwrap, table.cast, stamp, scratch)) {
+        return Err(Error::DropHeader(cast(class, LIST).into()));
+    }
     let dropped = table.dropping.as_deref().and_then(Dropping::current);
     let mut draft = batch.draft(&table.address.topic);
     draft.partition(table.partition.iter().rev().find_map(|router| {
@@ -2116,6 +2137,53 @@ mod tests {
         let created = engine.emit(&channel, Change::Create(Counted), origin, None).await;
         let failed = created.err().map(|error| error.to_string());
         assert_eq!(failed.as_deref(), Some("Field 'n' is not of type STRING"));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_drop_header_without_a_list_fails_each_event_it_holds_a_value_for()
+    -> Result<(), Box<dyn StdError>> {
+        let mut found = Vec::new();
+        for (headers, header, context) in [
+            ("op", "__op", false),
+            ("ts_ms", "__ts_ms", false),
+            ("transaction.id:tx", "__tx", false),
+            ("op", "__debezium.context.taskId", true),
+        ] {
+            let text = format!(
+                "debezium.source.topic.prefix=t\n\
+                debezium.source.offset.storage=org.apache.kafka.connect.storage.MemoryOffsetBackingStore\n\
+                debezium.source.extended.headers.enabled={context}\n\
+                debezium.transforms=u\n\
+                debezium.transforms.u.type=io.debezium.transforms.ExtractNewRecordState\n\
+                debezium.transforms.u.add.headers={headers}\n\
+                debezium.transforms.u.delete.tombstone.handling.mode=drop\n\
+                debezium.transforms.u.drop.fields.header.name={header}\n"
+            );
+            let mut engine = Engine::open(&Properties::parse(&text)?, "test", leaked()).await?;
+            let description = Description {
+                topic: "t.a",
+                database: None,
+                table: Some("a"),
+                key: Some(schema()),
+                row: schema().optional(),
+                chunk: None,
+            };
+            let channel = engine.define(description).await?;
+            let origin = Origin { name: "n" };
+            let deleted = engine.emit(&channel, Change::Delete(Line("x")), origin, None).await;
+            assert!(deleted.is_ok(), "{deleted:?}");
+            let created = engine.emit(&channel, Change::Create(Line("x")), origin, None).await;
+            found.push(created.err().map(|error| error.to_string()));
+        }
+        let cast = |class: &str| {
+            Some(format!(
+                "class {class} cannot be cast to class java.util.List ({class} and java.util.List are in module java.base of loader 'bootstrap')"
+            ))
+        };
+        let expected =
+            [cast("java.lang.String"), cast("java.lang.Long"), None, cast("java.lang.String")];
+        assert_eq!(found, expected);
         Ok(())
     }
 
@@ -3048,7 +3116,8 @@ mod tests {
         let channel = engine.define(description()).await?;
         let failed = engine.emit(&channel, Change::Create(Line("x")), source, None).await;
         let error = failed.err().map(|error| error.to_string()).unwrap_or_default();
-        assert!(error.contains("Header `source` is not a struct"), "{error}");
+        let cast = "class java.lang.String cannot be cast to class org.apache.kafka.connect.data.Struct (java.lang.String is in module java.base of loader 'bootstrap'; org.apache.kafka.connect.data.Struct is in unnamed module of loader 'app')";
+        assert_eq!(error, cast);
         Ok(())
     }
 
@@ -3171,7 +3240,7 @@ mod tests {
         use rivule_core::Operation;
         use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin};
 
-        use crate::cloud::{Body, Clouded as Cloud, Event as Clouding, Found};
+        use crate::cloud::{Body, Clouded as Cloud, Event as Clouding};
         use crate::context::Stamp;
         use crate::edit::Edits;
         use crate::lift::Lifts;
@@ -3212,7 +3281,7 @@ mod tests {
         let write = |scratch: &mut Vec<u8>, written: &mut Vec<u8>| {
             scratch.clear();
             written.clear();
-            let found = Found::read(&cloud.codec, header, scratch)?.ok_or("no event")?;
+            let found = cloud.found(header, scratch)?.ok_or("no event")?;
             let meta = &found.meta(scratch, &cloud, None)?;
             let body = Body { event: &record, unwrap: None, stamp: &stamp, extra };
             let event = Clouding { cloud: &cloud, body, form: Form::TEXT, encoded: &[], meta };

@@ -104,7 +104,7 @@ pub enum Error {
     Placement(Box<str>),
     #[error("an outbox row has no value to route by")]
     OutboxRoute,
-    #[error("the header {0} of drop.fields.header.name holds no list of fields")]
+    #[error("{0}")]
     DropHeader(Box<str>),
     #[error("{0}")]
     RouteField(Box<str>),

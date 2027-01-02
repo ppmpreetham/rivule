@@ -3,8 +3,10 @@ use std::io;
 use std::ops::Range;
 
 use arrayvec::{ArrayString, ArrayVec};
+use base64::Engine as _;
 use base64::display::Base64Display;
 use base64::engine::general_purpose::STANDARD;
+use hashlink::LruCache;
 use hifijson::escape::{Error as Escape, Lex as _};
 use hifijson::str::Error::{Escape as Escaped, Utf8};
 use hifijson::str::LexWrite as _;
@@ -14,7 +16,7 @@ use rivule_core::{Form, Row, Schema, Source, Type, java_calendar, serialize_text
 use rivule_format::{
     CloudCodec, CloudData, CloudOrigin, Codec, JavaSink, extension_name, write_java, write_json,
 };
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as _, SerializeMap};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::error::Category;
@@ -30,7 +32,11 @@ use super::transform::Unwrap;
 use super::view::{Event as Record, Extra, View};
 
 const SOURCE_FIELDS: usize = 64;
+const NAMES: usize = 1000;
 const LONG: &str = "java.lang.Long";
+const STRUCT: &str = "org.apache.kafka.connect.data.Struct";
+const UNTIMED_NPE: &str = r#"Cannot invoke "java.lang.Long.longValue()" because the return value of "io.debezium.converters.spi.CloudEventsMaker.sourceField(String)" is null"#;
+const UNSOURCED_NPE: &str = r#"Cannot invoke "org.apache.kafka.connect.data.Struct.getString(String)" because "source" is null"#;
 const ORDERS: [&str; 2] = ["transaction.total_order", "transaction.data_collection_order"];
 const UNTRANSACTED: &str = "Field 'transaction' is not of type STRUCT";
 const UNTIMED: &str = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
@@ -55,7 +61,7 @@ pub struct Clouded {
     connector: Box<str>,
     id: &'static [&'static str],
     named_event: bool,
-    names: hashbrown::HashMap<Box<str>, Named>,
+    names: LruCache<Box<str>, Named>,
     anonymous: Option<Named>,
 }
 
@@ -79,7 +85,7 @@ impl Clouded {
         });
         let transaction = FIELDS.map(|field| label(&format!("tx{field}")));
         let connector = connector(&S::schema()).into();
-        let (names, anonymous) = (hashbrown::HashMap::new(), None);
+        let (names, anonymous) = (LruCache::new(NAMES), None);
         let id = S::CLOUD_ID;
         Self { codec, extensions, transaction, connector, id, named_event, names, anonymous }
     }
@@ -104,9 +110,17 @@ impl Clouded {
     #[must_use]
     pub fn named(&self, name: Option<&str>) -> Option<&Named> {
         match name {
-            Some(name) => self.names.get(name),
+            Some(name) => self.names.peek(name),
             None => self.anonymous.as_ref(),
         }
+    }
+
+    pub fn found<'h>(
+        &self,
+        header: impl Fn(&str) -> Option<&'h [u8]>,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Found>, rivule_format::Error> {
+        Found::read((&self.codec, &self.connector), header, out)
     }
 
     pub fn remember(&mut self, name: Option<Box<str>>, (codec, schema): (Codec, Box<str>)) {
@@ -530,14 +544,6 @@ struct Enveloped<'a, T> {
 }
 
 #[derive(Deserialize)]
-struct Shape<'a> {
-    #[serde(rename = "type", default, borrow)]
-    kind: Option<&'a str>,
-    #[serde(default, borrow)]
-    fields: Listed<'a>,
-}
-
-#[derive(Deserialize)]
 struct Typed<'a> {
     #[serde(default, borrow)]
     field: &'a str,
@@ -664,35 +670,233 @@ fn enveloped<'h, T: Deserialize<'h>>(
     })
 }
 
-fn payload<'h>(
-    name: &str,
-    header: Option<&'h [u8]>,
-) -> Result<Option<&'h RawValue>, rivule_format::Error> {
-    let Some(bytes) = header else { return Ok(None) };
-    let Enveloped::<IgnoredAny> { payload, .. } = enveloped(bytes)?;
-    if payload.get() == "null" {
-        return Ok(None);
-    }
-    if !payload.get().starts_with('"') {
-        return Err(failed(format!("Header `{name}` is not a string")));
-    }
-    Ok(Some(payload))
+#[derive(Deserialize)]
+struct Declared<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    optional: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    name: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    default: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    keys: Option<Keys<'a>>,
+    #[serde(default, borrow)]
+    items: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    values: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    parameters: Option<Parameters<'a>>,
+    #[serde(default, borrow)]
+    fields: Listed<'a>,
 }
 
-fn structure<'h>(
-    name: &str,
-    bytes: &'h [u8],
-) -> Result<Option<(Listed<'h>, Entries<'h>)>, rivule_format::Error> {
-    let Enveloped::<Option<Shape<'h>>> { schema, payload } = enveloped(bytes)?;
-    if payload.get() == "null" {
-        return Ok(None);
+#[derive(Deserialize)]
+struct Parameters<'a> {
+    #[serde(default, borrow)]
+    scale: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct Keys<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<&'a RawValue>,
+}
+
+fn node(raw: &RawValue) -> &'static str {
+    match raw.get().as_bytes().first() {
+        Some(b'"') => "STRING",
+        Some(b'{') => "OBJECT",
+        Some(b'[') => "ARRAY",
+        Some(b't' | b'f') => "BOOLEAN",
+        Some(b'n') | None => "NULL",
+        Some(_) => "NUMBER",
     }
-    let not_struct = || failed(format!("Header `{name}` is not a struct"));
-    let shape = schema.filter(|shape| shape.kind == Some("struct")).ok_or_else(not_struct)?;
-    if !payload.get().starts_with('{') {
-        return Err(not_struct());
+}
+
+fn textual(raw: Option<&RawValue>) -> Option<&str> {
+    raw.and_then(|raw| raw.get().strip_prefix('"')?.strip_suffix('"'))
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a struct header's fields stay on the stack so reading it does not allocate"
+)]
+enum Converted<'h> {
+    Null,
+    Text(&'h RawValue),
+    Object(&'static str, Option<Declared<'h>>, &'h RawValue),
+}
+
+fn schemaless(payload: &RawValue) -> Converted<'_> {
+    let integral = !payload.get().contains(['.', 'e', 'E']);
+    let class = match node(payload) {
+        "STRING" => return Converted::Text(payload),
+        "NULL" => return Converted::Null,
+        "BOOLEAN" => "java.lang.Boolean",
+        "NUMBER" if integral => LONG,
+        "NUMBER" => "java.lang.Double",
+        "ARRAY" => "java.util.ArrayList",
+        _ => "java.util.HashMap",
+    };
+    Converted::Object(class, None, payload)
+}
+
+fn converted(bytes: &[u8]) -> Result<Converted<'_>, rivule_format::Error> {
+    let Enveloped::<Option<Declared<'_>>> { schema, payload } = enveloped(bytes)?;
+    let Some(schema) = schema else { return Ok(schemaless(payload)) };
+    let kind = textual(schema.kind).ok_or_else(|| failed("Schema must contain 'type' field"))?;
+    let lower = !kind.bytes().any(|letter| letter.is_ascii_uppercase());
+    let kind = Type::from_name(kind)
+        .filter(|_| lower)
+        .ok_or_else(|| failed(format!("Unknown schema type: {kind}")))?;
+    match kind {
+        Type::Array if schema.items.is_none_or(|items| items.get() == "null") => {
+            return Err(failed("Array schema did not specify the element type"));
+        }
+        Type::Map if schema.keys.is_none() => {
+            return Err(failed("Map schema did not specify the key type"));
+        }
+        Type::Map if schema.values.is_none_or(|values| values.get() == "null") => {
+            return Err(failed("Map schema did not specify the value type"));
+        }
+        _ => {}
     }
-    Ok(Some((shape.fields, serde_json::from_str(payload.get())?)))
+    let payload = match (node(payload), schema.default) {
+        ("NULL", Some(default)) if default.get() != "null" => default,
+        ("NULL", _) if schema.optional.is_some_and(|raw| raw.get() == "true") => {
+            return Ok(Converted::Null);
+        }
+        ("NULL", _) => {
+            return Err(failed(format!("Invalid null value for required {} field", kind.name())));
+        }
+        _ => payload,
+    };
+    let found = node(payload);
+    if let Some(class) = logical(&schema, payload)? {
+        return Ok(Converted::Object(class, Some(schema), payload));
+    }
+    match kind {
+        Type::String if found == "STRING" => return Ok(Converted::Text(payload)),
+        Type::String => return Ok(Converted::Null),
+        Type::Struct if found != "OBJECT" => {
+            return Err(failed(format!(
+                "Structs should be encoded as JSON objects, but found {found}"
+            )));
+        }
+        Type::Map => {
+            let keys = schema.keys.as_ref().and_then(|keys| textual(keys.kind));
+            match (keys == Some("string"), found) {
+                (true, "OBJECT") | (false, "ARRAY") => {}
+                (true, _) => {
+                    return Err(failed(format!(
+                        "Maps with string fields should be encoded as JSON objects, but found {found}"
+                    )));
+                }
+                (false, _) => {
+                    return Err(failed(format!(
+                        "Maps with non-string fields should be encoded as JSON array of tuples, but found {found}"
+                    )));
+                }
+            }
+        }
+        Type::Bytes if found != "STRING" => return Ok(Converted::Null),
+        Type::Bytes => {
+            let text = textual(Some(payload)).unwrap_or_default();
+            if STANDARD.decode(text).is_err() {
+                return Err(failed("Invalid bytes field"));
+            }
+        }
+        _ => {}
+    }
+    let class = match (kind, textual(schema.name)) {
+        (Type::Bytes, name) if name != Some(DECIMAL) => "[B",
+        (kind, name) => java_class(kind, name),
+    };
+    Ok(Converted::Object(class, Some(schema), payload))
+}
+
+fn logical(
+    schema: &Declared<'_>,
+    payload: &RawValue,
+) -> Result<Option<&'static str>, rivule_format::Error> {
+    let found = node(payload);
+    let integral = found == "NUMBER" && !payload.get().contains(['.', 'e', 'E']);
+    let (label, whole) = match textual(schema.name) {
+        Some(DECIMAL) => {
+            return match found {
+                "NUMBER" => Ok(Some("java.math.BigDecimal")),
+                "STRING" => {
+                    let scale = schema.parameters.as_ref().and_then(|of| textual(of.scale));
+                    let scaled = scale.is_some_and(|scale| scale.parse::<i32>().is_ok());
+                    let bytes = STANDARD.decode(textual(Some(payload)).unwrap_or_default());
+                    if !bytes.is_ok_and(|bytes| !bytes.is_empty()) || !scaled {
+                        return Err(failed("Invalid bytes for Decimal field"));
+                    }
+                    Ok(Some("java.math.BigDecimal"))
+                }
+                _ => Err(failed(format!(
+                    "Invalid type for Decimal, underlying representation should be numeric or bytes but was {found}"
+                ))),
+            };
+        }
+        Some("org.apache.kafka.connect.data.Date") => {
+            ("Date", integral && payload.get().parse::<i32>().is_ok())
+        }
+        Some("org.apache.kafka.connect.data.Time") => {
+            ("Time", integral && payload.get().parse::<i32>().is_ok())
+        }
+        Some("org.apache.kafka.connect.data.Timestamp") => ("Timestamp", integral),
+        _ => return Ok(None),
+    };
+    if whole {
+        return Ok(Some("java.util.Date"));
+    }
+    let wanted = if label == "Timestamp" { "integral" } else { "integer" };
+    Err(failed(format!(
+        "Invalid type for {label}, underlying representation should be {wanted} but was {found}"
+    )))
+}
+
+fn payload(header: Option<&[u8]>) -> Result<Option<&RawValue>, rivule_format::Error> {
+    let Some(bytes) = header else { return Ok(None) };
+    match converted(bytes)? {
+        Converted::Null => Ok(None),
+        Converted::Text(raw) => Ok(Some(raw)),
+        Converted::Object(class, ..) => Err(failed(cast(class, "java.lang.String"))),
+    }
+}
+
+fn structure(bytes: &[u8]) -> Result<Option<(Listed<'_>, Entries<'_>)>, rivule_format::Error> {
+    match converted(bytes)? {
+        Converted::Null => Ok(None),
+        Converted::Object(STRUCT, Some(schema), payload) => {
+            Ok(Some((schema.fields, serde_json::from_str(payload.get())?)))
+        }
+        Converted::Text(_) => Err(failed(cast("java.lang.String", STRUCT))),
+        Converted::Object(class, ..) => Err(failed(cast(class, STRUCT))),
+    }
+}
+
+fn provided(source: &[u8], connector: &str) -> Result<(), rivule_format::Error> {
+    let (fields, entries) = structure(source)?.ok_or_else(|| failed(UNSOURCED_NPE))?;
+    let source = carried(&fields, &entries)?;
+    let entry = source.0.iter().find(|entry| entry.name == "connector");
+    let entry = entry.ok_or_else(|| failed("connector is not a valid field name"))?;
+    if entry.kind != "string" {
+        return Err(failed("Field 'connector' is not of type STRING"));
+    }
+    if entry.value.is(connector) {
+        return Ok(());
+    }
+    let unusable = |name: &dyn Display| {
+        failed(format!("No usable CloudEvents converters for connector type \"{name}\""))
+    };
+    Err(match entry.value {
+        Scalar::Text(raw) => unusable(&Unescaped(raw)),
+        _ => unusable(&"null"),
+    })
 }
 
 fn carried<'h>(
@@ -725,7 +929,7 @@ fn text(
     if header.is_none() && !optional {
         return Err(failed(format!("Header `{name}` was not provided")));
     }
-    let raw = payload(name, header)?.ok_or_else(|| required(field))?;
+    let raw = payload(header)?.ok_or_else(|| required(field))?;
     let start = out.len();
     unescape(raw, out)?;
     Ok(start..out.len())
@@ -785,7 +989,7 @@ fn slice<'o>(
 
 impl Found {
     pub fn read<'h>(
-        codec: &CloudCodec,
+        (codec, connector): (&CloudCodec, &str),
         header: impl Fn(&str) -> Option<&'h [u8]>,
         out: &mut Vec<u8>,
     ) -> Result<Option<Self>, rivule_format::Error> {
@@ -795,6 +999,7 @@ impl Found {
             let (Some(source), Some(op)) = (header("source"), header("op")) else {
                 return Ok(None);
             };
+            provided(source, connector)?;
             found.source = Some(copy(source, out));
             found.op = Some(copy(op, out));
             found.transaction = header("transaction").map(|bytes| copy(bytes, out));
@@ -835,7 +1040,7 @@ impl Found {
         if bytes.is_none() {
             return Err(failed("Header `dataSchemaName` was not provided"));
         }
-        let raw = payload("dataSchemaName", bytes)?;
+        let raw = payload(bytes)?;
         match &codec.data {
             CloudData::JsonSchema { text, name: Some(name) } => {
                 let (text, start) = (text.get(), out.len());
@@ -910,23 +1115,10 @@ impl Found {
         out: &'a [u8],
         cloud: &Clouded,
     ) -> Result<Headed<'a>, rivule_format::Error> {
-        let (fields, entries) = structure("source", source)?
-            .ok_or_else(|| failed("Header `source` holds no struct"))?;
+        let (fields, entries) = structure(source)?.ok_or_else(|| failed(UNSOURCED_NPE))?;
         let source = carried(&fields, &entries)?;
-        let connector = source.get("connector");
-        if !connector.is_some_and(|connector| connector.is(&cloud.connector)) {
-            let unusable = |name: &dyn Display| {
-                failed(format!("No usable CloudEvents converters for connector type \"{name}\""))
-            };
-            return Err(match connector {
-                None => failed("connector is not a valid field name"),
-                Some(Scalar::Null) => unusable(&"null"),
-                Some(Scalar::Text(raw)) => unusable(&Unescaped(raw)),
-                Some(_) => failed("connector is not a STRING field"),
-            });
-        }
         let transaction = match &self.transaction {
-            Some(range) => structure("transaction", &out[range.start..range.end])?
+            Some(range) => structure(&out[range.start..range.end])?
                 .map(|(fields, entries)| carried(&fields, &entries))
                 .transpose()?,
             None => None,
@@ -945,13 +1137,21 @@ impl Found {
         }
         let generated = cloud.codec.metadata.id == CloudOrigin::Generate;
         Self::present(&source, cloud.id.iter().copied().filter(|_| generated))?;
-        Self::present(&source, ["name", "ts_ms"])?;
-        if !matches!(source.get("ts_ms"), Some(Scalar::Int(_))) {
-            return Err(failed("ts_ms of the `source` header is not a number"));
+        let entry = |field| source.0.iter().find(|entry| entry.name == field);
+        Self::present(&source, ["name"])?;
+        if entry("name").is_some_and(|name| name.kind != "string") {
+            return Err(failed("Field 'name' is not of type STRING"));
+        }
+        let time = entry("ts_ms").ok_or_else(|| failed("ts_ms is not a valid field name"))?;
+        match &time.value {
+            Scalar::Null => return Err(failed(UNTIMED_NPE)),
+            _ if time.kind != "int64" => time.checked(true, "STRING", &"ts_ms")?,
+            Scalar::Int(_) => {}
+            _ => return Err(failed("ts_ms of the `source` header is not a number")),
         }
         let op = match (&cloud.extensions, &self.op) {
             (Some(_), Some(range)) => {
-                let raw = payload("op", Some(&out[range.start..range.end]))?;
+                let raw = payload(Some(&out[range.start..range.end]))?;
                 Some(Scalar::parse(raw.ok_or_else(|| required("iodebeziumop"))?)?)
             }
             _ => None,
@@ -1136,7 +1336,7 @@ mod tests {
     use rivule_format::{CloudCodec, CloudData, CloudMetadata, CloudOrigin, Codec};
     use serde_json::value::RawValue;
 
-    use super::{Clouded, Found, Meta, Rfc3339, Scalar, label};
+    use super::{Clouded, Found, Meta, Rfc3339, Scalar, cast, label};
     use crate::transaction::FIELDS;
 
     #[test]
@@ -1190,7 +1390,7 @@ mod tests {
             connector: "test".into(),
             id: &["name", "lsn"],
             named_event: false,
-            names: hashbrown::HashMap::new(),
+            names: hashlink::LruCache::new(super::NAMES),
             anonymous: None,
         }
     }
@@ -1212,7 +1412,8 @@ mod tests {
         let header = |name: &str| {
             headers.iter().rev().find(|(key, _)| *key == name).map(|(_, value)| *value)
         };
-        let found = Found::read(codec, header, &mut out).map_err(|error| error.to_string())?;
+        let found =
+            Found::read((codec, "test"), header, &mut out).map_err(|error| error.to_string())?;
         Ok((out, found.ok_or("no event")?))
     }
 
@@ -1263,7 +1464,8 @@ mod tests {
         let header = |name: &str| (name == "id").then_some(&id[..]);
         let mut out = Vec::with_capacity(256);
         let mut found = None;
-        let heap = measure(|| found = Found::read(&codec, header, &mut out).ok().flatten());
+        let heap =
+            measure(|| found = Found::read((&codec, "test"), header, &mut out).ok().flatten());
         assert_eq!(heap.count_total, 0);
         let found = found.ok_or("no event")?;
         let cloud = clouded(codec, false);
@@ -1308,7 +1510,9 @@ mod tests {
         let mut codec = codec(metadata)?;
         let header = |_: &str| None;
         let failure = |codec: &CloudCodec| {
-            Found::read(codec, header, &mut Vec::new()).err().map(|error| error.to_string())
+            Found::read((codec, "test"), header, &mut Vec::new())
+                .err()
+                .map(|error| error.to_string())
         };
         assert_eq!(failure(&codec).as_deref(), Some("Header `id` was not provided"));
         codec.data = CloudData::Json;
@@ -1334,7 +1538,62 @@ mod tests {
         let text = failure(id, &[("id", b"x")]);
         assert!(text.is_some_and(|error| error.ends_with("serialization error: ")));
         let list = failure(id, &[("id", br#"{"schema":null,"payload":["a"]}"#)]);
-        assert_eq!(list.as_deref(), Some("Header `id` is not a string"));
+        let class = |class: &str| Some(cast(class, "java.lang.String"));
+        assert_eq!(list, class("java.util.ArrayList"));
+        let changed = br#"{"schema":{"type":"array","items":{"type":"string"}},"payload":["a"]}"#;
+        assert_eq!(failure(id, &[("id", changed)]), class("java.util.ArrayList"));
+        let number = br#"{"schema":{"type":"int32"},"payload":"7"}"#;
+        assert_eq!(failure(id, &[("id", number)]), class("java.lang.Integer"));
+        let bytes = br#"{"schema":{"type":"bytes"},"payload":"AQI="}"#;
+        assert_eq!(failure(id, &[("id", bytes)]), class("[B"));
+        let broken = br#"{"schema":{"type":"bytes"},"payload":"!"}"#;
+        assert_eq!(failure(id, &[("id", broken)]).as_deref(), Some("Invalid bytes field"));
+        let decimal = br#"{"schema":{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"2"}},"payload":"AQI="}"#;
+        assert_eq!(failure(id, &[("id", decimal)]), class("java.math.BigDecimal"));
+        let unscaled = br#"{"schema":{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal"},"payload":"AQI="}"#;
+        let invalid = "Invalid bytes for Decimal field";
+        assert_eq!(failure(id, &[("id", unscaled)]).as_deref(), Some(invalid));
+        let dated = br#"{"schema":{"type":"int32","name":"org.apache.kafka.connect.data.Date"},"payload":"x"}"#;
+        let invalid =
+            "Invalid type for Date, underlying representation should be integer but was STRING";
+        assert_eq!(failure(id, &[("id", dated)]).as_deref(), Some(invalid));
+        let stamped = br#"{"schema":{"type":"int64","name":"org.apache.kafka.connect.data.Timestamp"},"payload":5000000000}"#;
+        assert_eq!(failure(id, &[("id", stamped)]), class("java.util.Date"));
+        let empty = br#"{"schema":{"type":"bytes","name":"org.apache.kafka.connect.data.Decimal","parameters":{"scale":"2"}},"payload":""}"#;
+        let invalid = "Invalid bytes for Decimal field";
+        assert_eq!(failure(id, &[("id", empty)]).as_deref(), Some(invalid));
+        let valueless = br#"{"schema":{"type":"map","keys":{"type":"string"}},"payload":null}"#;
+        let invalid = "Map schema did not specify the value type";
+        assert_eq!(failure(id, &[("id", valueless)]).as_deref(), Some(invalid));
+        let keyless = br#"{"schema":{"type":"map","values":{"type":"string"}},"payload":null}"#;
+        let invalid = "Map schema did not specify the key type";
+        assert_eq!(failure(id, &[("id", keyless)]).as_deref(), Some(invalid));
+        let required_id =
+            "Invalid value: null used for required field: \"id\", schema type: STRING";
+        let texted = br#"{"schema":{"type":"string","optional":true},"payload":[1]}"#;
+        assert_eq!(failure(id, &[("id", texted)]).as_deref(), Some(required_id));
+        let nulled = br#"{"schema":{"type":"int32","optional":true},"payload":null}"#;
+        assert_eq!(failure(id, &[("id", nulled)]).as_deref(), Some(required_id));
+        let strict = br#"{"schema":{"type":"string"},"payload":null}"#;
+        let invalid = "Invalid null value for required STRING field";
+        assert_eq!(failure(id, &[("id", strict)]).as_deref(), Some(invalid));
+        let double = br#"{"schema":{"type":"double"},"payload":null}"#;
+        let invalid = "Invalid null value for required FLOAT64 field";
+        assert_eq!(failure(id, &[("id", double)]).as_deref(), Some(invalid));
+        let defaulted = br#"{"schema":{"type":"string","default":"d"},"payload":null}"#;
+        assert!(failure(id, &[("id", defaulted)]).is_none());
+        let shaped = br#"{"schema":{"type":"struct","fields":[]},"payload":"x"}"#;
+        let object = "Structs should be encoded as JSON objects, but found STRING";
+        assert_eq!(failure(id, &[("id", shaped)]).as_deref(), Some(object));
+        let keyed = br#"{"schema":{"type":"map","keys":{"type":"string"},"values":{"type":"string"}},"payload":[]}"#;
+        let object = "Maps with string fields should be encoded as JSON objects, but found ARRAY";
+        assert_eq!(failure(id, &[("id", keyed)]).as_deref(), Some(object));
+        let unknown = br#"{"schema":{"type":"text"},"payload":"x"}"#;
+        assert_eq!(failure(id, &[("id", unknown)]).as_deref(), Some("Unknown schema type: text"));
+        let flag = failure(id, &[("id", br#"{"schema":null,"payload":true}"#)]);
+        assert_eq!(flag, class("java.lang.Boolean"));
+        let long = failure(id, &[("id", br#"{"schema":null,"payload":12}"#)]);
+        assert_eq!(long, class("java.lang.Long"));
         let value = CloudMetadata { kind: CloudOrigin::Value, ..GENERATED };
         let missing = "Invalid value: null used for required field: \"type\", schema type: STRING";
         assert_eq!(failure(value, &[]).as_deref(), Some(missing));
@@ -1348,7 +1607,7 @@ mod tests {
             let header = |name: &str| {
                 headers.iter().find(|(key, _)| *key == name).map(|(_, value): &(_, &[u8])| *value)
             };
-            assert!(Found::read(&codec, header, &mut out)?.is_none());
+            assert!(Found::read((&codec, "test"), header, &mut out)?.is_none());
         }
         Ok(())
     }
@@ -1374,6 +1633,10 @@ mod tests {
         Ok(())
     }
 
+    const fn other_source() -> &'static [u8] {
+        br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"}]},"payload":{"connector":"mysql"}}"#
+    }
+
     #[test]
     fn bad_header_global_sources_fail() -> Result<(), Box<dyn StdError>> {
         let headed = codec(HEADED)?;
@@ -1383,7 +1646,21 @@ mod tests {
             meta(&cloud, &out, &found).map(|_| ())
         };
         let text = br#"{"schema":{"type":"string","optional":true},"payload":"x"}"#;
-        assert_eq!(failure(text, OP).err().as_deref(), Some("Header `source` is not a struct"));
+        let cast = "class java.lang.String cannot be cast to class org.apache.kafka.connect.data.Struct (java.lang.String is in module java.base of loader 'bootstrap'; org.apache.kafka.connect.data.Struct is in unnamed module of loader 'app')";
+        assert_eq!(failure(text, OP).err().as_deref(), Some(cast));
+        let none = br#"{"schema":{"type":"struct","fields":[],"optional":true},"payload":null}"#;
+        let npe = r#"Cannot invoke "org.apache.kafka.connect.data.Struct.getString(String)" because "source" is null"#;
+        assert_eq!(failure(none, OP).err().as_deref(), Some(npe));
+        let numbered = br#"{"schema":{"type":"struct","fields":[{"type":"int32","field":"connector"}]},"payload":{"connector":1}}"#;
+        let typed = "Field 'connector' is not of type STRING";
+        assert_eq!(failure(numbered, OP).err().as_deref(), Some(typed));
+        let unknown = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":true,"field":"connector"}]},"payload":{"connector":null}}"#;
+        let expected = "No usable CloudEvents converters for connector type \"null\"";
+        assert_eq!(failure(unknown, OP).err().as_deref(), Some(expected));
+        let early = CloudMetadata { id: CloudOrigin::Header, ..HEADED };
+        let first = found(&codec(early)?, &[("source", other_source()), ("op", OP)]).err();
+        let expected = "No usable CloudEvents converters for connector type \"mysql\"";
+        assert_eq!(first.as_deref(), Some(expected));
         let other = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"}]},"payload":{"connector":"mysql"}}"#;
         let expected = "No usable CloudEvents converters for connector type \"mysql\"";
         assert_eq!(failure(other, OP).err().as_deref(), Some(expected));
@@ -1391,6 +1668,18 @@ mod tests {
         let expected =
             "Invalid value: null used for required field: \"iodebeziumop\", schema type: STRING";
         assert_eq!(failure(SOURCE, null).err().as_deref(), Some(expected));
+        let untimed = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"string","field":"name"},{"type":"string","field":"db"},{"type":"int64","optional":true,"field":"ts_ms"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":null}}"#;
+        let npe = r#"Cannot invoke "java.lang.Long.longValue()" because the return value of "io.debezium.converters.spi.CloudEventsMaker.sourceField(String)" is null"#;
+        assert_eq!(failure(untimed, OP).err().as_deref(), Some(npe));
+        let texted = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"string","field":"name"},{"type":"string","field":"db"},{"type":"string","field":"ts_ms"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":"1"}}"#;
+        let typed = "class java.lang.String cannot be cast to class java.lang.Long (java.lang.String and java.lang.Long are in module java.base of loader 'bootstrap')";
+        assert_eq!(failure(texted, OP).err().as_deref(), Some(typed));
+        let unnamed = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"int32","field":"name"},{"type":"string","field":"db"}]},"payload":{"connector":"test","name":1,"db":"d"}}"#;
+        let typed = "Field 'name' is not of type STRING";
+        assert_eq!(failure(unnamed, OP).err().as_deref(), Some(typed));
+        let numbered = br#"{"schema":{"type":"struct","fields":[{"type":"string","field":"connector"},{"type":"int32","field":"name"},{"type":"string","field":"db"},{"type":"int64","field":"ts_ms"}]},"payload":{"connector":"test","name":1,"db":"d","ts_ms":1}}"#;
+        let typed = "Field 'name' is not of type STRING";
+        assert_eq!(failure(numbered, OP).err().as_deref(), Some(typed));
         let nested = br#"{"schema":{"type":"struct","fields":[{"type":"string","optional":false,"field":"connector"},{"type":"string","optional":false,"field":"name"},{"type":"string","optional":false,"field":"db"},{"type":"int64","optional":false,"field":"ts_ms"},{"type":"array","optional":true,"field":"list"}]},"payload":{"connector":"test","name":"n","db":"d","ts_ms":1}}"#;
         let expected =
             "Source field of type ARRAY cannot be converted into CloudEvents extension attribute.";
