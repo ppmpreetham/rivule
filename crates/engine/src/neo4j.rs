@@ -90,6 +90,7 @@ enum Kind {
     Scaled,
     Nested,
     Map,
+    Maps,
     Bytes,
     Element,
 }
@@ -457,6 +458,11 @@ impl Kind {
             (Some("io.debezium.data.VariableScaleDecimal"), _) => Self::Scaled,
             (_, Type::Struct) => Self::Nested,
             (_, Type::Map) => Self::Map,
+            (_, Type::Array)
+                if schema.items.as_ref().is_some_and(|items| items.r#type == Type::Map) =>
+            {
+                Self::Maps
+            }
             (_, Type::Bytes) => Self::Bytes,
             _ => Self::Plain,
         }
@@ -848,8 +854,11 @@ struct Datum<'a, R> {
 
 impl<R: Row> Serialize for Datum<'_, R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let form =
-            if matches!(self.kind, Kind::Bytes | Kind::Map) { Form::TEXT } else { Form::Java };
+        let form = if matches!(self.kind, Kind::Bytes | Kind::Map | Kind::Maps) {
+            Form::TEXT
+        } else {
+            Form::Java
+        };
         match self.row.value(self.at, form) {
             Some(value) if matches!(self.kind, Kind::Map) => serializer.collect_str(&Text(&value)),
             Some(value) if matches!(self.kind, Kind::Nested) => {
@@ -861,11 +870,11 @@ impl<R: Row> Serialize for Datum<'_, R> {
     }
 }
 
-struct Text<'a, T>(&'a T);
+struct Text<'a, T: ?Sized>(&'a T);
 
-impl<T: Serialize> Display for Text<'_, T> {
+impl<T: Serialize + ?Sized> Display for Text<'_, T> {
     fn fmt(&self, f: &mut Formatter<'_>) -> Formatted {
-        json(f, self.0)
+        json(f, &self.0)
     }
 }
 
@@ -1248,6 +1257,7 @@ impl SerError for Failed {
 enum Found {
     Null,
     Map,
+    Struct,
     Value,
 }
 
@@ -1321,7 +1331,7 @@ impl Serializer for Probe {
     }
 
     fn serialize_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeStruct, Found> {
-        Err(Found::Map)
+        Err(Found::Struct)
     }
 }
 
@@ -1330,7 +1340,8 @@ struct Deep<'a, T: ?Sized>(&'a T);
 impl<T: Serialize + ?Sized> Serialize for Deep<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match probe(self.0) {
-            Found::Map => serializer.collect_str(&Text(&Inner(self.0))),
+            Found::Map => serializer.collect_str(&Text(self.0)),
+            Found::Struct => serializer.collect_str(&Text(&Inner(self.0))),
             _ => self.0.serialize(Convert { inner: serializer, kind: Kind::Element }),
         }
     }
@@ -1412,7 +1423,11 @@ impl<S: Serializer> serde::ser::SerializeSeq for Items<S> {
             };
         }
         match self {
-            Self::List(seq) => seq.serialize_element(&Deep(value)),
+            Self::List(seq) => match probe(value) {
+                Found::Struct => seq.serialize_element(&Bean),
+                Found::Map => seq.serialize_element(value),
+                Found::Null | Found::Value => seq.serialize_element(&Deep(value)),
+            },
             Self::Bytes(_, bytes) => {
                 bytes.push(value.serialize(Byte).map_err(S::Error::custom)?);
                 Ok(())
@@ -1437,6 +1452,14 @@ impl<S: Serializer> serde::ser::SerializeSeq for Items<S> {
     }
 }
 
+struct Bean;
+
+impl Serialize for Bean {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde::ser::SerializeMap::end(serializer.serialize_map(Some(0))?)
+    }
+}
+
 struct Byte;
 
 impl Serializer for Byte {
@@ -1452,5 +1475,34 @@ impl Serializer for Byte {
 
     fn serialize_u8(self, value: u8) -> Result<u8, Failed> {
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+
+    use super::{Convert, Kind};
+
+    #[derive(Serialize)]
+    struct Stamp {
+        year: i32,
+    }
+
+    fn written(value: &impl Serialize) -> String {
+        let mut out = Vec::new();
+        let inner = &mut serde_json::Serializer::new(&mut out);
+        value.serialize(Convert { inner, kind: Kind::Plain }).expect("written");
+        String::from_utf8(out).expect("text")
+    }
+
+    #[test]
+    fn list_items_are_written_as_jackson_writes_a_list() {
+        assert_eq!(written(&[Stamp { year: 2020 }, Stamp { year: 1 }].as_slice()), "[{},{}]");
+        let map = BTreeMap::from([("a", Some("b")), ("c", None)]);
+        assert_eq!(written(&[map].as_slice()), r#"[{"a":"b","c":null}]"#);
+        assert_eq!(written(&[Some(1), None].as_slice()), "[1,null]");
     }
 }

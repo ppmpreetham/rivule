@@ -11,11 +11,13 @@ use super::array::Array;
 use super::catalog::qualified;
 use super::config::{Config, Converting};
 use super::error::Error;
-use super::kind::Kind;
+use super::kind::{Clock, Kind, Unit};
 use super::literal::default_text;
 use super::mapping::{Mapped, Mapping, Shaping};
 use super::pgoutput::{Datum, Tuple};
 use super::value::{Failed, Fault, Setup, Site, Value};
+
+const NANOS: Kind = Kind::Timestamp(Clock::Epoch(Unit::Nanos));
 
 pub struct Table {
     pub id: Box<str>,
@@ -195,6 +197,9 @@ impl Field {
 
     fn convert<'a>(&'a self, datum: Datum<'a>, setup: Setup<'a>) -> Result<Value<'a>, Fault> {
         match datum {
+            Datum::Null if self.kind == NANOS && !self.array && !self.optional => {
+                Err(Fault::Missing)
+            }
             Datum::Null => Ok(self.absent(setup)),
             Datum::Text(_) if self.kind == Kind::Unstreamed => Ok(self.absent(setup)),
             Datum::Unchanged => Value::unchanged(self.kind, self.array, setup),
@@ -252,6 +257,15 @@ impl Field {
             (Ok(_), _) => return Ok(()),
         };
         let config = site.setup.config;
+        let missing = matches!(fault, Fault::Missing);
+        if missing && key {
+            let Site { table, column, .. } = site;
+            let name = self.type_name();
+            tracing::error!(
+                "Failed to properly convert key value for '{table}.{column}' of type {name}"
+            );
+        }
+        let key = key && !missing;
         let settled = self.settle(fault, config, key);
         match (fault, &settled) {
             (Fault::Unexpected | Fault::Binary, Settled::Null) => {
@@ -471,7 +485,7 @@ mod tests {
     use serde_json::{Value as Json, json, to_value};
 
     use super::super::config::{Action, Hashing, sample};
-    use super::super::kind::{Calendar, Kind, Spatial, Text, Vector, Width};
+    use super::super::kind::{Calendar, Clock, Kind, Spatial, Text, Unit, Vector, Width};
     use super::super::mapping::Mapping;
     use super::super::pgoutput::{Datum, Frame, Message};
     use super::super::value::{Failed, Setup, Site, Value};
@@ -682,6 +696,32 @@ mod tests {
                 json!([{"x": 1.0, "y": 2.0, "wkb": "AQEAAAAAAAAAAADwPwAAAAAAAABA", "srid": null}, null])
             )
         );
+    }
+
+    #[test]
+    fn a_required_nanosecond_timestamp_without_a_value_fails_like_java_null_conversion() {
+        let nanos = (Kind::Timestamp(Clock::Epoch(Unit::Nanos)), false);
+        let stamp = field(nanos, true, None, "timestamp");
+        assert_eq!(converted("", &stamp, Datum::Null), required("INT64"));
+        assert_eq!(converted(FAIL, &stamp, Datum::Null), failed("timestamp"));
+        let far = Datum::Text("1600-01-01 00:00:00");
+        assert_eq!(converted("", &stamp, far), required("INT64"));
+        let infinite =
+            field(nanos, true, Some("'infinity'::timestamp without time zone"), "timestamp");
+        assert_eq!(converted("", &infinite, Datum::Null), required("INT64"));
+        let second = "'1970-01-01 00:00:01'::timestamp without time zone";
+        let defaulted = field(nanos, true, Some(second), "timestamp");
+        assert_eq!(converted("", &defaulted, Datum::Null), Ok(json!(1_000_000_000)));
+        assert_eq!(converted("", &defaulted, far), Ok(json!(1_000_000_000)));
+        assert_eq!(emitted(FAIL, &defaulted, Datum::Null, true), failed("timestamp"));
+        assert_eq!(emitted("", &defaulted, Datum::Null, true), Ok(json!(1_000_000_000)));
+        assert_eq!(emitted("", &stamp, Datum::Null, true), required("INT64"));
+        assert_eq!(emitted("", &defaulted, far, true), failed("timestamp"));
+        let optional = field(nanos, false, None, "timestamp");
+        assert_eq!(converted(FAIL, &optional, Datum::Null), Ok(Json::Null));
+        let micros =
+            field((Kind::Timestamp(Clock::Epoch(Unit::Micros)), false), true, None, "timestamp");
+        assert_eq!(converted(FAIL, &micros, Datum::Null), Ok(json!(0)));
     }
 
     #[test]

@@ -1,9 +1,14 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::iter::Peekable;
+use std::str::Chars;
+
 use regex::{Regex, RegexBuilder};
 use rivule_config::{any_case, java_trim};
 use rivule_core::{TableChange, table_id};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Deserializer as JsonDeserializer, Value};
 
 use super::Error;
 
@@ -199,6 +204,81 @@ impl FromIterator<(String, String)> for Selects {
     }
 }
 
+fn lenient(data: &str) -> Cow<'_, str> {
+    if !data.bytes().any(|byte| byte == b'/' || byte < 0x20) {
+        return Cow::Borrowed(data);
+    }
+    let mut out = String::with_capacity(data.len());
+    let mut chars = data.chars().peekable();
+    let (mut quoted, mut escaped) = (false, false);
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                _ if escaped => {
+                    escaped = false;
+                    out.push(c);
+                }
+                '\\' => {
+                    escaped = true;
+                    out.push(c);
+                }
+                '"' => {
+                    quoted = false;
+                    out.push(c);
+                }
+                c if u32::from(c) < 0x20 => drop(write!(out, "\\u{:04x}", u32::from(c))),
+                c => out.push(c),
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                quoted = true;
+                out.push(c);
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                skip_block(&mut chars, &mut out);
+                out.push(' ');
+            }
+            ('/', Some('/')) => {
+                skip_line(&mut chars, &mut out);
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn skip_block(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    while let Some(c) = chars.next() {
+        if c == '*' && chars.next_if_eq(&'/').is_some() {
+            return;
+        }
+        if invalid_space(c) {
+            out.push(c);
+            return;
+        }
+    }
+}
+
+fn skip_line(chars: &mut Peekable<Chars<'_>>, out: &mut String) {
+    for c in chars.by_ref() {
+        if matches!(c, '\n' | '\r') {
+            return;
+        }
+        if invalid_space(c) {
+            out.push(c);
+            return;
+        }
+    }
+}
+
+fn invalid_space(c: char) -> bool {
+    u32::from(c) < 0x20 && !matches!(c, '\t' | '\n' | '\r')
+}
+
 impl Execute {
     #[must_use]
     pub const fn tables(&self) -> &Patterns {
@@ -217,9 +297,39 @@ impl Execute {
 
 impl Signal {
     pub fn new<'a>(id: impl Into<Option<&'a str>>, kind: &str, data: &str) -> Result<Self, Error> {
-        let data = if data.is_empty() { "{}" } else { data };
+        let data = if data.is_empty() { Cow::Borrowed("{}") } else { lenient(data) };
+        let first = JsonDeserializer::from_str(&data).into_iter::<&RawValue>().next();
+        let object = first.transpose()?.filter(|first| first.get().starts_with('{'));
+        let object = object.ok_or_else(|| {
+            <serde_json::Error as serde::de::Error>::custom("Expected data to start with an Object")
+        })?;
         let (id, kind) = (id.into().map(Into::into), kind.into());
-        Ok(Self { id, kind, data: RawValue::from_string(data.into())? })
+        Ok(Self { id, kind, data: RawValue::from_string(object.get().into())? })
+    }
+
+    pub fn received<'a>(
+        id: impl Into<Option<&'a str>>,
+        kind: Option<&str>,
+        data: &str,
+    ) -> Option<Self> {
+        let id = id.into();
+        let shown = id.unwrap_or("null");
+        let Some(kind) = kind.filter(|kind| Self::known(kind)) else {
+            let kind = kind.unwrap_or("null");
+            tracing::warn!(
+                "Signal '{shown}' has been received but the type '{kind}' is not recognized"
+            );
+            return None;
+        };
+        Self::new(id, kind, data)
+            .inspect_err(|error| {
+                let cause: &dyn std::error::Error = error;
+                tracing::warn!(
+                    error = cause,
+                    "Signal '{shown}' has been received but the data '{data}' cannot be parsed"
+                );
+            })
+            .ok()
     }
 
     #[must_use]
@@ -335,6 +445,35 @@ mod tests {
 
     fn act(kind: &str, data: &str) -> Result<Action, Error> {
         Signal::new("1", kind, data)?.action()
+    }
+
+    #[test]
+    fn a_received_signal_is_checked_for_its_type_before_its_data_as_java() {
+        assert!(Signal::received(None, None, "{").is_none());
+        assert!(Signal::received("1", Some("custom"), "{}").is_none());
+        assert!(Signal::received("1", Some("log"), "{").is_none());
+        assert!(Signal::received("1", Some("log"), "7").is_none());
+        let signal = Signal::received(None, Some("pause-snapshot"), "");
+        assert_eq!(signal.as_ref().map(Signal::id), Some("null"));
+        assert!(matches!(signal.map(|signal| signal.action()), Some(Ok(Action::Pause))));
+        let commented =
+            Signal::received("1", Some("log"), "/* c */ {\"message\": // x\n \"a\tb\nc\"}");
+        assert!(
+            matches!(commented.map(|signal| signal.action()), Some(Ok(Action::Log(text))) if text == "a\tb\nc")
+        );
+        let returned = Signal::received("1", Some("log"), "{// x\r\"message\":\"r\"}");
+        assert!(
+            matches!(returned.map(|signal| signal.action()), Some(Ok(Action::Log(text))) if text == "r")
+        );
+        assert!(Signal::received("1", Some("log"), "{/* \u{1} */\"message\":\"r\"}").is_none());
+        let slash = Signal::received("1", Some("log"), r#"{"message":"a/*b*/c\"//"}"#);
+        assert!(
+            matches!(slash.map(|signal| signal.action()), Some(Ok(Action::Log(text))) if text == "a/*b*/c\"//")
+        );
+        let trailing = Signal::received("1", Some("log"), r#" {"message":"m"}} x"#);
+        assert!(
+            matches!(trailing.map(|signal| signal.action()), Some(Ok(Action::Log(text))) if text == "m")
+        );
     }
 
     #[test]
